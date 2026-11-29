@@ -211,7 +211,8 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         args = reply["args"]
         for key, value in (("--tools", ""), ("--mcp-config", '{"mcpServers":{}}'),
                            ("--setting-sources", ""), ("--permission-mode", "dontAsk"),
-                           ("--settings", '{"disableAllHooks":true}'), ("--system-prompt", PLAN["system"])):
+                           ("--settings", '{"disableAllHooks":true}'), ("--system-prompt", PLAN["system"]),
+                           ("--effort", "low")):
             self.assertEqual(args[args.index(key) + 1], value)
         for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--safe-mode"):
             self.assertIn(flag, args)

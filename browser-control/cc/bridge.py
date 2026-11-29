@@ -269,8 +269,10 @@ async def read_request(reader):
 
 
 class Bridge:
-    def __init__(self, claude_bin, work_dir, timeout=TIMEOUT, session_idle=SESSION_IDLE):
+    def __init__(self, claude_bin, work_dir, timeout=TIMEOUT, session_idle=SESSION_IDLE, reasoning_effort="low"):
         self.claude_bin = claude_bin
+        # Claude Code defaults to high effort; one short JSON reply per step needs little thinking.
+        self.reasoning_effort = reasoning_effort
         self.work_dir = str(work_dir)
         self.timeout = timeout
         self.session_idle = session_idle
@@ -305,6 +307,8 @@ class Bridge:
                    "--disable-slash-commands", "--no-session-persistence", "--safe-mode",
                    "--permission-mode", "dontAsk", *prompt,
                    "--model", model, "--settings", '{"disableAllHooks":true}']
+        if self.reasoning_effort:
+            command += ["--effort", self.reasoning_effort]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *command, cwd=self.work_dir, env=env, start_new_session=True,
@@ -1138,7 +1142,7 @@ async def serve(args):
         bridge = engine(args.codex_bin, work_dir, default_model=args.codex_model,
                         reasoning_effort=args.reasoning_effort)
     else:
-        bridge = Bridge(args.claude_bin, work_dir)
+        bridge = Bridge(args.claude_bin, work_dir, reasoning_effort=args.reasoning_effort)
     # Bind synchronously so no client can connect before permissions are restricted.
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     identity = None
@@ -1204,7 +1208,7 @@ def main():
     parser.add_argument("--codex-mode", choices=("app-server", "exec"), default="app-server",
                         help="Keep one Codex app-server (default) or start `codex exec` for every step")
     parser.add_argument("--reasoning-effort", default="low",
-                        help="Codex model_reasoning_effort for planning steps, or empty to keep the CLI's own")
+                        help="Planning effort (Claude --effort, Codex model_reasoning_effort), or empty to keep the CLI's own")
     parser.add_argument("--work-dir", help="Dedicated empty absolute working directory (required unless --check)")
     parser.add_argument("--check", action="store_true", help="Check an already running bridge and exit")
     args = parser.parse_args()
