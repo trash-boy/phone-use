@@ -703,22 +703,66 @@ impl Model {
     }
 }
 
-/// Never expose bridge response bodies or transport details to API consumers.
+/// Only the bounded JSON `error` field is user-visible, after credential redaction.
 async fn bounded_cc_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    if !response.status().is_success() {
-        return Err(ApiError::unavailable(format!("CC bridge returned HTTP {}", response.status().as_u16())));
-    }
+    let status = response.status();
+    let success = status.is_success();
+    let limit = if success { limit } else { limit.min(16 * 1024) };
+    let fallback = || ApiError::unavailable(format!("CC bridge returned HTTP {}", status.as_u16()));
     if response.content_length().is_some_and(|length| length > limit as u64) {
-        return Err(ApiError::unavailable("CC bridge response too large"));
+        return Err(if success { ApiError::unavailable("CC bridge response too large") } else { fallback() });
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::unavailable("CC bridge response failed"))? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| if success { ApiError::unavailable("CC bridge response failed") } else { fallback() })?
+    {
         if chunk.len() > limit - bytes.len() {
-            return Err(ApiError::unavailable("CC bridge response too large"));
+            return Err(if success { ApiError::unavailable("CC bridge response too large") } else { fallback() });
         }
         bytes.extend_from_slice(&chunk);
     }
+    if !success {
+        let detail = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(sanitize_bridge_error))
+            .filter(|s| !s.is_empty());
+        return Err(detail.map_or_else(fallback, ApiError::unavailable));
+    }
     Ok(bytes)
+}
+
+fn sanitize_bridge_error(input: &str) -> String {
+    use std::sync::LazyLock;
+    static SECRETS: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        [
+            r"(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----",
+            r#"(?i)\b(?:authorization|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password)\b\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
+            r"(?i)\bbearer\s+[a-z0-9._~+/-]+=*",
+            r"\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|ya29\.[A-Za-z0-9_.-]+|xox[baprs]-[A-Za-z0-9-]+)\b",
+            r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+            r"[A-Za-z0-9_+/=-]{32,}",
+            r"(?i)(?:https?://)[^\s/@]+:[^\s/@]+@",
+        ].into_iter().map(|p| regex::Regex::new(p).expect("valid credential redaction pattern")).collect()
+    });
+    let mut safe = input.to_owned();
+    for pattern in SECRETS.iter() {
+        safe = pattern.replace_all(&safe, "[已隐藏]").into_owned();
+    }
+    safe = safe
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = safe.to_ascii_lowercase();
+    if ["quota", "resource_exhausted", "429", "rate limit", "rate_limit", "capacity"].iter().any(|m| lower.contains(m))
+    {
+        safe = format!("模型账号额度已用尽，请稍后重试或在 Magpie 中启用其他账号（{safe}）");
+    }
+    safe.chars().take(300).collect()
 }
 
 // Deliberately names no concrete tool. A concrete example (formerly

@@ -379,3 +379,52 @@ fn ask_replies_are_strictly_validated() {
         assert!(validate_reply(reply).is_err());
     }
 }
+
+#[test]
+fn bridge_errors_redact_credentials_before_truncating_unicode() {
+    let error = sanitize_bridge_error(
+        "rate limit: api_key=sk-ant-secret123 Authorization: Bearer private-token password='hello world' eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signature0123456789 sk-proj-abcdef123456 ghp_0123456789abcdef0123456789abcdef aabbccddeeff00112233445566778899",
+    );
+    assert!(error.starts_with("模型账号额度已用尽"));
+    for secret in ["sk-ant", "private-token", "hello world", "eyJhb", "sk-proj", "ghp_", "aabbcc"] {
+        assert!(!error.contains(secret), "{error}");
+    }
+    assert!(error.contains("[已隐藏]"));
+    let unicode = sanitize_bridge_error(&"错误".repeat(500));
+    assert_eq!(unicode.chars().count(), 300);
+    assert!(!sanitize_bridge_error("normal error\nsecond line").contains('\n'));
+}
+
+#[tokio::test]
+async fn both_bridges_forward_only_the_sanitized_error_and_fallback_on_invalid_bodies() {
+    for backend in ["cc", "codex"] {
+        for (body, expected) in [
+            (json!({"error":"Claude quota exhausted: token=private-token"}).to_string(), "模型账号额度已用尽"),
+            (json!({"error":"Codex upstream unavailable"}).to_string(), "Codex upstream unavailable"),
+            ("<html>private raw response</html>".into(), "CC bridge returned HTTP 502"),
+            (json!({"error":42,"private":"secret"}).to_string(), "CC bridge returned HTTP 502"),
+        ] {
+            let bridge = Bridge::new();
+            let mut env = cc_env(&bridge._directory.path().join("bridge.sock"));
+            env.insert("LLM_BACKEND".into(), backend.into());
+            env.insert("CODEX_SOCKET".into(), bridge._directory.path().join("bridge.sock").display().to_string());
+            let model = Model::new(&env).unwrap();
+            let respond = async {
+                let (mut stream, _) = bridge.listener.accept().await.unwrap();
+                read_request(&mut stream).await;
+                let headers =
+                    format!("HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(body.as_bytes()).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(
+                bounded(model.generate("Inspect", json!({"queryOnly":true}), vec![], &[], CancellationToken::new())),
+                bounded(respond)
+            );
+            let error = result.unwrap_err();
+            assert!(error.message.contains(expected), "{backend}: {}", error.message);
+            assert!(!error.message.contains("private-token"));
+            assert!(!error.message.contains("raw response"));
+        }
+    }
+}
