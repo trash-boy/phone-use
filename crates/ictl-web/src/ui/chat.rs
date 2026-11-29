@@ -1,6 +1,14 @@
 use super::progress::{continue_instruction, state_label, step_label, timing_text, tool_label, total_steps};
 use super::*;
 
+fn backend_name(config: &Value) -> &'static str {
+    match config["backend"].as_str() {
+        Some("cc") => "Claude",
+        Some("codex") => "Codex",
+        _ => "AI",
+    }
+}
+
 fn groups(ui: Ui) -> Vec<Value> {
     let conversation = ui.session.with(|session| session["conversation"].as_array().cloned().unwrap_or_default());
     let mut groups: Vec<Value> = Vec::new();
@@ -127,13 +135,13 @@ pub(super) fn ChatPanel(ui: Ui) -> impl IntoView {
     view! {
         <section class="chat-panel" aria-labelledby="chat-heading">
             <header class="chat-header"><h2 id="chat-heading">"与手机对话"</h2>
-                <span class="ai-notice">{move || format!("{} · {}", match ui.ai.get()["backend"].as_str() { Some("codex") => "Codex agent", Some("openai") => "AI", _ => "Claude Code" }, selected())}</span>
+                <span class="ai-notice">{move || format!("{} · {}", backend_name(&ui.ai.get()), selected())}</span>
             </header>
             <div class="chat-messages" node_ref=list role="log" aria-label="聊天记录" on:scroll=move |_| {
                 if let Some(node) = list.get_untracked() { follow.set(node.scroll_height() - node.scroll_top() - node.client_height() < 64); }
             }>
                 <Show when=move || groups(ui).is_empty()>
-                    <div class="empty-progress"><h3>"把想做的事，交给手机"</h3><p>"描述一个目标，Claude 会查看屏幕并一步步完成。"</p>
+                    <div class="empty-progress"><h3>"把想做的事，交给手机"</h3><p>{move || format!("描述一个目标，{} 会查看屏幕并一步步完成。", backend_name(&ui.ai.get()))}</p>
                         <div class="suggestions">{["打开设置，查看系统版本","打开时钟，查看已有闹钟","回到主屏幕"].into_iter().map(move |text| view! {
                             <button on:click=move |_| instruction.set(text.into())>{text}</button>
                         }).collect_view()}</div>
@@ -161,7 +169,7 @@ pub(super) fn ChatPanel(ui: Ui) -> impl IntoView {
                 on:paste=move |e| { if let Some(files) = e.clipboard_data().and_then(|d| d.files()).filter(|f| f.length()>0) { e.prevent_default(); images.add(ui,files); } }>
                 <div class="chat-composer-fields">
                 <label class="sr-only" for="task-instruction">"消息"</label>
-                <textarea id="task-instruction" maxlength="4000" rows="2" placeholder="告诉 Claude，你想做什么…" prop:value=move || instruction.get()
+                <textarea id="task-instruction" maxlength="4000" rows="2" placeholder=move || format!("告诉 {}，你想做什么…", backend_name(&ui.ai.get())) prop:value=move || instruction.get()
                     disabled=move || ui.ai.get()["aiReady"] != true
                     on:compositionstart=move |_| composing.set(true) on:compositionend=move |_| composing.set(false)
                     on:keydown=move |e| {
@@ -177,7 +185,7 @@ pub(super) fn ChatPanel(ui: Ui) -> impl IntoView {
                         }
                     } />
                 <attachments::ImageInputs ui images />
-                <Show when=move || ui.ai.get()["aiReady"] != true><p class="inline-error" role="status">{move || if ui.ai.get()["backend"] == "openai" { "AI 尚未配置" } else { "Claude Code 暂不可用，请检查 CC 桥接服务" }}</p></Show>
+                <Show when=move || ui.ai.get()["aiReady"] != true><p class="inline-error" role="status">{move || match ui.ai.get()["backend"].as_str() { Some("cc") => "Claude 暂不可用，请检查 CC 桥接服务", Some("codex") => "Codex 暂不可用，请检查 Codex 桥接服务", _ => "AI 尚未配置" }}</p></Show>
                 </div>
                 <div class="chat-toolbar">
                     <details class="task-options"><summary>"模型与确认设置"</summary>

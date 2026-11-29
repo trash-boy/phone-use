@@ -133,7 +133,7 @@ async function connect(page, platform = "ios", capture = true) {
 
 test("production bootstrap loads Rust WASM UI with honest empty phone and accessible offline controls", async (t) => {
   const page = await pageFor(t, false);
-  await page.getByText("Claude Code 暂不可用，请检查 CC 桥接服务", { exact: true }).waitFor();
+  await page.getByText("Claude 暂不可用，请检查 CC 桥接服务", { exact: true }).waitFor();
   assert.equal(await page.locator(".phone-screen").count(), 0);
   assert.equal(
     await page
@@ -862,7 +862,7 @@ test('CC unavailable disables the input and hides provider catalog controls', as
   await openConnection(page);
   await page.locator('#server-url').fill('http://127.0.0.1:9999');
   await closeConnection(page);
-  await page.getByText('Claude Code 暂不可用，请检查 CC 桥接服务',{exact:true}).waitFor();
+  await page.getByText('Claude 暂不可用，请检查 CC 桥接服务',{exact:true}).waitFor();
   assert.equal(await page.locator('#task-instruction').isDisabled(),true);
   assert.equal(await page.getByRole('button',{name:'刷新列表',exact:true}).count(),0);
 });
@@ -879,4 +879,22 @@ test('reading older messages preserves scroll position when new messages arrive'
   await page.evaluate(() => fixture.state.conversation.push({id:'new-message',role:'assistant',kind:'completed',text:'New result',taskId:'old'}));
   await page.getByText('New result',{exact:true}).waitFor({state:'attached'});
   assert.equal(await log.evaluate(node => node.scrollTop),0);
+});
+
+test('chat copy follows cc, codex and openai backends', async t => {
+  const page = await pageFor(t);
+  for (const [index, [backend, name, unavailable]] of [
+    ['cc', 'Claude', 'Claude 暂不可用，请检查 CC 桥接服务'],
+    ['codex', 'Codex', 'Codex 暂不可用，请检查 Codex 桥接服务'],
+    ['openai', 'AI', 'AI 尚未配置'],
+  ].entries()) {
+    await page.evaluate(backend => { fixture.ai = {...fixture.ai, backend, aiReady:false}; }, backend);
+    await openConnection(page);
+    await page.locator('#server-url').fill(`http://127.0.0.1:${9900 + index}`);
+    await closeConnection(page);
+    await page.getByText(unavailable, {exact:true}).waitFor();
+    assert.equal(await page.locator('#task-instruction').getAttribute('placeholder'), `告诉 ${name}，你想做什么…`);
+    assert.equal(await page.locator('.empty-progress p').textContent(), `描述一个目标，${name} 会查看屏幕并一步步完成。`);
+    assert.match(await page.locator('.ai-notice').textContent(), new RegExp(`^${name} · `));
+  }
 });
