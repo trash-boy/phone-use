@@ -302,6 +302,11 @@ enum PasscodeAction {
     },
 }
 
+/// Set by the browser gateway (`ICTL_REMOTE_SETUP=1`) when it runs `setup` for a relayed phone.
+fn remote_setup() -> bool {
+    std::env::var(ictl_daemon::protocol::env::REMOTE_SETUP).is_ok_and(|v| v == "1")
+}
+
 fn main() -> anyhow::Result<()> {
     // 静态补全必须在读含密钥的设置、创建线程和维护锁之前返回。
     if completions::requested(std::env::args_os().skip(1)) {
@@ -491,7 +496,9 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
         // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
         // MCP registration) are the default instance's, and its services are `instance add`'s
-        Command::Setup { .. } if named.is_some() => setup::device_setup(&cli).await,
+        // the browser gateway's setup is the phone part too: its answers come through a pipe, and the
+        // guide's machine-wide steps (services, MCP registration) don't belong in its container
+        Command::Setup { .. } if named.is_some() || remote_setup() => setup::device_setup(&cli).await,
         Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
         Command::Service { action } => {
             refuse_for_named(named.as_deref(), "instance")?;

@@ -174,6 +174,10 @@ impl NativeController {
                 .env(ictl_protocol::env::SIGNING_ROOT, runtime.join("signing"))
                 .env(ictl_protocol::env::SIGNING_LEGACY_DATA_ROOT, runtime.join("data"));
         }
+        if mode == "setup" {
+            // The phone setup answers come from this pipe, not a terminal (upstream's guide refuses one).
+            command.env(ictl_protocol::env::REMOTE_SETUP, "1");
+        }
         command.process_group(0);
         // Registration and shutdown share this lock, so close cannot miss a newly spawned child.
         let mut groups = self.0.groups.lock().await;
@@ -690,7 +694,7 @@ mod tests {
         let script = dir.path().join("native-fixture");
         tokio::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'fixture prompt\\n'\nIFS= read -r value\nprintf 'setup complete\\n'\n",
+            "#!/bin/sh\nprintf 'fixture prompt remote=%s\\n' \"$ICTL_REMOTE_SETUP\"\nIFS= read -r value\nprintf 'setup complete\\n'\n",
         )
         .await
         .unwrap();
@@ -721,6 +725,10 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(
+            ctl.snapshot().await["setup"]["transcript"].as_str().unwrap().contains("fixture prompt remote=1"),
+            "setup child must be told its answers come from the gateway pipe"
+        );
         assert!(ctl.setup_input("bad\nline").await.is_err());
         ctl.setup_input("private input").await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {

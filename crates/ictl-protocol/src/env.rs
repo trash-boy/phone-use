@@ -37,6 +37,12 @@ pub struct Var {
 
 pub const MANAGE_USBMUXD: &str = "ICTL_MANAGE_USBMUXD";
 
+/// `1` when the browser gateway runs `setup` for the phone it relays: the phone part of the guide
+/// (pair, Developer Mode, Apple ID, sign and install WDA) reads its answers from the gateway's pipe.
+/// The rest of the guide (language, proxy, background services, MCP registration) does not apply in
+/// the gateway's container and still needs a terminal.
+pub const REMOTE_SETUP: &str = "ICTL_REMOTE_SETUP";
+
 pub const USBMUXD_BIN: &str = "ICTL_USBMUXD_BIN";
 
 pub const CAPTURE_POLICY: &str = "ICTL_CAPTURE_POLICY";
