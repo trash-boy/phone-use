@@ -74,8 +74,8 @@ function recordTask() {
   }
   for (const [index, step] of (task.steps || []).entries()) {
     const message = { ...step, number: step.number ?? index + 1, role: 'assistant', kind: 'action', text: step.reason, taskId: task.id };
-    const index = conversation.findIndex(m => m.id === step.id);
-    if (index < 0) conversation.push(message); else conversation[index] = message;
+    const messageIndex = conversation.findIndex(m => m.id === step.id);
+    if (messageIndex < 0) conversation.push(message); else conversation[messageIndex] = message;
   }
   if (['failed', 'stopped', 'completed'].includes(task.state) && !conversation.some(m => m.id === `end-${task.id}`)) {
     conversation.push({id: `end-${task.id}`, role: task.state === 'completed' ? 'assistant' : 'system', kind: task.state,
