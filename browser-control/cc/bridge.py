@@ -137,25 +137,46 @@ def translate_plan(body):
     return plan.model, plan.system, plan.blocks
 
 
+class InvalidReply(BridgeError):
+    """Claude finished a turn whose text holds no JSON object; `text` is kept for logs and the retry."""
+
+    def __init__(self, text):
+        super().__init__(502, "Invalid Claude response")
+        self.text = text
+
+
+# Sent in the same conversation when a reply has no JSON object, so the model answers again once.
+JSON_CORRECTION = ("Your previous reply was not a single valid JSON object. Reply again with exactly one JSON "
+                   "object that follows the rules and schema from the start of this conversation, with no "
+                   "prose, comments or code fences around it.")
+INVALID_EXCERPT = 200
+
+
+def log_invalid_reply(attempt, text):
+    """One stderr line with a bounded excerpt of the rejected reply (repr keeps it on one line)."""
+    excerpt = text[:INVALID_EXCERPT] if isinstance(text, str) else repr(type(text))
+    print(f"event=claude_invalid_reply attempt={attempt} chars={len(text) if isinstance(text, str) else 0} "
+          f"excerpt={excerpt!r}", file=sys.stderr, flush=True)
+
+
 def parse_result(output):
     try:
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         envelope = next(event for event in reversed(events) if isinstance(event, dict) and event.get("type") == "result")
-        if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
-            raise ValueError
-        text = envelope["result"]
-        if not isinstance(text, str):
-            raise ValueError
-        text = text.strip()
-        fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
-        if fenced:
-            text = fenced[1]
-        reply = json.loads(text)
-        if not isinstance(reply, dict):
-            raise ValueError
-        return {"reply": reply}
-    except (ValueError, KeyError, TypeError, UnicodeError, StopIteration):
+    except (ValueError, UnicodeError, StopIteration):
         raise BridgeError(502, "Invalid Claude response") from None
+    text = envelope.get("result")
+    if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
+        print(f"event=claude_error_result subtype={envelope.get('subtype')!r} "
+              f"excerpt={str(text)[:INVALID_EXCERPT]!r}", file=sys.stderr, flush=True)
+        raise BridgeError(502, "Claude returned an error")
+    if not isinstance(text, str):
+        raise InvalidReply(text)
+    try:
+        # Tolerate code fences and prose around the object, as for Codex replies.
+        return {"reply": json_reply(text)}
+    except (ValueError, TypeError):
+        raise InvalidReply(text) from None
 
 
 def plan_session(body):
@@ -450,8 +471,8 @@ class Bridge:
                     blocks = plan.follow_up[0]
                 content = ([{"type": "text", "text": CODEX_FOLLOW_UP}] if reused else []) + blocks
 
-                async def exchange():
-                    outgoing = {"type": "user", "message": {"role": "user", "content": content}}
+                async def turn(turn_content):
+                    outgoing = {"type": "user", "message": {"role": "user", "content": turn_content}}
                     try:
                         proc.stdin.write((json.dumps(outgoing) + "\n").encode())
                         await proc.stdin.drain()
@@ -466,8 +487,22 @@ class Bridge:
                             event = json.loads(line)
                             if isinstance(event, dict) and event.get("type") == "result":
                                 return parse_result(line)
+                    except BridgeError:
+                        raise
                     except (ValueError, ConnectionError, OSError):
                         raise BridgeError(502, "Invalid Claude response") from None
+
+                async def exchange():
+                    try:
+                        return await turn(content)
+                    except InvalidReply as invalid:
+                        log_invalid_reply(1, invalid.text)
+                    # No device action depends on the rejected reply: ask once more in the same conversation.
+                    try:
+                        return await turn([{"type": "text", "text": JSON_CORRECTION}])
+                    except InvalidReply as invalid:
+                        log_invalid_reply(2, invalid.text)
+                        raise
 
                 work = asyncio.create_task(exchange())
                 disconnected = asyncio.create_task(reader.read(1))

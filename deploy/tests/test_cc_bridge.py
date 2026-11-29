@@ -1,5 +1,7 @@
 """Stdlib-only tests; subprocess fixtures never invoke the authenticated CLI."""
 import asyncio
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -46,7 +48,18 @@ for line in sys.stdin:
     reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
              'nested': [os.environ.get('CLAUDECODE'), os.environ.get('CLAUDE_CODE_ENTRYPOINT')],
              'auth': os.environ.get('BRIDGE_TEST_AUTH'), 'system_file': system_file, 'system_length': len(system)}
-    print(json.dumps({'type': 'result', 'result': json.dumps(reply)}), flush=True)
+    text = json.dumps(reply)
+    if model == 'prose':
+        text = 'Here is the next step:\\n' + text + '\\nGood luck.'
+    elif model in ('retry', 'never'):
+        first = message['message']['content'][0].get('text', '')
+        if model == 'never' or not first.startswith('Your previous reply was not'):
+            text = 'I will tap the button now.'
+    elif model == 'error-result':
+        print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                          'result': 'upstream failed'}), flush=True)
+        continue
+    print(json.dumps({'type': 'result', 'result': text}), flush=True)
 '''
 
 
@@ -216,6 +229,46 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(args[args.index(key) + 1], value)
         for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--safe-mode"):
             self.assertIn(flag, args)
+
+    async def test_prose_around_the_json_object_is_tolerated(self):
+        reader, _ = await self.connect(model="prose")
+        status, result = await self.response(reader)
+        self.assertEqual(status, 200, result)
+        self.assertIn("args", result["reply"])
+
+    async def test_a_reply_without_json_is_corrected_once_in_the_same_conversation(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="retry", session="r1")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 200, result)
+        correction = result["reply"]["message"]["message"]["content"][0]["text"]
+        self.assertEqual(correction, bridge.JSON_CORRECTION)
+        self.assertIn("event=claude_invalid_reply attempt=1", stderr.getvalue())
+        self.assertIn("I will tap the button now.", stderr.getvalue())
+        self.assertNotIn("attempt=2", stderr.getvalue())
+
+    async def test_a_second_reply_without_json_fails_and_logs_a_bounded_excerpt(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="never")
+            status, result = await self.response(reader)
+        self.assertEqual((status, result), (502, {"error": "Invalid Claude response"}))
+        log = stderr.getvalue()
+        self.assertIn("attempt=1", log)
+        self.assertIn("attempt=2", log)
+        for line in log.splitlines():
+            if "claude_invalid_reply" in line:
+                self.assertLessEqual(len(line), 120 + bridge.INVALID_EXCERPT * 2)
+
+    async def test_an_error_result_is_not_retried(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="error-result")
+            status, result = await self.response(reader)
+        self.assertEqual((status, result), (502, {"error": "Claude returned an error"}))
+        self.assertIn("event=claude_error_result", stderr.getvalue())
+        self.assertNotIn("claude_invalid_reply", stderr.getvalue())
 
     async def plan_session(self, session="s1", model="sonnet"):
         reader, _ = await self.connect(model=model, session=session)
