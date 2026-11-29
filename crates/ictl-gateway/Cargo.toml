@@ -26,7 +26,7 @@ reqwest = { workspace = true, features = ["json"] }
 regex.workspace = true
 rustls.workspace = true
 ictl-protocol.workspace = true
-hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
 axum = { version = "=0.8.9", features = ["ws"] }
 futures-util = "=0.3.34"
