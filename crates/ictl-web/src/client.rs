@@ -23,6 +23,7 @@ struct Attempt {
     log: JsValue,
     detach: JsValue,
     diagnostics: JsValue,
+    claim_failures: Vec<String>,
 }
 struct Inner {
     sdk: JsValue,
@@ -167,13 +168,23 @@ impl BrowserClient {
             self.inner.borrow_mut().attempt = Some(attempt.clone());
             let weak = Rc::downgrade(&self.inner);
             let attempt_weak = Rc::downgrade(&attempt);
-            let log = callback(move |value| {
+            let log = callback2(move |value, detail| {
+                let _ = call(&get(&global(), "console"), "info", &["[usb]".into(), value.clone(), detail.clone()]);
                 if let (Some(inner), Some(attempt)) = (weak.upgrade(), attempt_weak.upgrade()) {
                     let this = BrowserClient { inner };
                     if attempt.borrow().cancelled {
                         return JsValue::UNDEFINED;
                     }
                     let value = value.as_string().unwrap_or_default();
+                    if value == "USB interface claim failed" {
+                        let detail = detail.as_string().unwrap_or_else(|| message(&detail));
+                        let mut a = attempt.borrow_mut();
+                        if !a.claim_failures.contains(&detail) {
+                            a.claim_failures.push(detail);
+                        }
+                    } else if value == "Claimed usbmux interface" {
+                        attempt.borrow_mut().claim_failures.clear();
+                    }
                     if let Some(label) = progress_label(&value) {
                         this.update(obj(&[("transportStatus", label.into())]));
                     }
@@ -189,8 +200,9 @@ impl BrowserClient {
             });
             attempt.borrow_mut().log = log.clone();
             // The chooser is invoked before scheduling the asynchronous connection future.
-            let chooser = call(&attempt.borrow().sdk, "requestUSBAccess", &[obj(&[("log", log)])])
-                .unwrap_or_else(|e| Promise::reject(&e).into());
+            let sdk = attempt.borrow().sdk.clone();
+            let chooser =
+                call(&sdk, "requestUSBAccess", &[obj(&[("log", log)])]).unwrap_or_else(|e| Promise::reject(&e).into());
             self.update(json(
                 serde_json::json!({"phase":"selecting","error":null,"warning":null,"device":null,"session":null}),
             ));
@@ -627,7 +639,16 @@ impl BrowserClient {
         let result = self.prepare_connection(a.clone(), chooser).await;
         let outcome = if let Err(e) = result {
             if !a.borrow().cancelled {
-                let m = self.safe_error(&e, &a);
+                let mut m = self.safe_error(&e, &a);
+                let failures = a.borrow().claim_failures.clone();
+                if !failures.is_empty() {
+                    let summary = failures
+                        .iter()
+                        .map(|reason| self.safe_error(&error(reason), &a).chars().take(240).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    m.push_str(&format!("\nUSB 接口候选失败原因：{summary}"));
+                }
                 a.borrow_mut().cancelled = true;
                 self.update(obj(&[("phase", "error".into()), ("error", m.clone().into()), ("session", JsValue::NULL)]));
                 Err(error(m))
