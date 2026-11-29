@@ -916,3 +916,45 @@ async fn remote_sessions_keep_the_bounded_mjpeg_profile() {
     assert_eq!(body["settings"]["mjpegScalingFactor"], 40);
     assert_eq!(body["settings"]["mjpegServerScreenshotQuality"], 40);
 }
+
+/// Reproduces the reported post-launch readback hang without waiting in wall time.
+#[tokio::test(start_paused = true)]
+async fn launch_readbacks_are_bounded_even_when_alert_session_creation_hangs() {
+    struct Stuck {
+        seen: Mutex<Vec<(String, Duration)>>,
+    }
+    impl Transport for &Stuck {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _: Option<Vec<u8>>,
+            budget: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            self.seen.lock().unwrap().push((path.into(), budget));
+            if method == "POST" && path == "/wda/apps/launchUnattached" {
+                return Ok((200, br#"{"value":null}"#.to_vec()));
+            }
+            tokio::time::sleep(budget).await;
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "WDA did not answer"))
+        }
+    }
+    // Existing session: both GETs hang. No session: creating one for /alert/text hangs instead.
+    for session in [Some("A".to_owned()), None] {
+        let transport = Stuck { seen: Mutex::default() };
+        let mut w = WdaClient::new(&transport);
+        w.session = session;
+        let began = tokio::time::Instant::now();
+        assert!(matches!(w.launch_app("com.apple.mobilenotes").await.unwrap(), Launch::Slow));
+        assert!(began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
+        let seen = transport.seen.lock().unwrap();
+        assert!(seen.iter().any(|(p, _)| p == "/wda/activeAppInfo"));
+        for (path, budget) in seen.iter().filter(|(p, _)| p == "/wda/activeAppInfo" || p.ends_with("/alert/text")) {
+            assert!(*budget <= Duration::from_secs(5), "{path}: {budget:?}");
+        }
+        assert!(
+            seen.iter().all(|(p, _)| !p.ends_with("/wda/apps/launch")),
+            "no fallback to attached launch on a supported WDA"
+        );
+    }
+}

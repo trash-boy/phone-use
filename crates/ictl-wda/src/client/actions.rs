@@ -175,7 +175,9 @@ impl<T: Transport> WdaClient<T> {
         let deadline = t0 + Duration::from_secs(8);
         let mut foreground = false;
         while tokio::time::Instant::now() < deadline {
-            match self.active_app().await {
+            // The launch itself keeps upstream's semantics; only these read-only checks are short.
+            let budget = Duration::from_secs(5).min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            match self.active_app_within(budget).await {
                 Ok(a) if a == bundle_id => {
                     foreground = true;
                     break;
@@ -192,16 +194,19 @@ impl<T: Transport> WdaClient<T> {
                 // 系统弹窗（权限请求）挡着时前台一直是 SpringBoard，原来要白等满 8 秒。
                 // 刚启动的一瞬间前台也还是 SpringBoard，过 1 秒还是才去查弹窗（查一次约 0.4 秒）
                 Ok(a) if a == SPRINGBOARD && bundle_id != SPRINGBOARD && t0.elapsed() >= Duration::from_secs(1) => {
-                    if let Ok(Some(text)) = self.alert_text().await {
-                        return Ok(Launch::Blocked(text));
+                    match self.alert_text_within(Duration::from_secs(5)).await {
+                        Ok(Some(text)) => return Ok(Launch::Blocked(text)),
+                        Err(_) => return Ok(Launch::Slow),
+                        Ok(None) => {}
                     }
                 }
+                Err(_) => break,
                 _ => {}
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         if !foreground {
-            return Ok(match self.alert_text().await {
+            return Ok(match self.alert_text_within(Duration::from_secs(5)).await {
                 Ok(Some(text)) => Launch::Blocked(text),
                 _ => Launch::Slow,
             });

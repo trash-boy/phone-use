@@ -3,6 +3,7 @@
 工作区：/tmp/pu-merge
 分支：feat/upstream-0.3.3
 起点：887a1f3
+合并提交：76ae089（父提交 887a1f3、09a8758）
 合并方式：git merge v0.3.3；保留双方历史；不 push；未操作 /Users/liuyang/phone-use。
 所有 cargo 命令均设置 RUSTUP_TOOLCHAIN=1.90.0。
 
@@ -102,6 +103,43 @@ RUSTUP_TOOLCHAIN=1.90.0 cargo test -p plume_core --lib --locked：3 项签名身
 
 上游 ignored 测试补充：slow_page_stays_close_to_live 已以 --workspace --all-features --locked ... -- --ignored --nocapture 独立执行并通过；pty_menu 已由 PTY harness 通过；measure_recording 因无外部录像输入未运行。
 
-阶段 2：待实施。
+阶段 2（每项独立提交）：
+1. c800dbe — Claude 错误结果中的 quota / RESOURCE_EXHAUSTED / 429 / rate limit / capacity：关闭失败进程，创建新进程并用原始完整内容（含历史和图片）重试一次，不发送旧会话的 followUp delta；仍失败返回明确错误。记录 event=claude_session_retry，保留整个请求的 deadline、会话锁和进程回收边界。
+   验证：python3 -I -m unittest discover -s deploy/tests -p test_cc_bridge.py，55 项通过（新增首次额度失败、新进程 PID、旧进程回收、复用会话恢复完整历史与图片、二次额度失败上限和错误关键字分类）。
+2. 83653b5 — 网关读取 bridge 错误 JSON 的 error 字段，先去除 API key、Bearer、JWT、常见服务令牌、长凭证串、PEM 和 URL 用户密码等样式，再截断至 300 个 Unicode 字符；额度/限流/容量错误增加中文提示。HTTP 错误正文最多读 16 KiB，格式无效/过大时回退 HTTP 状态，不展示任意原始正文。Claude/Codex 共用；现有任务失败通道将其 message 展示到聊天界面。
+   验证：RUSTUP_TOOLCHAIN=1.90.0 cargo test -p ictl-gateway --locked，123 项通过，包含两个 backend 的真实 Unix HTTP 502 错误透传、脱敏、Unicode 长度及非法正文回退。
+3. d6e6237 — device-install 日志回调改为双参数，console.info 输出 [usb]、label、detail；页面 transportStatus 文案不变。失败摘要包含所有收到的不同候选错误，每条最多 240 字符并脱敏已知会话令牌；成功 claim 后清掉先前候选错误。同步 SDK 调用前释放 Rust RefCell 借用。没有修改 SDK claim 逻辑或候选顺序。
+   验证：构建相同 Rust WASM 后 node --test browser-control/tests/browser-client.test.mjs，27 项通过；ictl-web wasm32 clippy -D warnings 通过。
+4. d7843b4 — 聊天头部、空状态说明、输入框占位文案和后端不可用提示随 backend 显示：cc→Claude，codex→Codex，openai→AI。
+   验证：node --test --test-name-pattern='chat copy|CC unavailable' browser-control/tests/browser-ui.test.mjs，Chrome 2 项通过；wasm32 clippy 通过。
+5. 本次独立提交 — 已确认合并保留上游 #148：使用 /wda/apps/launchUnattached，不经 XCTest 附着启动；遇到 com.apple.PDUIApp 返回隐私说明页提示。其后的 activeAppInfo 与 alert/text 原来仍使用默认 30 秒，确实可能造成约 60 秒等待。只把 launch 后读回改为各至多 5 秒，activeAppInfo 无响应即停止轮询；alert 会话创建/恢复也包含在 5 秒总预算内。保留隐私页识别、旧 WDA 路由回退和其他操作的上游语义。
+   验证：新增虚拟时间复现测试，已有会话时两个 GET 都卡住、无会话时创建 alert 会话卡住，两种均在 launch 成功后的 10 秒内返回 Slow；上游隐私页即时报告与旧 WDA 回退测试通过。旧 WDA 的启动请求本身仍保留上游 60 秒时限，正常启动后的其他观察操作仍沿用上游预算；并非把所有 launch 场景统一限制为 10 秒。
+
+阶段 2 后最终验证（全部通过，规定检查 0 失败）：
+所有 cargo 命令前缀均为 RUSTUP_TOOLCHAIN=1.90.0；以下均使用重新生成的 Cargo.lock。
+- cargo test --workspace --locked：通过，0 失败；默认 3 ignored 的处理见前文。
+- cargo clippy --workspace --all-targets --locked -- -D warnings：通过。
+- cargo clippy -p ictl-web --target wasm32-unknown-unknown --locked -- -D warnings：通过。
+- python3 -I -m unittest discover -s deploy/tests：68 项通过。
+- cd browser-control && npm ci：成功，审计 0 vulnerabilities。
+- cargo build --locked -p ictl-gateway：成功。
+- cd browser-control && RUSTUP_TOOLCHAIN=1.90.0 RUST_GATEWAY_BIN=/tmp/pu-merge/target/debug/iphone-control-gateway npm test：287 项通过，0 失败/跳过，201.34 秒。
+- cargo test --workspace --all-features --locked：通过，0 失败。
+- cargo clippy --workspace --all-targets --all-features --locked -- -D warnings：通过。
+- node --test tests/viewer/*.test.mjs：47 项通过。
+- python3 tests/check_regression_cases.py：280 cases / 418 names，0 missing。
+- python3 -I -m unittest discover -s tests/device -p 'test_*.py'：21 项通过。
+- python3 packaging/test_installer.py：18 项通过。
+- python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps：两个 PTY 测试组通过。
+- node tests/viewer/smoke.mjs --binary target/debug/iphone-control：Google Chrome 4 项通过。
+- cargo test --locked --manifest-path vendor/jktcp/Cargo.toml -- --skip tests::local_tcp --skip tests::handle_speed：32 项与 2 doc-tests 通过，2 个 Linux TUN/root 专项未在 macOS 执行。
+- cargo test -p plume_core --lib --locked：3 项通过。
+- cargo fmt -p ictl-ax -p ictl-ui -p ictl-l10n -p ictl-webinspector -p ictl-device -p ictl-wda -p ictl-sign -p ictl-unlock -p ictl-daemon -p ictl-mcp -p ictl-protocol -p iphone-control -p ictl-gateway -p ictl-web -- --check：通过。
+- git diff --check：通过。
+原始最终日志、迭代失败日志与索引：/tmp/pu-merge-validation-20261129/index.txt（日志文件也保留为原 /tmp/pu-*.log）。
+
+阶段 2 迭代失败记录：
+- USB 新增两项测试初次均失败，实际错误为 Error: unreachable。根因是 SDK 同步 log 回调写入候选错误时，requestUSBAccess 调用仍持有 RefCell 只读借用；已先克隆 SDK 再调用，最终 27/27 通过。
+- 一次 USB 测试准备脚本从 browser-control 目录运行，报 FileNotFoundError: crates/ictl-web/src/client.rs；改从仓库根目录执行后完成。该次未改动源码；最终构建和测试均重新运行。
 
 剩余边界：未连接实体 iPhone/Android，也未登录真实 Apple/Claude/Codex/Magpie 账户；硬件与真实额度切换需要线上或真机验证。macOS 上无法执行 Linux TUN 设备专项测试；录像测量需要外部 ICTL_RECORDING 数据。未执行发布、部署或 push。

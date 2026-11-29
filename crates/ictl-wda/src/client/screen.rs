@@ -203,6 +203,13 @@ impl<T: Transport> WdaClient<T> {
         Ok(self.get("/wda/activeAppInfo").await?["bundleId"].as_str().unwrap_or_default().to_owned())
     }
 
+    pub(super) async fn active_app_within(&self, timeout: Duration) -> Result<String> {
+        Ok(self.call("GET", "/wda/activeAppInfo", None, timeout).await?["value"]["bundleId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned())
+    }
+
     pub async fn screenshot_png(&self) -> Result<Vec<u8>> {
         if self.bounded_capture || self.low_latency {
             match self.transport.screenshot_jpeg().await {
@@ -331,6 +338,19 @@ impl<T: Transport> WdaClient<T> {
     /// 弹窗挡着时 Home 不生效、App 也到不了前台，WDA 却照样报成功
     pub async fn alert_text(&mut self) -> Result<Option<String>> {
         match self.in_session("GET", "/alert/text", None, DEFAULT_TIMEOUT).await {
+            Ok(v) => Ok(v.as_str().map(str::to_owned).filter(|t| !t.is_empty())),
+            Err(WdaError::Remote { kind, .. }) if kind.contains("alert") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Launch readback includes session creation and invalid-session recovery in its budget.
+    /// A stuck XCTest session must not turn a five-second alert check into another 30-second wait.
+    pub(super) async fn alert_text_within(&mut self, budget: Duration) -> Result<Option<String>> {
+        let result = tokio::time::timeout(budget, self.in_session("GET", "/alert/text", None, budget))
+            .await
+            .map_err(|_| WdaError::Timeout("Launch alert readback timed out".into()))?;
+        match result {
             Ok(v) => Ok(v.as_str().map(str::to_owned).filter(|t| !t.is_empty())),
             Err(WdaError::Remote { kind, .. }) if kind.contains("alert") => Ok(None),
             Err(e) => Err(e),
