@@ -704,7 +704,7 @@ impl Session {
             if image["kind"] != "image" {
                 return Err(ApiError::unavailable("Screenshot unavailable"));
             }
-            json!({"imageBase64":image["jpeg_base64"],"caption":image["caption"],"coordinateMapping":image["coordinateMapping"],"elementsText":"","deviceId":self.device.serial_number,
+            json!({"imageBase64":image["jpeg_base64"],"caption":image["caption"],"coordinateMapping":coordinate_mapping(&image),"elementsText":"","deviceId":self.device.serial_number,
                 "timings":{"screenshotMs":capture.elapsed().as_millis() as u64}})
         };
         result["capturedAt"] = json!(chrono::Utc::now().to_rfc3339());
@@ -1378,6 +1378,20 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             ))
         }
         _ => Err(ApiError::new(404, "Route not found")),
+    }
+}
+
+/// Upstream geometry maps raster pixels to logical device points, including crops.
+pub(crate) fn coordinate_mapping(image: &Value) -> Value {
+    if image["coordinateMapping"].is_object() {
+        return image["coordinateMapping"].clone();
+    }
+    let g = &image["geometry"];
+    match g["coordinate_scale"].as_f64().filter(|s| s.is_finite() && *s > 0.0) {
+        Some(scale) => {
+            json!({"offsetX":g["region"]["x"],"offsetY":g["region"]["y"],"scaleX":1.0/scale,"scaleY":1.0/scale})
+        }
+        None => Value::Null,
     }
 }
 

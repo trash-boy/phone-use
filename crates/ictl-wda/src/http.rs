@@ -109,7 +109,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 ///
 /// 错误的 kind 区分请求有没有送到 WDA（决定能不能退到 HID 重做）：
 /// [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut) 是发出后没在时限内应答，
-/// [`AFTER_SENT`] 是发出后连接断了或响应不完整、看不懂；其他 kind 都表示请求没送到
+/// [`AFTER_SENT`] 是读应答出错，[注入请求写入失败](WRITE_FAILED) 也可能已经送达；其他 kind 都表示请求没送到
 pub trait Transport: Send + Sync {
     /// An optional one-frame JPEG capture, independent of the control HTTP pool.
     /// Unsupported test/custom transports retain the ordinary screenshot path.
@@ -157,9 +157,11 @@ impl DeviceTransport {
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 响应（含头部）的大小上限
-const MAX_RESPONSE: usize = 32 * 1024 * 1024;
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 
 /// 请求已经整个发出、之后读响应出错的 kind：WDA 可能已经执行了这个操作
+pub const WRITE_FAILED: std::io::ErrorKind = std::io::ErrorKind::BrokenPipe;
+
 pub const AFTER_SENT: std::io::ErrorKind = std::io::ErrorKind::ConnectionAborted;
 
 fn after_sent(e: std::io::Error) -> std::io::Error {
@@ -329,6 +331,7 @@ impl DeviceTransport {
             started.elapsed().as_secs_f64(),
             result.is_ok()
         );
+        tracing::debug!("{}", request_log(method, path, started.elapsed(), &result));
         trace.outcome = if result.is_ok() {
             "ok"
         } else if timed_out {
@@ -350,10 +353,10 @@ async fn exchange<S: AsyncReadExt + AsyncWriteExt + Unpin + ?Sized>(
     // The native engine must not fall back to HID and duplicate a sent action.
     *stage = "write";
     trace.phase("http_write");
-    socket.write_all(request).await.map_err(after_sent)?;
+    socket.write_all(request).await.map_err(|e| std::io::Error::new(WRITE_FAILED, e))?;
     *stage = "flush";
     trace.phase("http_flush");
-    socket.flush().await.map_err(after_sent)?;
+    socket.flush().await.map_err(|e| std::io::Error::new(WRITE_FAILED, e))?;
     *stage = "read";
     trace.phase("http_first_byte_wait");
     let mut buffer = Vec::new();
@@ -443,16 +446,19 @@ impl Framing {
     fn complete(self, body: &[u8]) -> bool {
         match self {
             Self::Length(n) => body.len() >= n,
-            // 先看结尾是不是结束块，是了才完整解一遍（避免每读 64KB 就把整个正文解一遍）
-            Self::Chunked => body.ends_with(b"0\r\n\r\n") && dechunk(body).is_some(),
+            // 先看结尾是不是空行（结束块或 trailer 之后），是了才完整解一遍（避免每读 64KB 就把整个正文解一遍）
+            Self::Chunked => body.ends_with(b"\r\n\r\n") && dechunk(body).is_some(),
             Self::UntilEof => false,
         }
     }
 }
 
+/// 响应头最长这么多（WDA 的头不到 1 KB）
+const MAX_HEAD: usize = 64 * 1024;
+
 /// 头部收齐了就返回 (正文起点, 定长方式)。头部很短，只在前 64KB 里找结束标记
 fn parse_head(raw: &[u8]) -> Option<(usize, Framing)> {
-    let window = &raw[..raw.len().min(64 * 1024)];
+    let window = &raw[..raw.len().min(MAX_HEAD)];
     let split = window.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
     let mut framing = Framing::UntilEof;
@@ -514,18 +520,102 @@ pub(crate) fn parse_response(raw: impl Into<Vec<u8>>) -> std::io::Result<(u16, V
     }
 }
 
+/// The chunked body's data; `None` until it is whole: each chunk followed by its CRLF, the last one (size 0) by any
+/// trailers and the empty line that ends them. A size too large for memory (`size + 2` overflowed) isn't one
 fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let line_end = body.windows(2).position(|w| w == b"\r\n")?;
         let size_str = std::str::from_utf8(&body[..line_end]).ok()?;
+        // `size;extension=value`
         let size = usize::from_str_radix(size_str.split(';').next()?.trim(), 16).ok()?;
         body = &body[line_end + 2..];
         if size == 0 {
-            return Some(out);
+            // trailers, each a line, until an empty one
+            loop {
+                let end = body.windows(2).position(|w| w == b"\r\n")?;
+                if end == 0 {
+                    return Some(out);
+                }
+                body = &body[end + 2..];
+            }
         }
         out.extend_from_slice(body.get(..size)?);
-        body = body.get(size + 2..)?;
+        if body.get(size..size.checked_add(2)?)? != b"\r\n" {
+            return None;
+        }
+        body = &body[size + 2..];
+    }
+}
+
+#[cfg(test)]
+pub(crate) const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// 读够一个完整响应就停：WDA 收到 `Connection: close` 也不关连接，不能读到 EOF。
+/// 头部只解析一次；正文按 Content-Length 判断，chunked 只在收到结束块后才完整解一次。
+/// 超过 `limit`（含 Content-Length 声明的长度）返回 `InvalidData`
+#[cfg(test)]
+pub(crate) async fn read_response<R: tokio::io::AsyncRead + Unpin>(
+    sock: &mut R,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ictl_l10n::trf!("WDA 的响应超过 {} MB", "WDA's response is over {} MB", limit >> 20),
+        )
+    };
+    let mut buf = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut head: Option<(usize, Framing)> = None;
+    loop {
+        if head.is_none() {
+            head = parse_head(&buf);
+            // no end of the head in its first 64 KB: it isn't coming (and looking again after every read would scan
+            // those 64 KB over and over up to the limit). [`parse_head`] looks no further, so 64 KB read is enough
+            if head.is_none() && buf.len() >= MAX_HEAD {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    ictl_l10n::tr!("WDA 的响应头超过 64 KB", "WDA's response head is over 64 KB"),
+                ));
+            }
+            if let Some((split, Framing::Length(n))) = head {
+                if split.saturating_add(n) > limit {
+                    return Err(too_large());
+                }
+                buf.reserve((split + n).saturating_sub(buf.len()));
+            }
+        }
+        if let Some((split, framing)) = head
+            && framing.complete(&buf[split..])
+        {
+            break;
+        }
+        let n = sock.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() + n > limit {
+            return Err(too_large());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
+/// 诊断只记录方法、短路径、耗时与状态，不记录请求正文或查询参数。
+fn request_log(method: &str, path: &str, took: Duration, result: &std::io::Result<(u16, Vec<u8>)>) -> String {
+    let short = path.split('?').next().unwrap_or(path);
+    let secs = took.as_secs_f64();
+    match result {
+        Ok((status, _)) => ictl_l10n::log_trf!(
+            "wda {method} {short} → {status}（{secs:.2}s）",
+            "wda {method} {short} → {status} ({secs:.2}s)"
+        ),
+        Err(e) => ictl_l10n::log_trf!(
+            "wda {method} {short} 失败（{secs:.2}s）：{e}",
+            "wda {method} {short} failed ({secs:.2}s): {e}"
+        ),
     }
 }
 
@@ -614,7 +704,7 @@ mod tests {
         // Other parallel HTTP tests may create disabled spans before this test
         // installs its subscriber. Isolate log capture, including Drop events,
         // so callsite registration cannot race with subscriber initialization.
-        const CHILD: &str = "ICTL_HTTP_DIAGNOSTICS_TEST_CHILD";
+        const CHILD: &str = "ICTL_TEST_HTTP_DIAGNOSTICS_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = tokio::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -896,6 +986,29 @@ mod tests {
     }
 
     #[test]
+    fn failed_request_log_keeps_endpoint_and_time_without_query() {
+        for kind in [std::io::ErrorKind::TimedOut, AFTER_SENT, std::io::ErrorKind::NotConnected] {
+            let result = Err(std::io::Error::new(kind, "test failure"));
+            let line = request_log("POST", "/session/A/elements?text=private", Duration::from_millis(1250), &result);
+            assert!(line.contains("POST /session/A/elements"));
+            assert!(line.contains("1.25s"));
+            assert!(line.contains("test failure"));
+            assert!(!line.contains("private"));
+            assert!(!line.contains('?'));
+        }
+    }
+
+    #[test]
+    fn successful_request_log_does_not_include_response_body() {
+        let result = Ok((200, b"private response".to_vec()));
+        let line = request_log("GET", "/status", Duration::from_millis(10), &result);
+        assert!(line.contains("GET /status"));
+        assert!(line.contains("200"));
+        assert!(line.contains("0.01s"));
+        assert!(!line.contains("private response"));
+    }
+
+    #[test]
     fn request_has_length_only_with_body() {
         let get = String::from_utf8(build_request("GET", "/status", None)).unwrap();
         assert!(get.starts_with("GET /status HTTP/1.1\r\n"));
@@ -904,10 +1017,49 @@ mod tests {
         assert!(post.contains("Content-Length: 2\r\n") && post.ends_with("\r\n\r\n{}"));
     }
 
+    #[tokio::test]
+    async fn oversized_responses_are_refused() {
+        // declared too large: refused before reading the body
+        let mut declared: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nabc";
+        let e = read_response(&mut declared, 100).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        // no length (read until EOF) and more than the limit arrives
+        let big = [b"HTTP/1.1 200 OK\r\n\r\n".as_slice(), &[b'x'; 200]].concat();
+        let e = read_response(&mut big.as_slice(), 100).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        // within the limit: read whole, the rest of the stream left alone
+        let mut ok: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+        let raw = read_response(&mut ok, 100).await.unwrap();
+        assert_eq!(parse_response(raw).unwrap(), (200, b"{}".to_vec()));
+    }
+
     #[test]
     fn parses_content_length_body() {
         let raw = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nServer: x\r\n\r\nhelloEXTRA";
         assert_eq!(parse_response(raw).unwrap(), (200, b"hello".to_vec()));
+    }
+
+    /// Chunk extensions and trailers are read through; a size that would overflow, or a chunk not followed by its
+    /// CRLF, isn't a body; the end is only taken once the trailers' empty line came
+    #[test]
+    fn chunked_edges() {
+        assert_eq!(dechunk(b"4;ext=1\r\nWiki\r\n0\r\nX-Checksum: 1\r\n\r\n").unwrap(), b"Wiki");
+        assert_eq!(dechunk(b"0\r\n\r\n").unwrap(), b"");
+        assert!(dechunk(b"0\r\nX-Checksum: 1\r\n").is_none(), "the trailers' end not there yet");
+        assert!(dechunk(b"ffffffffffffffff\r\nabc").is_none(), "no overflow, no panic");
+        assert!(dechunk(b"4\r\nWikiXX0\r\n\r\n").is_none(), "a chunk runs on past its size");
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-T: 1\r\n\r\n";
+        assert!(response_complete(raw), "complete with a trailer");
+        assert_eq!(parse_response(raw.to_vec()).unwrap(), (200, b"ok".to_vec()));
+    }
+
+    /// A head that doesn't end within 64 KB is refused at once instead of scanned again after every read
+    #[tokio::test]
+    async fn an_endless_head_is_refused() {
+        let mut endless = b"HTTP/1.1 200 OK\r\n".to_vec();
+        endless.extend(std::iter::repeat_n(b'x', 200 * 1024));
+        let e = read_response(&mut &endless[..], MAX_RESPONSE_BYTES).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

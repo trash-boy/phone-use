@@ -13,8 +13,8 @@ pub(super) struct Cache {
 }
 impl Cache {
     pub fn from_env(account: &Path, account_id: &str, team: &str) -> Result<Self> {
-        let root = std::env::var_os("ICTL_SIGNING_ROOT").map(PathBuf::from);
-        let legacy = std::env::var_os("ICTL_SIGNING_LEGACY_DATA_ROOT").map(PathBuf::from);
+        let root = std::env::var_os(ictl_protocol::env::SIGNING_ROOT).map(PathBuf::from);
+        let legacy = std::env::var_os(ictl_protocol::env::SIGNING_LEGACY_DATA_ROOT).map(PathBuf::from);
         Self::resolve(account, account_id, team, root.as_deref(), legacy.as_deref())
     }
     fn resolve(

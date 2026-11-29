@@ -155,12 +155,15 @@ impl NativeController {
         let mut command = Command::new(&self.0.command);
         command
             .arg(mode)
-            .env("IPHONE_UDID", &self.0.device.serial_number)
-            .env("ICTL_DATA_DIR", &self.0.data_dir)
-            .env("ICTL_SOCKET", &self.0.socket_path)
-            .env("ICTL_MANAGE_USBMUXD", "0")
-            .env("ICTL_CAPTURE_POLICY", "bounded-remote")
-            .env("ICTL_LOW_LATENCY", std::env::var("ICTL_LOW_LATENCY").unwrap_or_else(|_| "1".into()))
+            .env(ictl_protocol::env::UDID, &self.0.device.serial_number)
+            .env(ictl_protocol::env::DATA_DIR, &self.0.data_dir)
+            .env(ictl_protocol::env::SOCKET, &self.0.socket_path)
+            .env(ictl_protocol::env::MANAGE_USBMUXD, "0")
+            .env(ictl_protocol::env::CAPTURE_POLICY, "bounded-remote")
+            .env(
+                ictl_protocol::env::LOW_LATENCY,
+                std::env::var(ictl_protocol::env::LOW_LATENCY).unwrap_or_else(|_| "1".into()),
+            )
             .env("USBMUXD_SOCKET_ADDRESS", &self.0.mux_address)
             .stdin(if mode == "setup" { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
@@ -168,8 +171,8 @@ impl NativeController {
             .kill_on_drop(true);
         if let Some(runtime) = &self.0.signing_runtime {
             command
-                .env("ICTL_SIGNING_ROOT", runtime.join("signing"))
-                .env("ICTL_SIGNING_LEGACY_DATA_ROOT", runtime.join("data"));
+                .env(ictl_protocol::env::SIGNING_ROOT, runtime.join("signing"))
+                .env(ictl_protocol::env::SIGNING_LEGACY_DATA_ROOT, runtime.join("data"));
         }
         command.process_group(0);
         // Registration and shutdown share this lock, so close cannot miss a newly spawned child.

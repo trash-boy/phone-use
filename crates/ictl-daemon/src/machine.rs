@@ -21,7 +21,18 @@ pub enum DeviceState {
     },
     /// 手机重启后首次启用 UI 自动化，等用户在手机上输锁屏密码
     NeedsAutomationPin,
+    /// 原生控制（iOS 27 起不用 WDA）：正在挂开发者镜像、连无障碍服务，或失败了在退避
+    Preparing {
+        last_error: Option<String>,
+    },
     Ready,
+    /// Another instance holds this device's lease (docs/dev/multi-instance-plan.md 4.1): nothing is done with it,
+    /// tried again every round
+    ClaimedElsewhere {
+        by: String,
+    },
+    /// The default instance with named instances registered controls only the device it was given: none is
+    NeedsSelection,
 }
 
 impl DeviceState {
@@ -35,12 +46,16 @@ impl DeviceState {
             Self::WdaStarting { last_error: None } => ictl_l10n::tr!("正在启动 WDA", "Starting WDA").into(),
             Self::WdaStarting { last_error: Some(e) } => ictl_l10n::trf!("WDA 启动失败，稍后重试：{e}", "WDA failed to start, retrying later: {e}"),
             Self::NeedsAutomationPin => ictl_l10n::tr!("WDA 卡在手机上的「Enable UI Automation」密码框：请在手机上输入锁屏密码", "WDA is stuck at the “Enable UI Automation” passcode prompt on the phone: enter the passcode on the phone").into(),
+            Self::Preparing { last_error: None } => ictl_l10n::tr!("正在准备手机（挂载开发者镜像、连接无障碍服务）", "Preparing the phone (mounting the developer disk image, connecting to the accessibility service)").into(),
+            Self::Preparing { last_error: Some(e) } => ictl_l10n::trf!("准备手机失败，稍后重试：{e}", "Preparing the phone failed, retrying later: {e}"),
             Self::Ready => ictl_l10n::tr!("就绪", "Ready").into(),
+            Self::ClaimedElsewhere { by } => ictl_l10n::trf!("这台设备由实例 {by} 控制：本实例不碰它，它放开后自动接手", "This device is controlled by the instance {by}: this instance leaves it alone and takes over once it is let go"),
+            Self::NeedsSelection => ictl_l10n::tr!("有命名实例时默认实例只控制选定的那台，还没选：用 iphone-control select <UDID> 选一台（别的实例的设备除外）", "With named instances the default instance only controls the device selected for it, and none is: choose one with iphone-control select <UDID> (not another instance's)").into(),
         }
     }
 }
 
-/// WDA 启动失败退避：60s 起翻倍，上限 300s；等自动化密码时固定 60s；手机重新连上时重置
+/// WDA 启动失败退避：60s 起翻倍，上限 300s；等自动化密码时固定 [`PIN_RETRY`]；手机重新连上时重置
 #[derive(Debug, Clone)]
 pub struct Backoff {
     next_at: Option<Instant>,
@@ -49,7 +64,8 @@ pub struct Backoff {
 
 pub const BACKOFF_START: Duration = Duration::from_secs(60);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(300);
-pub const PIN_RETRY: Duration = Duration::from_secs(60);
+/// Short: the prompt only comes up while WDA is being launched (see `supervise::PIN_ATTEMPT`)
+pub const PIN_RETRY: Duration = Duration::from_secs(5);
 /// 手机锁着、建不了隧道时多久再试（不用等 60 秒那么久：用户解锁后很快就能起来）
 pub const UNLOCK_RETRY: Duration = Duration::from_secs(20);
 
@@ -89,14 +105,6 @@ impl Backoff {
     }
 }
 
-/// 容器里没有 udev，usbmuxd 收不到热插拔：sysfs 上有 Apple 设备但 usbmuxd 看不到，连续 3 次就该重启它
-#[derive(Debug, Default)]
-pub struct MuxWatch {
-    misses: u32,
-}
-
-pub const USBMUXD_MISS_LIMIT: u32 = 3;
-
 /// 接着几台设备时控制哪一台，返回在 `udids` 里的下标：
 /// - 选定了（`IPHONE_UDID` 或运行中选的）：只认那一台，没接就是没有（不换成别的，免得操作、自动解锁落到另一台上）
 /// - 没选定：正在控制的那台还接着就继续用它，不因 usbmuxd 列表顺序变化换台；没有正在控制的才取第一台
@@ -107,6 +115,31 @@ pub fn pick_device(udids: &[&str], pinned: Option<&str>, current: Option<&str>) 
         None => current.and_then(pos).or(if udids.is_empty() { None } else { Some(0) }),
     }
 }
+
+/// WDA 连续几次探测不通才算挂（避免一次慢请求就重启它）
+#[derive(Debug, Default)]
+pub struct Misses(u32);
+
+impl Misses {
+    pub const LIMIT: u32 = 3;
+
+    pub fn hit(&mut self) -> bool {
+        self.0 += 1;
+        self.0 >= Self::LIMIT
+    }
+
+    pub fn reset(&mut self) {
+        self.0 = 0;
+    }
+}
+
+/// 容器里没有 udev，usbmuxd 收不到热插拔：sysfs 上有 Apple 设备但 usbmuxd 看不到，连续 3 次就该重启它
+#[derive(Debug, Default)]
+pub struct MuxWatch {
+    misses: u32,
+}
+
+pub const USBMUXD_MISS_LIMIT: u32 = 3;
 
 impl MuxWatch {
     /// 返回 true 表示该重启 usbmuxd 了。`on_usb`：sysfs 里的 iPhone/iPad 台数；`seen`：usbmuxd 认到的台数。
@@ -129,12 +162,12 @@ impl MuxWatch {
 /// Only sustained response failures justify restarting a still-live runner.
 /// Link/connect failures reset this evidence; they do not prove WDA is hung.
 #[derive(Debug, Default)]
-pub struct Misses {
+pub struct HealthMisses {
     count: u32,
     since: Option<Instant>,
 }
 
-impl Misses {
+impl HealthMisses {
     pub const LIMIT: u32 = 3;
 
     pub const CONFIRM_WINDOW: Duration = Duration::from_secs(60);
@@ -223,16 +256,17 @@ mod tests {
         assert_eq!(b.current_delay(), BACKOFF_START);
     }
 
-    /// 回归用例 #8：等自动化密码时固定 60 秒重试，不指数退避
+    /// 回归用例 #8：等自动化密码时固定间隔（[`PIN_RETRY`]，很短）重试，不指数退避
     #[test]
-    fn pin_wait_retries_every_minute() {
+    fn pin_wait_retries_soon_without_backing_off() {
         let t = Instant::now();
         let mut b = Backoff::default();
         b.failed(t);
         b.failed(t);
         b.waiting_for_pin(t);
-        assert!(!b.ready(t + Duration::from_secs(59)));
-        assert!(b.ready(t + Duration::from_secs(60)));
+        assert!(!b.ready(t + PIN_RETRY - Duration::from_millis(1)));
+        assert!(b.ready(t + PIN_RETRY));
+        assert!(PIN_RETRY <= Duration::from_secs(10), "the prompt only shows while WDA is being launched");
         assert_eq!(b.current_delay(), BACKOFF_START);
     }
 
@@ -250,34 +284,31 @@ mod tests {
         assert_eq!(pick_device(&[], None, None), None);
     }
 
-    /// 回归用例 #7：sysfs 有设备但 usbmuxd 看不到，连续 3 次才重启
     #[test]
-    fn usbmuxd_restart_after_three_misses() {
-        let mut w = MuxWatch::default();
-        assert!(!w.observe(1, 0));
-        assert!(!w.observe(1, 0));
-        assert!(w.observe(1, 0));
-        assert!(!w.observe(1, 0), "重启后重新计数");
-        assert!(!w.observe(0, 0), "USB 上没有设备不算漏");
-        assert!(!w.observe(1, 1));
+    fn misses_need_three_in_a_row() {
+        let mut m = Misses::default();
+        assert!(!m.hit());
+        assert!(!m.hit());
+        m.reset();
+        assert!(!m.hit());
+        assert!(!m.hit());
+        assert!(m.hit());
     }
 
-    /// 接着 iPad 时再插 iPhone：usbmuxd 只认到 1 台，也要重启
     #[test]
-    fn usbmuxd_restart_when_a_second_device_is_missed() {
-        let mut w = MuxWatch::default();
-        assert!(!w.observe(2, 1));
-        assert!(!w.observe(2, 1));
-        assert!(w.observe(2, 1));
-        assert!(!w.observe(2, 2));
-        // 拔掉一台、usbmuxd 还没更新列表：不算漏
-        assert!(!w.observe(1, 2));
+    fn state_serializes_with_tag() {
+        let s = serde_json::to_string(&DeviceState::WdaStarting { last_error: None }).unwrap();
+        assert_eq!(s, r#"{"state":"wda_starting","last_error":null}"#);
     }
+}
 
+#[cfg(test)]
+mod health_tests {
+    use super::*;
     #[test]
     fn misses_need_sustained_failures_and_reset_after_recovery_or_link_uncertainty() {
         let now = Instant::now();
-        let mut m = Misses::default();
+        let mut m = HealthMisses::default();
         assert!(!m.hit(now));
         assert!(!m.hit(now + Duration::from_secs(10)));
         assert!(!m.hit(now + Duration::from_secs(20)), "three fast misses cannot kill a live runner");

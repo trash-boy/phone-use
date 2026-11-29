@@ -1,0 +1,107 @@
+上游 v0.3.3 合并与系统修复验证记录
+
+工作区：/tmp/pu-merge
+分支：feat/upstream-0.3.3
+起点：887a1f3
+合并方式：git merge v0.3.3；保留双方历史；不 push；未操作 /Users/liuyang/phone-use。
+所有 cargo 命令均设置 RUSTUP_TOOLCHAIN=1.90.0。
+
+阶段 1 冲突文件（42 个）与处理方式：
+.dockerignore: 保留本地部署；Docker 显式启用可选 usbmuxd 看护
+.github/workflows/ci.yml: 保留本地发布/浏览器/vendor 检查，加入上游 viewer/终端/设备脚本检查
+.github/workflows/release.yml: 保留本地部署；Docker 显式启用可选 usbmuxd 看护
+.gitignore: 合并双方忽略项
+CHANGELOG.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+CHANGELOG.zh-CN.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+CONTRIBUTING.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+Cargo.lock: 按合并后的依赖重新生成，所有要求的构建使用 --locked
+Cargo.toml: 上游版本 0.3.3 与依赖；保留 gateway/web 成员、vendor 补丁和 WASM profile
+README.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+THIRD_PARTY.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+apps/iphone-control/src/main.rs: 上游 CLI/服务/控制台；迁移本地 piped login、已安装 WDA 复用与安全日志格式
+crates/ictl-daemon/Cargo.toml: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/config.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/core.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/devices.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/imaging.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/lib.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/machine.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/supervise.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/tools/mod.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-daemon/src/wda_pkg.rs: 上游 daemon 分层/任务/设备租约，适配本地有界截图、动作时限、锁外健康检查、诊断和可选容器 usbmuxd 看护
+crates/ictl-device/src/ddi.rs: 上游设备/两代 DDI；本地 vendor idevice/jktcp 修复继续生效
+crates/ictl-device/src/lib.rs: 上游设备/两代 DDI；本地 vendor idevice/jktcp 修复继续生效
+crates/ictl-mcp/src/lib.rs: 取上游实现（未知参数检查、replace、alert_reported、新工具和任务协议）
+crates/ictl-protocol/src/lib.rs: 上游拆分协议/geometry/outcome；保留本地动作时限、诊断关联和原子 Observe
+crates/ictl-sign/Cargo.toml: 上游账号锁/重试/来源核验，加回本地按账号与团队共享签名缓存
+crates/ictl-sign/src/lib.rs: 上游账号锁/重试/来源核验，加回本地按账号与团队共享签名缓存
+crates/ictl-unlock/src/lib.rs: 上游解锁不确定性/按设备状态；保留共享 fake WDA 并适配新 settings
+crates/ictl-wda/Cargo.toml: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/client.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/client/session.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/fake/lock_screen.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/http.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/lib.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+crates/ictl-wda/src/runner.rs: 上游客户端与后台 runner 结构；迁移连接复用、只读重试、诊断、有界 MJPEG 与 fake 测试
+deploy/iphone-control.service: 保留本地部署；Docker 显式启用可选 usbmuxd 看护
+docker/Dockerfile: 保留本地部署；Docker 显式启用可选 usbmuxd 看护
+docs/architecture.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+docs/licensing.md: 合理合并双方文档；去重并更新版本、依赖、环境变量和分叉部署说明
+packaging/licenses/web-about.toml: 接受上游 packaging 目录，同时恢复本地 Docker 引用的许可证配置
+vendor/plume_core/src/utils/certificate.rs: 保留本地共享身份/不自动吊销/安全原子写入，适配上游 rcgen 0.14
+
+保留的本地修复：
+- browser-control、网关、WebUSB device-install 补丁、USB/usbmux 流控和 relay；Android ADB/scrcpy 与中文输入。
+- 聊天、任务所有权/过期边界、CC/Codex bridge、会话复用、参考图片、OCR 和按需/可选实时预览。
+- vendor/jktcp 的独立双向推进、有界输出队列、ACK 重传、取消安全与回归测试。
+- vendor/idevice 的 NSError domain/code 解码、typed PID/XCTest 生命周期证据与严格 Boolean 解析。
+- WDA HTTP 连接复用、陈旧 GET 重连一次、写入后的变更绝不重放、取消即弃连接、请求阶段诊断、独立健康连接。
+- 远程有界 MJPEG 单帧（5 FPS/40%/质量 40），禁止 PNG/HID 隐式回退及有界策略下区域大图。
+- daemon 锁外设备列表与 /status，runner 代数核对；短暂不可达冷却、响应失败至少 3 次且跨 60 秒、连接失败持续 150 秒才重启。
+- 原生/手机进程关联日志、独立快照诊断、busy 跳过证据、退出原因；后台 WDA 记录其 PID，不虚称持有 XCTest 监控。
+- 签名按账号/团队共享有效身份、串行创建、迁移原身份、先持久化待用私钥；额度满时安全失败而不自动吊销其他设备证书。
+- Apple HTTP 连接与证书字段兼容修复；非终端 Apple 登录；已安装且签名有效的 WDA 跳过登录/签名/安装。
+- Docker 的内置 WDA 路径、配对数据目录与可选 usbmuxd 看护；原生安装默认仍用上游系统服务。
+- 上游已提供等价/改进实现：DDI 的 mobile_image_mounter/cryptexd 分流、WDA 卡死探测/恢复、方向缓存、输入聚焦验证、按设备解锁状态。
+
+兼容适配：
+- workspace=0.3.3，rmcp=3.11.0，依赖跟随上游；Cargo.lock 重新生成。
+- 网关 strict parser 明确生成 replace_text；未知参数拒绝；按上游字段生成 count、hold、selector、keep_locked。
+- 从上游 ImageGeometry 转换浏览器 coordinateMapping；保留 alert_reported outcome；内部 Observe 仍在一次设备锁中截图和读树。
+- 使用上游 env::ALL 约束新增本地配置，更新双语配置页，保持环境变量、代码、文档一致。
+- Rust 1.90 clippy 的等价布尔表达式改写；StartOutcome 大成员装箱；并行 fork 的生命周期锁测试显式释放 fixture 锁以消除 exec 时序竞争。
+
+阶段 1 验证结果（全部命令均在此工作树）：
+RUSTUP_TOOLCHAIN=1.90.0 cargo test --workspace --locked：通过，0 失败；默认 3 ignored。
+RUSTUP_TOOLCHAIN=1.90.0 cargo clippy --workspace --all-targets --locked -- -D warnings：通过。
+RUSTUP_TOOLCHAIN=1.90.0 cargo clippy -p ictl-web --target wasm32-unknown-unknown --locked -- -D warnings：通过。
+python3 -I -m unittest discover -s deploy/tests：64 项通过。
+cd browser-control && npm ci：通过。
+RUSTUP_TOOLCHAIN=1.90.0 cargo build --locked -p ictl-gateway：通过。
+cd browser-control && RUSTUP_TOOLCHAIN=1.90.0 RUST_GATEWAY_BIN=/tmp/pu-merge/target/debug/iphone-control-gateway npm test：两轮均为 284 项通过，0 失败。
+RUSTUP_TOOLCHAIN=1.90.0 cargo test --workspace --all-features --locked：通过，0 失败。
+RUSTUP_TOOLCHAIN=1.90.0 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings：通过。
+node --test tests/viewer/*.test.mjs：47 项通过。
+python3 tests/check_regression_cases.py：280 cases / 418 names，0 missing。
+python3 -I -m unittest discover -s tests/device -p 'test_*.py'：21 项通过。
+python3 packaging/test_installer.py：18 项通过。
+python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps：两个 PTY 测试组通过（包含默认 ignored 的 pty_menu）。
+node tests/viewer/smoke.mjs --binary target/debug/iphone-control：Google Chrome 4 项 smoke 通过。
+RUSTUP_TOOLCHAIN=1.90.0 cargo test --locked --manifest-path vendor/jktcp/Cargo.toml -- --skip tests::local_tcp --skip tests::handle_speed：32 项与 2 doc-tests 通过；2 个 Linux TUN/root 测试按说明跳过。
+RUSTUP_TOOLCHAIN=1.90.0 cargo test -p plume_core --lib --locked：3 项签名身份回归通过。
+备注：vendor/apple-codesign 仍输出已有的 10 条编译警告；workspace clippy 的 -D warnings 成功。
+
+迭代中真实失败记录（均保留原日志，未隐藏）：
+- 首轮合并后 cargo 编译失败：过时的 test-util feature、WDA 模块路径/函数、protocol 新字段/Observe 穷举、fixture 从 ictl-wda 迁到 ictl-ui、tracing-subscriber 测试依赖。已适配。
+- cargo test --locked 曾报 "the lock file ... needs to be updated"；添加依赖后重新生成 lock，随后 --locked 可用。
+- 上游环境变量测试曾报 "use the names in ictl_protocol::env instead"，已加入统一变量目录并替换字面量；测试内部变量改为 ICTL_TEST_ 前缀。
+- cargo clippy 初轮报 nonminimal_bool、large_enum_variant、items_after_test_module；已等价改写/装箱/调整位置。
+- 上游并行测试 a_running_daemon_keeps_its_lifecycle_lock 曾报 assertion failed ... is_some()；测试 fixture 的 flock 被并行 fork 短暂继承，已显式 LOCK_UN 后再断言。生产逻辑不变。
+- 手动额外启用的 ignored 性能测试 slow_page_stays_close_to_live，在浏览器/编译并行负载下失败："fell 3.178503833s behind"。独立复测通过（8 帧 / 169954 字节，最后一帧落后 2.288830417 秒；总耗时 13.81 秒），未修改性能断言。
+- python3 -I packaging/test_installer.py 失败：ModuleNotFoundError: No module named 'installer'；该上游脚本依赖同目录导入，应按 CI 的 python3 packaging/test_installer.py 运行，后者 18 项通过。要求的 deploy unittest 始终使用 -I。
+
+上游 ignored 测试补充：slow_page_stays_close_to_live 已以 --workspace --all-features --locked ... -- --ignored --nocapture 独立执行并通过；pty_menu 已由 PTY harness 通过；measure_recording 因无外部录像输入未运行。
+
+阶段 2：待实施。
+
+剩余边界：未连接实体 iPhone/Android，也未登录真实 Apple/Claude/Codex/Magpie 账户；硬件与真实额度切换需要线上或真机验证。macOS 上无法执行 Linux TUN 设备专项测试；录像测量需要外部 ICTL_RECORDING 数据。未执行发布、部署或 push。

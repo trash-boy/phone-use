@@ -3,6 +3,9 @@
 //! 用 idevice 的 `XCUITestService` 跑测试计划；它自己经 usbmuxd 建 CoreDeviceProxy 隧道，和设备层的隧道互不影响。
 //! 就绪判定 = 本进程持有的 runner 任务还活着 **且** `/status` ready（手机上残留的 WDA 在 runner 退出后还会响应几十秒）。
 //! 启动时还要等新 runner 开始执行测试计划后才问 `/status`：在那之前应答的只可能是残留的旧 WDA。
+//!
+//! 后台启动：守护进程总在后台启动 runner、不持有 XCTest 会话（见 `ictl_device::Tunnel::launch_in_background`），
+//! 这里只用 [`WdaRunner::attach`] 等 `/status` ready。这样的 runner 不随主机进程退出，就绪判定只看 `/status`。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,11 +21,24 @@ use idevice::{
 use tokio::task::JoinHandle;
 
 use crate::diagnostics::{RunnerDiagnostics, StopReason, native_start_id};
+use ictl_device::LogStream;
+
 use crate::http::DeviceTransport;
 use crate::{Result, WdaClient, WdaError, is_automation_pin_error};
 
 pub const WDA_PORT: u16 = 8100;
 static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
+
+/// The address WDA listens on, given to it as `USE_IP`. Without it WDA listens on every interface of the phone: with
+/// the phone on Wi-Fi anyone on the network reaches its HTTP server (8100, no authentication) and its MJPEG stream
+/// (9100). usbmuxd's connections arrive on the phone's loopback, so the host still reaches it. WDA 16.15.3 gives it
+/// to both servers (`FBWebServer`: the HTTP server's interface and the MJPEG socket's local endpoint)
+pub const WDA_BIND_IP: &str = "127.0.0.1";
+
+/// Environment WDA is launched with, in the background (`Tunnel::launch_in_background`) or by XCTest
+pub fn launch_env() -> Vec<(&'static str, &'static str)> {
+    vec![("USE_IP", WDA_BIND_IP)]
+}
 
 /// runner 等「Enable UI Automation」密码的时长是 60 秒（runner 自己的超时），多留 5 秒收它的报错
 const AUTOMATION_WAIT: Duration = Duration::from_secs(65);
@@ -31,6 +47,8 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// 一直没收到「开始执行测试计划」回调时，过了这么久也开始问 `/status`：
 /// 万一某个 iOS 版本上 idevice 解不出这个回调，不能因此永远起不来
 const PLAN_START_FALLBACK: Duration = Duration::from_secs(30);
+/// testmanagerd 开始启用 automation mode 后这么久还没完成，才在日志里说 runner 在等密码（已授权时同一秒就完成）
+const AUTOMATION_PROMPT_AFTER: Duration = Duration::from_secs(3);
 
 /// runner 调试日志里和「Enable UI Automation」相关的信号。
 /// 手机重启后 runner 一启动就进入 `enabling automation mode` 等待（手机上弹密码框），60 秒没输密码报
@@ -46,6 +64,54 @@ enum AutomationSignal {
     Failed,
 }
 
+/// 手机系统日志里 testmanagerd 关于 automation mode 的信号。后台启动的 runner 没有 XCTest 会话，收不到上面那些
+/// runner 调试日志（它们不进系统日志），只能看 testmanagerd 的：已授权时「Enabling…」和「Finished…」在同一秒；
+/// 手机重启后要先在手机上输密码，输之前一直没有「Finished」。字符串来自开发者镜像 27A5228h 里的 testmanagerd
+fn testmanagerd_signal(msg: &str) -> Option<AutomationSignal> {
+    if msg.to_ascii_lowercase().starts_with("failed to enable automation mode") {
+        Some(AutomationSignal::Failed)
+    } else if msg.starts_with("Enabling Automation Mode") {
+        Some(AutomationSignal::Waiting)
+    } else if msg.starts_with("Finished enabling Automation Mode") {
+        Some(AutomationSignal::Done)
+    } else {
+        None
+    }
+}
+
+/// 后台读系统日志的任务，丢掉就停
+struct Watcher(JoinHandle<()>);
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 读手机系统日志，把 testmanagerd 的 automation mode 信号记进 `progress`
+fn watch_automation(mut log: LogStream, progress: Arc<Mutex<Progress>>) -> Watcher {
+    Watcher(tokio::spawn(async move {
+        while let Ok(e) = log.next().await {
+            if !e.process.ends_with("/testmanagerd") {
+                continue;
+            }
+            let signal = testmanagerd_signal(&e.message);
+            if signal.is_some() {
+                tracing::debug!("testmanagerd: {}", e.message);
+            }
+            let mut p = progress.lock().unwrap();
+            match signal {
+                Some(AutomationSignal::Waiting) => {
+                    p.automation_wait.get_or_insert_with(tokio::time::Instant::now);
+                }
+                Some(AutomationSignal::Done) => p.automation_wait = None,
+                Some(AutomationSignal::Failed) => p.errors.push(e.message),
+                None => {}
+            }
+        }
+    }))
+}
+
 fn automation_signal(msg: &str) -> Option<AutomationSignal> {
     if msg.contains("Failed to initialize for UI testing") {
         Some(AutomationSignal::Failed)
@@ -58,17 +124,23 @@ fn automation_signal(msg: &str) -> Option<AutomationSignal> {
     }
 }
 
+/// 设备拒绝启动 runner（见 `launch_hint`）：还没信任开发者，或签 WDA 的证书已被吊销。守护进程据此判断要不要重签
+pub fn launch_refused(msg: &str) -> bool {
+    msg.contains("unexpected response")
+}
+
 /// 手机拒绝启动 runner 时回的是 NSError，但 idevice 收到的是没解开的归档（字段都是 `Uid(n)` 引用），读不出文字，
 /// 只报 `unexpected response`。首次安装后最常见的原因是还没信任开发者（iPad mini 5 / iPadOS 26.6.1 真机：
-/// 点「信任」之前这样报，之后下一次就能启动），在报错里提示一句
-fn launch_hint(msg: String) -> String {
-    if msg.contains("unexpected response") {
-        ictl_l10n::trf!(
-            "{msg}(如果是第一次在这台手机上装 WDA:到 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID 开发者,需要联网)",
-            "{msg} (if this is the first WDA install on this phone: trust your Apple ID developer under Settings → General → VPN & Device Management, which needs internet)"
+/// 点「信任」之前这样报，之后下一次就能启动）；用过的设备则可能是签 WDA 的证书变了（给另一台设备重签时换了证书，
+/// 同一台 iPad 上点 runner 图标提示「无法验证 App」，重签这台后就能启动），两种都在报错里提示一句
+fn launch_hint(msg: String) -> ictl_l10n::Text {
+    if launch_refused(&msg) {
+        ictl_l10n::textf!(
+            "{msg}(第一次在这台设备上装 WDA 的:到 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID 开发者,需要联网;已经信任过的,可能是签名证书变了:运行 iphone-control sign 重签这台)",
+            "{msg} (first WDA install on this device: trust your Apple ID developer under Settings → General → VPN & Device Management, which needs internet; already trusted: the signing certificate may have changed, run iphone-control sign to re-sign this device)"
         )
     } else {
-        msg
+        msg.into()
     }
 }
 
@@ -244,7 +316,7 @@ impl XCUITestListener for ErrorListener {
 }
 
 pub struct WdaRunner {
-    task: JoinHandle<std::result::Result<(), IdeviceError>>,
+    task: Option<JoinHandle<std::result::Result<(), IdeviceError>>>,
     progress: Arc<Mutex<Progress>>,
     started: std::time::Instant,
     diagnostics: RunnerDiagnostics,
@@ -274,22 +346,28 @@ impl WdaRunner {
         let runner_id = diagnostics.snapshot().identity.runner_id;
         diagnostics.event("xctest_start_requested");
         let lookup = async {
-            let mut ip =
-                InstallationProxyClient::connect(&*provider).await.map_err(|e| WdaError::Unavailable(e.to_string()))?;
+            let mut ip = InstallationProxyClient::connect(&*provider)
+                .await
+                .map_err(|e| WdaError::Unavailable(e.to_string().into()))?;
             TestConfig::from_installation_proxy(&mut ip, bundle_id, None).await.map_err(|e| match e {
                 IdeviceError::AppNotInstalled => WdaError::NotInstalled(bundle_id.to_owned()),
-                other => WdaError::StartFailed(other.to_string()),
+                other => WdaError::StartFailed(other.to_string().into()),
             })
         };
         let mut cfg = tokio::time::timeout(LOOKUP_TIMEOUT, lookup).await.map_err(|_| {
-            WdaError::StartFailed(ictl_l10n::trf!(
+            WdaError::StartFailed(ictl_l10n::textf!(
                 "查 WDA 安装信息超时（{} 秒）",
                 "querying the WDA install info timed out ({} s)",
                 LOOKUP_TIMEOUT.as_secs()
             ))
         })??;
-        cfg.report_activities = report_activities(std::env::var("ICTL_XCTEST_REPORT_ACTIVITIES").ok().as_deref());
+        cfg.report_activities =
+            report_activities(std::env::var(ictl_protocol::env::XCTEST_REPORT_ACTIVITIES).ok().as_deref());
         tracing::info!(event = "xctest_report_activities", enabled = cfg.report_activities);
+        let env = cfg.runner_env.get_or_insert_with(plist::Dictionary::new);
+        for (k, v) in launch_env() {
+            env.insert(k.into(), v.into());
+        }
 
         let progress =
             Arc::new(Mutex::new(Progress { runner_id, diagnostics: Some(diagnostics.clone()), ..Progress::default() }));
@@ -327,8 +405,13 @@ impl WdaRunner {
             };
             tokio::spawn(run.instrument(span))
         };
-        let mut runner =
-            Self { task, progress: progress.clone(), started: std::time::Instant::now(), diagnostics, ready: false };
+        let mut runner = Self {
+            task: Some(task),
+            progress: progress.clone(),
+            started: std::time::Instant::now(),
+            diagnostics,
+            ready: false,
+        };
         let client = WdaClient::new(DeviceTransport::new(provider, WDA_PORT));
 
         let failure = |extra: Option<String>| {
@@ -354,11 +437,18 @@ impl WdaRunner {
                 deadline = deadline.max(since + AUTOMATION_WAIT);
                 if !announced {
                     announced = true;
-                    tracing::info!("runner 在等手机上的「Enable UI Automation」密码");
+                    tracing::info!(
+                        "{}",
+                        ictl_l10n::log_tr!(
+                            "runner 在等手机上的「Enable UI Automation」密码",
+                            "the runner is waiting for the “Enable UI Automation” passcode on the phone"
+                        )
+                    );
                 }
             }
-            if runner.task.is_finished() {
-                let r = (&mut runner.task).await;
+            let task = runner.task.as_mut().expect("XCTest 会话");
+            if task.is_finished() {
+                let r = task.await;
                 let msg = match r {
                     Ok(Ok(())) => ictl_l10n::tr!("runner 提前结束", "the runner ended early").to_owned(),
                     Ok(Err(e)) => e.to_string(),
@@ -370,8 +460,12 @@ impl WdaRunner {
             if !plan_started && t0.elapsed() >= PLAN_START_FALLBACK && !fallback_logged {
                 fallback_logged = true;
                 tracing::info!(
-                    "{} 秒内没收到 runner 开始执行测试计划的回调，改为直接查 /status",
-                    PLAN_START_FALLBACK.as_secs()
+                    "{}",
+                    ictl_l10n::log_trf!(
+                        "{} 秒内没收到 runner 开始执行测试计划的回调，改为直接查 /status",
+                        "No callback that the runner started the test plan within {} seconds; querying /status directly",
+                        PLAN_START_FALLBACK.as_secs()
+                    )
                 );
             }
             if (plan_started || fallback_logged) && client.ready().await.unwrap_or(false) {
@@ -381,10 +475,15 @@ impl WdaRunner {
             }
             if tokio::time::Instant::now() >= deadline {
                 runner.diagnostics.stop(StopReason::StartupTimeout);
-                runner.task.abort();
-                return Err(failure(Some(
-                    ictl_l10n::tr!("WDA 在限定时间内没有就绪", "WDA didn't become ready in time").to_owned(),
-                )));
+                runner.stop();
+                return Err(
+                    match failure(Some(
+                        ictl_l10n::tr!("WDA 在限定时间内没有就绪", "WDA didn't become ready in time").to_owned(),
+                    )) {
+                        WdaError::StartFailed(m) => WdaError::NotReadyInTime(m),
+                        e => e,
+                    },
+                );
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -395,7 +494,7 @@ impl WdaRunner {
     pub fn fake_alive() -> Self {
         let diagnostics = Self::diagnostic_session();
         Self {
-            task: tokio::spawn(std::future::pending()),
+            task: Some(tokio::spawn(std::future::pending())),
             progress: Arc::new(Mutex::new(Progress::default())),
             started: std::time::Instant::now(),
             diagnostics,
@@ -404,8 +503,88 @@ impl WdaRunner {
     }
 
     /// runner 任务是否还活着。死了就算手机上的 WDA 还在响应也不能用
+    /// 接上一个本进程没有 XCTest 会话的 runner（后台启动的，或上一个守护进程启动后留下的）：等 `/status` ready。
+    ///
+    /// `log`：启动 runner **之前**打开的手机系统日志流。有它就能认出 runner 卡在「Enable UI Automation」密码框
+    /// （testmanagerd 开始启用 automation mode 后迟迟没完成），像 [`Self::start`] 一样等满 runner 的 60 秒、
+    /// 等不到报 [`WdaError::NeedsAutomationPin`]；没有就只能按超时报错
+    pub async fn attach(
+        provider: Arc<dyn IdeviceProvider>,
+        timeout: Duration,
+        log: Option<LogStream>,
+    ) -> Result<(Self, WdaClient<DeviceTransport>)> {
+        let client = WdaClient::new(DeviceTransport::new(provider, WDA_PORT));
+        let watching = log.is_some();
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let _watcher = log.map(|l| watch_automation(l, progress.clone()));
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        let mut announced = false;
+        loop {
+            let (wait, failed) = {
+                let p = progress.lock().unwrap();
+                (p.automation_wait, p.errors.first().cloned())
+            };
+            // testmanagerd 启用 automation mode 失败：runner 起不来了（多半是密码框等超时或被取消）
+            if let Some(e) = failed {
+                tracing::info!("testmanagerd: {e}");
+                return Err(WdaError::NeedsAutomationPin);
+            }
+            if let Some(since) = wait {
+                deadline = deadline.max(since + AUTOMATION_WAIT);
+                if !announced && since.elapsed() >= AUTOMATION_PROMPT_AFTER {
+                    announced = true;
+                    tracing::info!(
+                        "{}",
+                        ictl_l10n::log_tr!(
+                            "后台启动的 runner 在等手机上的「Enable UI Automation」密码",
+                            "the runner launched in the background is waiting for the “Enable UI Automation” passcode on the phone"
+                        )
+                    );
+                }
+            }
+            if client.ready().await.unwrap_or(false) {
+                return Ok((
+                    Self {
+                        task: None,
+                        progress: progress.clone(),
+                        started: std::time::Instant::now(),
+                        diagnostics: Self::diagnostic_session(),
+                        ready: true,
+                    },
+                    client,
+                ));
+            }
+            if tokio::time::Instant::now() >= deadline {
+                if wait.is_some() {
+                    return Err(WdaError::NeedsAutomationPin);
+                }
+                return Err(WdaError::NotReadyInTime(if watching {
+                    ictl_l10n::textf!(
+                        "后台启动的 WDA {} 秒内没有就绪",
+                        "WDA launched in the background wasn't ready within {} s",
+                        timeout.as_secs()
+                    )
+                } else {
+                    ictl_l10n::textf!(
+                        "后台启动的 WDA {} 秒内没有就绪（手机重启后第一次启动要在手机上输入密码，允许 UI 自动化）",
+                        "WDA launched in the background wasn't ready within {} s (after a reboot the phone asks for its passcode to allow UI automation)",
+                        timeout.as_secs()
+                    )
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// runner 任务是否还活着。死了就算手机上的 WDA 还在响应也不能用。
+    /// 后台启动的 runner 没有任务可看，总是 true，健康只看 `/status`
     pub fn alive(&self) -> bool {
-        !self.task.is_finished()
+        self.task.as_ref().is_none_or(|t| !t.is_finished())
+    }
+
+    /// 是不是后台启动、本进程没有 XCTest 会话的 runner
+    pub fn detached(&self) -> bool {
+        self.task.is_none()
     }
 
     pub fn exit_reason(&self) -> Option<String> {
@@ -424,10 +603,11 @@ impl WdaRunner {
     }
 }
 
-/// 丢掉就停：守护进程的后台启动任务可能在 start() 中途被取消，不能留下一个没人管的 XCTest 会话
+/// 丢掉就停：守护进程的后台启动任务可能在 start() 中途被取消，不能留下一个没人管的 XCTest 会话。
+/// 后台启动的 runner 不停（它本来就不依赖本进程），要停得结束手机上的进程
 impl Drop for WdaRunner {
     fn drop(&mut self) {
-        self.diagnostics.stop(if self.ready || self.task.is_finished() {
+        self.diagnostics.stop(if self.ready || self.task.as_ref().is_none_or(|t| t.is_finished()) {
             StopReason::Unattributed
         } else {
             StopReason::StartupCancellation
@@ -439,9 +619,11 @@ impl Drop for WdaRunner {
             runner_id,
             native_pid = std::process::id(),
             lifetime_ms = self.started.elapsed().as_millis() as u64,
-            finished = self.task.is_finished()
+            finished = self.task.as_ref().is_none_or(|t| t.is_finished())
         );
-        self.task.abort();
+        if let Some(t) = &self.task {
+            t.abort();
+        }
     }
 }
 
@@ -614,8 +796,19 @@ mod tests {
     #[test]
     fn untrusted_developer_hint_only_for_unexpected_response() {
         let m = launch_hint("unexpected response from device: unexpected response".into());
-        assert!(m.contains("VPN 与设备管理"), "{m}");
-        assert_eq!(launch_hint("WDA 在限定时间内没有就绪".into()), "WDA 在限定时间内没有就绪");
+        // both languages carry the hint, whichever is current when it is made
+        let (zh, en) = (m.get(ictl_l10n::Lang::Zh), m.get(ictl_l10n::Lang::En));
+        assert!(
+            zh.contains("VPN 与设备管理")
+                && en.contains("VPN & Device Management")
+                && zh.contains("iphone-control sign")
+        );
+        let m = m.to_string();
+        assert_eq!(launch_hint("WDA 在限定时间内没有就绪".into()).to_string(), "WDA 在限定时间内没有就绪");
+        // 守护进程据此决定要不要查证书、自动重签：带不带提示都认
+        assert!(launch_refused("unexpected response from device: unexpected response"));
+        assert!(launch_refused(&m));
+        assert!(!launch_refused("WDA 在限定时间内没有就绪"));
     }
 
     #[test]
@@ -633,5 +826,28 @@ mod tests {
         // 创建 future 那一行不算开始等待（已授权时也有）
         assert_eq!(automation_signal("Creating future for 'enabling automation mode' with timeout 60.00"), None);
         assert_eq!(automation_signal("Loading test bundle at: file:///..."), None);
+    }
+
+    #[test]
+    fn automation_signals_from_testmanagerd_log() {
+        // iOS 27.0.1 真机系统日志里 testmanagerd 的原文（已授权时这两行在同一秒）
+        assert_eq!(testmanagerd_signal("Enabling Automation Mode..."), Some(AutomationSignal::Waiting));
+        assert_eq!(testmanagerd_signal("Finished enabling Automation Mode"), Some(AutomationSignal::Done));
+        // 失败的格式串来自开发者镜像 27A5228h 里的 testmanagerd
+        for m in [
+            "Failed to enable automation mode for test session with pid 3869: Error Domain=x Code=1",
+            "Failed to enable Automation Mode: Error Domain=x Code=1",
+        ] {
+            assert_eq!(testmanagerd_signal(m), Some(AutomationSignal::Failed), "{m}");
+        }
+        for m in [
+            "Test session with pid 3869 requesting automation mode",
+            "Automation already enabled, nothing to do.",
+            "Disabling Automation Mode...",
+            "Finished disabling Automation Mode",
+            "Added Automation Mode client <XCTestSession: 0x7a828cabc0> pid 3869. Total clients: 1",
+        ] {
+            assert_eq!(testmanagerd_signal(m), None, "{m}");
+        }
     }
 }

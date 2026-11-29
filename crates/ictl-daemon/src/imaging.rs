@@ -3,7 +3,7 @@
 use std::io::Cursor;
 
 use ictl_device::ScreenSize;
-use ictl_protocol::CoordinateMapping;
+use ictl_protocol::{ImageGeometry, ImageRegion};
 use image::{DynamicImage, codecs::jpeg::JpegEncoder, imageops::FilterType};
 
 pub const ZOOM_MIN_LONG_SIDE: f64 = 600.0;
@@ -58,8 +58,28 @@ pub const THUMB_H: u32 = 104;
 pub fn thumbnail(png: &[u8]) -> Result<Vec<u8>, String> {
     let img = image::load_from_memory(png)
         .map_err(|e| ictl_l10n::trf!("截图解码失败：{e}", "Decoding the screenshot failed: {e}"))?;
+    Ok(thumb_of(&img))
+}
+
+fn thumb_of(img: &DynamicImage) -> Vec<u8> {
     // 最近邻足够：只比较前后两帧，不看画质；比三角滤波快一个数量级
-    Ok(img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw())
+    img.resize_exact(THUMB_W, THUMB_H, FilterType::Nearest).into_luma8().into_raw()
+}
+
+/// 截图工具的回答（整屏或区域放大，见 [`full_screen`]、[`region`]）、结构化几何信息和整屏指纹，只解码一次。
+/// 指纹记下来，下一个操作做完后比较画面变没变
+pub fn answer(
+    png: &[u8],
+    screen: ScreenSize,
+    rect: Option<(f64, f64, f64, f64)>,
+    via: &str,
+) -> Result<(Vec<u8>, String, ImageGeometry, Vec<u8>), String> {
+    let img = decode(png)?;
+    let (jpeg, caption, geometry) = match rect {
+        None => full_screen_of(&img, screen, via)?,
+        Some(r) => region_of(&img, screen, r, via)?,
+    };
+    Ok((jpeg, caption, geometry, thumb_of(&img)))
 }
 
 /// 两个指纹的平均逐像素差（0～255）。尺寸不同算完全不同
@@ -117,18 +137,34 @@ pub fn thumb_motion(a: &[u8], b: &[u8]) -> Motion {
     Motion { mean, max_tile }
 }
 
-/// 整屏缩放到点尺寸，返回 JPEG、说明文字和像素到点的映射。
-pub fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, String, CoordinateMapping), String> {
-    let img = decode(png)?;
+/// 整屏缩放到点尺寸：图像像素即点坐标。返回 (jpeg, 说明文字)
+pub fn full_screen(png: &[u8], screen: ScreenSize, via: &str) -> Result<(Vec<u8>, String), String> {
+    let (jpeg, caption, _) = full_screen_of(&decode(png)?, screen, via)?;
+    Ok((jpeg, caption))
+}
+
+fn full_screen_of(
+    img: &DynamicImage,
+    screen: ScreenSize,
+    via: &str,
+) -> Result<(Vec<u8>, String, ImageGeometry), String> {
     let (w, h) = oriented(img.width(), img.height(), screen);
     let out = jpeg(&img.resize_exact(w, h, filter_for((img.width(), img.height()), (w, h))), 80)?;
+    let geometry = ImageGeometry {
+        width: w,
+        height: h,
+        point_width: f64::from(w),
+        point_height: f64::from(h),
+        region: ImageRegion { x: 0.0, y: 0.0, width: f64::from(w), height: f64::from(h) },
+        coordinate_scale: 1.0,
+    };
     Ok((
         out,
         ictl_l10n::trf!(
             "{w}x{h} 点,图像像素即点坐标(经 {via})",
             "{w}x{h} points, image pixels are point coordinates (via {via})"
         ),
-        CoordinateMapping { offset_x: 0.0, offset_y: 0.0, scale_x: 1.0, scale_y: 1.0 },
+        geometry,
     ))
 }
 
@@ -172,14 +208,24 @@ pub fn plan_zoom(
     Ok(ZoomPlan { crop: (cx1, cy1, cw, ch), out, zoom: out.0 as f64 / (x2 - x1), region: (x1, y1, x2 - x1, y2 - y1) })
 }
 
-/// 从原始高清截图裁出一块并放大，返回 JPEG、说明文字和像素到点的精确映射。
+/// 从原始高清截图裁出一块并放大。返回 (jpeg, 说明文字，含坐标换算式)
 pub fn region(
     png: &[u8],
     screen: ScreenSize,
     rect: (f64, f64, f64, f64),
     via: &str,
-) -> Result<(Vec<u8>, String, CoordinateMapping), String> {
-    let img = decode(png)?;
+) -> Result<(Vec<u8>, String), String> {
+    let (jpeg, caption, _) = region_of(&decode(png)?, screen, rect, via)?;
+    Ok((jpeg, caption))
+}
+
+fn region_of(
+    img: &DynamicImage,
+    screen: ScreenSize,
+    rect: (f64, f64, f64, f64),
+    via: &str,
+) -> Result<(Vec<u8>, String, ImageGeometry), String> {
+    let (pw, ph) = oriented(img.width(), img.height(), screen);
     let p = plan_zoom(img.width(), img.height(), screen, rect.0, rect.1, rect.2, rect.3)?;
     let (cx, cy, cw, ch) = p.crop;
     let mut crop = img.crop_imm(cx, cy, cw, ch);
@@ -194,24 +240,18 @@ pub fn region(
         fmt_g(rw),
         fmt_g(rh)
     );
-    let (screen_w, screen_h) = oriented(img.width(), img.height(), screen);
-    let points_per_source_x = screen_w as f64 / img.width() as f64;
-    let points_per_source_y = screen_h as f64 / img.height() as f64;
-    let mapping = CoordinateMapping {
-        offset_x: cx as f64 * points_per_source_x,
-        offset_y: cy as f64 * points_per_source_y,
-        scale_x: cw as f64 * points_per_source_x / p.out.0 as f64,
-        scale_y: ch as f64 * points_per_source_y / p.out.1 as f64,
+    let geometry = ImageGeometry {
+        width: p.out.0,
+        height: p.out.1,
+        point_width: f64::from(pw),
+        point_height: f64::from(ph),
+        region: ImageRegion { x: x1, y: y1, width: rw, height: rh },
+        coordinate_scale: p.zoom,
     };
-    Ok((jpeg(&crop, 90)?, caption, mapping))
+    Ok((jpeg(&crop, 90)?, caption, geometry))
 }
 
 /// 读取 PNG 尺寸（只读文件头，不解码像素）
-/// 截图（PNG 或 JPEG）的像素尺寸，只读文件头
-pub fn frame_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
-}
-
 pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
     image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png).into_dimensions().ok()
 }
@@ -219,56 +259,6 @@ pub fn png_size(png: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn frame_size_reads_png_and_jpeg_headers() {
-        assert_eq!(frame_size(&png(390, 844)), Some((390, 844)));
-        let jpeg = jpeg(&DynamicImage::new_rgb8(844, 390), 80).unwrap();
-        assert_eq!(frame_size(&jpeg), Some((844, 390)));
-        assert_eq!(frame_size(b"not an image"), None);
-    }
-
-    #[test]
-    fn source_jpeg_keeps_point_dimensions_and_region_coordinates() {
-        let source = jpeg(&DynamicImage::new_rgb8(90, 180), 90).unwrap();
-        let screen = ScreenSize { width: 30.0, height: 60.0 };
-        let (frame, _, _) = full_screen(&source, screen, "WDA").unwrap();
-        let decoded = image::load_from_memory(&frame).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (30, 60));
-        let (crop, caption, _) = region(&source, screen, (5.0, 10.0, 10.0, 20.0), "WDA").unwrap();
-        let decoded = image::load_from_memory(&crop).unwrap();
-        assert_eq!(decoded.height(), 600);
-        assert!(caption.contains('5') && caption.contains("10"), "{caption}");
-    }
-
-    #[test]
-    fn crop_mapping_tracks_integer_source_crop_and_each_output_axis() {
-        let screen = ScreenSize { width: 30.0, height: 60.0 };
-        let (jpeg, _, mapping) = region(&png(90, 180), screen, (1.1, 2.2, 10.2, 13.7), "WDA").unwrap();
-        let (width, height) = jpeg_size(&jpeg);
-        assert_eq!((width, height), (454, 600));
-        assert_eq!(mapping.offset_x, 1.0);
-        assert!((mapping.offset_y - 7.0 / 3.0).abs() < 1e-12);
-        assert!((mapping.scale_x - 31.0 / 3.0 / 454.0).abs() < 1e-12);
-        assert!((mapping.scale_y - 41.0 / 3.0 / 600.0).abs() < 1e-12);
-        assert_ne!(mapping.scale_x, mapping.scale_y);
-        assert!((mapping.offset_x + width as f64 * mapping.scale_x - 34.0 / 3.0).abs() < 1e-12);
-        assert!((mapping.offset_y + height as f64 * mapping.scale_y - 48.0 / 3.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn mapping_matches_clipped_crop_and_landscape_full_frame() {
-        let screen = ScreenSize { width: 30.0, height: 60.0 };
-        let (jpeg, _, mapping) = region(&png(90, 180), screen, (-0.5, 50.3, 100.0, 20.2), "WDA").unwrap();
-        let (width, height) = jpeg_size(&jpeg);
-        assert_eq!(mapping.offset_x, 0.0);
-        assert!((mapping.offset_y - 151.0 / 3.0).abs() < 1e-12);
-        assert!((width as f64 * mapping.scale_x - 30.0).abs() < 1e-12);
-        assert!((mapping.offset_y + height as f64 * mapping.scale_y - 60.0).abs() < 1e-12);
-
-        let (jpeg, _, mapping) = full_screen(&png(180, 90), screen, "WDA").unwrap();
-        assert_eq!(jpeg_size(&jpeg), (60, 30));
-        assert_eq!(mapping, CoordinateMapping { offset_x: 0.0, offset_y: 0.0, scale_x: 1.0, scale_y: 1.0 });
-    }
 
     const SCREEN: ScreenSize = ScreenSize { width: 430.0, height: 932.0 };
 
@@ -311,14 +301,14 @@ mod tests {
 
     #[test]
     fn full_screen_is_scaled_to_points() {
-        let (j, cap, _) = full_screen(&png(1290, 2796), SCREEN, "WDA").unwrap();
+        let (j, cap) = full_screen(&png(1290, 2796), SCREEN, "WDA").unwrap();
         assert_eq!(jpeg_size(&j), (430, 932));
         assert_eq!(cap, "430x932 点,图像像素即点坐标(经 WDA)");
     }
 
     #[test]
     fn landscape_screenshot_swaps_dimensions() {
-        let (j, _, _) = full_screen(&png(2796, 1290), SCREEN, "HID").unwrap();
+        let (j, _) = full_screen(&png(2796, 1290), SCREEN, "HID").unwrap();
         assert_eq!(jpeg_size(&j), (932, 430));
     }
 
@@ -326,10 +316,10 @@ mod tests {
     #[test]
     fn portrait_screenshot_with_landscape_size_is_not_squashed() {
         let land = ScreenSize { width: 1024.0, height: 768.0 };
-        let (j, cap, _) = full_screen(&png(1536, 2048), land, "WDA").unwrap();
+        let (j, cap) = full_screen(&png(1536, 2048), land, "WDA").unwrap();
         assert_eq!(jpeg_size(&j), (768, 1024));
         assert_eq!(cap, "768x1024 点,图像像素即点坐标(经 WDA)");
-        let (j, _, _) = full_screen(&png(2048, 1536), land, "WDA").unwrap();
+        let (j, _) = full_screen(&png(2048, 1536), land, "WDA").unwrap();
         assert_eq!(jpeg_size(&j), (1024, 768));
     }
 
@@ -364,7 +354,7 @@ mod tests {
     /// 回归用例 #16：倍数保留 3 位有效数字（2 位会让右边缘差约 1.4 点）
     #[test]
     fn zoom_caption_uses_three_significant_digits() {
-        let (j, cap, _) = region(&png(1290, 2796), SCREEN, (0.0, 55.0, 430.0, 40.0), "WDA").unwrap();
+        let (j, cap) = region(&png(1290, 2796), SCREEN, (0.0, 55.0, 430.0, 40.0), "WDA").unwrap();
         assert_eq!(jpeg_size(&j).0, 1200);
         assert_eq!(
             cap,
@@ -398,5 +388,20 @@ mod tests {
     #[test]
     fn png_size_reads_header() {
         assert_eq!(png_size(&png(12, 34)), Some((12, 34)));
+    }
+
+    #[test]
+    fn answer_returns_structured_geometry_for_full_screen_and_region() {
+        let (_, _, full, _) = answer(&png(1290, 2796), SCREEN, None, "WDA").unwrap();
+        assert_eq!((full.width, full.height), (430, 932));
+        assert_eq!((full.point_width, full.point_height), (430.0, 932.0));
+        assert_eq!(full.region, ImageRegion { x: 0.0, y: 0.0, width: 430.0, height: 932.0 });
+        assert_eq!(full.coordinate_scale, 1.0);
+
+        let (_, _, zoomed, _) = answer(&png(1290, 2796), SCREEN, Some((0.0, 55.0, 430.0, 40.0)), "WDA").unwrap();
+        assert_eq!(zoomed.width, 1200);
+        assert_eq!((zoomed.point_width, zoomed.point_height), (430.0, 932.0));
+        assert_eq!(zoomed.region, ImageRegion { x: 0.0, y: 55.0, width: 430.0, height: 40.0 });
+        assert!((zoomed.coordinate_scale - 1200.0 / 430.0).abs() < 1e-9);
     }
 }

@@ -1626,7 +1626,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             // The just-captured full frame/crop IS the next observation; do not
             // fetch another full image and send two pictures for the same query.
             self.next_observation = Some(Observation::from_value(
-                json!({"deviceId":self.device.device_id(),"imageBase64":result["jpeg_base64"],"caption":result["caption"],"coordinateMapping":result["coordinateMapping"],"elementsText":""}),
+                json!({"deviceId":self.device.device_id(),"imageBase64":result["jpeg_base64"],"caption":result["caption"],"coordinateMapping":crate::gateway::coordinate_mapping(&result),"elementsText":""}),
             ));
         } else if matches!(tool, "iphone_status" | "iphone_list_apps" | "iphone_list_devices" | "iphone_list_elements")
             && !failed

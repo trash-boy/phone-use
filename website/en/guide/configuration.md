@@ -1,21 +1,62 @@
 # Configuration
 
-Everything is configured with environment variables, and all of them are optional:
+Everything is configured with environment variables, and all of them are optional.
 
-- **Docker:** in `.env` in the repository directory (copied from `.env.example`); apply with `docker compose up -d`.
-- **Just a compose file:** under `environment:` in your `compose.yaml` (or a `.env` next to it plus `env_file`); apply with `docker compose up -d` as well.
-- **Source install:** in `~/.config/iphone-control/env` (read by the systemd user service); apply with `systemctl --user restart iphone-control`.
-- **macOS:** also in `~/.config/iphone-control/env`, loaded before starting the daemon; restart the daemon to apply. See [macOS](../deploy/macos#configuration).
+## Settings file {#settings-file}
+
+Settings go in `~/.config/iphone-control/env`, one `KEY=value` per line, mode 0600 (it holds notification secrets: don't commit or share it). The first-run guide of `iphone-control` and `iphone-control setup --reconfigure` write it for you; you can also edit it by hand, following the template. The template is `packaging/env.example` in the repository, and a copy is installed:
+
+- One-command install: `~/.config/iphone-control/env.example`
+- Homebrew: `$(brew --prefix)/opt/iphone-control/share/iphone-control/env.example`
+- .deb: `/usr/share/doc/iphone-control/env.example`
+
+The daemon reads the file when it starts, and so does every other command (`login`, `notify-test`, `mcp-config`, and the `mcp` server the AI client starts), so there is no need to load it into your shell first. A variable that is already in the environment wins, so a value you set on the command line overrides the file.
+
+After editing it by hand, restart the daemon:
+
+```bash
+iphone-control service restart
+```
 
 ## Common
+
+### Basics and MCP
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | direct | Proxy for Apple, anisette, Developer Disk Image and notification traffic |
+| `IPHONE_CONTROL_LANG` | `zh` | Language: `zh` or `en`. Applies to tool descriptions and results, CLI output, logs and notifications. The MCP server and the CLI each send their own setting and the daemon answers in it; logs and notifications follow the daemon's own setting. See the note below the table |
+| `IPHONE_CONTROL_DEV_TOOLS` | off | `1` adds the [developer tools](./tools#developer-tools-opt-in) to the MCP server: logs, crash reports, installing and removing apps, and Web Inspector (JavaScript in web pages and WebViews). See [Security](./security) for the risks. See the note below the table |
+| `IPHONE_CONTROL_INSTANCE` | empty | Like `--instance`: the named instance (one daemon per device, registered by `instance add`) the CLI and the MCP server use; without it the default instance. `daemon` and `viewer` don't take it, only `--instance` on their command line (the default instance's services read the shared settings too) |
+
+### Control page and remote access
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `IPHONE_CONTROL_VIEWER_PORT` | `8200` | The viewer's port, like `viewer --port` (the viewer service reads it too) |
+| `IPHONE_CONTROL_VIEWER_LAN` | off | Set to `1` to open the viewer to the local network too, like `viewer --lan`, over HTTPS there. As on this machine, it needs the login token (`iphone-control viewer token`) |
+| `IPHONE_CONTROL_VIEWER_LAN_HOSTS` | empty | With `--lan`, more host names the page answers to, comma-separated, like `--lan-host` |
+| `IPHONE_CONTROL_VIEWER_TLS` | `auto` | The viewer's HTTPS, like `--tls`: `auto` turns it on when open to the network or given a certificate; `on`, `off`. `http://127.0.0.1` on this machine always works |
+| `IPHONE_CONTROL_VIEWER_TLS_CERT`, `IPHONE_CONTROL_VIEWER_TLS_KEY` | empty | The viewer's own certificate and key (PEM), like `--tls-cert`, `--tls-key`; without them a self-signed one made on this machine |
+| `IPHONE_CONTROL_VIEWER_MCP` | `on` | MCP over HTTP on the viewer's port (`/mcp`), like `--mcp`; `off` turns it off |
+| `IPHONE_CONTROL_VIEWER_CODEC` | `auto` | The control page's picture: `auto` uses the phone's own video (HEVC) on iOS 27 and later, else H.264 (on macOS with VideoToolbox directly, on Linux when ffmpeg is installed), GPU encoding first; `device` only the phone's own video, MJPEG where it can't be used; `mjpeg` only MJPEG; or name one of `nvenc`, `vaapi`, `qsv`, `v4l2m2m`, `videotoolbox`, `x264`. `iphone-control viewer` says which one it uses when it starts, see [CLI](./cli#viewer-picture) |
+| `IPHONE_CONTROL_VIEWER_QP` | `20` | H.264 quality, 1 to 51: lower is sharper and larger. `20` looks like the source in normal use; `24` saves about a third of the traffic, small text blurs a little while scrolling fast |
+| `IPHONE_CONTROL_VIEWER_TOKEN` | empty | Only on another machine: the token `mcp --url` and `task … --url` (`run`, `list`, `pause` and every other subcommand) log in to that machine's viewer with (shown there by `iphone-control viewer token`). It isn't passed to the command `task run` starts |
+| `IPHONE_CONTROL_URL` | empty | Like `--url`: another machine's viewer (`mcp`, `task`). `task run --url` sets it for its command; to another machine only `https://` is taken |
+| `IPHONE_CONTROL_CA` | empty | Like `--ca`: trust this certificate (the other machine's self-signed `viewer-tls/cert.pem`) |
+
+### Device and maintenance
+
+| Variable | Default | Meaning |
+|---|---|---|
 | `IPHONE_UDID` | automatic | Pin the device to control. Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
-| `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain |
-| `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices |
+| `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain (WDA devices only) |
+| `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
 | `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
+
+The AI client starts the MCP server, and variables set in its registration win over the settings file. The guide and `iphone-control mcp-config` put `IPHONE_CONTROL_LANG=en` and `IPHONE_CONTROL_DEV_TOOLS=1` into the registration command when they are set, so after changing either one, register again: run `iphone-control setup --reconfigure`, pick MCP registration, and open a new session.
+
+For clients configured with JSON, see [Connect an AI Client](./mcp-clients#claude-desktop-cursor-and-others).
 
 Notification variables: see [Notifications](./notifications).
 
@@ -24,17 +65,17 @@ Notification variables: see [Notifications](./notifications).
 | Variable | Meaning |
 |---|---|
 | `ICTL_ANISETTE_URL` | Your own anisette server (the default is a public third-party one; see [Security](./security)) |
-| `ICTL_DDI_URL` | Developer Disk Image download URL; the default is a community-maintained mirror |
-| `ICTL_DDI_DIR` | A Developer Disk Image directory you extracted from Xcode. The daemon doesn't download anything or delete its files, and the error names any missing file. When unset, the `ddi/` cache in the data directory is used, and it is deleted and downloaded again after 3 failed mounts in a row |
-| `ICTL_MANAGE_USBMUXD` | Whether the daemon starts its own usbmuxd. Default: yes as root (container), no as a regular user, which uses the system one. `0` or `false` turns it off, for example as root on a host that already runs a usbmuxd service |
-| `ICTL_USBMUXD_BIN` | The executable the daemon runs when it starts usbmuxd itself; default `usbmuxd` |
-| `ICTL_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `/usr/share/iphone-control/WDA-unsigned.ipa` in the image; without an image (source install), `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
+| `ICTL_DDI_URL` | Developer Disk Image download URL; the default is a community-maintained mirror. The classic personalized image for iOS 17–18 is downloaded from the sibling `Xcode_iOS_DDI_Personalized` directory |
+| `ICTL_DDI_DIR` | A Developer Disk Image directory you extracted from Xcode. The daemon doesn't download anything or delete its files, and the error names any missing file. iOS 17–18 take the classic personalized image (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.trustcache`). When unset, the `ddi/` cache in the data directory is used (`ddi/personalized/` for iOS 17–18), and it is deleted and downloaded again after 3 failed mounts in a row |
+| `ICTL_IOS_BACKEND` | How phones on iOS 27 and later are driven. `auto` (the default) and `native`: natively, without WDA: HID for touches, the accessibility service to read the screen, the pasteboard to type. `wda`: still through WDA. iOS 26 and earlier always use WDA |
+| `ICTL_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
 | `SCREEN_W` / `SCREEN_H` | Screen size in points for the HID fallback, used only while WDA is down and there is no record of this device's size: WDA has never connected, or you switched to a device without one. It applies to every device, so take care with several |
 | `ICTL_LOG` | Log filter, e.g. `info,ictl_wda::http=debug` logs every WDA request with its duration |
+| `ICTL_FFMPEG` | Path to ffmpeg (the control page's H.264 picture; on macOS only the fallback for VideoToolbox). By default it is looked up on `PATH`, and on macOS in Homebrew's places too |
 
 ## Directories and control socket
 
-You normally leave these alone, and shouldn't change them with Docker (the container fixes `ICTL_DATA_DIR`, where the data volume is mounted). If you do set them, don't leave them empty, and give the daemon, the CLI and the MCP server the same values: outside a container only the daemon reads the settings file; see [Source / Binary](../deploy/source#run).
+You normally leave these alone. If you do change them, put them in the [settings file](#settings-file) and don't leave them empty: the daemon, the CLI and the MCP server need the same values. The MCP registration carries `--socket`, so after changing `ICTL_SOCKET`, register again (`setup --reconfigure`, MCP registration).
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -42,12 +83,6 @@ You normally leave these alone, and shouldn't change them with Docker (the conta
 | `ICTL_SOCKET` | root: `/run/iphone-control/ctl.sock`<br>regular user: `$XDG_RUNTIME_DIR/iphone-control/ctl.sock`, or in the data directory without that variable (macOS) | The daemon's control socket; same as the CLI's `--socket` |
 | `XDG_DATA_HOME` / `XDG_RUNTIME_DIR` | set by the system | Not this project's variables; they only change the two defaults above for a regular user |
 
-## Docker Compose only
+### Fork gateway and container settings
 
-These apply to the repository's own `compose.yaml`; in a compose file you wrote yourself, edit `container_name`, `image` and `volumes` directly.
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `CONTAINER_NAME` | `iphone-control` | Container name |
-| `IMAGE` | `iphone-control:local` | Image; set `ghcr.io/derrors/iphone-control:<version>` for the prebuilt one |
-| `DATA_DIR` | `./data` | Data directory; see [Data and Backups](../deploy/backup) |
+`ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native iphone-control executable used by the browser gateway. Native installations continue to use the system usbmuxd service.

@@ -5,7 +5,7 @@ use serde_json::Value;
 /// 网关不提供的工具：切换设备只能在本机做
 const UNSUPPORTED: [&str; 1] = ["iphone_select_device"];
 
-/// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查和 MCP 共用 `ictl_protocol::tool_to_request`，
+/// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查使用 `ictl_protocol::tool_to_request`，
 /// 按严格口径：只收 JSON 原生类型、不认识的参数报错、网址只许 http/https/tel/sms/mailto
 pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
     let values = args.as_object().ok_or_else(|| ApiError::new(400, "Invalid command args"))?;
@@ -34,5 +34,26 @@ mod tests {
         let unknown = command_request("iphone_unknown", &json!({})).unwrap_err();
         assert!(unknown.message.starts_with("Unknown or unsupported tool"), "{}", unknown.message);
         assert_eq!(command_request("iphone_tap", &json!({"y":3})).unwrap_err().message, "Invalid x");
+    }
+}
+
+#[cfg(test)]
+mod upstream_compatibility {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn text_replace_is_an_explicit_native_operation() {
+        assert_eq!(
+            command_request("iphone_type_text", &json!({"text":"new","replace":true})).unwrap(),
+            json!({"op":"replace_text","text":"new","submit":false})
+        );
+        assert!(command_request("iphone_type_text", &json!({"text":"new","unknown":true})).is_err());
+    }
+    #[test]
+    fn cropped_screenshot_geometry_maps_to_device_points() {
+        assert_eq!(
+            crate::gateway::coordinate_mapping(&json!({"geometry":{"region":{"x":10,"y":20},"coordinate_scale":2.0}})),
+            json!({"offsetX":10,"offsetY":20,"scaleX":0.5,"scaleY":0.5})
+        );
     }
 }

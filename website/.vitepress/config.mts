@@ -35,9 +35,11 @@ export default defineConfig({
           {
             text: '使用',
             items: [
+              { text: '控制台与远程使用', link: '/guide/remote' },
               { text: '配置', link: '/guide/configuration' },
               { text: '命令行', link: '/guide/cli' },
               { text: '多台设备', link: '/guide/multi-device' },
+              { text: '同时控制多台（多实例）', link: '/guide/instances' },
               { text: '通知', link: '/guide/notifications' },
               { text: '自动解锁', link: '/guide/auto-unlock' },
               { text: '安全与隐私', link: '/guide/security' },
@@ -46,8 +48,7 @@ export default defineConfig({
           {
             text: '安装部署',
             items: [
-              { text: 'Docker', link: '/deploy/docker' },
-              { text: '从源码 / 二进制', link: '/deploy/source' },
+              { text: '从源码编译', link: '/deploy/source' },
               { text: 'macOS', link: '/deploy/macos' },
               { text: '数据与备份', link: '/deploy/backup' },
             ],
@@ -100,9 +101,11 @@ export default defineConfig({
           {
             text: 'Usage',
             items: [
+              { text: 'Viewer and Remote Use', link: '/en/guide/remote' },
               { text: 'Configuration', link: '/en/guide/configuration' },
               { text: 'CLI', link: '/en/guide/cli' },
               { text: 'Several Devices', link: '/en/guide/multi-device' },
+              { text: 'Several Devices at Once', link: '/en/guide/instances' },
               { text: 'Notifications', link: '/en/guide/notifications' },
               { text: 'Auto-unlock', link: '/en/guide/auto-unlock' },
               { text: 'Security and Privacy', link: '/en/guide/security' },
@@ -111,8 +114,7 @@ export default defineConfig({
           {
             text: 'Deployment',
             items: [
-              { text: 'Docker', link: '/en/deploy/docker' },
-              { text: 'Source / Binary', link: '/en/deploy/source' },
+              { text: 'Build from Source', link: '/en/deploy/source' },
               { text: 'macOS', link: '/en/deploy/macos' },
               { text: 'Data and Backups', link: '/en/deploy/backup' },
             ],

@@ -7,26 +7,25 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "WDA：启动 XCTest runner、HTTP 客户端、元素树解析"
+description = "WDA：启动 XCTest runner、HTTP 客户端"
 
 [features]
-# 单测用的假 WDA（`ictl_wda::fake`），给依赖它的 crate 的单测用；正式构建不开
 test-util = []
 
 [dependencies]
+ictl-protocol.workspace = true
 ictl-l10n.workspace = true
 ictl-device.workspace = true
+ictl-ui.workspace = true
 idevice.workspace = true
+plist.workspace = true
 tokio.workspace = true
-quick-xml.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 base64.workspace = true
-regex.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
