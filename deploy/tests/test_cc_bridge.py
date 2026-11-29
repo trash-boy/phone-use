@@ -24,6 +24,13 @@ FAKE = '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 args = sys.argv[1:]
 model = args[args.index('--model') + 1]
+quota_spawn = 0
+if model.startswith('quota-'):
+    from pathlib import Path
+    count_file = Path('quota-spawns')
+    quota_spawn = int(count_file.read_text()) + 1 if count_file.exists() else 1
+    count_file.write_text(str(quota_spawn))
+turn_number = 0
 if model in ('sleep', 'descendant'):
     if model == 'descendant':
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
@@ -43,6 +50,14 @@ if model == 'failure':
     sys.exit(1)
 for line in sys.stdin:
     message = json.loads(line)
+    turn_number += 1
+    if model.startswith('quota-'):
+        with open('quota-attempts.jsonl', 'a') as log:
+            log.write(json.dumps({'pid': os.getpid(), 'message': message}) + '\\n')
+        if model == 'quota-always' or quota_spawn == 1 and (model == 'quota-once' or turn_number == 2):
+            print(json.dumps({'type': 'result', 'is_error': True, 'subtype': 'error_during_execution',
+                              'result': 'RESOURCE_EXHAUSTED 429: account quota / capacity reached'}), flush=True)
+            continue
     system_file = args[args.index('--system-prompt-file') + 1] if '--system-prompt-file' in args else None
     system = open(system_file).read() if system_file else args[args.index('--system-prompt') + 1]
     reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
@@ -102,6 +117,15 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(bridge.BridgeError) as error:
                 bridge.translate_plan(body)
             self.assertEqual(error.exception.status, 400)
+
+    def test_quota_markers_only_classify_error_results(self):
+        for marker in ["quota", "RESOURCE_EXHAUSTED", "429", "Rate Limit", "capacity"]:
+            with self.subTest(marker=marker), self.assertRaises(bridge.ClaudeQuotaError):
+                bridge.parse_result(json.dumps({"type": "result", "is_error": True, "result": marker}))
+        self.assertEqual(bridge.parse_result(json.dumps({"type": "result", "result": '{"message":"quota"}'})),
+                         {"reply": {"message": "quota"}})
+        with self.assertRaises(bridge.ClaudeQuotaError):
+            bridge.parse_result(json.dumps({"type": "result", "is_error": True, "errors": ["429 capacity"]}))
 
     def test_cli_response_json_and_fences(self):
         for text in ('{"x":1}', '```json\n{"x":1}\n```', '```\n{"x":1}\n```'):
@@ -269,6 +293,53 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((status, result), (502, {"error": "Claude returned an error"}))
         self.assertIn("event=claude_error_result", stderr.getvalue())
         self.assertNotIn("claude_invalid_reply", stderr.getvalue())
+        self.assertNotIn("claude_session_retry", stderr.getvalue())
+
+    async def test_quota_retries_once_in_a_new_process_with_the_original_request(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="quota-once", session="q1")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 200, result)
+        attempts = [json.loads(line) for line in (self.work / "quota-attempts.jsonl").read_text().splitlines()]
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0]["pid"], attempts[1]["pid"])
+        self.assertEqual(attempts[0]["message"], attempts[1]["message"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(attempts[0]["pid"], 0)
+        self.assertEqual(stderr.getvalue().count("event=claude_session_retry"), 1)
+        self.assertEqual(self.bridge.live_sessions, 1)
+
+    async def test_quota_retry_of_a_reused_process_restores_full_history_and_images(self):
+        await self.plan_session("q2", "quota-followup")
+        full = [{"type": "text", "text": "complete original history and goal"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]
+        request = dict(PLAN, model="quota-followup", session="q2", content=full,
+                       followUp=[{"type": "text", "text": "delta only"}])
+        reader = asyncio.StreamReader()
+        result = await self.bridge.plan(json.dumps(request).encode(), reader)
+        self.assertEqual(result["reply"]["message"]["message"]["content"], bridge.load_plan(json.dumps(request).encode()).blocks)
+        attempts = [json.loads(line) for line in (self.work / "quota-attempts.jsonl").read_text().splitlines()]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[0]["pid"], attempts[1]["pid"])
+        self.assertNotEqual(attempts[1]["pid"], attempts[2]["pid"])
+        self.assertEqual(attempts[1]["message"]["message"]["content"][-1]["text"], "delta only")
+        self.assertEqual(self.bridge.live_sessions, 1)
+
+    async def test_repeated_quota_failure_is_explicit_and_releases_both_processes(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="quota-always", session="q3")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 502)
+        self.assertIn("quota or rate limit exhausted after a fresh session retry", result["error"])
+        self.assertEqual((self.work / "quota-spawns").read_text(), "2")
+        self.assertEqual(stderr.getvalue().count("event=claude_session_retry"), 1)
+        self.assertNotIn("q3", self.bridge.sessions)
+        self.assertEqual(self.bridge.live_sessions, 0)
+        for attempt in map(json.loads, (self.work / "quota-attempts.jsonl").read_text().splitlines()):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(attempt["pid"], 0)
 
     async def plan_session(self, session="s1", model="sonnet"):
         reader, _ = await self.connect(model=model, session=session)

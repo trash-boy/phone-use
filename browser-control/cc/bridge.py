@@ -159,6 +159,15 @@ def log_invalid_reply(attempt, text):
           f"excerpt={excerpt!r}", file=sys.stderr, flush=True)
 
 
+class ClaudeQuotaError(BridgeError):
+    """A result rejected by an upstream account, eligible for one fresh process."""
+
+
+def upstream_quota_error(text):
+    return any(marker in text.lower() for marker in
+               ("quota", "resource_exhausted", "429", "rate limit", "rate_limit", "capacity"))
+
+
 def parse_result(output):
     try:
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
@@ -169,6 +178,8 @@ def parse_result(output):
     if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
         print(f"event=claude_error_result subtype={envelope.get('subtype')!r} "
               f"excerpt={str(text)[:INVALID_EXCERPT]!r}", file=sys.stderr, flush=True)
+        if upstream_quota_error(str(text) + " " + str(envelope.get("errors", ""))):
+            raise ClaudeQuotaError(502, "Claude upstream quota or rate limit exhausted")
         raise BridgeError(502, "Claude returned an error")
     if not isinstance(text, str):
         raise InvalidReply(text)
@@ -417,6 +428,30 @@ class Bridge:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
 
+    async def start_session(self, model, system):
+        # Never evict a turn in flight; those are not in the idle cache.
+        while self.live_sessions >= MAX_THREADS:
+            if not self.sessions:
+                raise BridgeError(503, "Bridge session limit reached")
+            oldest, old = next(iter(self.sessions.items()))
+            await self.release_session(oldest, old)
+        self.live_sessions += 1
+        try:
+            proc = await self.spawn(model, system)
+        except BaseException:
+            self.live_sessions -= 1
+            raise
+        state = {"proc": proc, "key": (model, system), "steps": 0, "expiry": None,
+                 "stderr_bytes": 0}
+
+        async def stderr_drain():
+            while chunk := await proc.stderr.read(65536):
+                state["stderr_bytes"] += len(chunk)
+                if state["stderr_bytes"] > MAX_OUTPUT:
+                    raise BridgeError(502, "Claude output exceeded limit")
+        state["stderr"] = asyncio.create_task(stderr_drain())
+        return state
+
     async def plan(self, body, reader):
         plan = load_plan(body)
         model, system, blocks, session = plan.model, plan.system, plan.blocks, plan.session
@@ -443,27 +478,7 @@ class Bridge:
                         state = None
                 reused = state is not None
                 if state is None:
-                    # Never evict a turn in flight; those are not in the idle cache.
-                    while self.live_sessions >= MAX_THREADS:
-                        if not self.sessions:
-                            raise BridgeError(503, "Bridge session limit reached")
-                        oldest, old = next(iter(self.sessions.items()))
-                        await self.release_session(oldest, old)
-                    self.live_sessions += 1
-                    try:
-                        proc = await self.spawn(model, system)
-                    except BaseException:
-                        self.live_sessions -= 1
-                        raise
-                    state = {"proc": proc, "key": (model, system), "steps": 0, "expiry": None,
-                             "stderr_bytes": 0}
-
-                    async def stderr_drain():
-                        while chunk := await proc.stderr.read(65536):
-                            state["stderr_bytes"] += len(chunk)
-                            if state["stderr_bytes"] > MAX_OUTPUT:
-                                raise BridgeError(502, "Claude output exceeded limit")
-                    state["stderr"] = asyncio.create_task(stderr_drain())
+                    state = await self.start_session(model, system)
                 proc = state["proc"]
                 # Retain the current goal, observation, answers and tool results; skip repeated
                 # older history on a live conversation. Rebuilds receive the complete history.
@@ -504,20 +519,39 @@ class Bridge:
                         log_invalid_reply(2, invalid.text)
                         raise
 
-                work = asyncio.create_task(exchange())
-                disconnected = asyncio.create_task(reader.read(1))
-                tasks = [work, disconnected]
-                done, _ = await asyncio.wait([*tasks, state["stderr"]], timeout=self.budget(deadline),
-                                             return_when=asyncio.FIRST_COMPLETED)
-                if disconnected in done:
-                    raise BridgeError(499, "Client disconnected")
-                if state["stderr"] in done:
-                    state["stderr"].result()
+                for quota_attempt in range(2):
+                    work = asyncio.create_task(exchange())
+                    disconnected = asyncio.create_task(reader.read(1))
+                    tasks = [work, disconnected]
+                    done, _ = await asyncio.wait([*tasks, state["stderr"]], timeout=self.budget(deadline),
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if disconnected in done:
+                        raise BridgeError(499, "Client disconnected")
+                    if state["stderr"] in done:
+                        state["stderr"].result()
+                        if work not in done:
+                            raise BridgeError(502, "Claude execution failed")
                     if work not in done:
-                        raise BridgeError(502, "Claude execution failed")
-                if work not in done:
-                    raise BridgeError(504, "Claude request timed out")
-                result = work.result()
+                        raise BridgeError(504, "Claude request timed out")
+                    try:
+                        result = work.result()
+                    except ClaudeQuotaError:
+                        if quota_attempt:
+                            raise BridgeError(502, "Claude upstream quota or rate limit exhausted after a fresh session retry") from None
+                        print("event=claude_session_retry reason=upstream_quota attempt=1", file=sys.stderr, flush=True)
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        tasks = []
+                        await self.release_session(session, state)
+                        state = None
+                        self.budget(deadline)
+                        state = await self.start_session(model, system)
+                        proc = state["proc"]
+                        # A new Magpie session binds another account; it has no prior conversation.
+                        content = plan.blocks
+                        continue
+                    break
                 state["steps"] += 1
                 state["stderr_bytes"] = 0
                 succeeded = True
