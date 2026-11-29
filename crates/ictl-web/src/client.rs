@@ -367,6 +367,26 @@ impl BrowserClient {
         }
         self.session_promise("/tasks", "POST", data)
     }
+    #[wasm_bindgen(js_name=sendMessage)]
+    pub fn send_message(
+        &self,
+        instruction: String,
+        model: Option<String>,
+        attachments: JsValue,
+        auto_confirm: Option<bool>,
+    ) -> Promise {
+        let data = obj(&[("instruction", instruction.into())]);
+        if let Some(model) = model.filter(|m| !m.is_empty()) {
+            set(&data, "model", &model.into());
+        }
+        if !attachments.is_null() && !attachments.is_undefined() {
+            set(&data, "attachments", &attachments);
+        }
+        if let Some(auto) = auto_confirm {
+            set(&data, "autoConfirm", &auto.into());
+        }
+        self.session_promise("/messages", "POST", data)
+    }
     #[wasm_bindgen(js_name=uploadAttachment)]
     pub fn upload_attachment(&self, name: String, mime_type: String, data_base64: String) -> Promise {
         self.session_promise(

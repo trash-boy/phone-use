@@ -93,7 +93,7 @@ async function pageFor(t, fixture = true) {
   });
   if (!fixture)
     await page.route("**/api/config", (route) =>
-      route.fulfill({ json: { aiReady: false, model: null, models: [] } }),
+      route.fulfill({ json: { backend: "cc", aiReady: false, model: "sonnet", models: ["opus", "sonnet", "haiku"] } }),
     );
   await page.goto(fixture ? base + "/__test__/console.html" : builtBase + "/");
   await page.getByRole("heading", { name: "设备工作台", exact: true }).waitFor();
@@ -133,7 +133,7 @@ async function connect(page, platform = "ios", capture = true) {
 
 test("production bootstrap loads Rust WASM UI with honest empty phone and accessible offline controls", async (t) => {
   const page = await pageFor(t, false);
-  await page.getByText("AI 尚未配置", { exact: true }).waitFor();
+  await page.getByText("Claude Code 暂不可用，请检查 CC 桥接服务", { exact: true }).waitFor();
   assert.equal(await page.locator(".phone-screen").count(), 0);
   assert.equal(
     await page
@@ -147,38 +147,22 @@ test("production bootstrap loads Rust WASM UI with honest empty phone and access
     await page.locator("#task-instruction").inputValue(),
     "回到主屏幕",
   );
-  await page.locator("#task-instruction").fill("中文😀");
-  assert.match(
-    await page.locator(".task-input-footer").textContent(),
-    /4\/4000/,
-  );
-  await page.locator("#task-instruction").focus();
-  await page.getByRole("button", { name: "刷新列表", exact: true }).click();
-  await page.locator("#task-instruction").focus();
-  await page.getByText("AI 尚未配置", { exact: true }).waitFor();
-  assert.equal(
-    await page
-      .locator("#task-instruction")
-      .evaluate((node) => node === document.activeElement),
-    true,
-  );
+  assert.equal(await page.locator("#task-instruction").isDisabled(), true);
+  assert.equal(await page.getByRole('button', {name:'发送', exact:true}).isDisabled(), true);
   assert.equal(await page.locator("#device-platform option").count(), 2);
 });
 
-test("composer and execution history are distinct named regions with a keyboard skip link", async (t) => {
+test("chat has a named conversation log, one composer and a keyboard skip link", async (t) => {
   const page = await pageFor(t);
-  const composer = page.getByRole("region", { name: "告诉手机，你想做什么", exact: true });
-  const history = page.getByRole("region", { name: "执行记录", exact: true });
-  assert.equal(await composer.count(), 1);
-  assert.equal(await history.count(), 1);
-  assert.equal(await composer.getByLabel("任务描述", { exact: true }).count(), 1);
-  assert.equal(await composer.getByRole("region", { name: "执行记录", exact: true }).count(), 0);
-  await history.getByText("等待第一个任务", { exact: true }).waitFor();
-  await page.keyboard.press("Tab");
-  const skip = page.getByRole("link", { name: "跳到工作台", exact: true });
+  assert.equal(await page.getByRole('region', {name:'与手机对话',exact:true}).count(), 1);
+  assert.equal(await page.getByRole('log', {name:'聊天记录'}).count(), 1);
+  assert.equal(await page.getByRole('form', {name:'发送消息'}).count(), 1);
+  assert.equal(await page.getByLabel('消息',{exact:true}).count(), 1);
+  await page.keyboard.press('Tab');
+  const skip = page.getByRole('link', {name:'跳到工作台',exact:true});
   assert.equal(await skip.evaluate(node => node === document.activeElement), true);
-  await page.keyboard.press("Enter");
-  assert.equal(await page.locator("main").evaluate(node => node === document.activeElement), true);
+  await page.keyboard.press('Enter');
+  assert.equal(await page.locator('main').evaluate(node => node === document.activeElement), true);
 });
 
 test("connection settings open on demand, contain keyboard focus, and close back to their trigger", async (t) => {
@@ -202,8 +186,8 @@ test("connection settings open on demand, contain keyboard focus, and close back
 test("desktop agent workspace shows execution above a composer reachable in the first viewport", async (t) => {
   const page = await pageFor(t);
   await page.setViewportSize({ width: 1440, height: 900 });
-  const history = await page.getByRole("region", { name: "执行记录", exact: true }).boundingBox();
-  const composer = await page.getByRole("region", { name: "告诉手机，你想做什么", exact: true }).boundingBox();
+  const history = await page.getByRole("log", { name: "聊天记录", exact: true }).boundingBox();
+  const composer = await page.getByRole("form", { name: "发送消息", exact: true }).boundingBox();
   assert.ok(history.y < composer.y, "execution should precede the docked task input");
   assert.ok(composer.y + composer.height <= 900, "task input should fit the first desktop viewport");
 });
@@ -222,8 +206,8 @@ test("a full composer cannot cover Stop when attachments, options and enlarged t
   await page.locator(".task-options summary").click();
   await page.locator("#task-instruction").fill("查看设备");
   await page.locator("#task-instruction").evaluate(node => node.style.height = "260px");
-  await page.waitForFunction(() => !document.querySelector(".task-input-footer button").disabled);
-  await page.locator(".task-composer").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => !document.querySelector(".chat-send-actions button[type=submit]").disabled);
+  await page.locator(".chat-composer").evaluate(form => form.requestSubmit());
   await page.getByText("这一步需要你的确认", { exact: true }).waitFor();
   for (const state of [
     { width: 932, height: 430, font: "14px" },
@@ -239,6 +223,7 @@ test("a full composer cannot cover Stop when attachments, options and enlarged t
   }
   await page.getByRole("button", { name: "停止任务", exact: true }).click();
   await page.getByText("任务已停止", { exact: false }).waitFor();
+  assert.equal(await page.getByText("任务已停止", { exact: true }).count(), 1);
 });
 
 test("empty device guidance is not clipped by a phone frame at enlarged text sizes", async (t) => {
@@ -259,7 +244,7 @@ test("mobile workspace keeps controls reachable and long confirmation content in
   await page.setViewportSize({ width: 375, height: 812 });
   await connect(page, "android");
   await page.locator("#task-instruction").fill("检查设备");
-  await page.getByRole("button", { name: "开始任务", exact: false }).click();
+  await page.getByRole("button", { name: "发送", exact: false }).click();
   await page.getByText("这一步需要你的确认", { exact: true }).waitFor();
   await page.evaluate(() => {
     fixture.state.task.confirmation.args.text = "https://example.test/" + "long-token".repeat(60);
@@ -276,6 +261,7 @@ test("mobile workspace keeps controls reachable and long confirmation content in
   }
   await page.getByRole("button", { name: "停止任务", exact: true }).click();
   await page.getByText("任务已停止", { exact: false }).waitFor();
+  assert.equal(await page.getByText("任务已停止", { exact: true }).count(), 1);
 });
 
 test("Android preview guidance only advertises available controls", async (t) => {
@@ -360,10 +346,11 @@ test("recovering task shows the waiting message, uncertain step and usable Stop 
   });
   await page.getByText("正在等待设备恢复", { exact: false }).waitFor();
   await page.getByText("正在等待 WDA 恢复，最多 120 秒。", { exact: true }).waitFor();
+  await page.locator(".operation-card summary").click();
   assert.equal(await page.locator(".step-state").textContent(), "结果不确定");
-  assert.equal(await page.locator("#task-instruction").isDisabled(), true);
+  assert.equal(await page.locator("#task-instruction").isDisabled(), false);
   await page.getByRole("button", { name: "停止任务", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector(".task-status")?.textContent.includes("任务已停止"));
+  await page.waitForFunction(() => document.querySelector(".chat-message.system")?.textContent.includes("任务已停止"));
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith("/stop")).length), 1);
 });
 
@@ -380,17 +367,14 @@ test("running task accepts a goal update and shows the remaining plan", async (t
       ],
     };
   });
-  await page.getByText("已规划、待执行：输入文字 → 等待界面", { exact: true }).waitFor();
+  await page.locator('.operation-card summary').click();
   assert.match(await page.locator(".step-list li").nth(1).textContent(), /连续执行/);
   assert.doesNotMatch(await page.locator(".step-list li").nth(0).textContent(), /连续执行/);
-  await page.locator("#task-goal-update").fill("改为打开时钟");
-  await page.getByRole("button", { name: "更新目标", exact: true }).click();
-  await page.waitForFunction(() =>
-    fixture.calls.some((c) => c.url?.endsWith("/tasks/task/instruction") && c.body?.instruction === "改为打开时钟"),
-  );
-  await page.getByText("第 2 步后更新了目标，原目标：打开设置", { exact: true }).waitFor();
-  assert.equal(await page.locator(".current-instruction").textContent(), "改为打开时钟");
-  assert.equal(await page.locator("#task-goal-update").inputValue(), "");
+  await page.locator("#task-instruction").fill("改为打开时钟");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.url?.endsWith('/messages') && c.body?.instruction === '改为打开时钟'));
+  await page.getByText('改为打开时钟', {exact:true}).waitFor();
+  assert.equal(await page.locator('#task-instruction').inputValue(), '');
 });
 
 test("a failed task offers Continue, which starts a resuming task with the same model and auto-confirm", async (t) => {
@@ -403,8 +387,8 @@ test("a failed task offers Continue, which starts a resuming task with the same 
     };
   });
   await page.getByRole("button", { name: "继续任务", exact: true }).click();
-  await page.waitForFunction(() => fixture.calls.some((c) => c.url?.endsWith("/tasks") && c.method === "POST"));
-  const body = await page.evaluate(() => fixture.calls.filter((c) => c.url?.endsWith("/tasks")).at(-1).body);
+  await page.waitForFunction(() => fixture.calls.some((c) => c.url?.endsWith("/messages") && c.method === "POST"));
+  const body = await page.evaluate(() => fixture.calls.filter((c) => c.url?.endsWith("/messages")).at(-1).body);
   assert.match(body.instruction, /继续完成上一个任务：打开设置并搜索蓝牙/);
   assert.match(body.instruction, /上次结束原因：连续 6 步操作后屏幕都没有变化/);
   assert.equal(body.model, "fixture/other");
@@ -414,9 +398,10 @@ test("a failed task offers Continue, which starts a resuming task with the same 
 test("model selection, confirmation details and Stop remain independent of held confirm request", async (t) => {
   const page = await pageFor(t);
   await connect(page);
+  await page.locator(".task-options summary").click();
   await page.locator("#task-model").selectOption("fixture/other");
   await page.locator("#task-instruction").fill("发送前确认");
-  await page.getByRole("button", { name: "开始任务", exact: false }).click();
+  await page.getByRole("button", { name: "发送", exact: false }).click();
   await page.getByText("这一步需要你的确认", { exact: true }).waitFor();
   assert.equal(await page.locator("#task-model").isDisabled(), true);
   assert.equal(
@@ -429,17 +414,7 @@ test("model selection, confirmation details and Stop remain independent of held 
     await page.locator(".confirmation pre").textContent(),
     /"submit": true/,
   );
-  assert.match(
-    await page.locator('[aria-label="最近一轮耗时"]').textContent(),
-    /观察 0.10 秒.*模型 0.20 秒.*操作 0.30 秒/,
-  );
-  assert.match(
-    await page
-      .locator(".field-hint")
-      .allTextContents()
-      .then((x) => x.join(" ")),
-    /本次任务模型：fixture\/other/,
-  );
+  assert.match(await page.locator('.chat-header').textContent(), /fixture\/other/);
   await page.evaluate(() => (fixture.holdConfirm = true));
   await page.getByRole("button", { name: "确认这一步", exact: true }).click();
   await page.waitForFunction(() =>
@@ -453,7 +428,7 @@ test("model selection, confirmation details and Stop remain independent of held 
   );
   await page.getByRole("button", { name: "停止任务", exact: true }).click();
   await page.waitForFunction(() =>
-    document.querySelector(".task-status")?.textContent.includes("任务已停止"),
+    document.querySelector(".chat-message.system")?.textContent.includes("任务已停止"),
   );
   assert.equal(
     await page.evaluate(
@@ -463,7 +438,7 @@ test("model selection, confirmation details and Stop remain independent of held 
   );
   await page.evaluate(() => fixture.releaseConfirm());
   await page.waitForTimeout(50);
-  assert.match(await page.locator(".task-status").textContent(), /任务已停止/);
+  assert.match(await page.locator(".chat-message.system").textContent(), /任务已停止/);
 });
 
 test("screen refresh preserves image pointer capture and text focus while manual input dispatches once", async (t) => {
@@ -667,9 +642,9 @@ test("task composer supports selecting, pasting, dropping and removing reference
   await page.getByRole('button', { name: '移除图片' }).last().click();
   await page.waitForFunction(() => document.querySelectorAll('.image-thumbnails img').length === 2);
   await page.locator('#task-instruction').fill('Use the supplied pictures');
-  await page.getByRole('button', { name: /开始任务/ }).click();
-  await page.waitForFunction(() => window.fixture.calls.some(c => c.url?.endsWith('/tasks')));
-  const body = await page.evaluate(() => window.fixture.calls.find(c => c.url?.endsWith('/tasks')).body);
+  await page.getByRole('button', { name: /^发送$/ }).click();
+  await page.waitForFunction(() => window.fixture.calls.some(c => c.url?.endsWith('/messages')));
+  const body = await page.evaluate(() => window.fixture.calls.find(c => c.url?.endsWith('/messages')).body);
   assert.equal(body.attachments.length, 2);
   assert.ok(body.attachments.every(id => id.startsWith('image-')));
 });
@@ -766,7 +741,7 @@ test('each task observation is shown without the user refreshing', async t => {
   await page.evaluate(() => {
     fixture.state.task = { id: 'task', instruction: 'Inspect', state: 'observing', observationId: 'o1', confirmation: null, steps: [] };
   });
-  await page.locator('.task-status').waitFor();
+  await page.locator('.chat-message').first().waitFor();
   assert.equal(await previews(), 0, 'no capture while the task is still observing');
   await page.evaluate(() => { fixture.state.task = { ...fixture.state.task, state: 'thinking' }; });
   await page.waitForFunction(() => fixture.calls.filter(c => /\/preview(\?image=0)?$/.test(c.url ?? '')).length === 1);
@@ -790,6 +765,7 @@ test('each task step shows its observation, model and action time', async t => {
       ],
     };
   });
+  await page.locator('.operation-card summary').click();
   await page.locator('.step-timing').first().waitFor();
   assert.equal(await page.locator('.step-timing').count(), 1, 'a step without timings shows none');
   assert.equal(await page.locator('.step-timing').textContent(), '观察 0.90 秒 · 模型 3.72 秒 · 操作 0.85 秒');
@@ -835,6 +811,7 @@ test("a long task shows the total step count and each kept step's own number", a
     };
   });
   await page.locator(".step-count").filter({ hasText: "250 步" }).waitFor();
+  await page.locator(".operation-card summary").click();
   assert.deepEqual(await page.locator(".step-number").allTextContents(), ["249", "250"]);
   // Older gateways: no totalSteps/number, so count and number by position.
   await page.evaluate(() => {
@@ -843,4 +820,63 @@ test("a long task shows the total step count and each kept step's own number", a
   });
   await page.locator(".step-count").filter({ hasText: "2 步" }).waitFor();
   assert.deepEqual(await page.locator(".step-number").allTextContents(), ["1", "2"]);
+});
+
+test('Enter sends, Shift+Enter and Chinese composition do not send', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  const input = page.locator('#task-instruction');
+  await input.fill('中文任务');
+  await input.press('Shift+Enter');
+  assert.match(await input.inputValue(), /\n/);
+  for (const event of [{key:'Enter',isComposing:true}, {key:'Enter',keyCode:229}]) {
+    await input.evaluate((node,event) => node.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,...event})),event);
+  }
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/messages')).length),0);
+  await input.press('Enter');
+  await page.getByText('这一步需要你的确认',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/messages')).length),1);
+  assert.equal(await input.inputValue(),'');
+});
+
+test('an answer is sent through the same composer and keeps the original task goal', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.evaluate(() => {
+    fixture.state.task = {id:'task',instruction:'设置闹钟',state:'awaiting_reply',question:'几点？',steps:[]};
+    fixture.state.conversation = [{id:'q',role:'assistant',kind:'ask',text:'几点？',taskId:'task'}];
+  });
+  await page.getByText('几点？',{exact:true}).waitFor();
+  await page.locator('#task-instruction').fill('明早八点');
+  await page.locator('#task-instruction').press('Enter');
+  await page.getByText('明早八点',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(() => fixture.state.task.instruction),'设置闹钟');
+  assert.equal(await page.evaluate(() => fixture.state.task.state),'thinking');
+});
+
+test('CC unavailable disables the input and hides provider catalog controls', async t => {
+  const page = await pageFor(t);
+  await page.evaluate(() => { fixture.ai = {backend:'cc',aiReady:false,model:'sonnet',models:['opus','sonnet','haiku']}; });
+  await page.locator('.task-options summary').click();
+  // Trigger the shared config reload using a connection base update.
+  await openConnection(page);
+  await page.locator('#server-url').fill('http://127.0.0.1:9999');
+  await closeConnection(page);
+  await page.getByText('Claude Code 暂不可用，请检查 CC 桥接服务',{exact:true}).waitFor();
+  assert.equal(await page.locator('#task-instruction').isDisabled(),true);
+  assert.equal(await page.getByRole('button',{name:'刷新列表',exact:true}).count(),0);
+});
+
+test('reading older messages preserves scroll position when new messages arrive', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.evaluate(() => {
+    fixture.state.conversation = Array.from({length:80}, (_,i) => ({id:`m-${i}`,role:'user',kind:'steer',text:`Earlier message ${i}`,taskId:'old'}));
+  });
+  await page.getByText('Earlier message 79',{exact:true}).waitFor();
+  const log = page.locator('.chat-messages');
+  await log.evaluate(node => { node.scrollTop = 0; node.dispatchEvent(new Event('scroll')); });
+  await page.evaluate(() => fixture.state.conversation.push({id:'new-message',role:'assistant',kind:'completed',text:'New result',taskId:'old'}));
+  await page.getByText('New result',{exact:true}).waitFor({state:'attached'});
+  assert.equal(await log.evaluate(node => node.scrollTop),0);
 });

@@ -1,10 +1,10 @@
 mod attachments;
+mod chat;
 mod connection;
 mod icons;
 mod preview;
 mod progress;
 mod setup;
-mod task;
 
 use crate::{BrowserClient, actions::create_task_actions, js::*, polling::start_session_polling};
 use icons::Icon;
@@ -231,13 +231,6 @@ impl Ui {
     pub fn stop(self) {
         let (session, task) = self.session.with_untracked(|s| (s["id"].clone(), s["task"]["id"].clone()));
         let _ = call(&self.actions.get_value(), "stop", &[json(session), json(task)]);
-    }
-    pub fn steer(self, instruction: String) {
-        let task = self.task.get_untracked();
-        if task.is_null() || !self.running() {
-            return;
-        }
-        self.run(move |client| client.steer_task(string(&task, "id"), instruction));
     }
     pub fn confirm(self, approved: bool) {
         let task = self.task.get_untracked();
@@ -501,8 +494,7 @@ fn App(options: JsValue) -> impl IntoView {
                     </Show>
                     <div class="console-grid">
                         <div class="workflow-column">
-                            <progress::TaskProgress ui />
-                            <task::TaskPanel ui />
+                            <chat::ChatPanel ui />
                         </div>
                         <preview::PhonePreview ui />
                     </div>

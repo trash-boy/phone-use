@@ -160,7 +160,7 @@ async fn configuration_reports_missing_bridge_without_losing_configured_models()
         config,
         json!({
             "backend":"cc", "aiReady":false, "model":"sonnet", "models":["opus","sonnet","haiku"],
-            "aiError":"CC bridge is unavailable"
+            "aiError":"Claude Code 暂不可用，请检查 CC 桥接服务"
         })
     );
     assert!(model.ready(), "health must not erase configured backend state");
@@ -351,4 +351,31 @@ async fn configuration_probes_are_cached_for_concurrent_and_repeated_callers() {
     assert!(headers.starts_with("GET /health"));
     assert_eq!(first, second);
     assert_eq!(bounded(bridge.model.configuration()).await["aiReady"], true, "no second probe within the TTL");
+}
+
+#[test]
+fn default_backend_is_cc_even_without_socket_and_with_legacy_config() {
+    let env = HashMap::from([
+        ("RUNTIME_DIR".into(), "/missing/runtime".into()),
+        ("LLM_BASE_URL".into(), "invalid legacy URL".into()),
+    ]);
+    let model = Model::new(&env).unwrap();
+    assert!(model.cc);
+    assert_eq!(model.name.as_deref(), Some("sonnet"));
+    let mut explicit = env;
+    explicit.insert("LLM_BACKEND".into(), "openai".into());
+    assert!(!Model::new(&explicit).unwrap().cc);
+}
+
+#[test]
+fn ask_replies_are_strictly_validated() {
+    assert!(validate_reply(json!({"type":"ask","question":"选哪个？"})).is_ok());
+    for reply in [
+        json!({"type":"ask","question":" "}),
+        json!({"type":"ask","question":7}),
+        json!({"type":"ask","question":"x","tool":"iphone_tap"}),
+        json!({"type":"ask","question":"x".repeat(4001)}),
+    ] {
+        assert!(validate_reply(reply).is_err());
+    }
 }

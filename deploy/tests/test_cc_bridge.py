@@ -39,13 +39,14 @@ if model == 'stderr-overflow':
 if model == 'failure':
     sys.stderr.write('SECRET AUTH PAYLOAD')
     sys.exit(1)
-message = json.loads(sys.stdin.readline())
-system_file = args[args.index('--system-prompt-file') + 1] if '--system-prompt-file' in args else None
-system = open(system_file).read() if system_file else args[args.index('--system-prompt') + 1]
-reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
-         'nested': [os.environ.get('CLAUDECODE'), os.environ.get('CLAUDE_CODE_ENTRYPOINT')],
-         'auth': os.environ.get('BRIDGE_TEST_AUTH'), 'system_file': system_file, 'system_length': len(system)}
-print(json.dumps({'type': 'result', 'result': json.dumps(reply)}))
+for line in sys.stdin:
+    message = json.loads(line)
+    system_file = args[args.index('--system-prompt-file') + 1] if '--system-prompt-file' in args else None
+    system = open(system_file).read() if system_file else args[args.index('--system-prompt') + 1]
+    reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
+             'nested': [os.environ.get('CLAUDECODE'), os.environ.get('CLAUDE_CODE_ENTRYPOINT')],
+             'auth': os.environ.get('BRIDGE_TEST_AUTH'), 'system_file': system_file, 'system_length': len(system)}
+    print(json.dumps({'type': 'result', 'result': json.dumps(reply)}), flush=True)
 '''
 
 
@@ -215,51 +216,61 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--safe-mode"):
             self.assertIn(flag, args)
 
-    async def wait_warm(self):
-        async with asyncio.timeout(3):
-            while self.bridge.warm is None:
-                await asyncio.sleep(0.01)
-        return self.bridge.warm[1]
-
-    async def test_next_step_reuses_a_prestarted_cli(self):
-        reader, _ = await self.connect()
-        first = (await self.response(reader))[1]["reply"]["pid"]
-        warm = await self.wait_warm()
-        self.assertNotEqual(warm.pid, first)
-        reader, _ = await self.connect()
+    async def plan_session(self, session="s1", model="sonnet"):
+        reader, _ = await self.connect(model=model, session=session)
         status, result = await self.response(reader)
-        self.assertEqual(status, 200)
-        self.assertEqual(result["reply"]["pid"], warm.pid)
-        self.assertEqual(result["reply"]["message"]["message"]["content"], PLAN["content"])
-        replacement = await self.wait_warm()
-        self.assertNotEqual(replacement.pid, warm.pid)
+        self.assertEqual(status, 200, result)
+        return result["reply"]
 
-    async def test_prestarted_cli_is_not_used_for_another_model(self):
-        reader, _ = await self.connect()
-        await self.response(reader)
-        warm = await self.wait_warm()
-        reader, _ = await self.connect(model="haiku")
-        status, result = await self.response(reader)
-        self.assertEqual(status, 200)
-        self.assertNotEqual(result["reply"]["pid"], warm.pid)
-        self.assertEqual(result["reply"]["args"][result["reply"]["args"].index("--model") + 1], "haiku")
+    async def test_same_session_reuses_process_and_different_sessions_are_isolated(self):
+        first = await self.plan_session()
+        second = await self.plan_session()
+        self.assertEqual(first["pid"], second["pid"])
+        self.assertEqual(second["message"]["message"]["content"][0]["text"], bridge.CODEX_FOLLOW_UP)
+        self.assertNotEqual(first["pid"], (await self.plan_session("s2"))["pid"])
+        self.assertEqual(len(self.bridge.sessions), 2)
+
+    async def test_model_change_and_step_limit_rebuild_session(self):
+        first = await self.plan_session()
+        changed = await self.plan_session(model="haiku")
+        self.assertNotEqual(first["pid"], changed["pid"])
+        with mock.patch.object(bridge, "MAX_SESSION_STEPS", 1):
+            rebuilt = await self.plan_session(model="haiku")
+        self.assertNotEqual(changed["pid"], rebuilt["pid"])
+        self.assertEqual(rebuilt["message"]["message"]["content"], PLAN["content"])
+
+    async def test_lru_session_cap_reclaims_oldest_process(self):
+        with mock.patch.object(bridge, "MAX_THREADS", 2):
+            first = await self.plan_session("s1")
+            await self.plan_session("s2")
+            await self.plan_session("s1")  # s2 is now least recently used.
+            second_proc = self.bridge.sessions["s2"]["proc"]
+            await self.plan_session("s3")
+            self.assertEqual(set(self.bridge.sessions), {"s1", "s3"})
+            await asyncio.wait_for(second_proc.wait(), 3)
+            self.assertEqual((await self.plan_session("s1"))["pid"], first["pid"])
+        self.assertEqual(self.bridge.session_locks, {})
+
+    async def test_idle_session_expires(self):
+        self.bridge.session_idle = .1
+        await self.plan_session()
+        proc = self.bridge.sessions["s1"]["proc"]
+        await asyncio.wait_for(proc.wait(), 3)
+        self.assertEqual(self.bridge.sessions, {})
+
+    async def test_disconnect_discards_session_and_next_step_starts_fresh(self):
+        first = await self.plan_session()
+        # Reuse the process but withhold this turn's response.
+        self.bridge.sessions["s1"]["proc"].send_signal(signal.SIGSTOP)
+        _, writer = await self.connect(session="s1")
         async with asyncio.timeout(3):
-            await warm.wait()
-
-    async def test_failed_plans_do_not_prestart(self):
-        reader, _ = await self.connect(model="failure")
-        self.assertEqual((await self.response(reader))[0], 502)
-        await asyncio.sleep(0.2)
-        self.assertIsNone(self.bridge.warm)
-
-    async def test_idle_prestarted_cli_expires(self):
-        self.bridge.warm_idle = 0.2
-        reader, _ = await self.connect()
-        await self.response(reader)
-        warm = await self.wait_warm()
-        async with asyncio.timeout(3):
-            await warm.wait()
-        self.assertIsNone(self.bridge.warm)
+            while not self.bridge.active:
+                await asyncio.sleep(.01)
+        writer.close()
+        await writer.wait_closed()
+        await self.wait_idle()
+        self.assertNotIn("s1", self.bridge.sessions)
+        self.assertNotEqual(first["pid"], (await self.plan_session())["pid"])
 
     async def test_health_and_not_found(self):
         reader, _ = await self.connect(method="GET", target="/health")
@@ -278,20 +289,26 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["system_length"], len(system))
         self.assertTrue(reply["system_file"].startswith(str(self.work)))
         self.assertFalse(Path(reply["system_file"]).exists(), "the file goes with its process")
-        warm = await self.wait_warm()
-        self.assertIsNone(warm.stderr, "an idle pre-started CLI must not block on an unread stderr pipe")
         await self.bridge.close()
         self.assertEqual(list(self.work.iterdir()), [])
 
     async def test_session_close_and_follow_up_are_accepted(self):
+        first = await self.plan_session()
         reader, _ = await self.connect(followUp=[{"type": "text", "text": "delta"}], session="s1")
         status, result = await self.response(reader)
         self.assertEqual(status, 200)
-        self.assertEqual(result["reply"]["message"]["message"]["content"], PLAN["content"], "Claude ignores followUp")
+        self.assertEqual(result["reply"]["pid"], first["pid"])
+        self.assertEqual(result["reply"]["message"]["message"]["content"],
+                         [{"type": "text", "text": bridge.CODEX_FOLLOW_UP}, {"type": "text", "text": "delta"}])
+        proc = self.bridge.sessions["s1"]["proc"]
         reader, writer = await asyncio.open_unix_connection(str(self.path))
         self.writers.append(writer)
         writer.write(b'POST /session/close HTTP/1.1\r\nContent-Length: 16\r\n\r\n{"session":"s1"}')
         self.assertEqual(await self.response(reader), (200, {"ok": True}))
+        self.assertNotIn("s1", self.bridge.sessions)
+        self.assertEqual(self.bridge.live_sessions, 0)
+        self.assertIsNotNone(proc.returncode)
+        self.assertNotEqual((await self.plan_session())["pid"], first["pid"])
 
     async def test_deadline_bounds_the_plan(self):
         self.bridge.timeout = 30

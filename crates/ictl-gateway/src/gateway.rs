@@ -747,6 +747,7 @@ impl Session {
             "daemon": daemon,
             "setup": native["setup"],
             "task": self.tasks.snapshot().await,
+            "conversation": self.tasks.conversation().await,
             "preview": self.mjpeg.status().await
         })
     }
@@ -1184,16 +1185,10 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             Ok(reply(200, json!({"recorded":true})))
         }
         (Method::POST, ["attachments"]) => {
-            if s.tasks.active().await {
-                return Err(ApiError::new(409, "任务运行中，请结束后再修改附件"));
-            }
             let input = body_with_limit(request, crate::attachments::MAX_UPLOAD_BODY).await?;
             Ok(reply(201, s.attachments.add(input).await?))
         }
         (Method::DELETE, ["attachments", attachment]) => {
-            if s.tasks.active().await {
-                return Err(ApiError::new(409, "任务运行中，请结束后再修改附件"));
-            }
             s.attachments.delete(attachment).await?;
             Ok(reply(200, json!({"deleted":true})))
         }
@@ -1313,7 +1308,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             c.setup_input_with_deadline(line, deadline).await.map_err(native_error)?;
             Ok(reply(200, json!({"accepted":true})))
         }
-        (Method::POST, ["tasks"]) => {
+        (Method::POST, ["tasks"]) | (Method::POST, ["messages"]) => {
             let base = g.config.public_url.as_ref().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| {
                 format!("http://{}", request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1"))
             });
@@ -1327,8 +1322,17 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             {
                 return Err(ApiError::new(400, "Invalid task request"));
             }
-            let model = g.model.select(input.get("model")).await?;
             let images = s.attachments.references(input.get("attachments"), &base, &s.id).await?;
+            if route == ["messages"] && s.tasks.active().await {
+                let task = s.tasks.snapshot().await;
+                return Ok(reply(
+                    200,
+                    s.tasks
+                        .message(task["id"].as_str().unwrap(), input["instruction"].as_str().unwrap_or(""), images)
+                        .await?,
+                ));
+            }
+            let model = g.model.select(input.get("model")).await?;
             s.ready().await?;
             Ok(reply(
                 201,
