@@ -12,6 +12,8 @@
 !apps/**
 !vendor/
 !vendor/**
+!packaging/
+!packaging/env.example
 !browser-control/
 !browser-control/**
 browser-control/node_modules/

@@ -16,6 +16,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY apps/ ./apps/
 COPY vendor/ ./vendor/
+# The CLI embeds the settings template (apps/iphone-control/src/envfile.rs).
+COPY packaging/env.example ./packaging/env.example
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
