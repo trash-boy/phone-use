@@ -750,3 +750,13 @@ fn gateway_deadline_survives_native_queueing() {
     }
     assert!(admit(&Request::Daemon, Instant::now(), &ctx, None).is_ok());
 }
+
+#[test]
+fn a_natively_driven_phone_is_not_held_to_bounded_remote_capture() {
+    use crate::config::CapturePolicy::{BoundedRemote, Local};
+    use crate::tools::capture_bounded;
+    assert!(capture_bounded(BoundedRemote, false), "a WDA phone behind the gateway: MJPEG only, no fallback");
+    assert!(!capture_bounded(BoundedRemote, true), "iOS 27 native behind the gateway: CoreDevice is allowed");
+    assert!(!capture_bounded(Local, false));
+    assert!(!capture_bounded(Local, true));
+}

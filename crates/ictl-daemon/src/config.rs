@@ -156,6 +156,7 @@ fn env_num<T: std::str::FromStr>(k: &str, default: T) -> T {
 
 impl Config {
     pub fn from_env(data_dir: &Path) -> Self {
+        ictl_ax::session::set_request_timeout(env(ictl_protocol::env::AX_REQUEST_TIMEOUT_MS).as_deref());
         let screen_fallback = match (
             env(crate::protocol::env::SCREEN_W).and_then(|v| v.parse().ok()),
             env(crate::protocol::env::SCREEN_H).and_then(|v| v.parse().ok()),

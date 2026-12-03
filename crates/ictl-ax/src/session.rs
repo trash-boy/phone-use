@@ -26,6 +26,27 @@ const HOST_API_VERSION: u64 = 7;
 const CLIENT_TYPE: i64 = 2;
 /// One request's answer takes 5–60 ms over USB
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+/// [`REQUEST_TIMEOUT`] raised for this process, in ms (0: not raised); see [`set_request_timeout`]
+static REQUEST_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Give every request `ms` (a setting's text, clamped to 0.5–30 s) instead of [`REQUEST_TIMEOUT`]: a phone bridged
+/// through a browser and a relay answers in hundreds of ms per round trip, not tens. Unset or unreadable: unchanged
+pub fn set_request_timeout(ms: Option<&str>) {
+    let t = parse_request_timeout(ms);
+    REQUEST_TIMEOUT_MS.store(t.as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn request_timeout() -> Duration {
+    match REQUEST_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => REQUEST_TIMEOUT,
+        ms => Duration::from_millis(ms),
+    }
+}
+
+fn parse_request_timeout(v: Option<&str>) -> Duration {
+    v.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(REQUEST_TIMEOUT, |ms| Duration::from_millis(ms.clamp(500, 30_000)))
+}
 
 /// Request types: the cases of `-[AXPTranslator processTranslatorRequest:]`
 pub mod request {
@@ -351,7 +372,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 Ok(r) => r?,
                 Err(_) => return Err(write_stalled()),
             }
-            let deadline = tokio::time::Instant::now() + REQUEST_TIMEOUT;
+            let deadline = tokio::time::Instant::now() + request_timeout();
             loop {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
@@ -423,7 +444,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             }
             let mut pending: Vec<ObjectRef> = objects.to_vec();
             let deadline =
-                tokio::time::Instant::now() + REQUEST_TIMEOUT + Duration::from_millis(20) * objects.len() as u32;
+                tokio::time::Instant::now() + request_timeout() + Duration::from_millis(20) * objects.len() as u32;
             while !pending.is_empty() {
                 let r = tokio::select! {
                     r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
@@ -688,5 +709,15 @@ mod tests {
         });
         assert!(matches!(r, Err(AxError::Closed)), "{r:?}");
         assert!(t0.elapsed() < REQUEST_TIMEOUT, "{:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn the_request_timeout_can_be_raised_for_a_relayed_phone() {
+        assert_eq!(parse_request_timeout(None), REQUEST_TIMEOUT);
+        assert_eq!(parse_request_timeout(Some("8000")), Duration::from_secs(8));
+        assert_eq!(parse_request_timeout(Some(" 1500 ")), Duration::from_millis(1500));
+        assert_eq!(parse_request_timeout(Some("1")), Duration::from_millis(500), "clamped up");
+        assert_eq!(parse_request_timeout(Some("999999")), Duration::from_secs(30), "clamped down");
+        assert_eq!(parse_request_timeout(Some("soon")), REQUEST_TIMEOUT);
     }
 }

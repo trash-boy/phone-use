@@ -398,7 +398,8 @@ impl Daemon {
         g: &mut Inner,
         region: Option<(f64, f64, f64, f64)>,
     ) -> crate::error::Result<Response> {
-        if region.is_some() && self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote {
+        let bounded = capture_bounded(self.cfg.capture_policy, self.native(g));
+        if region.is_some() && bounded {
             return Err("Full-resolution capture is unsupported under bounded-remote policy".into());
         }
         self.ensure_unlocked(g).await?;
@@ -411,11 +412,7 @@ impl Daemon {
                 );
                 let frame =
                     if region.is_some() { w.screenshot_full_resolution().await } else { w.screenshot_png().await };
-                if self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote {
-                    Some(frame?)
-                } else {
-                    frame.ok()
-                }
+                if bounded { Some(frame?) } else { frame.ok() }
             }
             None => None,
         };
@@ -426,7 +423,7 @@ impl Daemon {
         let (png, via) = match wda_png {
             Some(p) => (p, "WDA"),
             None => {
-                if self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote {
+                if bounded {
                     return Err("WDA bounded capture unavailable; remote fallback forbidden".into());
                 }
                 if !hid_supported(g.info.as_ref()) {
@@ -765,4 +762,10 @@ mod tests {
         assert_eq!(missing_suffix("138 00", "138 0013 8", "13800138", "138000"), Some("000"));
         assert_eq!(missing_suffix("", "138 00", "138001", "13800138"), None);
     }
+}
+
+/// Whether a screenshot is held to the gateway's bounded-remote policy (WDA's MJPEG frame only, no fallback). A phone
+/// driven natively (iOS 27+) has no WDA: CoreDevice is its only picture, so the policy can't apply to it
+pub(crate) fn capture_bounded(policy: crate::config::CapturePolicy, native: bool) -> bool {
+    policy == crate::config::CapturePolicy::BoundedRemote && !native
 }

@@ -164,6 +164,11 @@ impl NativeController {
                 ictl_protocol::env::LOW_LATENCY,
                 std::env::var(ictl_protocol::env::LOW_LATENCY).unwrap_or_else(|_| "1".into()),
             )
+            // iOS 27 native accessibility requests cross the browser relay: give each one seconds, not the USB 2 s
+            .env(
+                ictl_protocol::env::AX_REQUEST_TIMEOUT_MS,
+                std::env::var(ictl_protocol::env::AX_REQUEST_TIMEOUT_MS).unwrap_or_else(|_| "8000".into()),
+            )
             .env("USBMUXD_SOCKET_ADDRESS", &self.0.mux_address)
             .stdin(if mode == "setup" { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())

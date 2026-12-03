@@ -49,6 +49,10 @@ pub const CAPTURE_POLICY: &str = "ICTL_CAPTURE_POLICY";
 
 pub const LOW_LATENCY: &str = "ICTL_LOW_LATENCY";
 
+/// Milliseconds each iOS 27 accessibility (remoteAXService) request may take, instead of 2 s: the browser gateway
+/// raises it for the phones it relays
+pub const AX_REQUEST_TIMEOUT_MS: &str = "ICTL_AX_REQUEST_TIMEOUT_MS";
+
 pub const SIGNING_ROOT: &str = "ICTL_SIGNING_ROOT";
 
 pub const SIGNING_LEGACY_DATA_ROOT: &str = "ICTL_SIGNING_LEGACY_DATA_ROOT";
@@ -126,6 +130,7 @@ pub const ALL: &[Var] = &[
     var(SIGNING_ROOT, Kind::Given, false),
     var(LOW_LATENCY, Kind::Experiment, false),
     var(CAPTURE_POLICY, Kind::Experiment, false),
+    var(AX_REQUEST_TIMEOUT_MS, Kind::Experiment, false),
     var(USBMUXD_BIN, Kind::Setting, false),
     var(MANAGE_USBMUXD, Kind::Setting, false),
     var(UDID, Kind::Setting, true),
