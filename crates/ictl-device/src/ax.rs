@@ -1,7 +1,8 @@
 //! The screen's elements through remoteAXService ([`ictl_ax`]), without WebDriverAgent: the session lives on the
 //! tunnel like the HID session, and is opened again when the phone closed it.
 
-use std::time::{Duration, Instant};
+use ictl_rt::Instant;
+use std::time::Duration;
 
 use ictl_ax::{Element, ObjectRef};
 use idevice::ReadWrite;
@@ -226,7 +227,7 @@ impl Tunnel {
             self.signal(*pid, 9).await?;
         }
         if !pids.is_empty() {
-            tokio::time::sleep(AX_DAEMON_RESTART).await;
+            ictl_rt::time::sleep(AX_DAEMON_RESTART).await;
         }
         Ok(pids.len())
     }
@@ -281,7 +282,7 @@ async fn frontmost(s: &AxSession, wait: Duration) -> Result<ObjectRef> {
             Ok(app) => return Ok(app),
             Err(ictl_ax::AxError::Protocol(e)) if Instant::now() < deadline => {
                 tracing::debug!("remoteAXService: no frontmost app yet: {e}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
+                ictl_rt::time::sleep(Duration::from_millis(200)).await;
             }
             Err(e) => return Err(e.into()),
         }

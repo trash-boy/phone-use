@@ -20,9 +20,11 @@ mod media;
 mod models;
 pub mod oslog;
 mod pasteboard;
+#[cfg(not(target_arch = "wasm32"))]
 mod watch;
 
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,23 +35,29 @@ use idevice::{
     core_device::{ImageFormat, ScreenCaptureServiceClient},
     core_device_proxy::CoreDeviceProxy,
     crashreportcopymobile::CrashReportCopyMobileClient,
-    cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
     installation_proxy::InstallationProxyClient,
     lockdown::LockdownClient,
     misagent::MisagentClient,
     mobile_image_mounter::ImageMounter,
-    provider::{IdeviceProvider, UsbmuxdProvider},
+    provider::IdeviceProvider,
     rsd::RsdHandshake,
     springboardservices::{InterfaceOrientation, SpringBoardServicesClient},
     tcp::handle::AdapterHandle,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use idevice::{
+    cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
+    provider::UsbmuxdProvider,
     usbmuxd::Connection,
 };
 
 pub use apps::AppInfo;
 pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
+#[cfg(not(target_arch = "wasm32"))]
 pub use idevice::usbmuxd::UsbmuxdAddr;
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec};
+#[cfg(not(target_arch = "wasm32"))]
 pub use watch::{UsbEvent, watch_devices, watch_devices_at};
 
 /// A running log stream from the phone; see [`Device::log_stream`]
@@ -138,6 +146,7 @@ pub enum DeviceError {
     LaunchRefused(i64),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// 同一时间只装一个包，见 [`Device::install`]
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -150,7 +159,7 @@ pub(crate) async fn limit<T>(
     d: Duration,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout(d, f).await.map_err(|_| DeviceError::Timeout(what.into().with_secs(d.as_secs())))?
+    ictl_rt::time::timeout(d, f).await.map_err(|_| DeviceError::Timeout(what.into().with_secs(d.as_secs())))?
 }
 
 impl From<IdeviceError> for DeviceError {
@@ -225,11 +234,13 @@ impl DeviceInfo {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// usbmuxd 地址：环境变量 `USBMUXD_SOCKET_ADDRESS` 优先，否则默认 `/var/run/usbmuxd`
 pub fn usbmuxd_addr() -> UsbmuxdAddr {
     UsbmuxdAddr::from_env_var().unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// sysfs 里 iPhone/iPad/iPod 的台数：厂商号 05ac、产品名以 iPhone/iPad/iPod 开头（Apple 键盘之类的配件不算）。
 /// `root` 一般是 `/sys/bus/usb/devices`。
 /// 接着几台时和 usbmuxd 认到的台数比，才看得出「新插的那台没被认出来」
@@ -249,6 +260,7 @@ pub fn ios_usb_count(root: &Path) -> usize {
 /// Linux 上 USB 设备在 sysfs 里的目录
 pub const SYSFS_USB: &str = "/sys/bus/usb/devices";
 
+#[cfg(not(target_arch = "wasm32"))]
 /// 宿主机 USB 上有没有 iPhone/iPad：Linux 读 sysfs（[`ios_usb_count`]），macOS 查 IORegistry。
 /// 判断不了（其他系统、`ioreg` 运行失败）返回 `None`，调用方应跳过这项检查而不是当成「没有」。
 pub async fn host_ios_usb_present() -> Option<bool> {
@@ -264,6 +276,7 @@ pub async fn host_ios_usb_present() -> Option<bool> {
     out.status.success().then(|| ioreg_has_ios_device(&String::from_utf8_lossy(&out.stdout)))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// `ioreg -p IOUSB` 的输出里有没有 iPhone/iPad/iPod 节点（形如 `+-o iPhone@00100000  <class IOUSBHostDevice, …>`）
 fn ioreg_has_ios_device(out: &str) -> bool {
     out.lines().filter_map(|l| l.split("+-o ").nth(1)).any(|node| {
@@ -272,6 +285,7 @@ fn ioreg_has_ios_device(out: &str) -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// usbmuxd 看到的 USB 设备（不含网络设备）。usbmuxd 没在运行时返回错误。
 pub async fn list_devices() -> Result<Vec<UsbDevice>> {
     limit(ictl_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
@@ -292,10 +306,15 @@ pub async fn list_devices() -> Result<Vec<UsbDevice>> {
 #[derive(Debug, Clone)]
 pub struct Device {
     pub udid: String,
-    provider: Arc<UsbmuxdProvider>,
+    provider: Arc<dyn IdeviceProvider>,
+    /// the usbmuxd connection behind `provider` (pairing records, connection number); none in the browser, where
+    /// the page brings its own transport and pairing
+    #[cfg(not(target_arch = "wasm32"))]
+    usb: Option<Arc<UsbmuxdProvider>>,
 }
 
 impl Device {
+    #[cfg(not(target_arch = "wasm32"))]
     /// `udid` 为空时取 usbmuxd 看到的第一台 USB 设备
     pub async fn find(udid: Option<&str>) -> Result<Self> {
         let devices = list_devices().await?;
@@ -307,6 +326,7 @@ impl Device {
         Ok(Self::from_usb(&dev))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 用 [`list_devices`] 列出的一项建句柄（不连 usbmuxd）
     pub fn from_usb(dev: &UsbDevice) -> Self {
         let provider = UsbmuxdProvider {
@@ -316,14 +336,32 @@ impl Device {
             device_id: dev.device_id,
             label: LABEL.into(),
         };
-        Self { udid: dev.udid.clone(), provider: Arc::new(provider) }
+        let usb = Arc::new(provider);
+        Self { udid: dev.udid.clone(), provider: usb.clone(), usb: Some(usb) }
     }
 
+    /// A handle over any transport: in the browser, the page's own usbmux over WebUSB
+    pub fn with_provider(udid: impl Into<String>, provider: Arc<dyn IdeviceProvider>) -> Self {
+        Self {
+            udid: udid.into(),
+            provider,
+            #[cfg(not(target_arch = "wasm32"))]
+            usb: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn usb(&self) -> Result<&UsbmuxdProvider> {
+        self.usb.as_deref().ok_or(DeviceError::NotConnected)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// usbmuxd 给这次连接分的编号。拔插、USB 重新枚举后会变（UDID 不变），旧编号的连接全部失效
     pub fn device_id(&self) -> u32 {
-        self.provider.device_id
+        self.usb.as_ref().map_or(0, |u| u.device_id)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
     pub fn is_connection(&self, dev: &UsbDevice) -> bool {
         self.udid == dev.udid && self.device_id() == dev.device_id
@@ -334,11 +372,12 @@ impl Device {
         self.provider.clone()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// usbmuxd 里有没有这台手机的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
     /// 免得 usbmuxd 抖一下就让状态变成「请在手机上点信任」
     pub async fn paired(&self) -> Result<bool> {
         limit(ictl_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.usb()?.addr.connect(0).await?;
             match mux.get_pair_record(&self.udid).await {
                 Ok(_) => Ok(true),
                 // 没有记录时 usbmuxd 的应答里没有 PairRecordData；记录损坏同样需要重新配对
@@ -349,16 +388,17 @@ impl Device {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 发起配对：手机上弹「信任此电脑」。用户还没点时返回 [`DeviceError::PairingPending`]，调用方应轮询重试。
     /// 成功后配对记录交给 usbmuxd 保存（Linux 上是 `/var/lib/lockdown`，macOS 上是 `/var/db/lockdown`）。
     pub async fn pair(&self, host_name: &str) -> Result<()> {
         limit(ictl_l10n::text!("配对", "pair"), Duration::from_secs(30), async {
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.usb()?.addr.connect(0).await?;
             let buid = mux.get_buid().await?;
             let mut lockdown = LockdownClient::connect(&*self.provider).await?;
             let host_id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = lockdown.pair_once(host_id, buid, Some(host_name)).await?;
-            let mut mux = self.provider.addr.connect(0).await?;
+            let mut mux = self.usb()?.addr.connect(0).await?;
             mux.save_pair_record(&self.udid, record.serialize()?).await?;
             Ok(())
         })
@@ -379,6 +419,7 @@ impl Device {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// iOS 17–18: mounts the classic personalized image from `dir` ([`ddi::PERSONALIZED_FILES`], checked by the
     /// caller) through lockdown's `mobile_image_mounter` (cryptexd stalls there)
     pub async fn mount_legacy_ddi(&self, dir: &std::path::Path) -> Result<()> {
@@ -511,6 +552,7 @@ impl Device {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 上传并安装 .ipa 或 .app 目录
     pub async fn install(&self, package: &Path) -> Result<()> {
         // idevice 把每个 .ipa 都上传到手机上同一个文件（PublicStaging/idevice.ipa）：同时装两个会互相覆盖
@@ -554,6 +596,7 @@ impl Device {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Opens the Web Inspector service (inspectable pages and WebViews)
     pub async fn web_inspector(&self) -> Result<ictl_webinspector::WebInspector> {
         limit(ictl_l10n::text!("打开 Web Inspector", "open the Web Inspector"), QUERY, async {
@@ -567,6 +610,7 @@ impl Device {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Starts the phone's unified log stream (os_trace_relay), every process, without debug messages.
     /// Asking for debug messages (what idevice's `start_trace` does) makes every process on the phone produce them:
     /// about 650 lines a second instead of about 80 on an idle iPhone 15 Pro Max (iOS 27.0.1), and gestures got
@@ -630,7 +674,7 @@ pub struct Tunnel {
     /// remoteAXService（[`ax`]），用时才开
     ax: Option<ax::AxSession>,
     /// SpringBoard 的进程号和查到的时间（[`ax`] 读盖在 App 上的弹窗用）；SpringBoard 重启过就换了，过一会儿或读不出来时重查
-    springboard: Option<(std::time::Instant, i64)>,
+    springboard: Option<(ictl_rt::Instant, i64)>,
     /// SpringBoard 的应用元素，每个无障碍会话问一次（每次读界面省一个请求）
     springboard_app: Option<ictl_ax::ObjectRef>,
     /// 截屏服务的连接，留着复用（[`Tunnel::screenshot_png`]）
@@ -643,6 +687,7 @@ impl Tunnel {
         self.handshake.services.contains_key(name)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 已挂载的开发者镜像版本，未挂载返回 None
     pub async fn ddi_mounted(&mut self) -> Result<Option<String>> {
         limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), Duration::from_secs(20), async {
@@ -651,6 +696,7 @@ impl Tunnel {
         .await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// 个性化并安装开发者镜像。`restore_dir` 见 [`ddi::ensure_cache`]
     pub async fn mount_ddi(&mut self, restore_dir: &Path) -> Result<String> {
         let assets = Cryptex1Assets::load(restore_dir).await?;
@@ -812,7 +858,7 @@ impl Tunnel {
     pub async fn close_hid(&mut self) {
         if let Some(h) = self.hid.take() {
             // boxed: the future holds the whole session, and callers that may close it would carry that
-            let _ = tokio::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await;
+            let _ = ictl_rt::time::timeout(Duration::from_secs(3), Box::pin(h.close())).await;
         }
     }
 

@@ -72,6 +72,7 @@ pub fn invalidate(dir: &Path, files: &[&str]) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// 确保 `dir` 里有完整的 DDI，缺的从 `base_url` 下载；返回该目录。
 /// 下载先写临时文件再改名，中途失败不会留下半个文件。
 pub async fn ensure_cache(dir: &Path, base_url: &str, files: &[&str]) -> Result<PathBuf> {
@@ -123,6 +124,7 @@ pub async fn ensure_cache(dir: &Path, base_url: &str, files: &[&str]) -> Result<
     Ok(dir.to_owned())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Writes the body of `resp` to `to`, piece by piece
 async fn save_body(mut resp: reqwest::Response, to: &Path, name: &str) -> Result<()> {
     use tokio::io::AsyncWriteExt;

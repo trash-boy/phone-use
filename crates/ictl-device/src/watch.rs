@@ -10,8 +10,8 @@ use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::time::Duration;
 
+use ictl_rt::time::Instant;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdListenEvent};
-use tokio::time::Instant;
 
 use crate::{DeviceError, QUERY, Result, UsbDevice};
 
@@ -74,7 +74,7 @@ async fn limit_until<T>(
     deadline: Instant,
     f: impl Future<Output = Result<T>>,
 ) -> Result<T> {
-    tokio::time::timeout_at(deadline, f).await.map_err(|_| DeviceError::Timeout(what.with_secs(budget.as_secs())))?
+    ictl_rt::time::timeout_at(deadline, f).await.map_err(|_| DeviceError::Timeout(what.with_secs(budget.as_secs())))?
 }
 
 /// Filters non-USB `Attached` and matching `Detached` events for one `Listen` session while
@@ -341,7 +341,7 @@ mod tests {
             let sock = dir.join("s.sock");
             let listener = UnixListener::bind(&sock).unwrap();
 
-            let server = tokio::spawn(async move {
+            let server = ictl_rt::spawn(async move {
                 let (mut conn, _) = listener.accept().await.unwrap();
                 let (version, message, tag, req) = read_mux_packet(&mut conn).await;
                 assert_eq!((version, message), (1, 8));
@@ -394,7 +394,7 @@ mod tests {
             let listener = UnixListener::bind(&sock).unwrap();
 
             let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(async move {
+            let server = ictl_rt::spawn(async move {
                 let (_conn, _) = listener.accept().await.unwrap();
                 let _ = hold_rx.await;
             });
@@ -418,7 +418,7 @@ mod tests {
             let sock = dir.join("s.sock");
             let listener = UnixListener::bind(&sock).unwrap();
 
-            let server = tokio::spawn(async move {
+            let server = ictl_rt::spawn(async move {
                 let (mut conn, _) = listener.accept().await.unwrap();
                 let (_, _, tag, _) = read_mux_packet(&mut conn).await;
                 write_mux_plist(&mut conn, tag, &result_plist(2)).await;

@@ -26,8 +26,9 @@ use idevice::{
     tcp::handle::{AdapterHandle, UdpSocketHandle},
 };
 
+use ictl_rt::Instant;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
 
@@ -46,7 +47,7 @@ const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 /// 堆多久。`receive` 任务一直读：音频丢掉，视频解包成帧（[`ScreenFeed`]），随媒体流结束
 pub(crate) struct ScreenMediaStream {
     client: DisplayServiceClient<Box<dyn ReadWrite>>,
-    receive: tokio::task::JoinHandle<()>,
+    receive: ictl_rt::JoinHandle<()>,
     feed: ScreenFeed,
 }
 
@@ -98,8 +99,8 @@ fn receive(
     our_ssrc: u32,
     frames: broadcast::Sender<ScreenFrame>,
     mut keyframe: mpsc::UnboundedReceiver<()>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> ictl_rt::JoinHandle<()> {
+    ictl_rt::spawn(async move {
         let mut depack = HevcDepacketizer::new();
         let mut asm = Assembler::default();
         // 手机发 RTP 的端口（RTCP 回到这里），收到第一个包才知道
@@ -109,8 +110,8 @@ fn receive(
         let mut last_keyframe_ask = None::<Instant>;
         let mut keyframe_wanted = false;
         let start = Instant::now();
-        let mut rctl = tokio::time::interval(Duration::from_millis(50));
-        let mut report = tokio::time::interval(Duration::from_secs(1));
+        let mut rctl = ictl_rt::time::interval(Duration::from_millis(50));
+        let mut report = ictl_rt::time::interval(Duration::from_secs(1));
         loop {
             // mpsc 的接收可以安全取消：没收完的包留在队列里，下一轮照样读到
             tokio::select! {
@@ -515,7 +516,7 @@ fn ntp_now() -> u64 {
 }
 
 async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
-    match tokio::time::timeout(STEP, client.stop_media_stream()).await {
+    match ictl_rt::time::timeout(STEP, client.stop_media_stream()).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::debug!("stop_media_stream: {e}"),
         Err(_) => tracing::warn!(

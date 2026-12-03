@@ -168,7 +168,7 @@ impl HidSession {
         let clients =
             limit(ictl_l10n::text!("连接 HID 服务", "connect to the HID service"), Duration::from_secs(20), async {
                 // backboardd 要一点时间把 HID 设备和刚授权的媒体流对上
-                tokio::time::sleep(Duration::from_millis(300)).await;
+                ictl_rt::time::sleep(Duration::from_millis(300)).await;
                 let touch = UniversalHidServiceClient::connect_rsd(adapter, handshake).await?;
                 let indigo = IndigoHidClient::connect_rsd(adapter, handshake).await?;
                 Ok::<_, DeviceError>((touch, indigo))
@@ -228,12 +228,12 @@ impl HidSession {
         let steps = ((moving.as_secs_f64() * 1000.0 / 20.0).round() as u32).max(10);
         let d = held + moving + Duration::from_secs(10);
         limit(ictl_l10n::text!("HID 按住拖动", "HID held drag"), d, async {
-            let end = tokio::time::Instant::now() + held;
+            let end = ictl_rt::time::Instant::now() + held;
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
             // the finger is down: if this fails or times out from here on, closing the session lifts it
             self.contact = Some((x1, y1));
-            while tokio::time::Instant::now() < end {
-                tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+            while ictl_rt::time::Instant::now() < end {
+                ictl_rt::time::sleep(Duration::from_millis(100).min(end - ictl_rt::time::Instant::now())).await;
                 self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
             }
             // drag() starts with a contact at (x1, y1): the finger stays down from the hold into the move
@@ -264,11 +264,11 @@ impl HidSession {
         let (hx, hy) = self.hid_point((x, y))?;
         let held = gesture_time(seconds)?;
         limit(ictl_l10n::text!("HID 长按", "HID long press"), held + Duration::from_secs(10), async {
-            let end = tokio::time::Instant::now() + held;
+            let end = ictl_rt::time::Instant::now() + held;
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
             self.contact = Some((hx, hy));
-            while tokio::time::Instant::now() < end {
-                tokio::time::sleep(Duration::from_millis(100).min(end - tokio::time::Instant::now())).await;
+            while ictl_rt::time::Instant::now() < end {
+                ictl_rt::time::sleep(Duration::from_millis(100).min(end - ictl_rt::time::Instant::now())).await;
                 self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
             }
             self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await?;
@@ -282,7 +282,7 @@ impl HidSession {
         let (page, code, hold) = button.usage();
         limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
             self.indigo.send_button(page, code, ButtonState::Down).await?;
-            tokio::time::sleep(Duration::from_millis(hold)).await;
+            ictl_rt::time::sleep(Duration::from_millis(hold)).await;
             Ok(self.indigo.send_button(page, code, ButtonState::Up).await?)
         })
         .await
@@ -352,7 +352,7 @@ impl HidSession {
             if shift {
                 self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up).await?;
             }
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            ictl_rt::time::sleep(Duration::from_millis(12)).await;
         }
         Ok(())
     }
@@ -370,7 +370,7 @@ impl HidSession {
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) {
         if let Some((x, y)) = self.contact.take() {
-            let _ = tokio::time::timeout(
+            let _ = ictl_rt::time::timeout(
                 Duration::from_millis(500),
                 self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
             )

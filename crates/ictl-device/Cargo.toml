@@ -13,12 +13,37 @@ description = "设备层：发现、配对、隧道、开发者镜像、HID、�
 ictl-ax.workspace = true
 ictl-ui.workspace = true
 ictl-l10n.workspace = true
-ictl-webinspector.workspace = true
-idevice.workspace = true
-tokio.workspace = true
+ictl-rt.workspace = true
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
 thiserror.workspace = true
 tracing.workspace = true
 plist.workspace = true
 uuid.workspace = true
-reqwest.workspace = true
 serde.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+idevice.workspace = true
+ictl-webinspector.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+
+# in the browser: the page brings its own usbmux transport over WebUSB; no TSS (no direct Apple HTTPS from a page)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "wasm",
+    "pair",
+    "amfi",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "core_device",
+    "display_stream",
+    "mobile_image_mounter",
+    "installation_proxy",
+    "springboardservices",
+    "misagent",
+    "dvt",
+    "syslog_relay",
+    "crashreportcopymobile",
+] }
