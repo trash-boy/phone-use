@@ -1,14 +1,16 @@
 //! 发往 WDA 的极简 HTTP/1.1。
 //!
-//! WDA 直接经 usbmuxd 连手机上的端口，本机不监听任何端口（docs/decisions.md D3）。
+//! WDA 直接经 usbmuxd（浏览器里是页面的 WebUSB usbmux）连手机上的端口，本机不监听任何端口（docs/decisions.md D3）。
 //! idevice 自带的 `WdaClient` 不支持 `excluded_attributes`、appium settings、W3C actions 等，
 //! 所以这里自己发请求，按响应边界复用连接；取消、超时或不完整响应会丢弃连接。
 
 use crate::timing::StepTimer;
+use ictl_rt::Instant;
+use ictl_rt::time::timeout as within;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 static NEXT_HTTP: AtomicU64 = AtomicU64::new(1);
@@ -132,11 +134,12 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
 }
 
-/// 经 usbmuxd 直连手机上 WDA 端口
+/// 经 usbmux 直连手机上 WDA 端口：本机 usbmuxd，或浏览器里页面的 WebUSB usbmux（任何 [`IdeviceProvider`]）
 #[derive(Clone)]
 pub struct DeviceTransport {
     provider: Arc<dyn IdeviceProvider>,
     port: u16,
+    mjpeg_port: u16,
     idle: Arc<Mutex<Option<IdleConnection>>>,
     health_idle: Arc<Mutex<Option<IdleConnection>>>,
 }
@@ -148,7 +151,19 @@ struct IdleConnection {
 
 impl DeviceTransport {
     pub fn new(provider: Arc<dyn IdeviceProvider>, port: u16) -> Self {
-        Self { provider, port, idle: Arc::new(Mutex::new(None)), health_idle: Arc::new(Mutex::new(None)) }
+        Self {
+            provider,
+            port,
+            mjpeg_port: crate::MJPEG_PORT,
+            idle: Arc::new(Mutex::new(None)),
+            health_idle: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// WDA's MJPEG server on another port than [`crate::MJPEG_PORT`] (`MJPEG_SERVER_PORT` given at launch)
+    pub fn with_mjpeg_port(mut self, port: u16) -> Self {
+        self.mjpeg_port = port;
+        self
     }
 }
 
@@ -174,14 +189,14 @@ impl Transport for DeviceTransport {
         let capture = async {
             let mut socket = self
                 .provider
-                .connect(9100)
+                .connect(self.mjpeg_port)
                 .await
                 .map_err(std::io::Error::other)?
                 .get_socket()
                 .ok_or_else(|| std::io::Error::other("MJPEG socket unavailable"))?;
             crate::mjpeg::capture(&mut *socket).await
         };
-        let result = tokio::time::timeout(Duration::from_secs(8), capture)
+        let result = within(Duration::from_secs(8), capture)
             .await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "MJPEG frame capture timed out"))
             .and_then(|result| result);
@@ -211,7 +226,7 @@ impl Transport for DeviceTransport {
 }
 
 impl DeviceTransport {
-    #[tracing::instrument(name = "wda_http", skip_all, fields(http_id = NEXT_HTTP.fetch_add(1, Ordering::Relaxed), native_pid = std::process::id(), method = method, route = path.split('?').next().unwrap_or(path)))]
+    #[tracing::instrument(name = "wda_http", skip_all, fields(http_id = NEXT_HTTP.fetch_add(1, Ordering::Relaxed), native_pid = crate::timing::pid(), method = method, route = path.split('?').next().unwrap_or(path)))]
     async fn request(
         &self,
         method: &str,
@@ -240,7 +255,7 @@ impl DeviceTransport {
                 let mut probe = [0u8; 1];
                 // Detect an already-closed idle socket before sending a mutation.
                 // An uncertain failure after writing still never replays a mutation.
-                if tokio::time::timeout(Duration::from_millis(1), c.socket.read(&mut probe)).await.is_ok() {
+                if within(Duration::from_millis(1), c.socket.read(&mut probe)).await.is_ok() {
                     connection = None;
                 }
             }
@@ -262,7 +277,7 @@ impl DeviceTransport {
                     None => {
                         stage = "connect";
                         trace.phase("http_connect");
-                        tokio::time::timeout(CONNECT_TIMEOUT, self.provider.connect(self.port))
+                        within(CONNECT_TIMEOUT, self.provider.connect(self.port))
                             .await
                             .map_err(|_| {
                                 timed_out = true;
@@ -279,7 +294,7 @@ impl DeviceTransport {
                 // Keep this true even if a GET retries its stale connection.
                 write_started = true;
                 let response = if let Some(budget) = response_timeout {
-                    match tokio::time::timeout(budget, exchange(&mut *socket, &req, &mut stage, &mut trace)).await {
+                    match within(budget, exchange(&mut *socket, &req, &mut stage, &mut trace)).await {
                         Ok(result) => result,
                         Err(_) => {
                             timed_out = true;
@@ -305,7 +320,7 @@ impl DeviceTransport {
             unreachable!()
         };
         let short = path.split('?').next().unwrap_or(path);
-        let mut result = match tokio::time::timeout(timeout, operation).await {
+        let mut result = match within(timeout, operation).await {
             Ok(result) => result,
             Err(_) => {
                 timed_out = true;

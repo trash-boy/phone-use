@@ -26,7 +26,7 @@ use ictl_device::LogStream;
 use crate::http::DeviceTransport;
 use crate::{Result, WdaClient, WdaError, is_automation_pin_error};
 
-pub const WDA_PORT: u16 = 8100;
+pub use crate::WDA_PORT;
 static NEXT_RUNNER: AtomicU64 = AtomicU64::new(1);
 
 /// The address WDA listens on, given to it as `USE_IP`. Without it WDA listens on every interface of the phone: with
@@ -50,34 +50,7 @@ const PLAN_START_FALLBACK: Duration = Duration::from_secs(30);
 /// testmanagerd 开始启用 automation mode 后这么久还没完成，才在日志里说 runner 在等密码（已授权时同一秒就完成）
 const AUTOMATION_PROMPT_AFTER: Duration = Duration::from_secs(3);
 
-/// runner 调试日志里和「Enable UI Automation」相关的信号。
-/// 手机重启后 runner 一启动就进入 `enabling automation mode` 等待（手机上弹密码框），60 秒没输密码报
-/// `Timed out while enabling automation mode.`。这个报错经 `_XCT_initializationForUITestingDidFailWithError:`
-/// 发回，idevice 解码失败（只给出 unexpected response，不调回调），所以从调试日志里认
-#[derive(Debug, PartialEq, Clone, Copy)]
-enum AutomationSignal {
-    /// 开始等 automation mode（已授权时会马上结束）
-    Waiting,
-    /// 等待结束（成功或超时都有这一行）
-    Done,
-    /// UI 测试初始化失败，消息里带原因
-    Failed,
-}
-
-/// 手机系统日志里 testmanagerd 关于 automation mode 的信号。后台启动的 runner 没有 XCTest 会话，收不到上面那些
-/// runner 调试日志（它们不进系统日志），只能看 testmanagerd 的：已授权时「Enabling…」和「Finished…」在同一秒；
-/// 手机重启后要先在手机上输密码，输之前一直没有「Finished」。字符串来自开发者镜像 27A5228h 里的 testmanagerd
-fn testmanagerd_signal(msg: &str) -> Option<AutomationSignal> {
-    if msg.to_ascii_lowercase().starts_with("failed to enable automation mode") {
-        Some(AutomationSignal::Failed)
-    } else if msg.starts_with("Enabling Automation Mode") {
-        Some(AutomationSignal::Waiting)
-    } else if msg.starts_with("Finished enabling Automation Mode") {
-        Some(AutomationSignal::Done)
-    } else {
-        None
-    }
-}
+use crate::automation::{AutomationSignal, testmanagerd_signal};
 
 /// 后台读系统日志的任务，丢掉就停
 struct Watcher(JoinHandle<()>);

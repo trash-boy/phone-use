@@ -21,7 +21,7 @@ pub enum Plan {
     Unsupported(&'static str),
 }
 
-const WDA_ONLY: &str = "WDA";
+pub(crate) const WDA_ONLY: &str = "WDA";
 const STREAMING: &str = "streaming";
 const HOST: &str = "host";
 const TASKS: &str = "tasks";

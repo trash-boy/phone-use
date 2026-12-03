@@ -9,6 +9,9 @@
 //! One request at a time (`&mut self`); a request is cancelled by dropping its future. Between requests the host
 //! calls [`IosExecutor::maintain`] when [`IosExecutor::next_maintenance`] says, which closes the HID session (and
 //! the screen video it carries) once input has stopped and no live viewer watches.
+//!
+//! Phones on iOS 17–26 are driven through WebDriverAgent instead: [`WdaExecutor`] (`wda/`), with the same surface
+//! and the same pure parts (element matching, screen comparison, scroll collection, screenshot geometry, texts).
 
 mod actions;
 mod check;
@@ -22,6 +25,7 @@ mod screen;
 mod scroll;
 mod search;
 mod text;
+mod wda;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -36,6 +40,7 @@ pub use check::{MAX_GESTURE_SECONDS, MAX_WAIT_MS, Plan, URL_SCHEMES, check_reque
 pub use codec::NativeCodec;
 pub use codec::{Bitmap, Crop, ImageCodec, LocalFuture};
 pub use idle::{DEFAULT_HID_IDLE, Due, hid_close_due};
+pub use wda::{WdaExecutor, WdaOptions, WdaProblem};
 
 use error::{Error, Result};
 use observe::{Repeats, Seen};
