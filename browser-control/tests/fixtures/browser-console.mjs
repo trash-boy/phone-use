@@ -90,6 +90,11 @@ const fetchImpl = async (url, options = {}) => {
       headers: { "Content-Type": "application/json" },
     });
   if (url.endsWith("/api/config")) return reply(fixture.ai);
+  if (url.endsWith("/api/sessions") && (options.method ?? "GET") === "GET") {
+    fixture.tokens = [...(fixture.tokens || []), options.headers?.Authorization];
+    if (fixture.rejectToken) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+    return reply([]);
+  }
   if (url.endsWith("/api/sessions") && options.method === "POST") {
     fixture.sessionCount = (fixture.sessionCount || 0) + 1;
     fixture.state.id = `session-${fixture.sessionCount}`;

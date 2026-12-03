@@ -77,7 +77,7 @@ after(async () => {
   await dev?.close();
   if (built) await new Promise((resolve) => built.httpServer.close(resolve));
 });
-async function pageFor(t, fixture = true) {
+async function pageFor(t, fixture = true, { login = true } = {}) {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1100 },
   });
@@ -96,51 +96,46 @@ async function pageFor(t, fixture = true) {
       route.fulfill({ json: { backend: "cc", aiReady: false, model: "sonnet", models: ["opus", "sonnet", "haiku"] } }),
     );
   await page.goto(fixture ? base + "/__test__/console.html" : builtBase + "/");
-  await page.getByRole("heading", { name: "设备工作台", exact: true }).waitFor();
+  await page.locator("#access-token").waitFor();
+  if (login) await signIn(page);
   return page;
 }
-async function openConnection(page) {
-  if (!await page.locator("#server-token").isVisible()) {
-    await page.getByRole("button", { name: /^(连接设备|连接设置)$/ }).click();
-  }
-  await page.locator("#server-token").waitFor();
+async function signIn(page, token = "explicit-fixture-controller") {
+  await page.locator("#access-token").fill(token);
+  await page.getByRole("button", { name: "进入", exact: true }).click();
+  await page.locator(".topbar").waitFor();
 }
-async function closeConnection(page) {
-  await page.getByRole("button", { name: "关闭连接设置", exact: true }).click();
+const statusText = (page) => page.locator(".topbar .status-pill").textContent();
+async function waitForStatus(page, text) {
+  await page.waitForFunction((text) => document.querySelector(".topbar .status-pill")?.textContent.includes(text), text);
+}
+async function openTab(page, name) {
+  await page.getByRole("tab", { name, exact: false }).click();
+}
+async function disconnect(page) {
+  await openTab(page, "设备");
+  await page.getByRole("button", { name: "断开连接", exact: true }).click();
+  await openTab(page, "任务");
 }
 async function connect(page, platform = "ios", capture = true) {
-  await openConnection(page);
-  await page.locator("#device-platform").selectOption(platform);
-  await page.locator("#server-token").fill("explicit-fixture-controller");
-  await page
-    .getByRole("button", {
-      name: platform === "android" ? "连接 Android" : "连接 iPhone",
-      exact: true,
-    })
-    .click();
-  await page.getByRole("button", { name: "断开连接", exact: true }).waitFor();
-  await page.waitForFunction(() =>
-    document
-      .querySelector(".connection-status")
-      .textContent.includes("可以控制"),
-  );
-  await closeConnection(page);
+  const label = { ios: "连接 iPhone", android: "连接 Android", harmony: "连接 HarmonyOS" }[platform];
+  await page.getByRole("button", { name: label, exact: true }).click();
+  await waitForStatus(page, "可以控制");
   if (capture && platform === "ios") {
     await page.getByRole('button', {name: '刷新屏幕', exact: true}).click();
     await page.waitForFunction(() => document.querySelector('.phone-screen')?.naturalWidth > 0);
   }
 }
 
-test("production bootstrap loads Rust WASM UI with honest empty phone and accessible offline controls", async (t) => {
-  const page = await pageFor(t, false);
+test("production bootstrap gates on the access token, then offers every platform with honest offline controls", async (t) => {
+  const page = await pageFor(t, false, { login: false });
+  assert.equal(await page.getByRole("button", { name: "进入", exact: true }).isDisabled(), true);
+  await signIn(page);
   await page.getByText("Claude 暂不可用，请检查 CC 桥接服务", { exact: true }).waitFor();
   assert.equal(await page.locator(".phone-screen").count(), 0);
-  assert.equal(
-    await page
-      .getByRole("button", { name: "主屏幕", exact: true })
-      .isDisabled(),
-    true,
-  );
+  for (const name of ["连接 iPhone", "连接 Android", "连接 HarmonyOS"])
+    assert.equal(await page.getByRole("button", { name, exact: true }).isEnabled(), true);
+  assert.equal(await page.getByRole("button", { name: "主屏幕", exact: true }).count(), 0);
   assert.equal(await page.locator("#task-model").isDisabled(), true);
   await page.getByRole("button", { name: "回到主屏幕", exact: false }).click();
   assert.equal(
@@ -149,11 +144,73 @@ test("production bootstrap loads Rust WASM UI with honest empty phone and access
   );
   assert.equal(await page.locator("#task-instruction").isDisabled(), true);
   assert.equal(await page.getByRole('button', {name:'发送', exact:true}).isDisabled(), true);
-  assert.equal(await page.locator("#device-platform option").count(), 3);
 });
 
-test("chat has a named conversation log, one composer and a keyboard skip link", async (t) => {
+test("a rejected access token stays on the login screen; an accepted one is used for the device session", async (t) => {
+  const page = await pageFor(t, true, { login: false });
+  await page.evaluate(() => (fixture.rejectToken = true));
+  await page.locator("#access-token").fill("wrong-token");
+  await page.getByRole("button", { name: "进入", exact: true }).click();
+  await page.getByText("访问令牌无效", { exact: false }).waitFor();
+  assert.equal(await page.locator(".topbar").count(), 0);
+  await page.evaluate(() => (fixture.rejectToken = false));
+  await signIn(page, "explicit-fixture-controller");
+  assert.deepEqual(await page.evaluate(() => fixture.tokens), ["Bearer wrong-token", "Bearer explicit-fixture-controller"]);
+  await connect(page, "android");
+  const created = await page.evaluate(() => fixture.calls.find((c) => c.url?.endsWith("/api/sessions") && c.method === "POST"));
+  assert.ok(created, "connecting creates a gateway session");
+});
+
+test("the external AI dialog shows masked commands and copies the full global and per-session commands", async (t) => {
   const page = await pageFor(t);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
+  await page.getByRole("button", { name: "连接外部 AI", exact: true }).first().click();
+  const dialog = page.getByRole("dialog", { name: "连接外部 AI", exact: true });
+  await dialog.waitFor();
+  const shown = await dialog.textContent();
+  assert.match(shown, /claude mcp add --transport http phone 'http:\/\/127\.0\.0\.1:\d+\/mcp'/);
+  assert.doesNotMatch(shown, /explicit-fixture-controller/);
+  await dialog.getByRole("button", { name: "复制命令" }).first().click();
+  await dialog.getByRole("button", { name: "已复制" }).waitFor();
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /\/mcp' --header 'Authorization: Bearer explicit-fixture-controller'$/);
+  assert.equal(await dialog.getByRole("button", { name: "复制命令" }).last().isDisabled(), true);
+  await page.keyboard.press("Escape");
+  await connect(page, "android");
+  await page.getByRole("button", { name: "连接外部 AI", exact: true }).first().click();
+  assert.match(await dialog.textContent(), /\/api\/sessions\/session-1\/mcp/);
+  assert.doesNotMatch(await dialog.textContent(), /explicit-fixture-token/);
+  await dialog.getByRole("button", { name: "复制命令" }).last().click();
+  await page.waitForFunction(async () => (await navigator.clipboard.readText()).includes("explicit-fixture-token"));
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /\/api\/sessions\/session-1\/mcp' --header 'Authorization: Bearer explicit-fixture-token'$/);
+});
+
+test("phone layout puts the screen above a tabbed bottom sheet without horizontal overflow", async (t) => {
+  const page = await pageFor(t);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await connect(page);
+  const stage = await page.locator(".stage").boundingBox();
+  const panel = await page.locator(".panel").boundingBox();
+  assert.ok(stage.y < panel.y, "stage must sit above the panel on phones");
+  assert.ok(panel.y + panel.height <= 844 + 1, "panel must stay inside the viewport");
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  const screen = await page.locator(".phone-screen").boundingBox();
+  assert.ok(screen.height > 150, "the phone screen keeps a usable size");
+  await openTab(page, "MCP 活动");
+  await page.getByRole("heading", { name: "外部 AI 实时调用", exact: true }).waitFor();
+  await page.getByRole("button", { name: "展开面板", exact: true }).click();
+  const expanded = await page.locator(".panel").boundingBox();
+  assert.ok(expanded.y < panel.y, "expanding the sheet gives the panel more room");
+});
+
+test("a remembered token survives a reload; chat has a named log, one composer and a keyboard skip link", async (t) => {
+  const page = await pageFor(t, true, { login: false });
+  await page.locator("#access-token").fill("explicit-fixture-controller");
+  await page.getByText("在此浏览器记住令牌", { exact: true }).click();
+  await page.getByRole("button", { name: "进入", exact: true }).click();
+  await page.locator(".topbar").waitFor();
+  await page.reload();
+  await page.locator(".topbar").waitFor();
+  assert.equal(await page.locator("#access-token").count(), 0);
   assert.equal(await page.getByRole('region', {name:'与手机对话',exact:true}).count(), 1);
   assert.equal(await page.getByRole('log', {name:'聊天记录'}).count(), 1);
   assert.equal(await page.getByRole('form', {name:'发送消息'}).count(), 1);
@@ -163,24 +220,10 @@ test("chat has a named conversation log, one composer and a keyboard skip link",
   assert.equal(await skip.evaluate(node => node === document.activeElement), true);
   await page.keyboard.press('Enter');
   assert.equal(await page.locator('main').evaluate(node => node === document.activeElement), true);
-});
-
-test("connection settings open on demand, contain keyboard focus, and close back to their trigger", async (t) => {
-  const page = await pageFor(t);
-  assert.equal(await page.locator("#server-token").isVisible(), false);
-  const trigger = page.getByRole("button", { name: "连接设备", exact: true });
-  await trigger.click();
-  const dialog = page.getByRole("dialog", { name: "连接设备", exact: true });
-  await dialog.waitFor();
-  assert.equal(await dialog.evaluate(node => node.contains(document.activeElement)), true);
-  await page.locator("#device-platform").selectOption("android");
-  await page.keyboard.press("Escape");
-  assert.equal(await page.locator("#server-token").isVisible(), false);
-  assert.equal(await trigger.evaluate(node => node === document.activeElement), true);
-  await trigger.click();
-  assert.equal(await page.locator("#device-platform").inputValue(), "android");
-  await page.getByRole("button", { name: "关闭连接设置", exact: true }).click();
-  assert.equal(await trigger.evaluate(node => node === document.activeElement), true);
+  await openTab(page, "设备");
+  await page.getByRole("button", { name: "退出登录", exact: true }).click();
+  await page.locator("#access-token").waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("phone-use.access-token")), null);
 });
 
 test("desktop agent workspace shows execution above a composer reachable in the first viewport", async (t) => {
@@ -206,8 +249,8 @@ test("a full composer cannot cover Stop when attachments, options and enlarged t
   await page.locator(".task-options summary").click();
   await page.locator("#task-instruction").fill("查看设备");
   await page.locator("#task-instruction").evaluate(node => node.style.height = "260px");
-  await page.waitForFunction(() => !document.querySelector(".chat-send-actions button[type=submit]").disabled);
-  await page.locator(".chat-composer").evaluate(form => form.requestSubmit());
+  await page.waitForFunction(() => !document.querySelector(".send-button").disabled);
+  await page.locator(".composer").evaluate(form => form.requestSubmit());
   await page.getByText("这一步需要你的确认", { exact: true }).waitFor();
   for (const state of [
     { width: 932, height: 430, font: "14px" },
@@ -228,6 +271,7 @@ test("a full composer cannot cover Stop when attachments, options and enlarged t
 
 test("empty device guidance is not clipped by a phone frame at enlarged text sizes", async (t) => {
   const page = await pageFor(t);
+  await connect(page, "ios", false);
   await page.evaluate(() => document.documentElement.style.fontSize = "28px");
   for (const viewport of [{ width: 932, height: 430 }, { width: 1440, height: 900 }]) {
     await page.setViewportSize(viewport);
@@ -268,7 +312,7 @@ test("Android preview guidance only advertises available controls", async (t) =>
   const page = await pageFor(t);
   await connect(page, "android");
   assert.equal(await page.getByRole("button", { name: "实时画面", exact: true }).count(), 0);
-  assert.doesNotMatch(await page.locator(".phone-card").textContent(), /实时画面/);
+  assert.doesNotMatch(await page.locator(".stage").textContent(), /实时画面/);
 });
 
 test("Rust gestures preserve letterbox mapping and pointer gesture bounds", () => {
@@ -291,18 +335,15 @@ test("Rust gestures preserve letterbox mapping and pointer gesture bounds", () =
 test("iPhone readiness gate, setup labels and prompt input retain current behavior", async (t) => {
   const page = await pageFor(t);
   await page.evaluate(() => (fixture.state.daemon.state.state = "needs_trust"));
-  await openConnection(page);
-  await page.locator("#server-token").fill("explicit-fixture-controller");
   await page.getByRole("button", { name: "连接 iPhone", exact: true }).click();
-  await page.getByRole("button", { name: "断开连接", exact: true }).waitFor();
-  await closeConnection(page);
-  await page.getByText("WDA 准备中", { exact: true }).first().waitFor();
+  await waitForStatus(page, "WDA 准备中");
   assert.equal(
     await page
       .getByRole("button", { name: "主屏幕", exact: true })
       .isDisabled(),
     true,
   );
+  await page.getByRole("button", { name: "查看准备向导", exact: true }).click();
   await page.getByText("向导已结束", { exact: true }).waitFor();
   await page.getByRole("button", { name: "重新启动向导", exact: true }).click();
   await page.locator("#setup-line").fill("explicit-fake-2fa");
@@ -317,7 +358,6 @@ test("iPhone readiness gate, setup labels and prompt input retain current behavi
   );
   assert.equal(choices.length, 1);
   assert.equal(choices[0].active, true);
-  assert.equal(await page.locator("#server-token").inputValue(), "");
 });
 
 test("Android ready UI provides back control and excludes Apple setup", async (t) => {
@@ -414,7 +454,7 @@ test("model selection, confirmation details and Stop remain independent of held 
     await page.locator(".confirmation pre").textContent(),
     /"submit": true/,
   );
-  assert.match(await page.locator('.chat-header').textContent(), /fixture\/other/);
+  assert.match(await page.locator('.ai-notice').textContent(), /fixture\/other/);
   await page.evaluate(() => (fixture.holdConfirm = true));
   await page.getByRole("button", { name: "确认这一步", exact: true }).click();
   await page.waitForFunction(() =>
@@ -502,20 +542,13 @@ test("screen refresh preserves image pointer capture and text focus while manual
 test("cancelled pending pairing shows USB custody wait until the SDK settles", async (t) => {
   const page = await pageFor(t);
   await page.evaluate(() => (fixture.holdPair = true));
-  await openConnection(page);
-  await page.locator("#server-token").fill("explicit-fixture-controller");
   await page.getByRole("button", { name: "连接 iPhone", exact: true }).click();
   await page.waitForFunction(() => fixture.pairStarted);
   await page.getByRole("button", { name: "取消连接", exact: true }).click();
-  await page
-    .getByRole("button", { name: "等待 USB 释放", exact: true })
-    .waitFor();
-  assert.equal(
-    await page
-      .getByRole("button", { name: "等待 USB 释放", exact: true })
-      .isDisabled(),
-    true,
-  );
+  const waiting = page.getByRole("button", { name: "等待 USB 释放", exact: true });
+  await waiting.first().waitFor();
+  assert.equal(await waiting.count(), 3);
+  assert.equal(await waiting.first().isDisabled(), true);
   await page.evaluate(() => fixture.releasePair());
   await page
     .getByRole("button", { name: "连接 iPhone", exact: true })
@@ -532,6 +565,7 @@ test("setup transcript preserves user scroll on status polls and follows actual 
       ).join("\n")),
   );
   await connect(page);
+  await openTab(page, "设备");
   const transcript = page.locator(".setup-transcript");
   await page.waitForFunction(() =>
     document
@@ -569,8 +603,7 @@ test("a manual preview from a previous session cannot replace a reconnected same
   await page.evaluate(() => (fixture.holdNextPreview = true));
   await page.getByRole("button", { name: "刷新屏幕", exact: true }).click();
   await page.waitForFunction(() => fixture.heldPreview);
-  await openConnection(page);
-  await page.getByRole("button", { name: "断开连接", exact: true }).click();
+  await disconnect(page);
   await connect(page);
   await page.locator(".phone-screen").waitFor();
   assert.equal(await page.evaluate(() => fixture.state.id), "session-2");
@@ -593,8 +626,7 @@ test("a delayed command from a previous session cannot start a screenshot reques
   await page.evaluate(() => (fixture.holdNextCommand = true));
   await page.getByRole("button", { name: "主屏幕", exact: true }).click();
   await page.waitForFunction(() => fixture.heldCommand);
-  await openConnection(page);
-  await page.getByRole("button", { name: "断开连接", exact: true }).click();
+  await disconnect(page);
   await connect(page);
   await page.locator(".phone-screen").waitFor();
   const countBefore = await page.evaluate(
@@ -659,9 +691,9 @@ test('iPhone idle and readiness changes create no video or screenshot traffic; m
   assert.equal(await page.locator('.phone-screen').count(), 0);
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.includes('/preview')).length), 0);
   await page.evaluate(() => { fixture.state.daemon.state.state = 'wda_starting'; });
-  await page.waitForFunction(() => document.querySelector('.connection-status').textContent.includes('WDA 准备中'));
+  await page.waitForFunction(() => document.querySelector('.topbar .status-pill').textContent.includes('WDA 准备中'));
   await page.evaluate(() => { fixture.state.daemon.state.state = 'ready'; });
-  await page.waitForFunction(() => document.querySelector('.connection-status').textContent.includes('可以控制'));
+  await page.waitForFunction(() => document.querySelector('.topbar .status-pill').textContent.includes('可以控制'));
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.includes('/preview')).length), 0);
   await page.getByRole('button', {name: '刷新屏幕', exact: true}).click();
   await page.waitForFunction(() => document.querySelector('.phone-screen')?.naturalWidth === 100);
@@ -858,10 +890,10 @@ test('CC unavailable disables the input and hides provider catalog controls', as
   const page = await pageFor(t);
   await page.evaluate(() => { fixture.ai = {backend:'cc',aiReady:false,model:'sonnet',models:['opus','sonnet','haiku']}; });
   await page.locator('.task-options summary').click();
-  // Trigger the shared config reload using a connection base update.
-  await openConnection(page);
+  // Trigger the shared config reload using a server address update.
+  await openTab(page, '设备');
   await page.locator('#server-url').fill('http://127.0.0.1:9999');
-  await closeConnection(page);
+  await openTab(page, '任务');
   await page.getByText('Claude 暂不可用，请检查 CC 桥接服务',{exact:true}).waitFor();
   assert.equal(await page.locator('#task-instruction').isDisabled(),true);
   assert.equal(await page.getByRole('button',{name:'刷新列表',exact:true}).count(),0);
@@ -889,12 +921,12 @@ test('chat copy follows cc, codex and openai backends', async t => {
     ['openai', 'AI', 'AI 尚未配置'],
   ].entries()) {
     await page.evaluate(backend => { fixture.ai = {...fixture.ai, backend, aiReady:false}; }, backend);
-    await openConnection(page);
+    await openTab(page, '设备');
     await page.locator('#server-url').fill(`http://127.0.0.1:${9900 + index}`);
-    await closeConnection(page);
+    await openTab(page, '任务');
     await page.getByText(unavailable, {exact:true}).waitFor();
     assert.equal(await page.locator('#task-instruction').getAttribute('placeholder'), `告诉 ${name}，你想做什么…`);
-    assert.equal(await page.locator('.empty-progress p').textContent(), `描述一个目标，${name} 会查看屏幕并一步步完成。`);
+    assert.equal(await page.locator('.chat-panel .empty-progress p').textContent(), `描述一个目标，${name} 会查看屏幕并一步步完成。`);
     assert.match(await page.locator('.ai-notice').textContent(), new RegExp(`^${name} · `));
   }
 });
