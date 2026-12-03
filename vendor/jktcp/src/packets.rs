@@ -643,6 +643,37 @@ impl TcpPacket {
     }
 }
 
+/// Build a TCP Maximum Segment Size option (kind=2, length=4).
+pub fn mss_option(mss: u16) -> [u8; 4] {
+    let [hi, lo] = mss.to_be_bytes();
+    [2, 4, hi, lo]
+}
+
+/// Scan a TCP options blob for the MSS option.
+pub fn parse_mss(options: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    while i < options.len() {
+        match options[i] {
+            0 => return None,
+            1 => i += 1,
+            2 => {
+                if i + 3 < options.len() && options[i + 1] == 4 {
+                    return Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
+                }
+                return None;
+            }
+            _ => {
+                let len = *options.get(i + 1)? as usize;
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+    None
+}
+
 /// Build a TCP Window Scale option
 pub fn window_scale_option(shift: u8) -> [u8; 3] {
     // kind=3, length=3, shift_count

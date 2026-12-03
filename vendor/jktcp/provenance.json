@@ -14,7 +14,10 @@
     "Retain upstream test dependencies; privileged manual TUN tests are skipped in hardware-free unit verification.",
     "Poll bounded, cancellation-safe transport output alongside input in AdapterHandle so outbound backpressure cannot block inbound delivery, timers or control messages.",
     "Preserve direct AdapterStream flush behavior; complete handle flush responses only after queued transport output drains, and propagate fatal transport errors to readers.",
-    "Add regressions for same/other connection reads, driver close, partial-write resume without replay, fatal write errors, and bounded control-packet output."
+    "Add regressions for same/other connection reads, driver close, partial-write resume without replay, fatal write errors, and bounded control-packet output.",
+    "Advertise an MSS option in outbound SYNs (Adapter::set_advertised_mss, defaulting to the outbound MSS) so the peer sends full-size segments; add packets::{mss_option, parse_mss}.",
+    "Hold out-of-order segments (bounded: 64 segments / 1 MiB per connection) and deliver them once the gap fills, instead of dropping them; duplicate ACKs for the gap are unchanged.",
+    "Add regressions for MSS advertisement, held out-of-order delivery and overlapping held segments."
   ],
   "upstreamArchiveSha256": "f67259b6408391e66f7d7fd3dbef41ef3bc65e1d67f4c8d5512f2e59835f7844",
   "localPatchBaseline": "phone-use 5bea928b8e3cb6d7e9b53688df99acac34d16b2b (jktcp subtree only)"

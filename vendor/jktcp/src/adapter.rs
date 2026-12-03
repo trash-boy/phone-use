@@ -56,6 +56,11 @@ const OUR_WSCALE: u8 = 8;
 /// [`Adapter::set_send_window`].
 const DEFAULT_SEND_WINDOW: usize = 1 << 20; // 1 MiB
 
+/// Out-of-order segments kept per connection until the gap is filled (local
+/// patch). Bounded so a misbehaving peer cannot grow memory without limit.
+const MAX_OUT_OF_ORDER_SEGMENTS: usize = 64;
+const MAX_OUT_OF_ORDER_BYTES: usize = 1 << 20; // 1 MiB
+
 // ---------------------------------------------------------------------------
 // Unacknowledged segment tracking
 // ---------------------------------------------------------------------------
@@ -91,6 +96,10 @@ struct ConnectionState {
     retries_without_progress: u32,
     peer_window: u32,
     peer_wscale: Option<u8>,
+    /// Segments received beyond RCV.NXT, as `(seq, payload)` in arrival
+    /// order. Delivered once the gap before them is filled.
+    out_of_order: Vec<(u32, Vec<u8>)>,
+    out_of_order_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,6 +126,56 @@ impl ConnectionState {
             retries_without_progress: 0,
             peer_window: 0,
             peer_wscale: None,
+            out_of_order: Vec::new(),
+            out_of_order_bytes: 0,
+        }
+    }
+
+    /// Keep a segment that starts beyond RCV.NXT (local patch: upstream drops
+    /// it and relies on retransmission, which stalls a stream for a full RTO).
+    fn hold_out_of_order(&mut self, seq: u32, payload: &[u8]) {
+        if self.out_of_order.iter().any(|(s, p)| *s == seq && p.len() >= payload.len()) {
+            return;
+        }
+        if self.out_of_order.len() >= MAX_OUT_OF_ORDER_SEGMENTS
+            || self.out_of_order_bytes + payload.len() > MAX_OUT_OF_ORDER_BYTES
+        {
+            debug!("out-of-order buffer full hp={}, dropping seq={seq}", self.host_port);
+            return;
+        }
+        self.out_of_order_bytes += payload.len();
+        self.out_of_order.push((seq, payload.to_vec()));
+    }
+
+    /// Move held segments that are now contiguous with RCV.NXT into the read
+    /// buffer, discarding any that the in-order stream has already covered.
+    fn drain_out_of_order(&mut self) {
+        loop {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < self.out_of_order.len() {
+                let (seq, ref payload) = self.out_of_order[i];
+                let end = seq.wrapping_add(payload.len() as u32);
+                if seq_lte(end, self.ack) {
+                    // Entirely duplicate now.
+                    let (_, p) = self.out_of_order.swap_remove(i);
+                    self.out_of_order_bytes -= p.len();
+                    continue;
+                }
+                if seq_lte(seq, self.ack) {
+                    let (_, p) = self.out_of_order.swap_remove(i);
+                    self.out_of_order_bytes -= p.len();
+                    let skip = self.ack.wrapping_sub(seq) as usize;
+                    self.read_buffer.extend_from_slice(&p[skip..]);
+                    self.ack = end;
+                    progressed = true;
+                    continue;
+                }
+                i += 1;
+            }
+            if !progressed {
+                break;
+            }
         }
     }
 }
@@ -174,6 +233,8 @@ pub struct Adapter {
     pcap: Option<PcapLog>,
     /// Maximum Segment Size for TCP data (payload only, no headers).
     mss: usize,
+    /// MSS advertised in our SYN (local patch). `None` advertises `mss`.
+    advertised_mss: Option<u16>,
     send_window: usize,
     udp_sockets: HashMap<u16, VecDeque<UdpDatagram>>,
     /// IP packets waiting to be written to `peer`, oldest first. Writes go
@@ -203,6 +264,7 @@ impl Adapter {
             bytes_in_buf: 0,
             pcap: None,
             mss: DEFAULT_MSS,
+            advertised_mss: None,
             send_window: DEFAULT_SEND_WINDOW,
             udp_sockets: HashMap::new(),
             outbox: VecDeque::new(),
@@ -220,6 +282,15 @@ impl Adapter {
     /// tunnel you are using. Defaults to 1220 (based on IPv6 min MTU 1280).
     pub fn set_mss(&mut self, mss: usize) -> &mut Self {
         self.mss = mss;
+        self
+    }
+
+    /// Set the Maximum Segment Size advertised to the peer in our SYN (the
+    /// largest segment *we* accept). Defaults to the outbound [`Self::set_mss`]
+    /// value. Without the option the peer falls back to its own small default
+    /// (an iPhone sends 1024-byte segments over a 16000-byte-MTU tunnel).
+    pub fn set_advertised_mss(&mut self, mss: u16) -> &mut Self {
+        self.advertised_mss = Some(mss);
         self
     }
 
@@ -897,6 +968,7 @@ impl Adapter {
                             }
                             state.read_buffer.extend(&res.payload[skip..]);
                             state.ack = seg_end;
+                            state.drain_out_of_order();
                         } else if seq_lt(res.sequence_number, state.ack) {
                             // Duplicate (already received): re-ACK, don't buffer.
                             debug!(
@@ -908,6 +980,7 @@ impl Adapter {
                                 "out-of-order seq={} expected={} hp={}",
                                 res.sequence_number, state.ack, res.destination_port
                             );
+                            state.hold_out_of_order(res.sequence_number, &res.payload);
                         }
                         ack_me = Some(res.destination_port);
                     }
@@ -942,8 +1015,12 @@ impl Adapter {
         let Some(state) = self.states.get(&host_port) else {
             return Err(std::io::Error::new(ErrorKind::NotConnected, "not connected"));
         };
-        // Advertise window scaling so the peer can scale its window field.
-        let wscale = crate::packets::window_scale_option(OUR_WSCALE);
+        // Advertise our MSS (local patch) and window scaling so the peer can
+        // send full-size segments and scale its window field.
+        let mss = self.advertised_mss.unwrap_or(self.mss.min(u16::MAX as usize) as u16);
+        let mut options = crate::packets::mss_option(mss).to_vec();
+        options.push(1); // NOP keeps the window scale option aligned
+        options.extend_from_slice(&crate::packets::window_scale_option(OUR_WSCALE));
         let tcp = TcpPacket::create(
             self.host_ip,
             self.peer_ip,
@@ -953,7 +1030,7 @@ impl Adapter {
             0,
             TcpFlags { syn: true, ..Default::default() },
             u16::MAX - 1,
-            &wscale,
+            &options,
             &[],
         );
         let ip = self.ip_wrap(&tcp);
@@ -1696,39 +1773,77 @@ mod tests {
         assert!(blocked.is_err(), "must not exceed peer's scaled window");
     }
 
+    /// Local patch: a segment beyond RCV.NXT is held (and duplicate-ACKed so
+    /// the peer learns about the gap) and delivered once the gap is filled.
     #[tokio::test]
-    async fn out_of_order_packet_dropped() {
+    async fn out_of_order_segment_is_held_until_the_gap_fills() {
         let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
         let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
         let mut adapter = Adapter::new(Box::new(TestTransport(adapter_end)), IpAddr::V6(HOST_IP), IpAddr::V6(PEER_IP));
 
         let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let flags = TcpFlags { psh: true, ack: true, ..Default::default() };
 
-        // After handshake the adapter expects seq = PEER_ISN + 1 from the peer.
-        // Send seq = PEER_ISN + 100
-        adapter
-            .process_tcp_packet_from_payload(&tcp_seg(
-                hp,
-                PEER_ISN + 100,
-                0,
-                TcpFlags { psh: true, ack: true, ..Default::default() },
-                b"ooo",
-            ))
-            .await
-            .unwrap();
+        // Expected next: PEER_ISN + 1. Deliver the third and second chunks first.
+        for (seq, data) in [(PEER_ISN + 7, &b"ghi"[..]), (PEER_ISN + 4, &b"def"[..])] {
+            adapter.process_tcp_packet_from_payload(&tcp_seg(hp, seq, 0, flags, data)).await.unwrap();
+            assert!(adapter.uncache_all(hp).unwrap().is_empty(), "a segment after a gap is not readable yet");
+            let dup_ack = read_pkt(&mut test_rx).await;
+            assert_eq!(dup_ack.acknowledgment_number, PEER_ISN + 1, "a gap is answered with a duplicate ACK");
+        }
 
-        // No data should have been buffered.
-        let buffered = adapter.uncache_all(hp).unwrap();
-        assert!(buffered.is_empty(), "out-of-order data must not be buffered");
+        // A retransmitted copy of a held segment is not held twice.
+        adapter.process_tcp_packet_from_payload(&tcp_seg(hp, PEER_ISN + 4, 0, flags, b"def")).await.unwrap();
+        read_pkt(&mut test_rx).await;
 
-        // A duplicate ACK for what we do have tells the peer about the gap.
-        let dup_ack = read_pkt(&mut test_rx).await;
-        assert!(dup_ack.flags.ack);
-        assert_eq!(
-            dup_ack.acknowledgment_number,
-            PEER_ISN + 1,
-            "out-of-order packet must be answered with a duplicate ACK"
-        );
+        // Filling the gap releases everything contiguous behind it, in order.
+        adapter.process_tcp_packet_from_payload(&tcp_seg(hp, PEER_ISN + 1, 0, flags, b"abc")).await.unwrap();
+        assert_eq!(adapter.uncache_all(hp).unwrap(), b"abcdefghi");
+        let ack = read_pkt(&mut test_rx).await;
+        assert_eq!(ack.acknowledgment_number, PEER_ISN + 10, "the ACK covers the held segments");
+    }
+
+    /// Held segments partly overlapping delivered data contribute only their
+    /// new suffix, and segments wholly covered are discarded.
+    #[tokio::test]
+    async fn overlapping_out_of_order_segments_are_trimmed() {
+        let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+        let (mut test_rx, mut test_tx) = tokio::io::split(test_end);
+        let mut adapter = Adapter::new(Box::new(TestTransport(adapter_end)), IpAddr::V6(HOST_IP), IpAddr::V6(PEER_IP));
+
+        let hp = handshake(&mut adapter, &mut test_rx, &mut test_tx).await;
+        let flags = TcpFlags { psh: true, ack: true, ..Default::default() };
+
+        adapter.process_tcp_packet_from_payload(&tcp_seg(hp, PEER_ISN + 3, 0, flags, b"cd")).await.unwrap();
+        adapter.process_tcp_packet_from_payload(&tcp_seg(hp, PEER_ISN + 4, 0, flags, b"defg")).await.unwrap();
+        // In-order segment overlapping both held ones.
+        adapter.process_tcp_packet_from_payload(&tcp_seg(hp, PEER_ISN + 1, 0, flags, b"abcde")).await.unwrap();
+        assert_eq!(adapter.uncache_all(hp).unwrap(), b"abcdefg");
+        for _ in 0..3 {
+            read_pkt(&mut test_rx).await;
+        }
+    }
+
+    /// Local patch: the SYN carries an MSS option (the advertised value when
+    /// set, otherwise the outbound MSS) ahead of the window scale option.
+    #[tokio::test]
+    async fn syn_advertises_mss() {
+        tokio::time::pause();
+        for (advertised, expected) in [(None, 1500 - 60), (Some(15940), 15940)] {
+            let (adapter_end, test_end) = tokio::io::duplex(1 << 16);
+            let (mut test_rx, _test_tx) = tokio::io::split(test_end);
+            let mut adapter =
+                Adapter::new(Box::new(TestTransport(adapter_end)), IpAddr::V6(HOST_IP), IpAddr::V6(PEER_IP));
+            adapter.set_mss(1500 - 60);
+            if let Some(mss) = advertised {
+                adapter.set_advertised_mss(mss);
+            }
+            let (_unused, syn) = tokio::join!(adapter.connect(PEER_PORT), read_pkt(&mut test_rx));
+            assert!(syn.flags.syn);
+            assert_eq!(crate::packets::parse_mss(&syn.options), Some(expected));
+            assert_eq!(crate::packets::parse_window_scale(&syn.options), Some(OUR_WSCALE));
+            assert_eq!(syn.options.len() % 4, 0);
+        }
     }
 
     /// A duplicate segment (seq < expected, already received) is re-ACKed but
