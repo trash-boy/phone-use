@@ -1,9 +1,8 @@
 import wasm from './wasm.mjs';
-import * as sdk from '@limrun/device-install';
+import * as sdk from './ios/bridge.mjs';
 import * as androidSdk from './android/bridge.mjs';
 import * as harmonySdk from './harmony/bridge.mjs';
-import {attachTransportDiagnostics} from './transport-diagnostics.mjs';
-export const browserOptions = () => ({sdk: {...sdk, attachTransportDiagnostics}, androidSdk, harmonySdk});
+export const browserOptions = () => ({sdk, androidSdk, harmonySdk});
 export class BrowserClient extends wasm.BrowserClient {
   constructor(options = {}) {
     super({...browserOptions(), ...options});

@@ -14,7 +14,6 @@ pub mod interaction;
 pub mod ios;
 #[cfg(target_arch = "wasm32")]
 mod js;
-pub mod packets;
 #[cfg(target_arch = "wasm32")]
 mod polling;
 #[cfg(target_arch = "wasm32")]

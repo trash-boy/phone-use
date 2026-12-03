@@ -215,3 +215,5 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 ### 分叉的远程链路配置
 
 网关（v2）不再启动原生守护进程，也不再设置 `ICTL_CAPTURE_POLICY` 或 `ICTL_AX_REQUEST_TIMEOUT_MS`：设备协议栈在用户浏览器里运行，网关只经会话 WebSocket 下发 `ictl_protocol::Request` 并取回结果（帧格式见 `docs/v2-browser-stack.md`）。
+
+这几个实验开关仍对本机运行的原生守护进程（命令行 `iphone-control daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。

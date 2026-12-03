@@ -739,13 +739,7 @@ impl BrowserClient {
         }
         .map_err(error)?;
         self.watch_usb(&a, uid.clone());
-        // Keep the actual device separate from the packet-reassembly proxy.
-        // Instrumenting that proxy can replace its underlying transferIn with
-        // a wrapper that calls the proxy again, starving reads and UI events.
         a.borrow_mut().physical_device = get(&target, "device");
-        if platform == "ios" && get(&get(&target, "device"), "transferIn").is_function() {
-            set(&target, "device", &crate::packets::complete_usb_packet_reads(get(&target, "device"))?);
-        }
         let device = copy(&hello);
         set(&device, "serialNumber", &uid.clone().into());
         self.update(obj(&[("phase", "pairing".into()), ("device", device)]));

@@ -84,6 +84,8 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     }, { once: true });
     await relay.ready;
     ensureOpen(target);
+    // The gateway holds requests until the device says it's ready (frame 17 event)
+    socket.send(encodeFrame(17, 0, { deviceId: target.hello.serialNumber, event: { type: "ready" } }));
     return { relay };
   } catch (error) {
     await closeDeviceRelayTarget(target);

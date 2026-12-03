@@ -4,7 +4,7 @@
 // and HarmonyOS; no usbmux byte crosses the WAN.
 import wasm from "../wasm.mjs";
 
-const { IosDevice, AndroidRelay, encodeFrame, iosPairRecord, iosStorePairRecord } = wasm;
+const { IosDevice, AndroidRelay, encodeFrame, canonicalUID, iosPairRecord, iosStorePairRecord } = wasm;
 
 const toBase64 = (bytes) => {
   let s = "";
@@ -29,7 +29,8 @@ export async function requestUSBAccess({ log = () => {} } = {}) {
     ios,
     hello: {
       platform: "ios",
-      serialNumber: usb.serialNumber,
+      // the gateway knows the phone by its canonical UDID (00008150-000D7510368A401C)
+      serialNumber: canonicalUID(usb.serialNumber),
       vendorId: usb.vendorId,
       productId: usb.productId,
       productName: usb.productName || "iPhone",
@@ -83,6 +84,9 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     }, { once: true });
     await relay.ready;
     ensureOpen(target);
+    // The gateway holds requests until the device says it's ready (frame 17 event)
+    socket.send(encodeFrame(17, 0, { deviceId: target.hello.serialNumber, event: { type: "ready", detail: { name: info.name || null, productVersion: info.productVersion || null } } }));
+    log("iOS control ready");
     const pairRecord = info.udid ? await getPairRecord(info.udid) : undefined;
     return { relay, pairRecord };
   } catch (error) {
@@ -99,5 +103,9 @@ export async function closeDeviceRelayTarget(target) {
   const session = target.session;
   target.session = null;
   try { await session?.close(); } catch {}
-  try { await target.ios?.disconnect(); } catch {}
+  if (target.ios) {
+    try { await target.ios.disconnect(); } catch {}
+  } else if (target.device?.opened) {
+    try { await target.device.close(); } catch {}
+  }
 }
