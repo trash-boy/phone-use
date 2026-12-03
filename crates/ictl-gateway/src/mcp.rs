@@ -312,6 +312,7 @@ fn platform_label(platform: Platform) -> &'static str {
     match platform {
         Platform::Ios => "iOS",
         Platform::Android => "Android",
+        Platform::Harmony => "HarmonyOS",
     }
 }
 

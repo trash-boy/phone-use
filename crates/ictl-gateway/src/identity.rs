@@ -8,6 +8,7 @@ pub enum Platform {
     #[default]
     Ios,
     Android,
+    Harmony,
 }
 fn ios(platform: &Platform) -> bool {
     *platform == Platform::Ios
@@ -34,10 +35,20 @@ pub fn android_uid(value: &str) -> Result<String> {
     Ok(format!("android:{raw}"))
 }
 
+pub fn harmony_uid(value: &str) -> Result<String> {
+    let value = value.trim_end_matches('\0');
+    let raw = value.strip_prefix("harmony:").unwrap_or(value);
+    if raw.is_empty() || raw.len() > 128 || !raw.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c)) {
+        bail!("Invalid HarmonyOS device serial");
+    }
+    Ok(format!("harmony:{raw}"))
+}
+
 pub fn device_uid(platform: Platform, value: &str) -> Result<String> {
     match platform {
         Platform::Ios => canonical_uid(value),
         Platform::Android => android_uid(value),
+        Platform::Harmony => harmony_uid(value),
     }
 }
 

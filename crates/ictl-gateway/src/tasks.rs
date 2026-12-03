@@ -1885,12 +1885,18 @@ fn valid_instruction(instruction: &str) -> Result<&str> {
 }
 fn direct_command_for(instruction: &str, platform: Platform) -> Option<Value> {
     let mut action = direct_command(instruction)?;
-    if platform == Platform::Android {
-        match action["args"]["app"].as_str() {
+    match platform {
+        Platform::Android => match action["args"]["app"].as_str() {
             Some("com.apple.Preferences") => action["args"]["app"] = json!("com.android.settings"),
             Some(_) => return None, // Clock package IDs vary between Android vendors; let the model look up apps.
             None => {}
-        }
+        },
+        Platform::Harmony => match action["args"]["app"].as_str() {
+            Some("com.apple.Preferences") => action["args"]["app"] = json!("com.huawei.hmos.settings"),
+            Some(_) => return None,
+            None => {}
+        },
+        Platform::Ios => {}
     }
     Some(action)
 }

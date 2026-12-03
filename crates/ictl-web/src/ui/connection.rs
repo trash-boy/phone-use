@@ -63,13 +63,14 @@ pub(super) fn ConnectionPanel(ui: Ui) -> impl IntoView {
             >
                 <option value="ios">"iPhone / iOS"</option>
                 <option value="android">"Android"</option>
+                <option value="harmony">"HarmonyOS NEXT (鸿蒙)"</option>
             </select>
             <p class="field-hint">
                 {move || {
-                    if selected() == "android" {
-                        "Android 8+：开启开发者选项与 USB 调试，在手机上允许 RSA 授权。无需 Apple ID。请退出本地 adb/scrcpy，释放 USB 接口。"
-                    } else {
-                        "Mac Chrome：保持手机解锁，完成信任与 WDA 准备。"
+                    match selected().as_str() {
+                        "android" => "Android 8+：开启开发者选项与 USB 调试，在手机上允许 RSA 授权。无需 Apple ID。请退出本地 adb/scrcpy，释放 USB 接口。",
+                        "harmony" => "HarmonyOS NEXT (5+)：开启开发者选项与 USB 调试，在手机弹窗允许 USB 调试（通过浏览器 WebUSB 直连 HDC，无需安装 DevEco Studio 或 hdc）。请先退出本地 hdc。鸿蒙 2/3/4 请选 Android。",
+                        _ => "Mac Chrome：保持手机解锁，完成信任与 WDA 准备。",
                     }
                 }}
             </p>
@@ -80,10 +81,10 @@ pub(super) fn ConnectionPanel(ui: Ui) -> impl IntoView {
                         {move || {
                             let name = ui.state.with(|s| string(&s["device"], "productName"));
                             if name.is_empty() {
-                                if selected() == "android" {
-                                    "你的 Android 手机".into()
-                                } else {
-                                    "你的 iPhone".into()
+                                match selected().as_str() {
+                                    "android" => "你的 Android 手机".into(),
+                                    "harmony" => "你的 HarmonyOS 手机".into(),
+                                    _ => "你的 iPhone".into(),
                                 }
                             } else {
                                 name
@@ -144,6 +145,8 @@ pub(super) fn ConnectionPanel(ui: Ui) -> impl IntoView {
                                     "等待 USB 释放"
                                 } else if selected() == "android" {
                                     "连接 Android"
+                                } else if selected() == "harmony" {
+                                    "连接 HarmonyOS"
                                 } else {
                                     "连接 iPhone"
                                 }
@@ -165,6 +168,8 @@ pub(super) fn ConnectionPanel(ui: Ui) -> impl IntoView {
                                     "等待 USB 释放"
                                 } else if selected() == "android" {
                                     "连接 Android"
+                                } else if selected() == "harmony" {
+                                    "连接 HarmonyOS"
                                 } else {
                                     "连接 iPhone"
                                 }
