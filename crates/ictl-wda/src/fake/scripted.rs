@@ -148,7 +148,7 @@ impl Transport for ScriptedWda {
             Reply::Json(status, v) => Ok((status, v.to_string().into_bytes())),
             Reply::Fail(kind) => Err(std::io::Error::new(kind, format!("fake {kind:?}: {method} {path}"))),
             Reply::Hang => {
-                tokio::time::sleep(timeout).await;
+                ictl_rt::time::sleep(timeout).await;
                 Err(std::io::Error::new(ErrorKind::TimedOut, format!("fake hang: {method} {path}")))
             }
         }

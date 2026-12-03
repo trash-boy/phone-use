@@ -1,9 +1,13 @@
 //! The page's iOS control session: the WebUSB usbmux provider ([`super::pairing::MuxProvider`]) handed to
 //! `ictl_device::Device`, driven by `ictl_ios::IosExecutor`. The gateway's kind-14 requests come here as JSON and
 //! leave as `ictl_protocol::Response` JSON; nothing but those (and small JPEGs) crosses the WAN.
+//!
+//! Before iOS 27 the phone has no services to do that natively: the session is then driven through a
+//! WebDriverAgent the phone already runs (`ictl_ios::WdaExecutor`, HTTP over the same usbmux), opened with
+//! [`IosSession::open_wda`]. Requests, status and close are the same for both; the live video is native-only.
 use super::pairing::MuxProvider;
 use crate::js;
-use ictl_ios::{Bitmap, Crop, ImageCodec, IosExecutor, LocalFuture};
+use ictl_ios::{Bitmap, Crop, ImageCodec, IosExecutor, LocalFuture, WdaExecutor, WdaOptions};
 use js_sys::{Promise, Uint8Array, Uint8ClampedArray};
 use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 use wasm_bindgen::prelude::*;
@@ -64,7 +68,69 @@ impl ImageCodec for BrowserCodec {
     }
 }
 
-type Shared = Rc<tokio::sync::Mutex<Option<IosExecutor>>>;
+/// What drives the phone: its own services (iOS 27+) or a WebDriverAgent it runs (before). One per session, never
+/// moved: the size difference doesn't matter
+#[allow(clippy::large_enum_variant)]
+enum Executor {
+    Native(IosExecutor),
+    Wda(WdaExecutor),
+}
+
+impl Executor {
+    /// The request's `Response`, as a JS value
+    async fn handle_json(&mut self, value: serde_json::Value) -> JsValue {
+        match self {
+            Self::Native(e) => js::to_value(&e.handle_json(value).await),
+            Self::Wda(e) => js::to_value(&e.handle_json(value).await),
+        }
+    }
+
+    fn status(&self) -> serde_json::Value {
+        match self {
+            Self::Native(e) => e.status(),
+            Self::Wda(e) => e.status(),
+        }
+    }
+
+    fn set_live_viewers(&mut self, n: usize) {
+        match self {
+            Self::Native(e) => e.set_live_viewers(n),
+            Self::Wda(e) => e.set_live_viewers(n),
+        }
+    }
+
+    fn next_maintenance(&self) -> Option<ictl_rt::Instant> {
+        match self {
+            Self::Native(e) => e.next_maintenance(),
+            Self::Wda(e) => e.next_maintenance(),
+        }
+    }
+
+    async fn maintain(&mut self) {
+        match self {
+            Self::Native(e) => e.maintain().await,
+            Self::Wda(e) => e.maintain().await,
+        }
+    }
+
+    async fn close(self) {
+        match self {
+            Self::Native(e) => e.close().await,
+            Self::Wda(e) => e.close().await,
+        }
+    }
+
+    fn native(&mut self) -> Result<&mut IosExecutor, JsValue> {
+        match self {
+            Self::Native(e) => Ok(e),
+            Self::Wda(_) => Err(js::error(
+                "this session runs through WebDriverAgent (before iOS 27): no developer disk image or live video here",
+            )),
+        }
+    }
+}
+
+type Shared = Rc<tokio::sync::Mutex<Option<Executor>>>;
 
 /// One phone under control in this page: answers the gateway's requests
 #[wasm_bindgen]
@@ -79,13 +145,30 @@ impl IosSession {
     pub(crate) async fn open(provider: MuxProvider, udid: String) -> Result<IosSession, String> {
         let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
         let executor = IosExecutor::open(device, Box::new(BrowserCodec)).await?;
+        Ok(Self::start(Executor::Native(executor)))
+    }
+
+    /// The session through the WebDriverAgent the phone runs (before iOS 27), reached over usbmux on
+    /// `options.port`. Waits up to `options.ready_wait` for it; a WDA that doesn't answer yet leaves the session
+    /// in `error` (see `status()`), looked for again every couple of seconds and by the next request
+    pub(crate) async fn open_wda(
+        provider: MuxProvider,
+        udid: String,
+        options: WdaOptions,
+    ) -> Result<IosSession, String> {
+        let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
+        let executor = WdaExecutor::open(device, Box::new(BrowserCodec), options).await?;
+        Ok(Self::start(Executor::Wda(executor)))
+    }
+
+    fn start(executor: Executor) -> IosSession {
         let session = IosSession {
             executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
             alive: Rc::new(Cell::new(true)),
             live: Rc::new(Cell::new(0)),
         };
         session.maintain_loop();
-        Ok(session)
+        session
     }
 
     /// Closes the idle HID session (and the video it carries) when it's due; re-prepares a phone in error
@@ -123,8 +206,7 @@ impl IosSession {
             let mut guard = executor.lock().await;
             js::abort_check(&signal)?;
             let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
-            let response = e.handle_json(value).await;
-            Ok(js::to_value(&response))
+            Ok(e.handle_json(value).await)
         })
     }
 
@@ -169,7 +251,7 @@ impl IosSession {
                     .map_err(|e| e.to_string())
             };
             let mut guard = executor.lock().await;
-            let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+            let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?.native()?;
             match e.ensure_ddi(assets, sign).await {
                 Ok(version) => Ok(version.map_or(JsValue::NULL, JsValue::from)),
                 Err(message) => Err(js::error(message)),
@@ -177,7 +259,8 @@ impl IosSession {
         })
     }
 
-    /// `{platform, native, state: ready|preparing|error, error, info, screen, hid, viewers}`
+    /// `{platform, native, state: ready|preparing|error, error, info, screen, hid, viewers}`; a WDA session adds
+    /// `wda: true`, `problem` (`unreachable`, `automation_passcode`, `not_ready`, `stuck`, or null) and `port`
     pub fn status(&self) -> Promise {
         let executor = self.executor.clone();
         future_to_promise(async move {
@@ -201,19 +284,22 @@ impl IosSession {
     /// Shows the phone's own screen video (hardware HEVC from the HID session's media stream) on `canvas`,
     /// decoded by WebCodecs in this page: ~60 fps, nothing crosses the WAN. Resolves once the decoder is
     /// configured; rejects if the browser can't decode HEVC (then fall back to screenshots).
-    /// `on_frame(width, height)` (optional) is called when the picture size changes.
+    /// `on_frame(width, height)` (optional) is called when the picture size changes. Rejects on a WDA session.
     #[wasm_bindgen(js_name = startLive)]
     pub fn start_live(&self, canvas: JsValue, on_size: JsValue) -> Promise {
         let (executor, alive, live) = (self.executor.clone(), self.alive.clone(), self.live.clone());
         let generation = live.get().wrapping_add(1);
         live.set(generation);
         future_to_promise(async move {
+            if let Some(e) = executor.lock().await.as_mut() {
+                e.native()?;
+            }
             if !js::truth(&js::get(&js::global(), "VideoDecoder")) {
                 return Err(js::error("这个浏览器不支持 WebCodecs 视频解码"));
             }
             let feed = {
                 let mut guard = executor.lock().await;
-                let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+                let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?.native()?;
                 e.set_live_viewers(1);
                 e.screen_feed().await.map_err(js::error)?
             };

@@ -157,7 +157,7 @@ impl<T: Transport> WdaClient<T> {
     /// 启动并等到前台、界面稳定（冷启动后立即点击会被吞），最多等 8 秒。
     /// 等待期间查前台出错不算失败（启动命令已经成功了）
     pub async fn launch_app(&mut self, bundle_id: &str) -> Result<Launch> {
-        let started = tokio::time::Instant::now();
+        let started = ictl_rt::time::Instant::now();
         // 不经 XCTest 启动（LSApplicationWorkspace），发出就返回，到没到前台由下面自己查。`/wda/apps/launch` 要等 XCTest
         // 看到 App 在前台：系统 App 第一次打开时隐私说明页盖在上面，它就一直等到 60 秒超时，WDA 也被判卡死重启
         // （iPhone 12 mini，iOS 26.4.1，「备忘录」「提醒事项」都是 65 秒）。这时它回「failed to launch」，说明页已经出来了
@@ -171,12 +171,12 @@ impl<T: Transport> WdaClient<T> {
             }
             Err(e) => return Err(e),
         }
-        let t0 = tokio::time::Instant::now();
+        let t0 = ictl_rt::time::Instant::now();
         let deadline = t0 + Duration::from_secs(8);
         let mut foreground = false;
-        while tokio::time::Instant::now() < deadline {
+        while ictl_rt::time::Instant::now() < deadline {
             // The launch itself keeps upstream's semantics; only these read-only checks are short.
-            let budget = Duration::from_secs(5).min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let budget = Duration::from_secs(5).min(deadline.saturating_duration_since(ictl_rt::time::Instant::now()));
             match self.active_app_within(budget).await {
                 Ok(a) if a == bundle_id => {
                     foreground = true;
@@ -203,7 +203,7 @@ impl<T: Transport> WdaClient<T> {
                 Err(_) => break,
                 _ => {}
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            ictl_rt::time::sleep(Duration::from_millis(500)).await;
         }
         if !foreground {
             return Ok(match self.alert_text_within(Duration::from_secs(5)).await {
@@ -216,12 +216,12 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// App 到了前台之后再等它画出来。`started`：发出启动请求的时刻
-    pub(super) async fn settle_launched(&mut self, started: tokio::time::Instant) {
+    pub(super) async fn settle_launched(&mut self, started: ictl_rt::time::Instant) {
         // 冷启动后立即点击会被吞（回归用例 #13）。原来固定再等 1 秒；改为等界面稳定：连续两次元素树一样
         // （读元素树时 WDA 本身也等界面空闲），最多仍是 1 秒
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let deadline = ictl_rt::time::Instant::now() + Duration::from_secs(1);
         let mut prev = None;
-        while tokio::time::Instant::now() < deadline {
+        while ictl_rt::time::Instant::now() < deadline {
             let cur = self.source_xml().await.ok();
             if cur.is_some() && cur == prev {
                 break;
@@ -230,7 +230,7 @@ impl<T: Transport> WdaClient<T> {
         }
         // 切回已在后台的 App 时元素树马上就稳定了（约 0.4 秒），放大进场的动画还没完，这时点击会被吞（真机：小红书、高德各一次）
         if let Some(left) = LAUNCH_MIN.checked_sub(started.elapsed()) {
-            tokio::time::sleep(left).await;
+            ictl_rt::time::sleep(left).await;
         }
     }
 
@@ -242,14 +242,14 @@ impl<T: Transport> WdaClient<T> {
     /// 不等的话 App 冷启动时还是黑屏，紧接着截图会把两帧黑屏当成「画面已静止」（iPad Safari 真机）。
     /// 返回结果和前台 App；在原来的前台 App 里打开（Safari 里开网址）时等 1 秒没换就算打开了
     pub async fn open_url(&mut self, url: &str) -> Result<(Launch, String)> {
-        let started = tokio::time::Instant::now();
+        let started = ictl_rt::time::Instant::now();
         let before = self.active_app().await.unwrap_or_default();
         self.in_session("POST", "/url", Some(json!({"url": url})), Duration::from_secs(60)).await?;
         let deadline = started + Duration::from_secs(8);
         // 前台要连续两次是同一个才算：Safari 冷启动的一瞬间前台是 `com.apple.DocumentManager.DockFolderViewService`（iPad 真机）
         let mut last = String::new();
         loop {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            ictl_rt::time::sleep(Duration::from_millis(300)).await;
             let waited = started.elapsed() >= Duration::from_secs(1);
             let now = self.active_app().await;
             let steady = now.as_ref().is_ok_and(|a| *a == last);
@@ -273,7 +273,7 @@ impl<T: Transport> WdaClient<T> {
                 }
                 _ => {}
             }
-            if tokio::time::Instant::now() >= deadline {
+            if ictl_rt::time::Instant::now() >= deadline {
                 let now = self.active_app().await.unwrap_or_default();
                 return Ok((Launch::Slow, now));
             }

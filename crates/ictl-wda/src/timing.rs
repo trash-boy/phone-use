@@ -1,6 +1,6 @@
 //! Metadata-only step timings, including futures dropped by cancellation.
+use ictl_rt::Instant;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 static NEXT_STEP: AtomicU64 = AtomicU64::new(1);
 
@@ -45,5 +45,17 @@ impl Drop for StepTimer {
                 );
             })
         });
+    }
+}
+
+/// This process' id for the diagnostics; 0 in the browser, where there are no processes (`std::process::id` panics)
+pub fn pid() -> u32 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::process::id()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
     }
 }

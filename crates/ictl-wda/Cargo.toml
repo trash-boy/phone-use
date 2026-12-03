@@ -17,15 +17,25 @@ ictl-protocol.workspace = true
 ictl-l10n.workspace = true
 ictl-device.workspace = true
 ictl-ui.workspace = true
-idevice.workspace = true
+ictl-rt.workspace = true
 plist.workspace = true
-tokio.workspace = true
+# io-util/sync/macros only, so it builds for the browser (wasm32); time and spawn come from ictl-rt
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
 serde_json.workspace = true
 serde.workspace = true
-uuid.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 base64.workspace = true
+
+# the XCTest runner (runner.rs, diagnostics.rs) is native only: the browser launches WDA in the background through DVT
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+idevice.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+# in the browser: no usbmuxd/TCP transports, the page brings its usbmux over WebUSB (an `IdeviceProvider`)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["wasm"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

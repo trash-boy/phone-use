@@ -86,6 +86,26 @@ fn promise<T: Into<JsValue>>(f: impl Future<Output = Result<T, String>> + 'stati
     future_to_promise(async move { f.await.map(Into::into).map_err(js::error) })
 }
 
+/// `openSession`'s `wda` option: absent/false/null for the native session
+fn wda_options(value: &JsValue) -> Option<ictl_ios::WdaOptions> {
+    if !js::truth(value) {
+        return None;
+    }
+    let mut options = ictl_ios::WdaOptions::default();
+    let port = |key: &str| u16::try_from(js::number(value, key) as i64).ok().filter(|p| *p > 0);
+    if let Some(p) = port("port") {
+        options.port = p;
+    }
+    if let Some(p) = port("mjpegPort") {
+        options.mjpeg_port = p;
+    }
+    let wait = js::number(value, "readyWaitMs");
+    if wait.is_finite() && wait >= 0.0 && !js::get(value, "readyWaitMs").is_undefined() {
+        options.ready_wait = std::time::Duration::from_millis(wait as u64);
+    }
+    Some(options)
+}
+
 fn major(version: &str) -> u32 {
     version.split('.').next().and_then(|m| m.parse().ok()).unwrap_or(0)
 }
@@ -154,10 +174,14 @@ impl IosDevice {
     /// Connects (pairing if needed) and starts the control session the gateway's requests go to
     /// ([`super::session::IosSession`]). The session opens its own CoreDevice tunnel, so the probe tunnel of
     /// `connect()` is closed first: the phone serves one CoreDeviceProxy at a time.
+    ///
+    /// `options.wda` (`{port?, mjpegPort?, readyWaitMs?}`, or `true`) drives the phone through the WebDriverAgent
+    /// it runs instead, over usbmux (default port 8100): for iOS before 27, which has no native control services.
     #[wasm_bindgen(js_name = openSession)]
     pub fn open_control_session(&self, options: JsValue) -> Promise {
         let state = self.state.clone();
         let host_name = Some(js::text(&options, "hostName")).filter(|s| !s.is_empty());
+        let wda = wda_options(&js::get(&options, "wda"));
         future_to_promise(async move {
             let mut guard = state.session.lock().await;
             let reuse = guard.as_ref().is_some_and(Session::alive);
@@ -177,7 +201,11 @@ impl IosDevice {
             let (provider, udid) = (s.provider.clone(), s.info.udid.clone());
             drop(guard);
             state.status("starting the control session");
-            let session = super::session::IosSession::open(provider, udid).await.map_err(js::error)?;
+            let session = match wda {
+                Some(options) => super::session::IosSession::open_wda(provider, udid, options).await,
+                None => super::session::IosSession::open(provider, udid).await,
+            }
+            .map_err(js::error)?;
             state.status("ready");
             Ok(session.into())
         })

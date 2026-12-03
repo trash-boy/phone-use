@@ -347,7 +347,7 @@ impl<T: Transport> WdaClient<T> {
     /// Launch readback includes session creation and invalid-session recovery in its budget.
     /// A stuck XCTest session must not turn a five-second alert check into another 30-second wait.
     pub(super) async fn alert_text_within(&mut self, budget: Duration) -> Result<Option<String>> {
-        let result = tokio::time::timeout(budget, self.in_session("GET", "/alert/text", None, budget))
+        let result = ictl_rt::time::timeout(budget, self.in_session("GET", "/alert/text", None, budget))
             .await
             .map_err(|_| WdaError::Timeout("Launch alert readback timed out".into()))?;
         match result {

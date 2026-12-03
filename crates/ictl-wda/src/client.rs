@@ -1,7 +1,9 @@
 //! WDA HTTP 客户端。会话失效（WDA 重启后）自动重建一次。
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use ictl_rt::Instant;
 
 use base64::Engine;
 use ictl_device::{Rotation, ScreenSize};

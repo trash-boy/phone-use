@@ -1,12 +1,19 @@
 //! WebDriverAgent：启动 runner、HTTP 客户端。
 //!
 //! - 启动：[`runner::WdaRunner`]，就绪判定 = 本进程持有的 runner 任务存活 **且** `/status` ready
-//! - 访问：[`http::DeviceTransport`] 经 usbmuxd 直连设备 8100 端口，本机不监听任何端口
+//! - 访问：[`http::DeviceTransport`] 经一个 [`idevice::provider::IdeviceProvider`]（本机 usbmuxd，或浏览器里页面的
+//!   WebUSB usbmux）直连设备 8100 端口，本机不监听任何端口
+//!
+//! Everything but the runner builds for the browser (wasm32): time comes from [`ictl_rt`]
 
 /// WDA's MJPEG server on the phone (`MJPEG_SERVER_PORT`, WDA's default)
 pub const MJPEG_PORT: u16 = 9100;
+/// WDA's HTTP server on the phone
+pub const WDA_PORT: u16 = 8100;
 
+pub mod automation;
 pub mod client;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod diagnostics;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
@@ -14,12 +21,14 @@ mod mjpeg;
 pub mod timing;
 pub use ictl_ui as elements;
 pub mod http;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 
 pub use client::{
     IdleSettings, Launch, MULTI_TAP_GAP_MS, SEQUENCE_GAP_MS, WdaClient, drag_steps, multi_tap_steps, swipe_steps,
     tap_sequence_body, tap_steps,
 };
+#[cfg(not(target_arch = "wasm32"))]
 pub use runner::WdaRunner;
 
 #[derive(Debug, thiserror::Error)]

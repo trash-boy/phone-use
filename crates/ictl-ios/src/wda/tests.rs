@@ -1,0 +1,335 @@
+//! The WDA executor against ictl-wda's scripted fake: what it sends to WDA and what it answers
+
+use base64::Engine;
+use ictl_protocol::{Data, ElementSelector, Response};
+use ictl_wda::fake::{Reply, ScriptedWda};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::NativeCodec;
+
+const W: f64 = 130.0;
+const H: f64 = 280.0;
+
+fn xml(rows: &[(&str, &str, i64)]) -> String {
+    let rows: String = rows
+        .iter()
+        .map(|(kind, label, y)| {
+            format!(
+                r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#
+            )
+        })
+        .collect();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Settings" label="Settings" x="0" y="0" width="{W}" height="{H}"><XCUIElementTypeWindow type="XCUIElementTypeWindow" x="0" y="0" width="{W}" height="{H}">{rows}</XCUIElementTypeWindow></XCUIElementTypeApplication>"#
+    )
+}
+
+fn png(w: u32, h: u32) -> String {
+    let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    base64::engine::general_purpose::STANDARD.encode(out.into_inner())
+}
+
+/// A WDA that is up, in Settings, unlocked, portrait, showing two rows
+fn wda() -> ScriptedWda {
+    let w = ScriptedWda::new();
+    w.on("GET", "/status", Reply::Json(200, json!({"value": {"ready": true}, "sessionId": null})));
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId": "com.apple.Preferences"})));
+    w.on("GET", "/wda/screen", Reply::value(json!({"screenSize": {"width": W, "height": H}, "scale": 3})));
+    w.on("GET", "/orientation", Reply::value(json!("PORTRAIT")));
+    w.on("GET", "/rotation", Reply::value(json!({"x": 0, "y": 0, "z": 0})));
+    w.on("GET", "/wda/locked", Reply::value(json!(false)));
+    w.on("GET", "/appium/settings", Reply::value(json!({"waitForIdleTimeout": 10, "animationCoolOffTimeout": 2})));
+    w.on("POST", "/appium/settings", Reply::value(json!({})));
+    w.on("POST", "/actions", Reply::value(Value::Null));
+    w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "Wi-Fi", 50), ("Button", "Bluetooth", 100)]))));
+    w.on("GET", "/screenshot", Reply::value(json!(png(390, 840))));
+    w
+}
+
+fn info() -> DeviceInfo {
+    DeviceInfo {
+        udid: "00008101-TEST".into(),
+        name: "iPhone".into(),
+        product_type: "iPhone13,1".into(),
+        product_version: "26.4.1".into(),
+    }
+}
+
+async fn ready(w: &ScriptedWda) -> WdaExecutor<ScriptedWda> {
+    let mut e = WdaExecutor::with_transport(w.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await, "{}", e.status());
+    e
+}
+
+/// A request in English, as the gateway sends it
+async fn run(e: &mut WdaExecutor<ScriptedWda>, req: Request) -> Response {
+    let mut v = serde_json::to_value(&req).unwrap();
+    v["lang"] = "en".into();
+    e.handle_json(v).await
+}
+
+fn text(r: &Response) -> &str {
+    match r {
+        Response::Text { text, .. } => text,
+        other => panic!("not a text: {other:?}"),
+    }
+}
+
+fn jpeg_size(b64: &str) -> (u32, u32) {
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg).unwrap();
+    (img.width(), img.height())
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_state_and_status() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let s = e.status();
+    assert_eq!(
+        (s["state"].as_str(), s["deviceState"].as_str(), s["wda"].as_bool()),
+        (Some("ready"), Some("ready"), Some(true))
+    );
+    assert_eq!(s["screen"]["width"], W);
+    let r = run(&mut e, Request::Status).await;
+    let t = text(&r);
+    assert!(t.contains("WDA ready: True") && t.contains("Foreground app: com.apple.Preferences"), "{t}");
+    assert!(t.contains("Screen: 130x280 points") && t.contains("Locked: unlocked"), "{t}");
+    let Response::Text { data: Some(Data::Status(d)), .. } = &r else { panic!("{r:?}") };
+    assert!(d.wda_ready && !d.native && d.locked == Some(false));
+}
+
+/// WDA's PNG comes back scaled to points (3 pixels a point here), and a region zoomed
+#[tokio::test(start_paused = true)]
+async fn screenshots_are_scaled_to_points() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let r = run(&mut e, Request::Screenshot { region: None }).await;
+    let Response::Image { jpeg_base64, caption, geometry: Some(g) } = &r else { panic!("{r:?}") };
+    assert_eq!(jpeg_size(jpeg_base64), (130, 280));
+    assert!(caption.contains("130x280 points") && caption.contains("via WDA"), "{caption}");
+    assert_eq!((g.width, g.height, g.coordinate_scale), (130, 280, 1.0));
+    let r = run(&mut e, Request::Screenshot { region: Some((10.0, 10.0, 50.0, 25.0)) }).await;
+    let Response::Image { jpeg_base64, geometry: Some(g), .. } = &r else { panic!("{r:?}") };
+    assert_eq!(jpeg_size(jpeg_base64), (600, 300));
+    assert_eq!(g.region.x, 10.0);
+    assert_eq!(w.count("GET", "/screenshot"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn elements_are_listed_from_the_source() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let r = run(&mut e, Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false })
+        .await;
+    let t = text(&r);
+    assert!(t.contains("Wi-Fi") && t.contains("Bluetooth"), "{t}");
+    let Response::Text { data: Some(Data::Elements { elements, matched_count, .. }), .. } = &r else { panic!("{r:?}") };
+    assert_eq!(*matched_count, Some(2));
+    assert_eq!((elements[0].label.as_str(), elements[0].x, elements[0].y), ("Wi-Fi", 10.0, 50.0));
+    let r =
+        run(&mut e, Request::ListElements { filter: "blue".into(), limit: 50, max_age_ms: 0, keep_locked: true }).await;
+    assert!(text(&r).contains("Bluetooth") && !text(&r).contains("Wi-Fi"));
+    assert!(w.count("GET", "/source") >= 2);
+}
+
+/// Tapping by text taps the element's centre with one W3C gesture; a missing one taps nothing
+#[tokio::test(start_paused = true)]
+async fn tap_element_taps_the_match() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let req = |t: &str| Request::TapElement {
+        text: t.into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: None,
+        selector: ElementSelector::default(),
+    };
+    let r = run(&mut e, req("Bluetooth")).await;
+    assert!(text(&r).starts_with("Tapped"), "{r:?}");
+    assert!(text(&r).contains("Bluetooth"), "{r:?}");
+    assert_eq!(w.count("POST", "/actions"), 1);
+    let r = run(&mut e, req("Cellular")).await;
+    assert!(text(&r).contains("Not found"), "{r:?}");
+    let Response::Text { outcome: Some(o), .. } = &r else { panic!() };
+    assert!(o.tapped_nothing);
+    assert_eq!(w.count("POST", "/actions"), 1, "nothing tapped");
+}
+
+#[tokio::test(start_paused = true)]
+async fn taps_and_swipes_are_gestures() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let r = run(&mut e, Request::Tap { x: 20.0, y: 40.0, count: 1 }).await;
+    assert_eq!(text(&r), "Tapped (20,40)");
+    let r = run(&mut e, Request::Tap { x: 20.0, y: 40.0, count: 3 }).await;
+    assert_eq!(text(&r), "Tapped (20,40), 3 times");
+    let r = run(&mut e, Request::Swipe { from: (65.0, 200.0), to: (65.0, 60.0), seconds: 0.3, hold: 0.0 }).await;
+    assert_eq!(text(&r), "Swiped (65,200) → (65,60)", "{r:?}");
+    assert_eq!(w.count("POST", "/actions"), 3);
+    let r = run(&mut e, Request::LongPress { x: 20.0, y: 40.0, seconds: 1.0 }).await;
+    assert_eq!(text(&r), "Long-pressed (20,40) for 1 s");
+    // the live view's finger can't be followed through WDA: the page sends the whole gesture
+    let r = run(&mut e, Request::Touch { phase: TouchPhase::Down, x: 1.0, y: 1.0 }).await;
+    assert!(matches!(r, Response::Error { retry_as_gesture: true, .. }), "{r:?}");
+}
+
+/// Typing: a keyboard first, the keys, then the field read back
+#[tokio::test(start_paused = true)]
+async fn type_text_reads_the_field_back() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    // no keyboard and no focused input: nothing typed
+    w.on("POST", "/elements", Reply::value(json!([])));
+    w.on("GET", "/element/active", Reply::Json(404, json!({"value": {"error": "no such element", "message": "none"}})));
+    let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: false }).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("No keyboard")), "{r:?}");
+    assert_eq!(w.count("POST", "/wda/keys"), 0);
+
+    w.on("POST", "/elements", Reply::value(json!([{"ELEMENT": "K"}])));
+    w.on("GET", "/element/active", Reply::value(json!({"ELEMENT": "F"})));
+    w.on("GET", "/element/F/attribute/type", Reply::value(json!("XCUIElementTypeTextField")));
+    w.on("GET", "/element/F/attribute/placeholderValue", Reply::value(Value::Null));
+    w.on("GET", "/element/F/attribute/value", Reply::value(json!("hello")));
+    w.once("GET", "/element/F/attribute/value", Reply::value(json!("")));
+    w.on("POST", "/wda/keys", Reply::value(Value::Null));
+    let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: true }).await;
+    assert_eq!(text(&r), "Typed 5 characters and pressed Return", "{r:?}");
+    let Response::Text { outcome: Some(o), .. } = &r else { panic!() };
+    assert_eq!(o.field_verified, Some(true));
+    assert_eq!(w.count("POST", "/wda/keys"), 2, "the text, then Return");
+}
+
+#[tokio::test(start_paused = true)]
+async fn buttons_go_through_wda() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    w.on("POST", "/wda/pressButton", Reply::value(Value::Null));
+    w.on("POST", "/wda/performIoHidEvent", Reply::value(Value::Null));
+    let r = run(&mut e, Request::PressButton { button: "volume_up".into() }).await;
+    assert_eq!(text(&r), "Pressed volume_up");
+    assert_eq!(w.count("POST", "/wda/pressButton"), 1);
+    // Home: through IOHID first, confirmed by SpringBoard coming to the front
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId": SPRINGBOARD})));
+    let r = run(&mut e, Request::PressButton { button: "home".into() }).await;
+    assert_eq!(text(&r), "Pressed home", "{r:?}");
+    assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 1);
+    // an alert in the way: Home isn't pressed
+    w.on("GET", "/alert/text", Reply::value(json!("Allow “Maps” to use your location?")));
+    let r = run(&mut e, Request::PressButton { button: "home".into() }).await;
+    assert!(text(&r).contains("not pressed"), "{r:?}");
+    let Response::Text { outcome: Some(o), .. } = &r else { panic!() };
+    assert!(o.alert_reported);
+    assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 1);
+}
+
+use ictl_wda::client::SPRINGBOARD;
+
+#[tokio::test(start_paused = true)]
+async fn apps_launch_and_terminate() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    w.on("POST", "/wda/apps/launchUnattached", Reply::value(Value::Null));
+    w.on("POST", "/wda/apps/terminate", Reply::value(json!(true)));
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId": "com.example.app"})));
+    let r = run(&mut e, Request::LaunchApp { app: "com.example.app".into() }).await;
+    assert_eq!(text(&r), "Launched com.example.app", "{r:?}");
+    let r = run(&mut e, Request::TerminateApp { app: "com.example.app".into() }).await;
+    assert_eq!(text(&r), "Terminated com.example.app");
+    // names need the app list, which comes from the device (none here)
+    let r = run(&mut e, Request::LaunchApp { app: "Maps".into() }).await;
+    assert!(matches!(r, Response::Error { .. }), "{r:?}");
+    // links outside the allowed schemes aren't opened
+    let r = run(&mut e, Request::OpenUrl { url: "prefs:root=WIFI".into() }).await;
+    assert!(matches!(r, Response::Error { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_locked_phone_is_said_before_acting() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    w.on("GET", "/wda/locked", Reply::value(json!(true)));
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId": SPRINGBOARD})));
+    w.on("GET", "/source", Reply::value(json!(xml(&[("Other", "UIA.SleepLockScreen", 50)]))));
+    let r = run(&mut e, Request::Tap { x: 1.0, y: 1.0, count: 1 }).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("locked")), "{r:?}");
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
+
+/// WDA not answering: `error`/`unreachable`, requests refused as not sent; the passcode prompt told apart; a WDA
+/// that comes up is found by the next request
+#[tokio::test(start_paused = true)]
+async fn state_tells_unreachable_passcode_and_recovery() {
+    let w = ScriptedWda::new();
+    w.on("GET", "/status", Reply::unavailable());
+    let mut e = WdaExecutor::with_transport(w.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(!e.wait_ready(Duration::from_secs(1)).await);
+    let s = e.status();
+    assert_eq!((s["state"].as_str(), s["problem"].as_str()), (Some("error"), Some("unreachable")), "{s}");
+    assert_eq!(s["deviceState"], "wda_starting");
+    let r = run(&mut e, Request::Tap { x: 1.0, y: 1.0, count: 1 }).await;
+    assert_eq!(r.failure_stage(), Some(FailureStage::Connect), "{r:?}");
+    // testmanagerd began enabling automation mode a while ago and didn't finish: the passcode prompt
+    lock(&e.automation).waiting_since = Some(Instant::now() - ictl_wda::automation::PROMPT_AFTER);
+    assert!(!e.prepare().await);
+    let s = e.status();
+    assert_eq!(
+        (s["problem"].as_str(), s["deviceState"].as_str()),
+        (Some("automation_passcode"), Some("needs_automation_pin"))
+    );
+    assert!(s["error"].as_str().unwrap().contains("Enable UI Automation"));
+    let snapshot = run(&mut e, Request::Daemon).await;
+    assert!(text(&snapshot).contains("needs_automation_pin"));
+    // WDA comes up: the next request finds it
+    let up = wda();
+    for (m, p, r) in [
+        ("GET", "/status", Reply::Json(200, json!({"value": {"ready": true}}))),
+        ("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId": "com.apple.Preferences"}))),
+        ("GET", "/wda/screen", Reply::value(json!({"screenSize": {"width": W, "height": H}}))),
+        ("GET", "/orientation", Reply::value(json!("PORTRAIT"))),
+        ("GET", "/wda/locked", Reply::value(json!(false))),
+        ("GET", "/appium/settings", Reply::value(json!({}))),
+        ("POST", "/appium/settings", Reply::value(json!({}))),
+        ("POST", "/actions", Reply::value(Value::Null)),
+    ] {
+        w.on(m, p, r);
+    }
+    drop(up);
+    let r = run(&mut e, Request::Tap { x: 1.0, y: 1.0, count: 1 }).await;
+    assert_eq!(text(&r), "Tapped (1,1)", "{r:?}");
+    assert_eq!(e.status()["state"], "ready");
+    assert!(lock(&e.automation).waiting_since.is_none(), "forgotten once ready");
+}
+
+/// Requests that go unanswered make WDA count as stuck: said in the status, requests no longer sent
+#[tokio::test(start_paused = true)]
+async fn an_unanswering_wda_is_stuck() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    w.on("GET", "/wda/activeAppInfo", Reply::timeout());
+    w.on("GET", "/wda/locked", Reply::timeout());
+    w.on("POST", "/actions", Reply::timeout());
+    for _ in 0..3 {
+        let r = run(&mut e, Request::Tap { x: 1.0, y: 1.0, count: 1 }).await;
+        assert!(matches!(r, Response::Error { .. }), "{r:?}");
+        if e.status()["problem"] == "stuck" {
+            break;
+        }
+    }
+    let s = e.status();
+    assert_eq!((s["state"].as_str(), s["problem"].as_str()), (Some("error"), Some("stuck")), "{s}");
+    assert_eq!(s["deviceState"], "wda_starting");
+}
+
+#[tokio::test(start_paused = true)]
+async fn wda_only_requests_are_refused_without_wda() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let r = run(&mut e, Request::MjpegStream).await;
+    assert!(matches!(&r, Response::Error { message, .. } if message.contains("not supported")), "{r:?}");
+    let r = run(&mut e, Request::ListDevices).await;
+    assert!(text(&r).contains("00008101-TEST"));
+}
