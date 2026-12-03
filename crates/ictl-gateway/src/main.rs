@@ -11,7 +11,7 @@ fn main() {
     }
 }
 fn start() -> anyhow::Result<()> {
-    // Load native and gateway overrides before Tokio creates worker threads.
+    // Load gateway overrides before Tokio creates worker threads.
     if let Err(error) = dotenvy::from_path(".env")
         && !matches!(&error, dotenvy::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
@@ -45,8 +45,12 @@ async fn run() -> anyhow::Result<()> {
         origins,
         public_url,
         runtime: PathBuf::from(value("RUNTIME_DIR", ".runtime")),
-        native: PathBuf::from(value(ictl_protocol::env::BIN, "iphone-control")),
         web_dist: PathBuf::from(value("WEB_DIST_DIR", default_dist)),
+        ddi_url: env
+            .get(ictl_protocol::env::DDI_URL)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| reqwest::Url::parse(s.trim()))
+            .transpose()?,
     };
     let model = Model::new(&env)?;
     model.warm_ocr();
