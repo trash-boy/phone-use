@@ -12,10 +12,11 @@ cleanup() {
   exit "$result"
 }
 trap cleanup EXIT
+smoke_token=ci-image-smoke-only
 docker run --detach --name "$container" \
   -p 127.0.0.1:18787:8787 \
   -e HOST=0.0.0.0 -e PORT=8787 \
-  -e CONTROL_ACCESS_TOKEN=ci-image-smoke-only \
+  -e "CONTROL_ACCESS_TOKEN=${smoke_token}" \
   -e ALLOWED_ORIGINS=https://phone.invalid -e PUBLIC_BASE_URL=https://phone.invalid \
   "$image"
 # Docker may accept the connection before the gateway starts listening, then reset it.
@@ -28,3 +29,15 @@ curl --fail --silent --show-error http://127.0.0.1:18787/ > /dev/null
 status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' \
   -X POST http://127.0.0.1:18787/api/sessions)
 test "$status" = 401
+mcp_status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' \
+  -X POST http://127.0.0.1:18787/mcp)
+test "$mcp_status" = 401
+python3 - "$smoke_token" <<'PY'
+import json, sys, urllib.request
+req = urllib.request.Request(
+    "http://127.0.0.1:18787/api/sessions",
+    headers={"Authorization": "Bearer " + sys.argv[1]},
+)
+with urllib.request.urlopen(req, timeout=5) as r:
+    assert r.status == 200 and json.loads(r.read().decode()) == {"sessions": []}
+PY
