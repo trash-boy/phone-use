@@ -20,7 +20,7 @@ pub mod remote_pairing;
 mod sni;
 #[cfg(feature = "tunnel_tcp_stack")]
 pub mod tcp;
-#[cfg(feature = "tss")]
+#[cfg(feature = "tss_request")]
 pub mod tss;
 #[cfg(feature = "tunneld")]
 pub mod tunneld;

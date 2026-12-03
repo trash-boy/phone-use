@@ -53,6 +53,83 @@ export async function putPairRecord(record) {
   if (record?.udid && record.pairRecordBase64) iosStorePairRecord(record.udid, fromBase64(record.pairRecordBase64));
 }
 
+// The cryptex developer disk image (iOS 27 needs it mounted for its developer services; the phone forgets it at
+// every restart). The page can't reach GitHub or Apple itself (CORS, plain-HTTP TSS): both go through the gateway's
+// `fetch` service, in parts of at most 640 KiB. The files are kept in this browser's Cache Storage afterwards.
+const DDI_BASE = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+const DDI_CACHE = "phone-use-ddi-v1";
+const FETCH_PART = 640 * 1024;
+const TSS_URL = "http://gs.apple.com/TSS/controller?action=2";
+
+async function viaGateway(relay, call) {
+  const result = await relay.service({ service: "fetch", ...call });
+  if (result.status < 200 || result.status >= 300) throw new Error(`${call.url}: HTTP ${result.status}`);
+  return { ...result, body: fromBase64(result.bodyBase64 || "") };
+}
+
+export async function ddiFile(relay, path, log = () => {}) {
+  const url = `${DDI_BASE}/${path.split("/").map(encodeURIComponent).join("/")}`;
+  const cache = globalThis.caches ? await globalThis.caches.open(DDI_CACHE).catch(() => null) : null;
+  const hit = await cache?.match(url);
+  if (hit) return new Uint8Array(await hit.arrayBuffer());
+  const part = (start) => viaGateway(relay, { url, headers: { range: `bytes=${start}-${start + FETCH_PART - 1}` } });
+  // The first part tells the size; the rest go 3 at a time (the gateway serves 4 calls per session at once:
+  // one is left for anything else)
+  const first = await part(0);
+  let bytes;
+  if (first.status === 200) {
+    bytes = first.body;
+  } else {
+    const total = Number(String(first.headers?.["content-range"] || "").split("/")[1]);
+    if (!Number.isFinite(total) || total <= 0 || total > 64 * 1024 * 1024 || first.body.length === 0) {
+      throw new Error(`${url}: bad partial response`);
+    }
+    bytes = new Uint8Array(total);
+    bytes.set(first.body, 0);
+    const starts = [];
+    for (let s = first.body.length; s < total; s += FETCH_PART) starts.push(s);
+    let done = first.body.length;
+    const worker = async () => {
+      for (let s = starts.shift(); s !== undefined; s = starts.shift()) {
+        const next = await part(s);
+        if (next.status !== 206 || s + next.body.length > total) throw new Error(`${url}: bad partial response`);
+        bytes.set(next.body, s);
+        done += next.body.length;
+        log(`Downloading developer disk image ${path}`, `${Math.round((done / total) * 100)}%`);
+      }
+    };
+    await Promise.all([worker(), worker(), worker()]);
+    if (done !== total) throw new Error(`${url}: incomplete download`);
+  }
+  await cache?.put(url, new Response(bytes)).catch(() => {});
+  return bytes;
+}
+
+async function signTss(relay, body) {
+  const reply = await viaGateway(relay, {
+    url: TSS_URL,
+    method: "POST",
+    headers: { "content-type": 'text/xml; charset="utf-8"' },
+    bodyBase64: toBase64(body),
+  });
+  return new TextDecoder().decode(reply.body);
+}
+
+/** Mounts the developer disk image if the phone has none; failures are logged, the session goes on (requests then
+ * report what is missing) */
+async function ensureDeveloperImage(session, relay, log) {
+  try {
+    const version = await session.ensureDdi(
+      (path) => ddiFile(relay, path, log),
+      (body) => signTss(relay, body),
+      () => log("Mounting developer disk image"),
+    );
+    if (version) log("Mounted developer disk image", version);
+  } catch (error) {
+    log("Developer disk image not mounted", error?.message || String(error));
+  }
+}
+
 function ensureOpen(target) {
   if (target.closed) throw new Error("连接已取消");
 }
@@ -83,6 +160,8 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       log("Connected WebSocket relay");
     }, { once: true });
     await relay.ready;
+    ensureOpen(target);
+    await ensureDeveloperImage(session, relay, log);
     ensureOpen(target);
     // The gateway holds requests until the device says it's ready (frame 17 event)
     socket.send(encodeFrame(17, 0, { deviceId: target.hello.serialNumber, event: { type: "ready", detail: { name: info.name || null, productVersion: info.productVersion || null } } }));

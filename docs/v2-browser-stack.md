@@ -86,6 +86,13 @@ payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs
     under `RUNTIME_DIR/pair-records/`, keyed by device, so another browser can reuse them.
   - `wdaSign` → always `{"ok": false, "error": "WDA signing is not available yet"}` for now.
 
+  The iOS page uses `fetch` to mount the developer disk image when the phone has none (iOS 27 offers its
+  accessibility, screenshot and HID services only with it; it is gone after each restart): the cryptex DDI files from
+  the GitHub tree in 640 KiB ranges, 3 at a time, kept in the page's Cache Storage (`phone-use-ddi-v1`) afterwards,
+  and the TSS request to `gs.apple.com` (the gateway sends `User-Agent: InetURL/1.0`; Apple answers 401 without one).
+  idevice builds the request (`cryptexd::install_ddi_with`, `Cryptex1Assets::load_with`); `browser-control/web/ios/bridge.mjs`
+  does this between the relay's hello and the `ready` event.
+
 Identical queued read-only requests (`screenshot`, `observe`, `list_elements`, and the gateway's own previews/observations)
 share one in-flight device call; a cancelled waiter does not cancel the shared call.
 

@@ -59,6 +59,31 @@ impl Cryptex1Assets {
         })
     }
 
+    /// Builds the assets from a DDI `Restore` directory's `BuildManifest.plist` and `read`, which returns the file
+    /// at a path the manifest names (relative to that directory): for callers that have no file system, like a web
+    /// page downloading the files.
+    pub async fn load_with<F, Fut>(manifest: &[u8], mut read: F) -> Result<Self, IdeviceError>
+    where
+        F: FnMut(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<u8>, IdeviceError>>,
+    {
+        let manifest: plist::Dictionary = plist::from_bytes(manifest)?;
+        let build_identity = crate::tss::select_cryptex_build_identity(&manifest)?.clone();
+        let mut payloads = Vec::with_capacity(PAYLOAD_KEYS.len());
+        for key in PAYLOAD_KEYS {
+            let path = payload_path(&build_identity, key)?;
+            payloads.push(read(path.to_string_lossy().into_owned()).await?);
+        }
+        let mut payloads = payloads.into_iter();
+        Ok(Self {
+            image: payloads.next().expect("four payloads read above"),
+            trustcache: payloads.next().expect("four payloads read above"),
+            info: payloads.next().expect("four payloads read above"),
+            volumehash: payloads.next().expect("four payloads read above"),
+            build_identity,
+        })
+    }
+
     /// Builds the assets from payloads the caller already has in memory, e.g.
     /// from an archive or a download.
     pub fn from_parts(

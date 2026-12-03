@@ -88,6 +88,9 @@ impl Services {
             }))
             .connect_timeout(Duration::from_secs(10))
             .timeout(FETCH_TIMEOUT)
+            // Apple's TSS controller answers 401 to a request without a User-Agent; this is what Apple's own
+            // client (and idevice) sends
+            .user_agent("InetURL/1.0")
             .build()?;
         // Pair records are scoped to the access account that stored them.
         let account = hex::encode(&Sha256::digest(account.as_bytes())[..16]);

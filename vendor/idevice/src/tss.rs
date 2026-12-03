@@ -68,6 +68,7 @@ impl TSSRequest {
     /// request.insert("ApChipID", chip_id);
     /// let response = request.send().await?;
     /// ```
+    #[cfg(feature = "_http")]
     pub async fn send(&self) -> Result<plist::Value, IdeviceError> {
         debug!(
             "Sending TSS request: {}",
@@ -78,22 +79,31 @@ impl TSSRequest {
             .header("Cache-Control", "no-cache")
             .header("Content-type", "text/xml; charset=\"utf-8\"")
             .header("User-Agent", "InetURL/1.0")
-            .body(plist_to_xml_bytes(&self.inner))
+            .body(self.body())
             .send()
             .await?
             .text();
+        Self::parse_response(&res)
+    }
 
+    /// Where [`Self::body`] is POSTed (`Content-type: text/xml; charset="utf-8"`), for callers that send it
+    /// themselves (a browser going through a proxy)
+    pub const URL: &'static str = TSS_CONTROLLER_ACTION_URL;
+
+    /// The request as Apple's TSS controller takes it (an XML plist)
+    pub fn body(&self) -> Vec<u8> {
+        plist_to_xml_bytes(&self.inner)
+    }
+
+    /// Reads the TSS controller's answer (`STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=<plist>`)
+    pub fn parse_response(res: &str) -> Result<plist::Value, IdeviceError> {
         debug!("Apple responded with {res}");
         let trimmed = res.trim_start_matches("STATUS=0&");
         let trimmed = trimmed.trim_start_matches("MESSAGE=");
         if !trimmed.starts_with("SUCCESS") {
             // On failure Apple returns `STATUS=<n>&MESSAGE=<text>` (no
             // REQUEST_STRING); surface it so the caller sees why it was rejected.
-            let detail = res
-                .split("&REQUEST_STRING=")
-                .next()
-                .unwrap_or(res.as_str())
-                .trim();
+            let detail = res.split("&REQUEST_STRING=").next().unwrap_or(res).trim();
             warn!("TSS responded with non-success value: {detail}");
             return Err(IdeviceError::UnexpectedResponse(format!(
                 "TSS server responded with non-success status ({detail})"

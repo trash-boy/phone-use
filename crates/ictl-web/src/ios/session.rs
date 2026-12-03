@@ -128,6 +128,55 @@ impl IosSession {
         })
     }
 
+    /// Mounts the developer disk image if the phone has none (iOS 27 offers its accessibility, screenshot and HID
+    /// services only with it; it is gone after every restart). The page can't reach Apple or GitHub itself:
+    /// `fetch_file(path)` resolves to the bytes of a file of the cryptex DDI's Restore directory
+    /// (`BuildManifest.plist` and the payloads it names) and `sign_tss(body)` to the text the TSS controller
+    /// answers that XML body with, both through the gateway. `on_mount()` (optional) is called when a mount starts.
+    /// Resolves to the mounted version, or `null` when one was mounted already
+    #[wasm_bindgen(js_name = ensureDdi)]
+    pub fn ensure_ddi(&self, fetch_file: JsValue, sign_tss: JsValue, on_mount: JsValue) -> Promise {
+        let executor = self.executor.clone();
+        future_to_promise(async move {
+            let fetch = move |path: String| {
+                let fetch_file = fetch_file.clone();
+                async move {
+                    let bytes =
+                        js::resolved(js::apply(&fetch_file, &JsValue::UNDEFINED, &[path.clone().into()])?).await?;
+                    Ok::<_, JsValue>(Uint8Array::new(&bytes).to_vec())
+                }
+            };
+            let assets = async {
+                let _ = js::apply(&on_mount, &JsValue::UNDEFINED, &[]);
+                let manifest = fetch("BuildManifest.plist".into()).await.map_err(|e| js::message(&e))?;
+                ictl_device::Cryptex1Assets::load_with(&manifest, |path| {
+                    let fetch = fetch.clone();
+                    async move {
+                        fetch(path).await.map_err(|e| idevice::IdeviceError::UnexpectedResponse(js::message(&e)))
+                    }
+                })
+                .await
+                .map_err(|e| format!("developer disk image files: {e}"))
+            };
+            let sign = |request: ictl_device::TSSRequest| async move {
+                let body = Uint8Array::from(request.body().as_slice());
+                let reply = js::resolved(
+                    js::apply(&sign_tss, &JsValue::UNDEFINED, &[body.into()]).map_err(|e| js::message(&e))?,
+                )
+                .await
+                .map_err(|e| js::message(&e))?;
+                ictl_device::TSSRequest::parse_response(&reply.as_string().unwrap_or_default())
+                    .map_err(|e| e.to_string())
+            };
+            let mut guard = executor.lock().await;
+            let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+            match e.ensure_ddi(assets, sign).await {
+                Ok(version) => Ok(version.map_or(JsValue::NULL, JsValue::from)),
+                Err(message) => Err(js::error(message)),
+            }
+        })
+    }
+
     /// `{platform, native, state: ready|preparing|error, error, info, screen, hid, viewers}`
     pub fn status(&self) -> Promise {
         let executor = self.executor.clone();

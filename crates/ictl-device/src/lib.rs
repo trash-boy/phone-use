@@ -29,6 +29,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+pub use idevice::cryptexd::Cryptex1Assets;
+#[cfg(not(target_arch = "wasm32"))]
+use idevice::cryptexd::install_ddi;
+use idevice::cryptexd::{install_ddi_with, installed_ddi};
+/// A DDI's TSS request, for [`Tunnel::mount_ddi_with`]'s signer
+pub use idevice::tss::TSSRequest;
 use idevice::{
     IdeviceError, IdeviceService, RsdService,
     amfi::AmfiClient,
@@ -45,11 +51,7 @@ use idevice::{
     tcp::handle::AdapterHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use idevice::{
-    cryptexd::{Cryptex1Assets, install_ddi, installed_ddi},
-    provider::UsbmuxdProvider,
-    usbmuxd::Connection,
-};
+use idevice::{provider::UsbmuxdProvider, usbmuxd::Connection};
 
 pub use apps::AppInfo;
 pub use hid::{Button, HidSession};
@@ -687,7 +689,6 @@ impl Tunnel {
         self.handshake.services.contains_key(name)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     /// 已挂载的开发者镜像版本，未挂载返回 None
     pub async fn ddi_mounted(&mut self) -> Result<Option<String>> {
         limit(ictl_l10n::text!("查询开发者镜像", "query the developer disk image"), Duration::from_secs(20), async {
@@ -703,6 +704,21 @@ impl Tunnel {
         // 含 TSS 联网签票
         limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
             Ok(install_ddi(&mut self.adapter, &mut self.handshake, &assets).await?.version)
+        })
+        .await
+    }
+
+    /// Installs the developer disk image from `assets` (see [`Cryptex1Assets::load_with`]), its TSS request signed
+    /// by `sign` (Apple's parsed answer: send [`TSSRequest::body`] to [`TSSRequest::URL`] and read the reply with
+    /// [`TSSRequest::parse_response`]). For the browser, which goes through its server for Apple. The version
+    pub async fn mount_ddi_with<F, Fut>(&mut self, assets: &Cryptex1Assets, sign: F) -> Result<String>
+    where
+        F: FnOnce(TSSRequest) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<plist::Value, String>>,
+    {
+        let sign = |request| async move { sign(request).await.map_err(IdeviceError::UnexpectedResponse) };
+        limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
+            Ok(install_ddi_with(&mut self.adapter, &mut self.handshake, assets, sign).await?.version)
         })
         .await
     }

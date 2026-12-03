@@ -187,6 +187,29 @@ impl IosExecutor {
         self.state == State::Ready
     }
 
+    /// Mounts the developer disk image when the phone has none: iOS 27 offers the accessibility, screenshot and HID
+    /// services only with it, and forgets it at every restart. `assets` is awaited only then; `sign` sends the TSS
+    /// request (see [`ictl_device::Tunnel::mount_ddi_with`]). `Some(version)` when it mounted one (the tunnel is
+    /// opened again for the new services and the screen read), `None` when one was there
+    pub async fn ensure_ddi<A, F, Fut>(&mut self, assets: A, sign: F) -> std::result::Result<Option<String>, String>
+    where
+        A: std::future::Future<Output = std::result::Result<ictl_device::Cryptex1Assets, String>>,
+        F: FnOnce(ictl_device::TSSRequest) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<plist::Value, String>>,
+    {
+        let t = self.tunnel().await.map_err(String::from)?;
+        if t.ddi_mounted().await.map_err(|e| e.to_string())?.is_some() {
+            return Ok(None);
+        }
+        let assets = assets.await?;
+        let t = self.tunnel().await.map_err(String::from)?;
+        let version = t.mount_ddi_with(&assets, sign).await.map_err(|e| e.to_string())?;
+        // the RSD handshake lists the services the image brings only on a new tunnel
+        self.drop_tunnel().await;
+        self.prepare().await;
+        Ok(Some(version))
+    }
+
     /// For the gateway's device events: `state` (`ready`, `preparing`, `error` with `error`), the device's info, the
     /// screen in points, whether the HID session is open and live viewers
     pub fn status(&self) -> serde_json::Value {

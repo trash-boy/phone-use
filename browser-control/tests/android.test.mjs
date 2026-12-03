@@ -120,6 +120,23 @@ test("Android relay wire format agrees with Rust/iOS framing and rejects oversiz
   frame[2] = 1; assert.throws(() => decodeFrame(frame));
   assert.throws(() => encodeFrame(14, 1, "x".repeat(1024 * 1024)));
 });
+test("relay service calls (frame 19) resolve with the gateway's frame 18 reply and reject on error or close", async () => {
+  const { socket, relay } = relayFixture(async () => ({ kind: "text", text: "ok" }));
+  await relay.ready;
+  const fetched = relay.service({ service: "fetch", url: "https://example.test/a" });
+  const failed = relay.service({ service: "wdaSign" });
+  const pending = relay.service({ service: "pairRecord.get" });
+  assert.deepEqual(socket.sent.map((f) => [f.type, f.requestId, f.value.service]), [[19, 1, "fetch"], [19, 2, "wdaSign"], [19, 3, "pairRecord.get"]]);
+  socket.receive(18, 2, { ok: false, error: "WDA signing is not available yet" });
+  socket.receive(18, 1, { ok: true, result: { status: 200, bodyBase64: "" } });
+  socket.receive(18, 99, { ok: true, result: null });
+  assert.deepEqual(await fetched, { status: 200, bodyBase64: "" });
+  await assert.rejects(failed, /WDA signing is not available yet/);
+  assert.equal(relay.closed, false, "a reply to an unknown call is ignored");
+  relay.close();
+  await assert.rejects(pending, /Relay closed/);
+  await assert.rejects(relay.service({ service: "fetch" }), /Relay closed/);
+});
 test("Android relay serializes actions, cancels queued work, and rejects duplicate action IDs without replay", async () => {
   let release; const gate = new Promise((resolve) => { release = resolve; }); const calls = [];
   const { socket, relay } = relayFixture(async (request) => { calls.push(request.op); if (request.op === "first") await gate; return { kind: "text", text: "ok" }; });

@@ -386,6 +386,23 @@ pub async fn install_ddi(
     handshake: &mut crate::rsd::RsdHandshake,
     assets: &Cryptex1Assets,
 ) -> Result<InstalledCryptex, IdeviceError> {
+    install_ddi_with(provider, handshake, assets, |request| async move { request.send().await }).await
+}
+
+/// [`install_ddi`] with the TSS request sent by `sign` (which answers Apple's parsed reply, see
+/// [`TSSRequest::parse_response`](crate::tss::TSSRequest::parse_response)): for callers that can't reach
+/// `gs.apple.com` themselves, like a web page going through its server.
+#[cfg(feature = "rsd")]
+pub async fn install_ddi_with<F, Fut>(
+    provider: &mut impl crate::provider::RsdProvider,
+    handshake: &mut crate::rsd::RsdHandshake,
+    assets: &Cryptex1Assets,
+    sign: F,
+) -> Result<InstalledCryptex, IdeviceError>
+where
+    F: FnOnce(crate::tss::TSSRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<plist::Value, IdeviceError>>,
+{
     use crate::RsdService as _;
 
     async fn client<P: crate::provider::RsdProvider>(
@@ -406,8 +423,7 @@ pub async fn install_ddi(
 
     let mut request = crate::tss::TSSRequest::new();
     request.add_cryptex1_tags(&assets.build_identity, &chip_instance, &nonce)?;
-    let response = request
-        .send()
+    let response = sign(request)
         .await?
         .into_dictionary()
         .ok_or(CryptexdError::MissingField("(TSS response)"))?;

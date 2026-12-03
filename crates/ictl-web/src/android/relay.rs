@@ -56,6 +56,9 @@ struct RelayState {
     execute: JsValue,
     options: JsValue,
     pending: HashMap<u32, JsValue>,
+    /// Service calls (frame 19) waiting for their reply (frame 18): resolve, reject
+    services: HashMap<u32, (JsValue, JsValue)>,
+    last_service: u32,
     last_id: u32,
     closed: bool,
     chain: Promise,
@@ -86,6 +89,8 @@ impl AndroidRelay {
                 execute,
                 options,
                 pending: HashMap::new(),
+                services: HashMap::new(),
+                last_service: 0,
                 last_id: 0,
                 closed: false,
                 chain: Promise::resolve(&JsValue::UNDEFINED),
@@ -179,6 +184,22 @@ impl AndroidRelay {
         if kind == 7 {
             return Err(error("Android relay rejected the connection"));
         }
+        if kind == 18 {
+            let waiting = self.inner.borrow_mut().services.remove(&id);
+            if let Some((resolve, reject)) = waiting {
+                if get(&value, "ok").as_bool() == Some(true) {
+                    let _ = apply(&resolve, &JsValue::UNDEFINED, &[get(&value, "result")]);
+                } else {
+                    let reason = text(&value, "error");
+                    let _ = apply(
+                        &reject,
+                        &JsValue::UNDEFINED,
+                        &[error(if reason.is_empty() { "Service call failed".into() } else { reason })],
+                    );
+                }
+            }
+            return Ok(());
+        }
         if kind == 16 {
             let abort = self.inner.borrow().pending.get(&id).cloned();
             if let Some(abort) = abort {
@@ -220,15 +241,49 @@ impl AndroidRelay {
         self.inner.borrow_mut().chain = next.unchecked_into();
         Ok(())
     }
+    /// A call to one of the gateway's services (frame 19, `{"service": …}`, see docs/v2-browser-stack.md):
+    /// resolves to its `result`, rejects with its `error`
+    pub fn service(&self, request: JsValue) -> Promise {
+        let (id, socket) = {
+            let mut i = self.inner.borrow_mut();
+            if i.closed {
+                return Promise::reject(&error("Relay closed"));
+            }
+            i.last_service = i.last_service.wrapping_add(1).max(1);
+            (i.last_service, i.socket.clone())
+        };
+        let inner = self.inner.clone();
+        Promise::new(&mut |resolve, reject| {
+            let sent = encode_frame(19.0, Some(id as f64), request.clone())
+                .and_then(|frame| call(&socket, "send", &[frame.into()]));
+            match sent {
+                Ok(_) => {
+                    inner.borrow_mut().services.insert(id, (resolve.into(), reject.into()));
+                }
+                Err(e) => {
+                    let _ = reject.call1(&JsValue::UNDEFINED, &e);
+                }
+            }
+        })
+    }
     pub fn close(&self) {
-        let (timer, reject, pending, socket) = {
+        let (timer, reject, pending, socket, services) = {
             let mut i = self.inner.borrow_mut();
             if i.closed {
                 return;
             }
             i.closed = true;
-            (i.timer.clone(), i.reject.clone(), std::mem::take(&mut i.pending), i.socket.clone())
+            (
+                i.timer.clone(),
+                i.reject.clone(),
+                std::mem::take(&mut i.pending),
+                i.socket.clone(),
+                std::mem::take(&mut i.services),
+            )
         };
+        for (_, reject) in services.values() {
+            let _ = apply(reject, &JsValue::UNDEFINED, &[error("Relay closed")]);
+        }
         clear_timer(&timer);
         let _ = apply(&reject, &JsValue::UNDEFINED, &[error("Android relay closed")]);
         for abort in pending.values() {

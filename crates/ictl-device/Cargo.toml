@@ -27,7 +27,8 @@ ictl-webinspector.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 
-# in the browser: the page brings its own usbmux transport over WebUSB; no TSS (no direct Apple HTTPS from a page)
+# in the browser: the page brings its own usbmux transport over WebUSB. cryptexd builds the DDI's TSS request, the
+# page sends it through its server (a page can't reach gs.apple.com: CORS, plain HTTP)
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 idevice = { version = "=0.1.68", default-features = false, features = [
     "wasm",
@@ -46,4 +47,5 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "dvt",
     "syslog_relay",
     "crashreportcopymobile",
+    "cryptexd",
 ] }

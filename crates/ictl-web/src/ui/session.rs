@@ -70,7 +70,9 @@ impl Platform {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Platform::Ios => "保持手机解锁，在手机上信任此电脑；首次连接会引导完成开发者模式与 WDA 签名。",
+            Platform::Ios => {
+                "iOS 27 及以上。保持手机解锁，在手机上信任此电脑，并在「设置 › 隐私与安全性」打开开发者模式；开发者镜像会自动挂载。"
+            }
             Platform::Android => {
                 "Android 8+：打开开发者选项和 USB 调试，在手机上允许 RSA 授权。请先退出本地 adb / scrcpy。"
             }

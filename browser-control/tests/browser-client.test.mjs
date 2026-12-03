@@ -668,3 +668,28 @@ test("a successful claim clears earlier diagnostics from unrelated connection er
   await assert.rejects(client.connect({ apiBase: 'http://cloud', accessToken: 'token' }), /later failure/);
   assert.ok(!client.snapshot().error.includes('configuration 1'));
 });
+
+test("iOS developer disk image files download through the gateway in 640 KiB ranges, 3 at a time, and reassemble", async () => {
+  const { ddiFile } = await import("../web/ios/bridge.mjs");
+  const file = Uint8Array.from({ length: 640 * 1024 * 4 + 1234 }, (_, i) => (i * 7) % 251);
+  const calls = []; let inFlight = 0, most = 0;
+  const relay = {
+    async service(call) {
+      calls.push(call); inFlight++; most = Math.max(most, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      const [, a, b] = call.headers.range.match(/bytes=(\d+)-(\d+)/).map(Number);
+      const body = file.subarray(a, Math.min(b + 1, file.length));
+      return { status: 206, headers: { "content-range": `bytes ${a}-${a + body.length - 1}/${file.length}` }, bodyBase64: Buffer.from(body).toString("base64") };
+    },
+  };
+  const got = await ddiFile(relay, "Image.dmg");
+  assert.deepEqual(Buffer.from(got), Buffer.from(file));
+  assert.equal(calls.length, 5);
+  assert.ok(most <= 3, `at most 3 parts at once, saw ${most}`);
+  assert.ok(calls.every((c) => c.service === "fetch" && c.url.endsWith("/Xcode_iOS_DDI_Cryptex/Image.dmg")));
+  const small = { async service() { return { status: 200, headers: {}, bodyBase64: Buffer.from("tiny").toString("base64") }; } };
+  assert.equal(Buffer.from(await ddiFile(small, "Image.dmg.root_hash")).toString(), "tiny");
+  const missing = { async service() { return { status: 404, headers: {}, bodyBase64: "" }; } };
+  await assert.rejects(ddiFile(missing, "nope"), /HTTP 404/);
+});

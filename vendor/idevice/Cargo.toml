@@ -141,7 +141,9 @@ display_stream = [
   "dep:web-time",
 ]
 crashreportcopymobile = ["afc"]
-cryptexd = ["xpc", "rsd", "tss"]
+# `cryptexd` builds the TSS request but leaves sending it to the caller (`install_ddi_with`); `tss` adds the
+# built-in HTTP client and `install_ddi`
+cryptexd = ["xpc", "rsd", "tss_request"]
 debug_proxy = []
 diagnostics_relay = []
 dvt = ["dep:ns-keyed-archive", "tokio/sync", "tokio/rt", "tokio/macros"]
@@ -253,7 +255,8 @@ tunnel_tcp_stack = ["dep:jktcp"]
 # `tokio/fs`, which doesn't compile on wasm32, so it is opt-in rather than
 # implied by `tunnel_tcp_stack`.
 tunnel_tcp_stack_pcap = ["tunnel_tcp_stack", "jktcp/pcap"]
-tss = ["dep:uuid", "_http"]
+tss_request = ["dep:uuid"]
+tss = ["tss_request", "_http"]
 tunneld = ["_serde_json", "_http"]
 usbmuxd = ["tokio/net", "dep:futures"]
 xpc = ["dep:indexmap", "dep:uuid", "dep:async-stream", "dep:futures"]
