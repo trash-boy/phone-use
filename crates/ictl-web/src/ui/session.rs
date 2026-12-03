@@ -1,0 +1,736 @@
+//! `DeviceSession`: the one place views talk to a phone.
+//!
+//! Views read the signals (`platform`, `state`, `info`, `frame`, `busy`) and call
+//! the async methods (`connect`, `tap`, `swipe`, `long_press`, `press`,
+//! `type_text`, `screenshot`). They never touch `BrowserClient`, HTTP routes or
+//! USB SDKs directly, so the executor behind a session can change without
+//! touching any view.
+//!
+//! ## Executors
+//!
+//! Today every platform runs through the gateway path ([`BrowserClient`]):
+//! `connect` opens WebUSB through the platform SDK bridge (`web/client.mjs`:
+//! the iOS usbmux SDK, Tango ADB for Android, the HDC bridge for HarmonyOS) and
+//! registers a gateway session; device operations are `POST
+//! /api/sessions/{id}/command` and frames come from `/preview` + `screen.jpg`
+//! (or the opt-in MJPEG stream on iOS). Android commands already execute in this
+//! page: the gateway relays them back over `/device/ws` to the `android` module.
+//!
+//! The v2 browser executors plug in at three marked points in this file
+//! (search for `EXECUTOR:`):
+//!
+//! 1. [`DeviceSession::connect`]: for iOS, build `crate::ios::IosDevice` from the
+//!    WebUSB device (`IosDevice::connect`) instead of the usbmux relay, and fill
+//!    [`DeviceInfo`] from `IosDevice::info`; HarmonyOS does the same with the
+//!    in-browser HDC executor. The gateway session is still created so AI tasks
+//!    and `/mcp` can reach the device through the executor frames (kind 14/15).
+//! 2. [`DeviceSession::command`]: manual operations can call the local executor
+//!    directly (USB latency) instead of the gateway round trip; keep running them
+//!    through `run` so they stay serialised with AI and setup actions.
+//! 3. [`DeviceSession::screenshot`] / [`Frame`]: `IosDevice::screenshot` (or a
+//!    decoded HEVC frame from the display stream) becomes a `Frame::Still` object
+//!    URL, and a WebCodecs live stream becomes a new `Frame` variant rendered by
+//!    `screen::LiveScreen`.
+
+use super::*;
+use crate::interaction::{Pointer, pointer_command};
+use std::{cell::RefCell, future::Future, rc::Rc};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Platform {
+    Ios,
+    Android,
+    Harmony,
+}
+impl Platform {
+    pub const ALL: [Platform; 3] = [Platform::Ios, Platform::Android, Platform::Harmony];
+    pub fn id(self) -> &'static str {
+        match self {
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+            Platform::Harmony => "harmony",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Platform::Ios => "iPhone / iPad",
+            Platform::Android => "Android",
+            Platform::Harmony => "HarmonyOS NEXT",
+        }
+    }
+    pub fn connect_label(self) -> &'static str {
+        match self {
+            Platform::Ios => "连接 iPhone",
+            Platform::Android => "连接 Android",
+            Platform::Harmony => "连接 HarmonyOS",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Platform::Ios => "保持手机解锁，在手机上信任此电脑；首次连接会引导完成开发者模式与 WDA 签名。",
+            Platform::Android => {
+                "Android 8+：打开开发者选项和 USB 调试，在手机上允许 RSA 授权。请先退出本地 adb / scrcpy。"
+            }
+            Platform::Harmony => {
+                "HarmonyOS 5+：打开开发者选项和 USB 调试并允许授权，无需安装 hdc。鸿蒙 2/3/4 请选 Android。"
+            }
+        }
+    }
+    /// Android and HarmonyOS have a system back key; iOS does not.
+    pub fn has_back(self) -> bool {
+        self != Platform::Ios
+    }
+}
+
+/// Connection lifecycle as the views see it.
+#[derive(Clone, PartialEq, Debug)]
+pub enum LinkState {
+    Idle,
+    /// A previous connection still owns the USB interface.
+    Releasing,
+    /// The browser USB chooser is open.
+    Selecting,
+    /// Trust / pairing / authorization on the phone.
+    Pairing,
+    /// Connected; the control service is still starting (label says which).
+    Setup(&'static str),
+    Ready,
+    /// The gateway session exists but the device is not reachable.
+    Offline,
+    Error(String),
+}
+impl LinkState {
+    pub fn label(&self) -> String {
+        match self {
+            LinkState::Idle => "未连接设备".into(),
+            LinkState::Releasing => "等待 USB 释放".into(),
+            LinkState::Selecting => "等待 USB 授权".into(),
+            LinkState::Pairing => "正在配对与准备".into(),
+            LinkState::Setup(label) => (*label).into(),
+            LinkState::Ready => "可以控制".into(),
+            LinkState::Offline => "设备离线".into(),
+            LinkState::Error(_) => "连接失败".into(),
+        }
+    }
+    /// CSS tone for status pills.
+    pub fn tone(&self) -> &'static str {
+        match self {
+            LinkState::Ready => "ok",
+            LinkState::Error(_) | LinkState::Offline => "error",
+            LinkState::Idle => "idle",
+            _ => "busy",
+        }
+    }
+    /// Still establishing the USB link (no gateway session yet).
+    pub fn connecting(&self) -> bool {
+        matches!(self, LinkState::Selecting | LinkState::Pairing)
+    }
+}
+
+#[derive(Clone, PartialEq, Default, Debug)]
+pub struct DeviceInfo {
+    pub name: String,
+    pub serial: String,
+    pub session_id: String,
+    pub device_id: String,
+    /// Latest transport progress line ("已连接服务器", "等待设备信任与配对", …).
+    pub transport: String,
+    pub warning: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Button {
+    Home,
+    Back,
+    Lock,
+    VolumeDown,
+    VolumeUp,
+}
+impl Button {
+    pub fn id(self) -> &'static str {
+        match self {
+            Button::Home => "home",
+            Button::Back => "back",
+            Button::Lock => "lock",
+            Button::VolumeDown => "volume_down",
+            Button::VolumeUp => "volume_up",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Button::Home => "主屏幕",
+            Button::Back => "返回",
+            Button::Lock => "锁屏",
+            Button::VolumeDown => "音量减",
+            Button::VolumeUp => "音量加",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Button::Home => "home",
+            Button::Back => "back",
+            Button::Lock => "lock",
+            Button::VolumeDown => "minus",
+            Button::VolumeUp => "plus",
+        }
+    }
+}
+
+/// A captured screen image: an object URL for `screen.jpg` or a data URL fallback.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Still {
+    pub src: String,
+    /// Capture metadata (timings, deviceId, elementsError, …) without the bytes.
+    pub meta: Value,
+}
+
+/// What the live view shows.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Frame {
+    Empty,
+    Still(Still),
+    /// Continuous MJPEG stream URL (iOS opt-in). Its pixels are scaled, so
+    /// pointer mapping uses the device screen size in points.
+    Stream(String),
+}
+
+/// A live MJPEG stream counts as stale after this long without a new frame.
+pub const LIVE_STALE_MS: u64 = 5000;
+
+#[derive(Clone, Copy)]
+pub struct DeviceSession {
+    client: StoredValue<BrowserClient, LocalStorage>,
+    actions: StoredValue<JsValue, LocalStorage>,
+    /// Raw `BrowserClient` view: phase, device, session, error, warning, ….
+    pub view: RwSignal<Value>,
+    /// `view.session`, memoised so reads borrow instead of cloning every poll.
+    pub session: Memo<Value>,
+    pub task: Memo<Value>,
+    pub platform: Memo<Option<Platform>>,
+    pub state: Memo<LinkState>,
+    pub info: Memo<DeviceInfo>,
+    pub frame: Memo<Frame>,
+    /// An action (manual, chat, setup) is in flight for this session.
+    pub busy: RwSignal<bool>,
+    still: RwSignal<Option<Still>>,
+    stream: RwSignal<String>,
+    pending_platform: RwSignal<Option<Platform>>,
+    /// Discards image loads that finish after a newer screen or a session change.
+    frame_generation: StoredValue<u64, LocalStorage>,
+    /// Session whose gateway has no `screen.jpg` route; skip straight to base64.
+    screen_jpg_unsupported: StoredValue<String, LocalStorage>,
+    /// Operation errors go here (the console shows them as toasts).
+    report: StoredValue<Rc<dyn Fn(String)>, LocalStorage>,
+}
+
+/// Release an object URL created for a screenshot; data URLs need no cleanup.
+fn revoke(source: &str) {
+    if source.starts_with("blob:") {
+        let _ = call(&get(&global(), "URL"), "revokeObjectURL", &[source.into()]);
+    }
+}
+
+impl DeviceSession {
+    pub(super) fn new(
+        client: BrowserClient,
+        actions: JsValue,
+        busy: RwSignal<bool>,
+        report: Rc<dyn Fn(String)>,
+    ) -> Self {
+        let view = RwSignal::new(value_from_js(client.snapshot()));
+        let session = Memo::new(move |_| view.with(|v| v["session"].clone()));
+        let pending_platform = RwSignal::new(None);
+        let platform = Memo::new(move |_| {
+            let id = session.with(|s| string(s, "platform"));
+            let id = if id.is_empty() { view.with(|v| string(&v["device"], "platform")) } else { id };
+            Platform::from_id(&id).or_else(|| pending_platform.get())
+        });
+        let state = Memo::new(move |_| {
+            view.with(|v| {
+                let s = &v["session"];
+                if !v["error"].is_null() {
+                    return LinkState::Error(match &v["error"] {
+                        Value::String(e) => e.clone(),
+                        other => string(other, "message"),
+                    });
+                }
+                match v["phase"].as_str().unwrap_or_default() {
+                    "selecting" => LinkState::Selecting,
+                    "pairing" => LinkState::Pairing,
+                    _ if s.is_null() => {
+                        if v["cleanupPending"] == true {
+                            LinkState::Releasing
+                        } else {
+                            LinkState::Idle
+                        }
+                    }
+                    _ if s["state"] != "connected" => LinkState::Offline,
+                    _ if s["ready"] != true => LinkState::Setup("原生服务启动中"),
+                    _ if s["daemon"]["state"]["state"] != "ready" => LinkState::Setup(match platform.get() {
+                        Some(Platform::Android) => "Android 控制准备中",
+                        Some(Platform::Harmony) => "HarmonyOS HDC 握手与授权中",
+                        _ => "WDA 准备中",
+                    }),
+                    _ if v["phase"] != "connected" => LinkState::Setup("正在连接"),
+                    _ => LinkState::Ready,
+                }
+            })
+        });
+        let info = Memo::new(move |_| {
+            view.with(|v| DeviceInfo {
+                name: string(&v["device"], "productName"),
+                serial: string(&v["device"], "serialNumber"),
+                session_id: string(&v["session"], "id"),
+                device_id: string(&v["session"], "deviceId"),
+                transport: string(v, "transportStatus"),
+                warning: string(v, "warning"),
+            })
+        });
+        let still = RwSignal::new(None::<Still>);
+        let stream = RwSignal::new(String::new());
+        let frame = Memo::new(move |_| {
+            let url = stream.get();
+            if !url.is_empty() { Frame::Stream(url) } else { still.get().map_or(Frame::Empty, Frame::Still) }
+        });
+        let device = Self {
+            client: StoredValue::new_local(client.clone()),
+            actions: StoredValue::new_local(actions),
+            view,
+            session,
+            task: Memo::new(move |_| session.with(|s| s["task"].clone())),
+            platform,
+            state,
+            info,
+            frame,
+            busy,
+            still,
+            stream,
+            pending_platform,
+            frame_generation: StoredValue::new_local(0),
+            screen_jpg_unsupported: StoredValue::new_local(String::new()),
+            report: StoredValue::new_local(report),
+        };
+        let subscription = client.clone();
+        // The subscription lives as long as the page.
+        let _ = client.subscribe(callback(move |_| {
+            view.set(value_from_js(subscription.snapshot()));
+            JsValue::UNDEFINED
+        }));
+        device.watch();
+        device
+    }
+
+    pub(super) fn client(self) -> BrowserClient {
+        self.client.get_value()
+    }
+    /// The task action queue (`run`, `stop`).
+    pub(super) fn actions(self) -> JsValue {
+        self.actions.get_value()
+    }
+    fn report(self, message: String) {
+        if !message.is_empty() {
+            (self.report.get_value())(message);
+        }
+    }
+    pub fn session_id(self) -> String {
+        self.session.with_untracked(|s| string(s, "id"))
+    }
+    pub(super) fn is_current(self, session_id: &str) -> bool {
+        !session_id.is_empty() && self.view.with_untracked(|v| v["session"]["id"] == session_id)
+    }
+    /// A gateway session exists or the USB link is being established.
+    pub fn occupied(self) -> bool {
+        !self.session.with(Value::is_null) || self.state.with(LinkState::connecting)
+    }
+    pub fn ready(self) -> bool {
+        self.state.with(|s| *s == LinkState::Ready)
+    }
+    /// An AI task owns the device.
+    pub fn task_running(self) -> bool {
+        self.task.with(|task| {
+            !task.is_null() && !["completed", "failed", "stopped"].contains(&task["state"].as_str().unwrap_or_default())
+        })
+    }
+    pub fn can_control(self) -> bool {
+        self.ready() && !self.task_running()
+    }
+    pub fn live(self) -> bool {
+        matches!(self.frame.get(), Frame::Stream(_))
+    }
+    /// The MJPEG stream delivered a frame recently.
+    pub fn live_fresh(self) -> bool {
+        self.session.with(|s| s["preview"]["ageMs"].as_u64().is_some_and(|age| age <= LIVE_STALE_MS))
+    }
+    /// Device screen size in points, oriented like the given image.
+    pub fn screen_points(self, landscape: bool) -> Option<(f64, f64)> {
+        self.session.with_untracked(|s| {
+            let screen = &s["daemon"]["persisted"]["screen"];
+            let (w, h) = (screen["width"].as_f64()?, screen["height"].as_f64()?);
+            Some(if landscape { (h.max(w), h.min(w)) } else { (h.min(w), h.max(w)) })
+        })
+    }
+
+    /// Run a gateway operation through the shared action queue: one at a time per
+    /// session, `busy` while running, errors reported, session refreshed after.
+    pub(super) fn run(self, operation: impl FnOnce(BrowserClient) -> Promise + 'static) -> impl Future<Output = ()> {
+        let mut operation = Some(operation);
+        let client = self.client();
+        let action = callback(move |_| {
+            operation.take().map(|operation| operation(client.clone()).into()).unwrap_or(JsValue::UNDEFINED)
+        });
+        let pending = call(&self.actions.get_value(), "run", &[action]);
+        async move {
+            if let Ok(pending) = pending {
+                let _ = resolved(pending).await;
+            }
+        }
+    }
+
+    /// Open the USB chooser and start a session. The chooser is dispatched
+    /// synchronously, so call this directly from the click handler.
+    pub fn connect(
+        self,
+        platform: Platform,
+        access_token: String,
+        api_base: String,
+    ) -> impl Future<Output = Result<(), String>> {
+        self.clear_frame();
+        self.pending_platform.set(Some(platform));
+        // EXECUTOR: iOS (`crate::ios::IosDevice::connect`) and the HarmonyOS
+        // executor take over the USB device here; BrowserClient keeps creating the
+        // gateway session and executor relay.
+        let pending = self
+            .client()
+            .connect(json(value!({"apiBase": api_base, "accessToken": access_token, "platform": platform.id()})));
+        async move { resolved(pending.into()).await.map(|_| ()).map_err(|e| message(&e)) }
+    }
+    pub fn disconnect(self) {
+        self.clear_frame();
+        self.pending_platform.set(None);
+        let _ = self.client().disconnect();
+    }
+
+    pub async fn tap(self, x: f64, y: f64) -> Result<(), String> {
+        self.command("iphone_tap", value!({"x": x, "y": y})).await
+    }
+    pub async fn long_press(self, x: f64, y: f64, seconds: f64) -> Result<(), String> {
+        self.command("iphone_long_press", value!({"x": x, "y": y, "seconds": seconds})).await
+    }
+    pub async fn swipe(self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<(), String> {
+        self.command(
+            "iphone_swipe",
+            value!({"from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1, "seconds": seconds}),
+        )
+        .await
+    }
+    /// Tap, long-press or swipe, classified from a pointer down/up pair.
+    pub async fn gesture(self, start: Pointer, end: Pointer) -> Result<(), String> {
+        let Some(command) = pointer_command(start, end) else {
+            return Ok(());
+        };
+        let args = &command["args"];
+        let n = |key: &str| args[key].as_f64().unwrap_or_default();
+        match command["tool"].as_str() {
+            Some("iphone_tap") => self.tap(n("x"), n("y")).await,
+            Some("iphone_long_press") => self.long_press(n("x"), n("y"), n("seconds")).await,
+            _ => self.swipe((n("from_x"), n("from_y")), (n("to_x"), n("to_y")), n("seconds")).await,
+        }
+    }
+    pub async fn press(self, button: Button) -> Result<(), String> {
+        self.command("iphone_press_button", value!({"button": button.id()})).await
+    }
+    pub async fn type_text(self, text: String) -> Result<(), String> {
+        self.command("iphone_type_text", value!({"text": text, "submit": false})).await
+    }
+    /// Capture a fresh screen into `frame`.
+    pub async fn screenshot(self) -> Result<(), String> {
+        let session_id = self.session_id();
+        if session_id.is_empty() {
+            return Err("请先连接设备".into());
+        }
+        let outcome = Rc::new(RefCell::new(None));
+        let slot = outcome.clone();
+        self.run(move |client| {
+            if !self.is_current(&session_id) {
+                return Promise::resolve(&JsValue::UNDEFINED);
+            }
+            // EXECUTOR: a local executor's screenshot (or a decoded live-stream frame) goes here.
+            let pending = client.screen(self.lean_screen(&session_id));
+            future_to_promise(async move {
+                let result = resolved(pending.into()).await;
+                *slot.borrow_mut() = Some(result.as_ref().map(|_| ()).map_err(message));
+                self.accept_screen(&session_id, result?);
+                Ok(JsValue::UNDEFINED)
+            })
+        })
+        .await;
+        outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
+    }
+
+    /// One manual device operation, then a fresh screen.
+    async fn command(self, tool: &'static str, args: Value) -> Result<(), String> {
+        if !untrack(|| self.can_control()) || self.busy.get_untracked() {
+            return Err("设备当前不可操作".into());
+        }
+        let session_id = self.session_id();
+        let outcome = Rc::new(RefCell::new(None));
+        let slot = outcome.clone();
+        self.run(move |client| {
+            if !self.is_current(&session_id) {
+                return Promise::resolve(&JsValue::UNDEFINED);
+            }
+            // EXECUTOR: dispatch to the in-browser executor instead of the gateway route.
+            let pending = client.command(tool.into(), json(args));
+            future_to_promise(async move {
+                let result = async {
+                    let result = resolved(pending.into()).await?;
+                    if !self.is_current(&session_id) {
+                        return Ok(());
+                    }
+                    if text(&result, "kind") == "error" {
+                        let reason = text(&result, "message");
+                        return Err(error(if reason.is_empty() {
+                            "设备操作失败。已经发出的操作不会自动重试。".into()
+                        } else {
+                            reason
+                        }));
+                    }
+                    self.accept_screen(
+                        &session_id,
+                        resolved(client.screen(self.lean_screen(&session_id)).into()).await?,
+                    );
+                    Ok(())
+                }
+                .await;
+                *slot.borrow_mut() = Some(result.as_ref().map(|_| ()).map_err(message));
+                result.map(|_| JsValue::UNDEFINED)
+            })
+        })
+        .await;
+        outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
+    }
+
+    /// Start the iOS MJPEG stream.
+    pub async fn start_live(self) -> Result<(), String> {
+        let session_id = self.session_id();
+        let url = resolved(self.client().preview_stream().into()).await.map_err(|e| message(&e))?;
+        if self.is_current(&session_id) {
+            self.stream.set(url.as_string().unwrap_or_default());
+        }
+        Ok(())
+    }
+    pub fn stop_live(self) {
+        self.stream.set(String::new());
+        let pending = self.client().stop_preview();
+        spawn_local(async move {
+            let _ = resolved(pending.into()).await;
+        });
+    }
+
+    /// Drop the shown frame and any image load still in flight.
+    fn clear_frame(self) {
+        self.frame_generation.update_value(|g| *g += 1);
+        self.stream.set(String::new());
+        if let Some(old) = self.still.get_untracked() {
+            revoke(&old.src);
+        }
+        self.still.set(None);
+    }
+    /// Whether previews can omit the base64 image because `screen.jpg` serves it.
+    fn lean_screen(self, session_id: &str) -> bool {
+        self.screen_jpg_unsupported.get_value() != session_id
+    }
+    fn accept_screen(self, session_id: &str, screen: JsValue) {
+        if !self.is_current(session_id) || screen.is_null() || screen.is_undefined() {
+            return;
+        }
+        // Keep the base64 payload as a JS handle: it is only copied into WASM for
+        // the fallback data URL. The displayed image comes from `screen.jpg`.
+        let base64 = get(&screen, "imageBase64");
+        let metadata = copy(&screen);
+        let _ = js_sys::Reflect::delete_property(metadata.unchecked_ref::<js_sys::Object>(), &"imageBase64".into());
+        let meta = value_from_js(metadata);
+        if meta.is_null() || meta["deviceId"] != self.session.with_untracked(|s| s["deviceId"].clone()) {
+            return;
+        }
+        self.frame_generation.update_value(|g| *g += 1);
+        let generation = self.frame_generation.get_value();
+        let session_id = session_id.to_string();
+        let blob = self.lean_screen(&session_id).then(|| self.client().screen_image());
+        spawn_local(async move {
+            let source = match blob {
+                Some(pending) => match resolved(pending.into()).await {
+                    Ok(url) => url.as_string(),
+                    Err(e) => {
+                        // Older gateways: remember for this session and use the JSON image.
+                        if truth(&get(&e, "unsupported")) {
+                            self.screen_jpg_unsupported.set_value(session_id.clone());
+                        }
+                        None
+                    }
+                },
+                None => None,
+            };
+            // A lean preview has no base64: keep the current frame; the next capture
+            // asks for the JSON image if the route turned out to be unsupported.
+            let Some(src) = source.or_else(|| base64.as_string().map(|b| format!("data:image/jpeg;base64,{b}"))) else {
+                return;
+            };
+            if self.frame_generation.get_value() != generation || !self.is_current(&session_id) {
+                revoke(&src);
+                return;
+            }
+            if let Some(old) = self.still.get_untracked() {
+                revoke(&old.src);
+            }
+            self.still.set(Some(Still { src, meta }));
+        });
+    }
+    /// Fire-and-forget capture used by the automatic refresh paths.
+    fn capture(self, session_id: String) {
+        let pending = self.client().screen(self.lean_screen(&session_id));
+        spawn_local(async move {
+            if let Ok(image) = resolved(pending.into()).await {
+                self.accept_screen(&session_id, image);
+            }
+        });
+    }
+
+    /// Session lifecycle effects: status polling, and the automatic frame updates
+    /// (task observations, finished external MCP calls, stale live streams).
+    fn watch(self) {
+        let session_id = Memo::new(move |_| self.session.with(|s| string(s, "id")));
+        // A stream belongs to one session and is never restarted automatically.
+        Effect::new(move |_| {
+            let _ = session_id.get();
+            self.stream.set(String::new());
+        });
+        // Show every task observation as the model receives it. While a task owns the
+        // device, `/preview` returns the gateway's cached observation without a capture.
+        // When the task ends, one on-demand frame shows the final result.
+        let task_frame = Memo::new(move |_| {
+            let ended = !self.task.with(Value::is_null) && !self.task_running();
+            self.task.with(|task| {
+                let observation = string(task, "observationId");
+                let captured = ended || (!observation.is_empty() && task["state"] != "observing");
+                (session_id.get(), string(task, "id"), observation, captured)
+            })
+        });
+        Effect::new(move |_| {
+            let (session, task, _, captured) = task_frame.get();
+            let android = untrack(|| self.platform.get() == Some(Platform::Android));
+            if session.is_empty() || task.is_empty() || !captured || android || untrack(|| !self.ready()) {
+                return;
+            }
+            self.capture(session);
+        });
+        // Refresh the frame whenever an external MCP tool call finishes.
+        let mcp_done = Memo::new(move |_| {
+            self.session.with(|s| {
+                let revision = s["mcpActivity"]["revision"].as_u64().unwrap_or(0);
+                let running = s["mcpActivity"]["events"]
+                    .as_array()
+                    .and_then(|a| a.last())
+                    .is_some_and(|e| e["status"] == "running");
+                (session_id.get(), revision, running)
+            })
+        });
+        let last_mcp = StoredValue::new_local((String::new(), 0u64));
+        Effect::new(move |_| {
+            let (session, revision, running) = mcp_done.get();
+            let (previous_session, previous) = last_mcp.get_value();
+            if session.is_empty() || previous_session != session {
+                last_mcp.set_value((session, revision));
+                return;
+            }
+            if revision == 0 || revision <= previous || running {
+                return;
+            }
+            last_mcp.set_value((session.clone(), revision));
+            if untrack(|| !self.ready() || self.task_running() || !self.stream.get().is_empty()) {
+                return;
+            }
+            self.capture(session);
+        });
+        // A multipart response can stay open across upstream retries without an error
+        // event, so a stream without frames for 5 s is released and one screenshot
+        // replaces it.
+        let stream_started = StoredValue::new_local((String::new(), 0.0));
+        Effect::new(move |_| {
+            self.view.track();
+            let url = self.stream.get();
+            if url.is_empty() {
+                stream_started.set_value((String::new(), 0.0));
+                return;
+            }
+            let (previous, mut started) = stream_started.get_value();
+            if previous != url {
+                started = now();
+                stream_started.set_value((url, started));
+            }
+            if now() - started >= LIVE_STALE_MS as f64 && !untrack(|| self.live_fresh()) {
+                self.report("实时画面暂停（链路拥塞或无新帧），已改回截图".into());
+                self.stop_live();
+                if untrack(|| self.can_control()) {
+                    spawn_local(async move {
+                        let _ = self.screenshot().await;
+                    });
+                }
+            }
+        });
+        let poll_stop = StoredValue::new_local(JsValue::NULL);
+        let stop_polling = move || {
+            let previous = poll_stop.get_value();
+            if previous.is_function() {
+                let _ = apply(&previous, &JsValue::UNDEFINED, &[]);
+            }
+            poll_stop.set_value(JsValue::NULL);
+        };
+        Effect::new(move |_| {
+            let id = session_id.get();
+            self.busy.set(false); // An old session's pending capture cannot block this one.
+            stop_polling();
+            if id.is_empty() {
+                self.clear_frame();
+                return;
+            }
+            let origin = id;
+            let stop = start_session_polling(
+                self.client().into(),
+                obj(&[
+                    // iPhone captures are explicit or task-driven; idle status polling
+                    // must not create screenshot traffic on the shared USB link.
+                    ("screenshots", (untrack(|| self.platform.get()) == Some(Platform::Android)).into()),
+                    (
+                        "onScreen",
+                        callback(move |image| {
+                            if image.is_null() {
+                                self.clear_frame();
+                            } else {
+                                self.accept_screen(&origin, image);
+                            }
+                            JsValue::UNDEFINED
+                        }),
+                    ),
+                    (
+                        "onError",
+                        callback(move |e| {
+                            self.report(e.as_string().unwrap_or_default());
+                            JsValue::UNDEFINED
+                        }),
+                    ),
+                ]),
+            );
+            poll_stop.set_value(stop);
+        });
+        let close = callback(move |_| {
+            self.disconnect();
+            stop_polling();
+            JsValue::UNDEFINED
+        });
+        let _ = call(&global(), "addEventListener", &["pagehide".into(), close]);
+    }
+}

@@ -16,13 +16,13 @@ pub(super) struct TaskImages {
     error: RwSignal<String>,
 }
 impl TaskImages {
-    pub fn new(ui: Ui) -> Self {
+    pub fn new(c: Console) -> Self {
         let images = Self {
             entries: RwSignal::new(vec![]),
             uploading: RwSignal::new(false),
             error: RwSignal::new(String::new()),
         };
-        let session = Memo::new(move |_| ui.session.with(|s| string(s, "id")));
+        let session = Memo::new(move |_| c.device.session.with(|s| string(s, "id")));
         Effect::new(move |_| {
             let _ = session.get();
             images.entries.set(vec![]);
@@ -38,11 +38,11 @@ impl TaskImages {
         let ids: Vec<_> = self.entries.get_untracked().into_iter().map(|i| i.id).collect();
         if ids.is_empty() { JsValue::UNDEFINED } else { json(value!(ids)) }
     }
-    pub fn add(self, ui: Ui, files: FileList) {
+    pub fn add(self, c: Console, files: FileList) {
         if self.uploading.get_untracked() {
             return;
         }
-        let session = ui.session.with(|s| string(s, "id"));
+        let session = c.device.session_id();
         if session.is_empty() {
             self.error.set("请连接手机后添加图片".into());
             return;
@@ -55,7 +55,7 @@ impl TaskImages {
         self.error.set(String::new());
         spawn_local(async move {
             for file in files {
-                if !ui.current_session(&session) {
+                if !c.device.is_current(&session) {
                     return;
                 }
                 let result = async {
@@ -73,17 +73,16 @@ impl TaskImages {
                         return Err(error("最多添加 6 张图片，总计不能超过 20 MiB"));
                     }
                     let bytes = resolved(file.array_buffer().into()).await?;
-                    if !ui.current_session(&session) {
+                    if !c.device.is_current(&session) {
                         return Ok(());
                     }
                     let data =
                         base64::engine::general_purpose::STANDARD.encode(js_sys::Uint8Array::new(&bytes).to_vec());
                     let name = file.name();
-                    let uploaded = resolved(
-                        ui.client.get_value().upload_attachment(name.clone(), mime.clone(), data.clone()).into(),
-                    )
-                    .await?;
-                    if ui.current_session(&session) {
+                    let uploaded =
+                        resolved(c.device.client().upload_attachment(name.clone(), mime.clone(), data.clone()).into())
+                            .await?;
+                    if c.device.is_current(&session) {
                         self.entries.update(|entries| {
                             entries.push(Image {
                                 id: text(&uploaded, "id"),
@@ -97,28 +96,28 @@ impl TaskImages {
                 }
                 .await;
                 if let Err(e) = result {
-                    if ui.current_session(&session) {
+                    if c.device.is_current(&session) {
                         self.error.set(message(&e));
                     }
                     break;
                 }
             }
-            if ui.current_session(&session) {
+            if c.device.is_current(&session) {
                 self.uploading.set(false);
             }
         });
     }
-    fn remove(self, ui: Ui, id: String) {
+    fn remove(self, c: Console, id: String) {
         if self.uploading.get_untracked() {
             return;
         }
-        let session = ui.session.with(|s| string(s, "id"));
+        let session = c.device.session_id();
         self.uploading.set(true);
         self.error.set(String::new());
-        let pending = ui.client.get_value().delete_attachment(id.clone());
+        let pending = c.device.client().delete_attachment(id.clone());
         spawn_local(async move {
             let result = resolved(pending.into()).await;
-            if !ui.current_session(&session) {
+            if !c.device.is_current(&session) {
                 return;
             }
             match result {
@@ -130,25 +129,37 @@ impl TaskImages {
     }
 }
 
+/// Add-image button for the composer toolbar.
 #[component]
-pub(super) fn ImageInputs(ui: Ui, images: TaskImages) -> impl IntoView {
+pub(super) fn ImagePicker(c: Console, images: TaskImages) -> impl IntoView {
     view! {
-        <div class="task-images">
-            <label class="image-picker">
-                <Icon name="image" />
-                "添加图片"
-                <input type="file" accept="image/jpeg,image/png" multiple
-                    aria-label="添加任务图片"
-                    disabled=move || images.uploading.get() || ui.session.with(Value::is_null)
-                    on:change=move |event| {
-                        if let Some(input) = event.current_target().and_then(|v| v.dyn_into::<HtmlInputElement>().ok()) {
-                            if let Some(files) = input.files() { images.add(ui, files); }
-                            input.set_value("");
+        <label class="image-picker icon-button" title="添加图片（也可粘贴或拖入）">
+            <Icon name="image" />
+            <span class="sr-only">"添加图片"</span>
+            <input
+                type="file"
+                accept="image/jpeg,image/png"
+                multiple
+                aria-label="添加任务图片"
+                disabled=move || images.uploading.get() || c.device.session.with(Value::is_null)
+                on:change=move |event| {
+                    if let Some(input) = event.current_target().and_then(|v| v.dyn_into::<HtmlInputElement>().ok()) {
+                        if let Some(files) = input.files() {
+                            images.add(c, files);
                         }
+                        input.set_value("");
                     }
-                />
-            </label>
-            <span class="field-hint">{move || if images.uploading.get() { "图片上传中…" } else { "可粘贴或拖入图片 · 最多 6 张 · 单张 5 MiB" }}</span>
+                }
+            />
+        </label>
+    }
+}
+
+/// Selected reference images and upload status above the composer input.
+#[component]
+pub(super) fn Thumbnails(c: Console, images: TaskImages) -> impl IntoView {
+    view! {
+        <Show when=move || images.uploading.get() || !images.entries.with(Vec::is_empty)>
             <div class="image-thumbnails">
                 {move || images.entries.get().into_iter().map(|image| {
                     let id = image.id.clone();
@@ -156,13 +167,24 @@ pub(super) fn ImageInputs(ui: Ui, images: TaskImages) -> impl IntoView {
                         <figure>
                             <img src=image.preview alt=image.name.clone() />
                             <figcaption>{image.name}</figcaption>
-                            <button type="button" aria-label="移除图片" disabled=move || images.uploading.get()
-                                on:click=move |_| images.remove(ui, id.clone())><Icon name="close" /></button>
+                            <button
+                                type="button"
+                                aria-label="移除图片"
+                                disabled=move || images.uploading.get()
+                                on:click=move |_| images.remove(c, id.clone())
+                            >
+                                <Icon name="close" />
+                            </button>
                         </figure>
                     }
                 }).collect_view()}
+                <Show when=move || images.uploading.get()>
+                    <span class="hint">"图片上传中…"</span>
+                </Show>
             </div>
-            <Show when=move || !images.error.get().is_empty()><p class="inline-error" role="alert">{move || images.error.get()}</p></Show>
-        </div>
+        </Show>
+        <Show when=move || !images.error.get().is_empty()>
+            <p class="inline-error" role="alert">{move || images.error.get()}</p>
+        </Show>
     }
 }

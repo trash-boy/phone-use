@@ -1,9 +1,10 @@
 use super::*;
 #[component]
-pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
+pub(super) fn SetupPanel(c: Console) -> impl IntoView {
     let line = RwSignal::new(String::new());
     let transcript = NodeRef::<leptos::html::Pre>::new();
-    let setup = move || ui.session.read()["setup"].clone();
+    let d = c.device;
+    let setup = move || d.session.with(|s| s["setup"].clone());
     let running = move || setup()["state"] == "running";
     let transcript_text = Memo::new(move |_| string(&setup(), "transcript"));
     Effect::new(move |_| {
@@ -13,12 +14,9 @@ pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
         }
     });
     view! {
-        <section class="setup-card card" aria-labelledby="setup-heading">
-            <div class="card-header">
-                <div>
-                    <span class="section-label">"设备准备"</span>
-                    <h2 id="setup-heading">"授权与安装向导"</h2>
-                </div>
+        <section class="setup-card" aria-labelledby="setup-heading">
+            <div class="setup-header">
+                <h3 id="setup-heading">"授权与安装向导"</h3>
                 <span class=move || {
                     format!("badge {}", if running() { "pending" } else { "" })
                 }>
@@ -32,7 +30,7 @@ pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
                     }}
                 </span>
             </div>
-            <p class="card-description">
+            <p class="hint">
                 "先解锁手机并信任电脑，再按提示开启开发者模式。Apple ID 用于申请开发证书并给 WDA 控制组件签名，让 iOS 允许它运行。验证和签名由当前服务器处理，后续连接会复用有效签名。"
             </p>
             <pre
@@ -60,9 +58,9 @@ pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
                         <button
                             class="button secondary"
                             disabled=move || {
-                                ui.busy.get() || ui.running() || setup()["state"] == "stopping"
+                                d.busy.get() || c.running() || setup()["state"] == "stopping"
                             }
-                            on:click=move |_| ui.run(|client| client.start_setup())
+                            on:click=move |_| spawn_local(d.run(|client| client.start_setup()))
                         >
                             {move || {
                                 if setup()["state"] == "idle" {
@@ -79,14 +77,14 @@ pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
                     class="setup-input"
                     on:submit=move |e| {
                         e.prevent_default();
-                        if line.get_untracked().is_empty() || ui.busy.get_untracked()
-                            || ui.running()
+                        if line.get_untracked().is_empty() || d.busy.get_untracked()
+                            || c.running()
                         {
                             return;
                         }
                         let value = line.get_untracked();
                         line.set(String::new());
-                        ui.run(move |client| client.setup_input(value));
+                        spawn_local(d.run(move |client| client.setup_input(value)));
                     }
                 >
                     <label for="setup-line">"仅在向导提示输入时提交"</label>
@@ -104,12 +102,12 @@ pub(super) fn SetupPanel(ui: Ui) -> impl IntoView {
                         <button
                             class="button secondary"
                             type="submit"
-                            disabled=move || ui.busy.get() || ui.running() || line.get().is_empty()
+                            disabled=move || d.busy.get() || c.running() || line.get().is_empty()
                         >
                             "提交"
                         </button>
                     </div>
-                    <p class="field-hint">
+                    <p class="hint">
                         "提交后立即清空。页面不保存输入内容。"
                     </p>
                 </form>

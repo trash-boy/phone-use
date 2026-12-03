@@ -1,0 +1,77 @@
+//! 设备 tab: connection details, iOS setup wizard, disconnect and sign out.
+
+use super::session::{LinkState, Platform};
+use super::*;
+
+#[component]
+pub(super) fn DevicePanel(c: Console) -> impl IntoView {
+    let d = c.device;
+    let row = |label: &'static str, value: Signal<String>, mono: bool| {
+        view! {
+            <Show when=move || !value.with(String::is_empty)>
+                <div class="info-row">
+                    <dt>{label}</dt>
+                    <dd class:mono=mono>{move || value.get()}</dd>
+                </div>
+            </Show>
+        }
+    };
+    let show_setup = move || {
+        d.platform.get() == Some(Platform::Ios)
+            && !d.session.with(Value::is_null)
+            && (!d.ready() || d.session.with(|s| !string(&s["setup"], "transcript").is_empty()))
+    };
+    view! {
+        <section class="device-panel" aria-labelledby="device-heading">
+            <header class="panel-header">
+                <h2 id="device-heading">"设备"</h2>
+                <span class=move || format!("status-pill {}", d.state.with(|s| s.tone()))>
+                    <span class="dot" aria-hidden="true" />
+                    {move || d.state.with(|s| s.label())}
+                </span>
+            </header>
+            <dl class="info-list">
+                {row("系统", Signal::derive(move || d.platform.get().map_or("", Platform::label).into()), false)}
+                {row("名称", Signal::derive(move || d.info.with(|i| i.name.clone())), false)}
+                {row("序列号", Signal::derive(move || d.info.with(|i| i.serial.clone())), true)}
+                {row("会话", Signal::derive(move || d.info.with(|i| i.session_id.clone())), true)}
+                {row("链路", Signal::derive(move || d.info.with(|i| i.transport.clone())), false)}
+                <Show when=move || d.occupied()>
+                    {row("服务器", Signal::derive(move || c.origin()), true)}
+                </Show>
+            </dl>
+            <Show when=move || !d.occupied()>
+                <div class="field">
+                    <label class="field-label" for="server-url">"服务器地址"</label>
+                    <input
+                        id="server-url"
+                        type="url"
+                        placeholder="留空使用当前网站"
+                        autocomplete="off"
+                        spellcheck="false"
+                        prop:value=move || c.base.get()
+                        on:input=move |e| c.base.set(event_target_value(&e))
+                    />
+                </div>
+            </Show>
+            <Show when=move || !d.info.with(|i| i.warning.is_empty())>
+                <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
+            </Show>
+            <Show when=show_setup>
+                <setup::SetupPanel c />
+            </Show>
+            <div class="button-row">
+                <Show when=move || d.occupied()>
+                    <button class="button secondary" on:click=move |_| d.disconnect()>
+                        {move || if d.state.with(LinkState::connecting) { "取消连接" } else { "断开连接" }}
+                    </button>
+                </Show>
+                <button class="button ghost" on:click=move |_| c.logout()>"退出登录"</button>
+            </div>
+            <p class="hint">
+                <Icon name="shield" />
+                "USB 数据只经过此浏览器；关闭或刷新页面会断开设备。"
+            </p>
+        </section>
+    }
+}
