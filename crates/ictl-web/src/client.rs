@@ -452,6 +452,43 @@ impl BrowserClient {
             Ok(value)
         })
     }
+    /// Streamable-HTTP MCP URL for the active browser session (no secret token).
+    #[wasm_bindgen(js_name=mcpEndpoint)]
+    pub fn mcp_endpoint(&self) -> Option<String> {
+        let attempt = self.inner.borrow().attempt.clone()?;
+        let a = attempt.borrow();
+        if a.cancelled {
+            return None;
+        }
+        let sid = text(&a.session, "id");
+        if sid.is_empty() {
+            return None;
+        }
+        let base = if a.base.is_empty() {
+            text(&get(&global(), "location"), "origin").trim_end_matches('/').to_string()
+        } else {
+            a.base.trim_end_matches('/').to_string()
+        };
+        if base.is_empty() { None } else { Some(format!("{base}/api/sessions/{sid}/mcp")) }
+    }
+    /// Copyable `claude mcp add` command scoped to the active browser session.
+    /// Kept out of the DOM and view snapshots so the session token is not exposed on screen.
+    #[wasm_bindgen(js_name=mcpClaudeCommand)]
+    pub fn mcp_claude_command(&self) -> Option<String> {
+        let url = self.mcp_endpoint()?;
+        let attempt = self.inner.borrow().attempt.clone()?;
+        let a = attempt.borrow();
+        let token = text(&a.session, "token");
+        if a.cancelled || token.is_empty() {
+            return None;
+        }
+        let esc = |s: &str| s.replace('\'', "'\\''");
+        Some(format!(
+            "claude mcp add --transport http phone '{}' --header 'Authorization: Bearer {}'",
+            esc(&url),
+            esc(&token)
+        ))
+    }
 }
 impl BrowserClient {
     fn current(&self, a: &Rc<RefCell<Attempt>>) -> bool {

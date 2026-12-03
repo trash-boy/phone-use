@@ -150,6 +150,23 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 任务模型下拉框来自同一 `LLM_BASE_URL` 的 `/models`，API key 仅由服务器发送。列表成功缓存 60 秒，失败缓存 15 秒，失败时提示并保留默认模型或上次列表。可点「刷新列表」重新读取服务器当前列表。所有返回的合法模型 ID 均可选择，账号权限、结构化输出支持和模型可用性取决于服务商。任务创建可携带 `model`，服务器校验它属于模型列表或默认模型；省略则使用 `LLM_MODEL`。每个任务固定自己的模型，运行期间下拉框禁用，执行记录展示本次模型。切换不会修改其他设备或任务的默认模型。
 
+## 外部 AI / Remote MCP 接入
+
+网关直接提供 Streamable-HTTP MCP 端点，供 Claude Code、Codex、Cursor、飞书机器人或自动化脚本远程驱动当前通过浏览器接入的 iPhone / Android 真机（复用网关的控制准入锁、队列与网页画面同步；不包含读服务器本地文件的开发者工具，并限制 `iphone_open_url` 仅允许 `http/https/tel/sms/mailto`）：
+
+1. **全局设备池入口 `/mcp`**（一次配置，手机重连免改）
+   - 鉴权：`Authorization: Bearer <CONTROL_ACCESS_TOKEN>`
+   - 单台手机在线时自动路由；多台在线时使用 `iphone_list_devices` 查看并调用 `iphone_select_device`（按 `deviceId` / session ID / `auto`）切换，或在请求头传 `X-Phone-Session: <session_id>` 指定设备。
+   ```bash
+   claude mcp add --transport http phone https://phone.example.com/mcp \
+     --header "Authorization: Bearer <CONTROL_ACCESS_TOKEN>"
+   ```
+2. **单会话最小权限入口 `/api/sessions/<session_id>/mcp`**
+   - 鉴权：`Authorization: Bearer <session_token>`（可在网页「连接设备」弹窗中一键复制 `claude mcp add` 命令）。
+   - 权限严格限定到该会话的单一设备，浏览器断开或删除会话后立即失效。
+3. **设备发现 API `GET /api/sessions`**
+   - 鉴权：`Authorization: Bearer <CONTROL_ACCESS_TOKEN>`，返回活跃设备元数据（`id`、`deviceId`、`platform`、`state`、`ready`、`busy`），不返回任何会话令牌。
+
 ## Linux 部署
 
 Dockerfile 从当前源码构建 Rust 网关和原生引擎，包含本地已验证的原生修复，复用 `ghcr.io/derrors/iphone-control:0.1.4` 的 Appium 未签名 WDA、资源和许可证，并为网关新增依赖生成许可证清单。Rust/WASM 阶段编译 Leptos 页面与浏览器控制逻辑，Node 阶段打包 SDK、WASM、CSS 和静态资源。运行阶段包含 Python CPU OCR 依赖、已下载的 OCR 模型和两个 Rust 可执行文件。服务端没有 USB 设备挂载，也不需要 privileged 或系统 usbmuxd；USB 在用户 Mac 浏览器中，通过 WSS 转发到各会话的虚拟 mux。服务器需要能访问 Apple、签名相关服务、设备支持资源以及模型服务商。

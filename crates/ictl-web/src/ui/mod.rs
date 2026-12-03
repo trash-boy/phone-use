@@ -101,6 +101,12 @@ impl Ui {
     pub fn session_id(self) -> String {
         self.session.with_untracked(|s| string(s, "id"))
     }
+    pub fn mcp_endpoint(self) -> Option<String> {
+        self.client.get_value().mcp_endpoint()
+    }
+    pub fn mcp_claude_command(self) -> Option<String> {
+        self.client.get_value().mcp_claude_command()
+    }
     pub fn run(self, operation: impl FnOnce(BrowserClient) -> Promise + 'static) {
         let mut operation = Some(operation);
         let action = callback(move |_| {
