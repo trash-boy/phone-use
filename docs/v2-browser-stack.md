@@ -44,6 +44,51 @@ Same frames Android used in v1 (`crates/ictl-gateway/src/relay.rs` `Frame`):
 The gateway keeps one `BrowserController` per session for every platform (replaces `NativeController`,
 `HarmonyController`, the iOS raw relay, `mux.rs` and the per-device native daemon process).
 
+#### As implemented in the gateway (phase 4)
+
+Every frame has the 16-byte header (`1, kind, 0, 0, requestId u32 BE, streamId u32 BE = 0, length u32 BE`) and a JSON
+payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs` (executor + events),
+`services.rs` (service calls), `gateway.rs` (session wiring).
+
+- **1** browser → gateway, first frame: DeviceHello `{"platform"?, "serialNumber", "vendorId", "productId", "productName"?}`.
+  It must match the device the session was created for. The gateway answers **17** `{"ready": true, "deviceId"}`
+  (request ID 0) meaning "hello accepted" — not "device ready".
+- **8/9** ping/pong as before.
+- **14** gateway → browser: `{"deviceId", "request": <Request>, "timeoutMs": <remaining budget>, "lang": "en"}`.
+  Request IDs increase. Answer with **15** `{"deviceId", "result": <Response>}` using the same request ID;
+  the result must parse as `ictl_protocol::Response` (`kind` text/image/error) or the session is closed.
+  Results for retired IDs are dropped. **16** (payload `null`) retires a call the gateway gave up on
+  (timeout, cancel); the browser should abort it and must not answer with a different call's result.
+  `observe` must answer `{"kind":"text","text": JSON{"deviceId","imageBase64","caption","elementsText",...}}`
+  as the iOS daemon did. `daemon` (status polling) is never sent: the gateway answers it from events.
+- **17** browser → gateway device event `{"deviceId", "event": {...}}`, one of
+  - `{"type":"ready","detail"?: {...}}` — the executor accepts requests;
+  - `{"type":"state","state": "<[a-z_]{1,32}>","message"?: str,"detail"?: {...}}` — e.g. `connecting`, `pairing`,
+    `setup`, `wda_starting`, `failed`; `"ready"` is the same as the ready event;
+  - `{"type":"setup","state":"idle|running|complete|failed","transcript"?: str,"progress"?: 0..1,"step"?: str}`;
+  - `{"type":"busy","busy": bool,"reason"?: str}`.
+  Unknown types are ignored; malformed known events close the session. iOS and HarmonyOS start as
+  `connecting` and get no requests until the first `ready` (30 s wait per request). After that, other states are
+  informational (requests still flow; `wda_starting` makes the task loop wait) until `failed`.
+  Android starts ready at hello (its executor predates events). `/api/sessions` shows `state` (the device state
+  once attached), `ready` and `busy` (task owns control or the browser reported busy); the session snapshot
+  also carries `device` and `setup`.
+- **19** browser → gateway service call (non-zero request ID chosen by the browser) `{"service": ..., ...}`,
+  answered by **18** with the same request ID: `{"ok": true, "result": ...}` or `{"ok": false, "error": str}`.
+  At most 4 calls per session in flight (more get an immediate error).
+  - `fetch` `{"url","method"?: "GET|HEAD|POST","headers"?: {content-type|accept|range|if-none-match|if-modified-since},
+    "bodyBase64"?}` → `{"status","headers": {content-type,content-length,content-range,accept-ranges,etag,last-modified},
+    "bodyBase64"}`. Allowed: `http(s)://gs.apple.com/*` (TSS), `https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/*`
+    and the parent directory of `ICTL_DDI_URL`. Request body ≤ 512 KiB, response ≤ 640 KiB (fetch large images in parts
+    with `Range`), 30 s timeout, redirects only within the allowlist.
+  - `pairRecord.get` → `{"record": {...}|null}`; `pairRecord.put` `{"record": {...}}` (≤ 64 KiB, `udid` if present must be
+    this device) → `{"stored": true}`; `pairRecord.delete` → `{"deleted": bool}`. iOS only; stored per access account
+    under `RUNTIME_DIR/pair-records/`, keyed by device, so another browser can reuse them.
+  - `wdaSign` → always `{"ok": false, "error": "WDA signing is not available yet"}` for now.
+
+Identical queued read-only requests (`screenshot`, `observe`, `list_elements`, and the gateway's own previews/observations)
+share one in-flight device call; a cancelled waiter does not cancel the shared call.
+
 ### What runs where
 
 - Browser: everything that talks to the phone, image downscaling/JPEG encoding (OffscreenCanvas), HEVC decode
