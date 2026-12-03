@@ -52,8 +52,8 @@ pub(crate) fn recoverable_wda_error(message: &str) -> bool {
     .any(|prefix| message.starts_with(prefix))
         || matches!(
             message,
-            "Native request timeout; sent action is not retried"
-                | "Native response interrupted; sent action is not retried"
+            "Device request timeout; sent action is not retried"
+                | "Device response interrupted; sent action is not retried"
                 | "Device response unavailable; action result is uncertain"
                 | "WDA observation unavailable"
         )
@@ -84,7 +84,8 @@ mod tests {
             "WDA 请求超时（请截图确认）：timeout",
             "WDA 在请求发出后断开（请核对）：interrupted",
             "WDA 不可用(正在启动 WDA)",
-            "Native response interrupted; sent action is not retried",
+            "Device response interrupted; sent action is not retried",
+            "Device request timeout; sent action is not retried",
         ] {
             assert!(recoverable_wda_error(message), "{message}");
         }

@@ -166,16 +166,10 @@ impl BrowserController {
         if request["op"] == "daemon" {
             return Ok(json!({"kind":"text","text":self.daemon(&self.state()).to_string()}));
         }
-        let timeout = match deadline {
-            Some(deadline) => {
-                let now = ictl_protocol::monotonic_ns()?;
-                if deadline.expired_at(now) {
-                    bail!("Action expired before dispatch; request was not sent");
-                }
-                timeout.min(Duration::from_nanos(deadline.wire_ns() - now))
-            }
-            None => timeout,
-        };
+        // The action deadline bounds dispatch, not completion: a call sent in time gets its full timeout.
+        if deadline.is_some_and(|d| d.expired().unwrap_or(true)) {
+            bail!("Action expired before dispatch; request was not sent");
+        }
         #[allow(deprecated)] // fetch_update supports the workspace MSRV (Rust 1.88).
         let id = self
             .0
@@ -190,7 +184,7 @@ impl BrowserController {
             }
             pending.insert(id, sender);
         }
-        // `timeoutMs` is the remaining budget (the browser may abandon the call after it);
+        // `timeoutMs` is the gateway's wait (the browser may abandon the call after it);
         // `lang` asks for English reply text, which the task loop and agents expect.
         let payload =
             json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en"});
@@ -200,12 +194,12 @@ impl BrowserController {
                 .send(Frame::json(FRAME_REQUEST, id, 0, &payload))
                 .await
                 .map_err(|_| anyhow!("{platform} relay closed"))?;
-            receiver.await.map_err(|_| anyhow!("{platform} command interrupted; sent actions are not retried"))
+            receiver.await.map_err(|_| anyhow!("Device response interrupted; sent action is not retried"))
         };
         let result = tokio::select! {biased;
             _=self.0.cancel.cancelled()=>Err(anyhow!("{platform} session closed")),
             _=cancel.cancelled()=>Err(anyhow!("{platform} command cancelled; sent actions are not retried")),
-            result=tokio::time::timeout(timeout,operation)=>result.unwrap_or_else(|_|Err(anyhow!("{platform} command timed out; sent actions are not retried"))),
+            result=tokio::time::timeout(timeout,operation)=>result.unwrap_or_else(|_|Err(anyhow!("Device request timeout; sent action is not retried"))),
         };
         self.0.pending.lock().await.remove(&id);
         if result.is_err() {
@@ -396,7 +390,7 @@ mod tests {
             copy.request(json!({"op":"screenshot"}), Duration::from_millis(10), CancellationToken::new()).await
         });
         assert_eq!(rx.recv().await.unwrap().kind, FRAME_REQUEST);
-        assert!(timed.await.unwrap().unwrap_err().to_string().contains("timed out"));
+        assert!(timed.await.unwrap().unwrap_err().to_string().contains("timeout"));
         assert_eq!(rx.recv().await.unwrap().kind, FRAME_CANCEL);
         assert!(c.0.pending.lock().await.is_empty());
         assert!(rx.try_recv().is_err());
