@@ -1,13 +1,31 @@
+//! Leptos console.
+//!
+//! State lives in [`session::DeviceSession`] (the phone) and [`console::Console`]
+//! (login, AI tasks, MCP, panels, toasts); everything else is views.
+//!
+//! - `login`: access-token gate
+//! - `stage`: device area: `connect` (platform picker, progress), `screen::LiveScreen`,
+//!   hardware buttons and text input
+//! - side panel tabs: `chat` (任务/对话), `mcp` (MCP 活动, takeover, 连接外部 AI), `device` (设备)
+//!
+//! Desktop: stage left, side panel right. Phone: stage on top, panel as a bottom sheet.
+
 mod attachments;
 mod chat;
-mod connection;
+mod connect;
+mod console;
+mod device;
 mod icons;
-mod mcp_activity;
-mod preview;
+mod login;
+mod mcp;
 mod progress;
+mod screen;
+mod session;
 mod setup;
+mod stage;
 
 use crate::{BrowserClient, actions::create_task_actions, js::*, polling::start_session_polling};
+use console::{Console, Tab};
 use icons::Icon;
 use js_sys::Promise;
 use leptos::prelude::*;
@@ -15,251 +33,22 @@ use serde_json::{Value, json as value};
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
-#[derive(Clone, Copy)]
-pub(super) struct Ui {
-    client: StoredValue<BrowserClient, LocalStorage>,
-    actions: StoredValue<JsValue, LocalStorage>,
-    pub state: RwSignal<Value>,
-    /// `state.session` and `session.task`, memoised so reactive reads borrow
-    /// (`.with`/`.read`) instead of deep-cloning the whole client state every poll.
-    pub session: Memo<Value>,
-    pub task: Memo<Value>,
-    pub ai: RwSignal<Value>,
-    /// Latest screenshot metadata (timings, deviceId, ...), without the image bytes.
-    pub screen: RwSignal<Value>,
-    /// Image source for `screen`: an object URL for `screen.jpg`, or a data URL
-    /// fallback for gateways without that route. Empty until the image is ready.
-    pub screen_src: RwSignal<String>,
-    /// Discards image loads that finish after a newer screen or a session change.
-    screen_generation: StoredValue<u64, LocalStorage>,
-    /// Session whose gateway has no `screen.jpg` route; skip straight to base64.
-    screen_jpg_unsupported: StoredValue<String, LocalStorage>,
-    /// Opt-in continuous MJPEG preview URL; empty while showing single screenshots.
-    pub preview_url: RwSignal<String>,
-    pub base: RwSignal<String>,
-    pub error: RwSignal<String>,
-    pub config_error: RwSignal<String>,
-    pub config_revision: RwSignal<u64>,
-    pub busy: RwSignal<bool>,
-    pub stop_key: RwSignal<String>,
-}
-/// Release an object URL created for a screenshot; data URLs need no cleanup.
-fn revoke(source: &str) {
-    if source.starts_with("blob:") {
-        let _ = call(&get(&global(), "URL"), "revokeObjectURL", &[source.into()]);
-    }
-}
 fn value_from_js(value: JsValue) -> Value {
     serde_wasm_bindgen::from_value(value).unwrap_or(Value::Null)
 }
 pub(super) fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
-impl Ui {
-    pub fn running(self) -> bool {
-        self.task.with(|task| {
-            !task.is_null() && !["completed", "failed", "stopped"].contains(&task["state"].as_str().unwrap_or_default())
-        })
+
+/// Copy text to the clipboard; false when the browser refuses.
+pub(super) async fn copy_text(text: String) -> bool {
+    let clipboard = get(&get(&global(), "navigator"), "clipboard");
+    if clipboard.is_undefined() || clipboard.is_null() {
+        return false;
     }
-    pub fn ready(self) -> bool {
-        self.session.with(|session| session["ready"] == true && session["daemon"]["state"]["state"] == "ready")
-    }
-    pub fn android(self) -> bool {
-        self.session.with(|s| s["platform"] == "android") || self.state.with(|s| s["device"]["platform"] == "android")
-    }
-    pub fn harmony(self) -> bool {
-        self.session.with(|s| s["platform"] == "harmony") || self.state.with(|s| s["device"]["platform"] == "harmony")
-    }
-    pub fn ios(self) -> bool {
-        !self.android() && !self.harmony()
-    }
-    pub fn can_control(self) -> bool {
-        self.ready() && !self.running() && self.state.with(|s| s["phase"] == "connected")
-    }
-    pub fn occupied(self) -> bool {
-        !self.session.with(Value::is_null)
-            || self
-                .state
-                .with(|s| ["selecting", "pairing", "connected"].contains(&s["phase"].as_str().unwrap_or_default()))
-    }
-    pub fn status(self) -> String {
-        let (error, phase, connected, native_ready) = self.state.with(|state| {
-            let session = &state["session"];
-            (
-                !state["error"].is_null(),
-                string(state, "phase"),
-                (!session.is_null()).then(|| session["state"] == "connected"),
-                session["ready"] == true,
-            )
-        });
-        if error {
-            return "连接失败".into();
-        }
-        match phase.as_str() {
-            "selecting" => "等待 USB 授权".into(),
-            "pairing" => "正在配对与准备".into(),
-            _ if connected.is_none() => "未连接设备".into(),
-            _ if connected == Some(false) => "设备离线".into(),
-            _ if !native_ready => "原生服务启动中".into(),
-            _ if !self.ready() => if self.android() {
-                "Android 控制准备中"
-            } else if self.harmony() {
-                "HarmonyOS HDC 握手与授权中"
-            } else {
-                "WDA 准备中"
-            }
-            .into(),
-            _ => "可以控制".into(),
-        }
-    }
-    pub fn session_id(self) -> String {
-        self.session.with_untracked(|s| string(s, "id"))
-    }
-    pub fn mcp_endpoint(self) -> Option<String> {
-        self.client.get_value().mcp_endpoint()
-    }
-    pub fn mcp_claude_command(self) -> Option<String> {
-        self.client.get_value().mcp_claude_command()
-    }
-    pub fn run(self, operation: impl FnOnce(BrowserClient) -> Promise + 'static) {
-        let mut operation = Some(operation);
-        let action = callback(move |_| {
-            operation.take().map(|operation| operation(self.client.get_value()).into()).unwrap_or(JsValue::UNDEFINED)
-        });
-        let _ = call(&self.actions.get_value(), "run", &[action]);
-    }
-    fn current_session(self, session_id: &str) -> bool {
-        !session_id.is_empty() && self.state.with_untracked(|s| s["session"]["id"] == session_id)
-    }
-    /// Drop the shown screenshot and any image load still in flight.
-    pub fn clear_screen(self) {
-        self.screen_generation.update_value(|g| *g += 1);
-        self.screen.set(Value::Null);
-        revoke(&self.screen_src.get_untracked());
-        self.screen_src.set(String::new());
-    }
-    /// Whether previews can omit the base64 image because `screen.jpg` serves it.
-    fn lean_screen(self, session_id: &str) -> bool {
-        self.screen_jpg_unsupported.get_value() != session_id
-    }
-    pub fn accept_screen(self, session_id: &str, screen: JsValue) {
-        if !self.current_session(session_id) || screen.is_null() || screen.is_undefined() {
-            return;
-        }
-        // Keep the base64 payload as a JS handle: it is only copied into WASM for
-        // the fallback data URL. The displayed image comes from `screen.jpg`.
-        let base64 = get(&screen, "imageBase64");
-        let metadata = copy(&screen);
-        let _ = js_sys::Reflect::delete_property(metadata.unchecked_ref::<js_sys::Object>(), &"imageBase64".into());
-        let image = value_from_js(metadata);
-        if image.is_null() || image["deviceId"] != self.session.with_untracked(|s| s["deviceId"].clone()) {
-            return;
-        }
-        self.screen_generation.update_value(|g| *g += 1);
-        let generation = self.screen_generation.get_value();
-        let session_id = session_id.to_string();
-        let blob =
-            (self.screen_jpg_unsupported.get_value() != session_id).then(|| self.client.get_value().screen_image());
-        spawn_local(async move {
-            let source = match blob {
-                Some(pending) => match resolved(pending.into()).await {
-                    Ok(url) => url.as_string(),
-                    Err(e) => {
-                        // Older gateways: remember for this session and use the JSON image.
-                        if truth(&get(&e, "unsupported")) {
-                            self.screen_jpg_unsupported.set_value(session_id.clone());
-                        }
-                        None
-                    }
-                },
-                None => None,
-            };
-            // A lean preview has no base64: keep the current frame; the next capture
-            // asks for the JSON image if the route turned out to be unsupported.
-            let Some(source) = source.or_else(|| base64.as_string().map(|b| format!("data:image/jpeg;base64,{b}")))
-            else {
-                return;
-            };
-            if self.screen_generation.get_value() != generation || !self.current_session(&session_id) {
-                revoke(&source);
-                return;
-            }
-            revoke(&self.screen_src.get_untracked());
-            self.screen.set(image);
-            self.screen_src.set(source);
-        });
-    }
-    pub fn manual(self, tool: String, args: Value) {
-        if !self.can_control() || self.busy.get_untracked() {
-            return;
-        }
-        let session_id = self.session_id();
-        self.run(move |client| {
-            if !self.current_session(&session_id) {
-                return Promise::resolve(&JsValue::UNDEFINED);
-            }
-            let pending = client.command(tool, json(args));
-            future_to_promise(async move {
-                let result = resolved(pending.into()).await?;
-                if !self.current_session(&session_id) {
-                    return Ok(JsValue::UNDEFINED);
-                }
-                if text(&result, "kind") == "error" {
-                    return Err(error(if text(&result, "message").is_empty() {
-                        "设备操作失败。已经发出的操作不会自动重试。".into()
-                    } else {
-                        text(&result, "message")
-                    }));
-                }
-                self.accept_screen(&session_id, resolved(client.screen(self.lean_screen(&session_id)).into()).await?);
-                Ok(JsValue::UNDEFINED)
-            })
-        });
-    }
-    pub fn refresh_screen(self) {
-        let session_id = self.session_id();
-        self.run(move |client| {
-            if !self.current_session(&session_id) {
-                return Promise::resolve(&JsValue::UNDEFINED);
-            }
-            let pending = client.screen(self.lean_screen(&session_id));
-            future_to_promise(async move {
-                self.accept_screen(&session_id, resolved(pending.into()).await?);
-                Ok(JsValue::UNDEFINED)
-            })
-        });
-    }
-    pub fn disconnect(self) {
-        self.clear_screen();
-        self.error.set(String::new());
-        let _ = self.client.get_value().disconnect();
-    }
-    pub fn connect(self, token: String, platform: String) {
-        self.error.set(String::new());
-        self.clear_screen();
-        // Dispatch the chooser within the click event, before spawning any future.
-        let pending = self
-            .client
-            .get_value()
-            .connect(json(value!({"apiBase":self.base.get_untracked(),"accessToken":token,"platform":platform})));
-        spawn_local(async move {
-            if let Err(e) = resolved(pending.into()).await {
-                self.error.set(message(&e));
-            }
-        });
-    }
-    pub fn stop(self) {
-        let (session, task) = self.session.with_untracked(|s| (s["id"].clone(), s["task"]["id"].clone()));
-        let _ = call(&self.actions.get_value(), "stop", &[json(session), json(task)]);
-    }
-    pub fn confirm(self, approved: bool) {
-        let task = self.task.get_untracked();
-        if task["confirmation"].is_null() {
-            return;
-        }
-        self.run(move |client| {
-            client.confirm_task(string(&task, "id"), string(&task["confirmation"], "actionId"), approved)
-        });
+    match call(&clipboard, "writeText", &[text.into()]) {
+        Ok(promise) => resolved(promise).await.is_ok(),
+        Err(_) => false,
     }
 }
 
@@ -278,302 +67,138 @@ pub fn mount(options: JsValue) -> Result<(), JsValue> {
 
 #[component]
 fn App(options: JsValue) -> impl IntoView {
-    let client = BrowserClient::new(options);
-    let state = RwSignal::new(value_from_js(client.snapshot()));
-    let session = Memo::new(move |_| state.with(|s| s["session"].clone()));
-    let ui = Ui {
-        client: StoredValue::new_local(client.clone()),
-        actions: StoredValue::new_local(JsValue::NULL),
-        state,
-        session,
-        task: Memo::new(move |_| session.with(|s| s["task"].clone())),
-        ai: RwSignal::new(Value::Null),
-        screen: RwSignal::new(Value::Null),
-        screen_src: RwSignal::new(String::new()),
-        screen_generation: StoredValue::new_local(0),
-        screen_jpg_unsupported: StoredValue::new_local(String::new()),
-        preview_url: RwSignal::new(String::new()),
-        base: RwSignal::new(String::new()),
-        error: RwSignal::new(String::new()),
-        config_error: RwSignal::new(String::new()),
-        config_revision: RwSignal::new(0),
-        busy: RwSignal::new(false),
-        stop_key: RwSignal::new(String::new()),
-    };
-    let subscription_client = client.clone();
-    let _unsubscribe = client.subscribe(callback(move |_| {
-        state.set(value_from_js(subscription_client.snapshot()));
-        JsValue::UNDEFINED
-    }));
-    let actions = create_task_actions(
-        client.clone().into(),
-        obj(&[
-            (
-                "onBusy",
-                callback(move |v| {
-                    ui.busy.set(truth(&v));
-                    JsValue::UNDEFINED
-                }),
-            ),
-            (
-                "onError",
-                callback(move |v| {
-                    ui.error.set(v.as_string().unwrap_or_default());
-                    JsValue::UNDEFINED
-                }),
-            ),
-            (
-                "onStopBusy",
-                callback(move |v| {
-                    ui.stop_key.set(v.as_string().unwrap_or_default());
-                    JsValue::UNDEFINED
-                }),
-            ),
-        ]),
-    );
-    ui.actions.set_value(actions);
-    let config_epoch = RwSignal::new(0u64);
-    Effect::new(move |_| {
-        let base = ui.base.get();
-        let _ = ui.config_revision.get();
-        let epoch = config_epoch.get_untracked() + 1;
-        config_epoch.set(epoch);
-        ui.ai.set(Value::Null);
-        ui.config_error.set(String::new());
-        spawn_local(async move {
-            let _ = resolved(timeout(350.0).into()).await;
-            if config_epoch.get_untracked() != epoch {
-                return;
-            }
-            let result = resolved(ui.client.get_value().config(Some(base)).into()).await;
-            if config_epoch.get_untracked() != epoch {
-                return;
-            }
-            match result {
-                Ok(value) => ui.ai.set(value_from_js(value)),
-                Err(_) => ui.config_error.set("无法读取服务器配置，请检查地址和服务状态。".into()),
-            }
-        });
-    });
-    let session_id = Memo::new(move |_| ui.session.with(|s| string(s, "id")));
-    // The continuous preview belongs to one session and is never restarted automatically.
-    Effect::new(move |_| {
-        let _ = session_id.get();
-        ui.preview_url.set(String::new());
-    });
-    // Show every task observation as the model receives it. While a task owns the
-    // device, `/preview` returns the gateway's cached observation without a capture.
-    // When the task ends, one on-demand frame shows the final result.
-    let task_frame = Memo::new(move |_| {
-        let ended = !ui.task.with(Value::is_null) && !ui.running();
-        ui.task.with(|task| {
-            let observation = string(task, "observationId");
-            let captured = ended || (!observation.is_empty() && task["state"] != "observing");
-            (session_id.get(), string(task, "id"), observation, ended, captured)
-        })
-    });
-    Effect::new(move |_| {
-        let (session, task, _, _, captured) = task_frame.get();
-        // Read device state untracked: only a new observation (or the task end) captures.
-        if session.is_empty() || task.is_empty() || !captured || untrack(|| ui.android() || !ui.ready()) {
-            return;
-        }
-        let pending = ui.client.get_value().screen(ui.lean_screen(&session));
-        spawn_local(async move {
-            if let Ok(image) = resolved(pending.into()).await {
-                ui.accept_screen(&session, image);
-            }
-        });
-    });
-    // Sync the preview image automatically whenever an external MCP tool finishes.
-    let mcp_done = Memo::new(move |_| {
-        ui.session.with(|s| {
-            let rev = s["mcpActivity"]["revision"].as_u64().unwrap_or(0);
-            let running =
-                s["mcpActivity"]["events"].as_array().and_then(|a| a.last()).is_some_and(|e| e["status"] == "running");
-            (session_id.get(), rev, running)
-        })
-    });
-    let last_mcp_rev = StoredValue::new_local((String::new(), 0u64));
-    Effect::new(move |_| {
-        let (session, rev, running) = mcp_done.get();
-        if session.is_empty() {
-            last_mcp_rev.set_value((String::new(), 0));
-            return;
-        }
-        let (prev_session, prev_rev) = last_mcp_rev.get_value();
-        if prev_session != session {
-            last_mcp_rev.set_value((session, rev));
-            return;
-        }
-        if rev == 0 || rev <= prev_rev || running {
-            return;
-        }
-        last_mcp_rev.set_value((session.clone(), rev));
-        if untrack(|| !ui.ready() || !ui.preview_url.get_untracked().is_empty() || ui.running()) {
-            return;
-        }
-        let pending = ui.client.get_value().screen(ui.lean_screen(&session));
-        spawn_local(async move {
-            if let Ok(image) = resolved(pending.into()).await {
-                ui.accept_screen(&session, image);
-            }
-        });
-    });
-    let poll_stop = StoredValue::new_local(JsValue::NULL);
-    Effect::new(move |_| {
-        let id = session_id.get();
-        ui.busy.set(false); // An old session's pending capture cannot block this one.
-        let previous = poll_stop.get_value();
-        if previous.is_function() {
-            let _ = apply(&previous, &JsValue::UNDEFINED, &[]);
-        }
-        poll_stop.set_value(JsValue::NULL);
-        if id.is_empty() {
-            ui.clear_screen();
-            return;
-        }
-        let origin_session = id;
-        let stop = start_session_polling(
-            ui.client.get_value().into(),
-            obj(&[
-                // iPhone captures are explicit or task-driven; idle status polling
-                // must not create MJPEG/screenshot traffic on the shared USB link.
-                ("screenshots", ui.session.with_untracked(|s| s["platform"] == "android").into()),
-                (
-                    "onScreen",
-                    callback(move |image| {
-                        if image.is_null() {
-                            ui.clear_screen();
-                        } else {
-                            ui.accept_screen(&origin_session, image);
-                        }
-                        JsValue::UNDEFINED
-                    }),
-                ),
-                (
-                    "onError",
-                    callback(move |e| {
-                        ui.error.set(e.as_string().unwrap_or_default());
-                        JsValue::UNDEFINED
-                    }),
-                ),
-            ]),
-        );
-        poll_stop.set_value(stop);
-    });
-    let close = callback(move |_| {
-        ui.disconnect();
-        let stop = poll_stop.get_value();
-        if stop.is_function() {
-            let _ = apply(&stop, &JsValue::UNDEFINED, &[]);
-        }
-        JsValue::UNDEFINED
-    });
-    let _ = call(&global(), "addEventListener", &["pagehide".into(), close]);
+    let c = Console::new(options);
     view! {
-        <div class="app-shell">
+        <Show when=move || c.logged_in() fallback=move || view! { <login::Login c /> }>
+            <Workspace c />
+        </Show>
+        <Toasts c />
+    }
+}
+
+#[component]
+fn Workspace(c: Console) -> impl IntoView {
+    let d = c.device;
+    let mcp_dialog = NodeRef::<leptos::html::Dialog>::new();
+    let mcp_count = Memo::new(move |_| d.session.with(|s| s["mcpActivity"]["events"].as_array().map_or(0, Vec::len)));
+    // A takeover request needs the human: bring the MCP tab forward.
+    Effect::new(move |_| {
+        if d.session.with(|s| !s["mcpActivity"]["takeover"].is_null()) {
+            c.tab.set(Tab::Mcp);
+        }
+    });
+    let tab_button = move |tab: Tab, label: &'static str, icon: &'static str| {
+        view! {
+            <button
+                role="tab"
+                id=format!("tab-{}", tab_id(tab))
+                class="tab"
+                aria-controls=format!("panel-{}", tab_id(tab))
+                aria-selected=move || (c.tab.get() == tab).to_string()
+                on:click=move |_| c.tab.set(tab)
+            >
+                <Icon name=icon />
+                <span>{label}</span>
+                {(tab == Tab::Mcp).then(|| view! {
+                    <Show when=move || { mcp_count.get() > 0 }>
+                        <span class="tab-badge">{move || mcp_count.get().min(99)}</span>
+                    </Show>
+                })}
+            </button>
+        }
+    };
+    view! {
+        <div class="app" class:sheet-expanded=move || c.sheet_expanded.get()>
             <a class="skip-link" href="#workspace">"跳到工作台"</a>
             <header class="topbar">
-                <div class="topbar-brand">
-                    <a class="brand" href="/" aria-label="iPhone Control 首页">
-                        <span class="brand-mark"><Icon name="phone" /></span>
-                        "iPhone Control"
-                    </a>
-                    <span class="brand-separator" aria-hidden="true" />
+                <div class="brand">
+                    <span class="brand-mark"><Icon name="phone" /></span>
                     <h1>"设备工作台"</h1>
                 </div>
+                <span class=move || format!("status-pill {}", d.state.with(|s| s.tone())) role="status">
+                    <span class="dot" aria-hidden="true" />
+                    <span class="status-text">{move || d.state.with(|s| s.label())}</span>
+                </span>
                 <div class="topbar-actions">
-                    <span class="server-summary">
-                        {move || if ui.base.get().is_empty() { "当前网站服务器" } else { "自定义服务器" }}
-                    </span>
-                    <button class="connection-switch"
-                        aria-label=move || if ui.occupied() { "连接设置" } else { "连接设备" }
-                        on:click=move |_| connection::open_connection_settings()>
-                        <span class=move || format!("connection-status {}", if ui.ready() { "ready" } else { "" }) role="status">
-                            <span class="tiny-dot" aria-hidden="true" />
-                            {move || ui.status()}
-                        </span>
-                        <span class="connection-switch-label">{move || if ui.occupied() { "设备设置" } else { "连接设备" }}</span>
-                        <Icon name="settings" />
+                    <button
+                        class="button ghost"
+                        aria-label="连接外部 AI"
+                        on:click=move |_| {
+                            if let Some(dialog) = mcp_dialog.get() {
+                                let _ = dialog.show_modal();
+                            }
+                        }
+                    >
+                        <Icon name="plug" />
+                        <span class="hide-narrow">"连接外部 AI"</span>
                     </button>
                 </div>
             </header>
-            <connection::ConnectionDialog ui />
+            <mcp::TakeoverBanner c />
             <main class="workspace" id="workspace" tabindex="-1">
-                <div class="workspace-content">
-                    <Show when=move || {
-                        !ui.state.with(|s| string(s, "error")).is_empty() || !ui.error.get().is_empty()
-                            || !ui.config_error.get().is_empty()
-                    }>
-                        <div class="error-banner" role="alert">
-                            <Icon name="info" />
-                            <div>
-                                <strong>
-                                    {move || {
-                                        let error = ui.state.with(|s| string(s, "error"));
-                                        if !error.is_empty() {
-                                            error
-                                        } else if !ui.error.get().is_empty() {
-                                            ui.error.get()
-                                        } else {
-                                            ui.config_error.get()
-                                        }
-                                    }}
-                                </strong>
-                                <Show when=move || {
-                                    let e = format!(
-                                        "{} {}",
-                                        ui.state.with(|s| string(s, "error")),
-                                        ui.error.get(),
-                                    )
-                                        .to_lowercase();
-                                    e.contains("claim") || e.contains("exclusive usb")
-                                }>
-                                    <p>
-                                        "请保持手机解锁，关闭占用设备的其他浏览器标签页，然后重新连接。USB 接口访问成功后，请按对应系统完成手机授权。"
-                                    </p>
-                                </Show>
-                            </div>
-                            <button
-                                class="icon-button"
-                                aria-label="清除操作提示"
-                                on:click=move |_| {
-                                    ui.error.set(String::new());
-                                    ui.config_error.set(String::new());
-                                }
-                            >
-                                <Icon name="close" />
-                            </button>
-                        </div>
-                    </Show>
-                    <mcp_activity::TakeoverBanner ui />
-                    <div class="console-grid">
-                        <div class="workflow-column">
-                            <chat::ChatPanel ui />
-                            <mcp_activity::McpActivityPanel ui />
-                        </div>
-                        <preview::PhonePreview ui />
+                <stage::Stage c />
+                <aside class="panel" aria-label="控制面板">
+                    <button
+                        class="sheet-handle"
+                        aria-label=move || if c.sheet_expanded.get() { "收起面板" } else { "展开面板" }
+                        aria-expanded=move || c.sheet_expanded.get().to_string()
+                        on:click=move |_| c.sheet_expanded.update(|v| *v = !*v)
+                    >
+                        <span aria-hidden="true" />
+                    </button>
+                    <nav class="tabs" role="tablist" aria-label="面板">
+                        {tab_button(Tab::Task, "任务", "sparkles")}
+                        {tab_button(Tab::Mcp, "MCP 活动", "activity")}
+                        {tab_button(Tab::Device, "设备", "phone")}
+                    </nav>
+                    <div class="tab-panel" role="tabpanel" id="panel-task" aria-labelledby="tab-task"
+                        hidden=move || c.tab.get() != Tab::Task>
+                        <chat::ChatPanel c />
                     </div>
-                    <Show when=move || {
-                        !ui.session.with(Value::is_null) && ui.ios()
-                            && (!ui.ready() || ui.session.with(|s| !string(&s["setup"], "transcript").is_empty()))
-                    }>
-                        <div class="setup-area"><setup::SetupPanel ui /></div>
-                    </Show>
-                    <footer class="workspace-footer">
-                        <span class="workflow-note">
-                            <Icon name="shield" />
-                            {move || if ui.running() {
-                                "任务执行中，手动操作已暂停。你可以随时停止。"
-                            } else {
-                                "每一步都来自真实设备。连接后即可开始。"
-                            }}
-                        </span>
-                        <span>"关闭页面将断开设备连接"</span>
-                    </footer>
-                </div>
+                    <div class="tab-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp"
+                        hidden=move || c.tab.get() != Tab::Mcp>
+                        <mcp::McpPanel c dialog=mcp_dialog />
+                    </div>
+                    <div class="tab-panel" role="tabpanel" id="panel-device" aria-labelledby="tab-device"
+                        hidden=move || c.tab.get() != Tab::Device>
+                        <device::DevicePanel c />
+                    </div>
+                </aside>
             </main>
+            <mcp::ConnectAiDialog c node=mcp_dialog />
+        </div>
+    }
+}
+
+fn tab_id(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Task => "task",
+        Tab::Mcp => "mcp",
+        Tab::Device => "device",
+    }
+}
+
+#[component]
+fn Toasts(c: Console) -> impl IntoView {
+    view! {
+        <div class="toasts" aria-live="polite">
+            <For each=move || c.toasts.get() key=|t| t.id let:toast>
+                <div class="toast" class:error=toast.error role=if toast.error { "alert" } else { "status" }>
+                    <Icon name=if toast.error { "info" } else { "check" } />
+                    <p>{toast.text.clone()}</p>
+                    {
+                        let claim = toast.text.to_lowercase();
+                        (claim.contains("claim") || claim.contains("exclusive usb")).then(|| view! {
+                            <p class="toast-hint">
+                                "请保持手机解锁，关闭占用设备的其他标签页或 adb / hdc，然后重新连接。"
+                            </p>
+                        })
+                    }
+                    <button class="icon-button" aria-label="关闭提示" on:click=move |_| c.dismiss(toast.id)>
+                        <Icon name="close" />
+                    </button>
+                </div>
+            </For>
         </div>
     }
 }

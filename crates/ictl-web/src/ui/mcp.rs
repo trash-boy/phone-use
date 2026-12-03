@@ -1,0 +1,216 @@
+//! External AI over Remote MCP: activity feed, human takeover and the
+//! "连接外部 AI" dialog with copyable `claude mcp add` commands.
+
+use super::*;
+
+#[component]
+pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
+    let note = RwSignal::new(String::new());
+    let submitting = RwSignal::new(false);
+    let last_id = StoredValue::new_local(String::new());
+    let takeover = Memo::new(move |_| c.device.session.with(|s| s["mcpActivity"]["takeover"].clone()));
+    Effect::new(move |_| {
+        let id = takeover.with(|t| string(t, "id"));
+        if id != last_id.get_value() {
+            last_id.set_value(id);
+            note.set(String::new());
+            submitting.set(false);
+        }
+    });
+    let respond = move |approved: bool| {
+        let id = takeover.with_untracked(|t| string(t, "id"));
+        if id.is_empty() || submitting.get_untracked() {
+            return;
+        }
+        let text = note.get_untracked().trim().to_string();
+        submitting.set(true);
+        let client = c.device.client();
+        spawn_local(async move {
+            match resolved(client.resume_takeover(id, approved, text).into()).await {
+                Ok(_) => {
+                    note.set(String::new());
+                    let _ = resolved(client.refresh().into()).await;
+                }
+                Err(e) => c.toast(message(&e), true),
+            }
+            submitting.set(false);
+        });
+    };
+    view! {
+        <Show when=move || !takeover.with(Value::is_null)>
+            <section class="takeover" role="alert" aria-labelledby="takeover-title">
+                <div class="takeover-text">
+                    <span class="badge warn">"外部 AI 请求人工接管"</span>
+                    <h2 id="takeover-title">{move || takeover.with(|t| string(t, "reason"))}</h2>
+                    <p>"现在可以直接点按、滑动或输入手机屏幕；完成后点「已完成，交回给 AI」。"</p>
+                </div>
+                <form
+                    class="takeover-controls"
+                    on:submit=move |e| {
+                        e.prevent_default();
+                        respond(true);
+                    }
+                >
+                    <label class="sr-only" for="takeover-note">"给 AI 的附言"</label>
+                    <input
+                        id="takeover-note"
+                        type="text"
+                        placeholder="可选附言（如：已输完短信验证码）"
+                        maxlength="500"
+                        prop:value=move || note.get()
+                        disabled=move || submitting.get()
+                        on:input=move |e| note.set(event_target_value(&e))
+                    />
+                    <button class="button primary" type="submit" disabled=move || submitting.get()>
+                        "已完成，交回给 AI"
+                    </button>
+                    <button class="button secondary" type="button" disabled=move || submitting.get() on:click=move |_| respond(false)>
+                        "取消接管"
+                    </button>
+                </form>
+            </section>
+        </Show>
+    }
+}
+
+fn status_label(status: &str) -> String {
+    match status {
+        "running" => "执行中",
+        "waiting_human" => "等待人工",
+        "ok" => "完成",
+        "error" => "失败",
+        other => other,
+    }
+    .to_string()
+}
+
+#[component]
+pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> impl IntoView {
+    let events = Memo::new(move |_| {
+        c.device.session.with(|s| {
+            s["mcpActivity"]["events"]
+                .as_array()
+                .map(|events| events.iter().rev().take(30).cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+    view! {
+        <section class="mcp-panel" aria-labelledby="mcp-heading">
+            <header class="panel-header">
+                <h2 id="mcp-heading">"外部 AI 实时调用"</h2>
+                <button
+                    class="button secondary small"
+                    on:click=move |_| {
+                        if let Some(dialog) = dialog.get() {
+                            let _ = dialog.show_modal();
+                        }
+                    }
+                >
+                    <Icon name="plug" />
+                    "连接外部 AI"
+                </button>
+            </header>
+            <Show
+                when=move || !events.with(Vec::is_empty)
+                fallback=|| view! {
+                    <div class="empty-progress">
+                        <h3>"还没有外部调用"</h3>
+                        <p>"Claude Code、Codex 等通过 MCP 操作手机时，每次调用会出现在这里，屏幕上会用红点标出触点。"</p>
+                    </div>
+                }
+            >
+                <ol class="mcp-list">
+                    <For
+                        each=move || events.get()
+                        key=|event| format!("{}-{}", event["id"], event["status"])
+                        children=move |event| {
+                            let status = string(&event, "status");
+                            let error = string(&event, "error");
+                            let duration = event["durationMs"].as_u64().map(|ms| format!(" · {ms} ms")).unwrap_or_default();
+                            view! {
+                                <li class="mcp-item">
+                                    <span class=format!("mcp-status {status}")>{status_label(&status)}</span>
+                                    <div>
+                                        <strong>{string(&event, "summary")}</strong>
+                                        <span class="mcp-meta"><code>{string(&event, "tool")}</code>{duration}</span>
+                                        {(!error.is_empty()).then(|| view! { <p class="mcp-error">{error}</p> })}
+                                    </div>
+                                </li>
+                            }
+                        }
+                    />
+                </ol>
+            </Show>
+        </section>
+    }
+}
+
+/// One copyable command: shown with the secret masked, copied in full.
+#[component]
+fn CommandBlock(
+    c: Console,
+    title: &'static str,
+    note: &'static str,
+    display: Signal<Option<String>>,
+    copy: Callback<(), Option<String>>,
+) -> impl IntoView {
+    let copied = RwSignal::new(false);
+    view! {
+        <div class="command-block">
+            <div class="command-head">
+                <strong>{title}</strong>
+                <button
+                    class="button secondary small"
+                    type="button"
+                    disabled=move || display.with(Option::is_none)
+                    on:click=move |_| {
+                        copied.set(false);
+                        let Some(command) = copy.run(()) else { return };
+                        spawn_local(async move {
+                            if copy_text(command).await {
+                                copied.set(true);
+                            } else {
+                                c.toast("复制失败，请检查浏览器剪贴板权限", true);
+                            }
+                        });
+                    }
+                >
+                    {move || if copied.get() { "已复制" } else { "复制命令" }}
+                </button>
+            </div>
+            <pre class="command"><code>{move || display.get().unwrap_or_else(|| "连接设备后可用".into())}</code></pre>
+            <p class="hint">{note}</p>
+        </div>
+    }
+}
+
+#[component]
+pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -> impl IntoView {
+    view! {
+        <dialog node_ref=node class="dialog" aria-labelledby="connect-ai-title">
+            <header class="dialog-header">
+                <h2 id="connect-ai-title">"连接外部 AI"</h2>
+                <form method="dialog">
+                    <button class="icon-button" aria-label="关闭" type="submit"><Icon name="close" /></button>
+                </form>
+            </header>
+            <p class="muted">
+                "在 Claude Code、Codex 等支持 MCP 的工具中运行下面的命令，即可让它们远程操作此页面连接的手机。命令中的令牌已隐藏，复制时会带上完整令牌。"
+            </p>
+            <CommandBlock
+                c
+                title="全局入口（推荐）"
+                note="使用服务器访问令牌，手机重连后无需修改；多台设备时用 iphone_select_device 切换。"
+                display=Signal::derive(move || Some(c.global_mcp_command(false)))
+                copy=Callback::new(move |_| Some(c.global_mcp_command(true)))
+            />
+            <CommandBlock
+                c
+                title="仅当前设备"
+                note="只授权当前会话的这台设备，页面断开后立即失效。"
+                display=Signal::derive(move || c.session_mcp_display())
+                copy=Callback::new(move |_| c.session_mcp_command())
+            />
+        </dialog>
+    }
+}

@@ -20,6 +20,8 @@ pub(super) fn Icon(name: &'static str) -> impl IntoView {
         "back" => "m10 5-7 7 7 7M3 12h18",
         "stop" => "M6 6h12v12H6V6Z",
         "close" => "m6 6 12 12M6 18 18 6",
+        "send" => "M12 19V5m-6 6 6-6 6 6",
+        "check" => "m5 12 5 5 9-10",
         "image" => "M3 3h18v18H3V3Zm0 14 5-5 4 4 3-3 6 6M7 7h2",
         _ => "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Zm0 8v6m0-10v1",
     };
