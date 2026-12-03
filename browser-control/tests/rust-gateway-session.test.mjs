@@ -2,19 +2,17 @@ import assert from 'node:assert/strict';
 import { fixtureImageBase64 } from './fixtures/screen-image.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import * as plist from 'plist';
 import WebSocket from 'ws';
-import { encodeFrame, jsonPayload, FrameType as F, parsePayload } from './support/relay-protocol.mjs';
+import { encodeFrame, jsonPayload, FrameType as F } from './support/relay-protocol.mjs';
 import {
-  binary, contract, device, origin, token, until, harness, peer, manualPeer, ready, nativeEnv, rejectUpgrade,
-  muxConnect, muxPacket,
+  binary, contract, device, origin, token, until, harness, peer, ready, rejectUpgrade, sendEvent,
 } from './helpers/rust-gateway.mjs';
 
-// Session lifecycle: authentication, identities, setup, manual commands, pair-record namespaces and static files.
+// Session lifecycle: authentication, identities, browser-reported setup, manual commands, pair records and static files.
 
 contract('preview avoids accessibility snapshots and observation bounds slow element reads', async t => {
   const app = await harness(t, { FIXTURE_ELEMENTS_DELAY_MS: '4000' });
@@ -38,36 +36,50 @@ contract('Rust entry point preserves auth, normalized identities, setup, screens
   assert.equal((await app.api('/api/config', token, undefined, { Origin: 'https://evil.test' })).status, 403);
   const s = await app.session({ device: { ...device, serialNumber: device.serialNumber.replace('-', '').toLowerCase() + '\0\0' } });
   assert.equal(s.deviceId, device.serialNumber);
-  await peer(t, s); await ready(app, s);
+  const usb = await peer(t, s); await ready(app, s);
   const route = `/api/sessions/${s.id}`;
   const command = { requestId: 'once', deviceId: s.deviceId, tool: 'iphone_tap', args: { x: 5, y: 7 } };
   const responses = await Promise.all(Array.from({ length: 5 }, () => app.api(route + '/command', s.token, command).then(r => r.json())));
   assert.ok(responses.every(r => JSON.parse(r.text).taps === 1));
   const echo = JSON.parse(responses[0].text);
-  assert.equal(echo.request.expect_udid, device.serialNumber); assert.equal(echo.request.cancel_on_close, true); assert.equal(echo.request.lang, 'en');
-  assert.equal(echo.env.ICTL_MANAGE_USBMUXD, '0');
+  assert.deepEqual(echo.request, { op: 'tap', x: 5, y: 7 }, 'the browser receives the plain protocol request');
+  assert.equal(echo.envelope.lang, 'en'); assert.equal(echo.envelope.timeoutMs, 45000);
   assert.equal((await app.api(route + '/command', s.token, { ...command, args: { x: 6, y: 7 } })).status, 409);
   assert.equal((await app.api(route + '/command', s.token, { ...command, requestId: 'foreign', deviceId: 'a'.repeat(40) })).status, 409);
   assert.equal((await app.api(route + '/command', s.token, { ...command, requestId: 'invalid', args: { x: 1, y: 2, extra: true } })).status, 400);
   const image = await (await app.api(route + '/screen', s.token)).json(); assert.equal(image.imageBase64, fixtureImageBase64); assert.equal(image.deviceId, device.serialNumber);
-  assert.equal((await app.api(route + '/setup', s.token, {})).status, 200);
-  await until(async () => (await (await app.api(route, s.token)).json()).setup.transcript.includes('Apple account input'));
-  assert.equal((await app.api(route + '/setup/input', s.token, { line: 'private-fixture-input' })).status, 200);
+  // Setup runs in the browser; the gateway only reflects its progress events.
+  assert.equal((await app.api(route + '/setup', s.token, {})).status, 404);
+  usb.event({ type: 'setup', state: 'running', step: 'ddi', progress: 0.5, transcript: 'Mounting the developer disk image' });
+  await until(async () => (await (await app.api(route, s.token)).json()).setup.state === 'running');
+  usb.event({ type: 'setup', state: 'complete' });
+  const done = await (await app.api(route, s.token)).json();
   await until(async () => (await (await app.api(route, s.token)).json()).setup.state === 'complete');
-  assert.ok(!(await (await app.api(route, s.token)).text()).includes('private-fixture-input'));
+  assert.equal(done.ready, true);
   assert.equal((await app.api(route, s.token, undefined, {}, 'DELETE')).status, 200);
   assert.equal((await app.api(route, s.token)).status, 404);
 });
 
-contract('Rust resumes signing namespace exclusively and disconnect revokes tokens', async t => {
+contract('pair records are stored per account through the service channel and reused by the next browser', async t => {
   const app = await harness(t);
-  const pairRecord = { udid: device.serialNumber, pairRecordBase64: Buffer.from(plist.build({ SystemBUID: 'contract-buid' })).toString('base64') };
-  const s = await app.session({ pairRecord }), usb = await peer(t, s); await ready(app, s);
-  assert.equal((await app.api('/api/sessions', token, { device, pairRecord })).status, 409);
+  const record = { udid: device.serialNumber, hostId: 'fixture-host', pairRecordBase64: Buffer.from('fixture plist').toString('base64') };
+  const s = await app.session(), usb = await peer(t, s); await ready(app, s);
+  assert.deepEqual(await usb.service({ service: 'pairRecord.get' }), { ok: true, result: { record: null } });
+  assert.deepEqual(await usb.service({ service: 'pairRecord.put', record }), { ok: true, result: { stored: true } });
+  assert.equal((await app.api('/api/sessions', token, { device })).status, 409, 'one live session per device');
   usb.ws.close(); await once(usb.ws, 'close');
   await until(async () => (await app.api(`/api/sessions/${s.id}`, s.token)).status === 404);
-  const resumed = await app.session({ pairRecord }); await peer(t, resumed); await ready(app, resumed);
+  const resumed = await app.session(); const next = await peer(t, resumed); await ready(app, resumed);
   assert.notEqual(resumed.id, s.id);
+  assert.deepEqual((await next.service({ service: 'pairRecord.get' })).result.record, record);
+  const files = await readdir(path.join(app.dir, 'runtime', 'pair-records'), { recursive: true });
+  for (const file of files.filter(name => name.endsWith('.json'))) {
+    const name = path.basename(file);
+    assert.ok(!name.includes(device.serialNumber) && !file.includes(token), 'paths carry no identifiers or secrets');
+    assert.ok((await readFile(path.join(app.dir, 'runtime', 'pair-records', file), 'utf8')).includes('fixture-host'));
+  }
+  assert.match((await next.service({ service: 'wdaSign' })).error, /not available yet/);
+  assert.match((await next.service({ service: 'fetch', url: 'http://127.0.0.1:1/' })).error, /not allowed/);
 });
 
 contract('Rust serves built frontend and excludes secrets, traversal and unsupported files', async t => {
@@ -79,13 +91,12 @@ contract('Rust serves built frontend and excludes secrets, traversal and unsuppo
   for (const url of ['/.env', '/%2eenv', '/assets/missing.js', '/api/missing', '/%2e%2e%2fCargo.toml']) assert.equal((await fetch(app.base + url)).status, 404, url);
 });
 
-contract('Rust .env native overrides reach daemon and command results remain retired after cache eviction', async t => {
-  const app = await harness(t, {}, { ICTL_ANISETTE_URL: 'https://selfhosted.fixture.invalid/' });
+contract('command results remain retired after cache eviction', async t => {
+  const app = await harness(t);
   const s = await app.session(); await peer(t, s); await ready(app, s);
   const route = `/api/sessions/${s.id}/command`;
   const command = { deviceId: s.deviceId, tool: 'iphone_status' };
-  const first = await (await app.api(route, s.token, { ...command, requestId: 'original' })).json();
-  assert.equal(JSON.parse(first.text).env.ICTL_ANISETTE_URL, 'https://selfhosted.fixture.invalid/');
+  assert.equal((await app.api(route, s.token, { ...command, requestId: 'original' })).status, 200);
   for (let i = 0; i < 256; i++) assert.equal((await app.api(route, s.token, { ...command, requestId: `evict-${i}` })).status, 200);
   const expired = await app.api(route, s.token, { ...command, requestId: 'original' });
   assert.equal(expired.status, 409); assert.match((await expired.json()).error, /cannot be replayed/);
@@ -119,20 +130,14 @@ contract('session creation authenticates, checks the exact origin and validates 
   assert.ok(!app.logs().includes('event=native_started'));
 });
 
-contract('two sessions get isolated native state, sockets and tokens and close independently', async t => {
+contract('two sessions get isolated executors and tokens and close independently', async t => {
   const app = await harness(t);
   const otherDevice = { ...device, serialNumber: '00008110-001234567890002E' };
   const first = await app.session(), second = await app.session({ device: otherDevice });
-  const a = await peer(t, first); await peer(t, second, otherDevice);
+  const a = await peer(t, first), b = await peer(t, second, otherDevice);
   await ready(app, first); await ready(app, second);
-  const [envA, envB] = [await nativeEnv(app, first), await nativeEnv(app, second)];
-  assert.equal(envA.IPHONE_UDID, device.serialNumber); assert.equal(envB.IPHONE_UDID, otherDevice.serialNumber);
-  for (const key of ['ICTL_SOCKET', 'USBMUXD_SOCKET_ADDRESS', 'ICTL_DATA_DIR']) assert.notEqual(envA[key], envB[key], key);
-  for (const env of [envA, envB]) {
-    assert.ok(Buffer.byteLength(env.ICTL_SOCKET) < 104, 'Unix socket paths must fit sockaddr_un');
-    assert.equal((await stat(env.ICTL_DATA_DIR)).mode & 0o777, 0o700);
-    assert.equal((await stat(path.dirname(env.ICTL_SOCKET))).mode & 0o777, 0o700);
-  }
+  assert.equal((await app.api(`/api/sessions/${second.id}/command`, second.token, { requestId: 'b-only', deviceId: second.deviceId, tool: 'iphone_status' })).status, 200);
+  assert.equal(a.requests.length, 0, 'commands reach only their own browser'); assert.equal(b.requests.length, 1);
   assert.equal(await rejectUpgrade(first.relayUrl), 409, 'a second relay for the same session is refused');
   assert.equal((await app.api(`/api/sessions/${first.id}`, second.token)).status, 401);
   const route = `/api/sessions/${first.id}/command`;
@@ -148,80 +153,46 @@ contract('two sessions get isolated native state, sockets and tokens and close i
 });
 
 for (const padding of ['', '\0'.repeat(16)]) {
-  contract(`raw24${padding ? ' NUL-padded' : ''} identities normalize across hello, commands and pair-record resume without signing again`, async t => {
+  contract(`raw24${padding ? ' NUL-padded' : ''} identities normalize across hello and commands`, async t => {
     const app = await harness(t);
-    const pairRecord = { udid: device.serialNumber, pairRecordBase64: Buffer.from(plist.build({ SystemBUID: 'browser-buid', HostID: 'fixture' })).toString('base64') };
     const rawDevice = { ...device, serialNumber: device.serialNumber.replace('-', '').toLowerCase() + padding };
-    const first = await app.session({ device: rawDevice, pairRecord: { ...pairRecord, udid: rawDevice.serialNumber } });
+    const first = await app.session({ device: rawDevice });
     assert.equal(first.deviceId, device.serialNumber);
-    const usb = await manualPeer(t, first, rawDevice); await ready(app, first);
+    const usb = await peer(t, first, rawDevice); await ready(app, first);
     const command = await app.api(`/api/sessions/${first.id}/command`, first.token, { requestId: 'raw-device', deviceId: rawDevice.serialNumber, tool: 'iphone_status' });
     assert.equal(command.status, 200);
-    const echo = JSON.parse((await command.json()).text);
-    assert.equal(echo.request.expect_udid, device.serialNumber);
-    assert.equal(echo.env.IPHONE_UDID, device.serialNumber);
-    usb.send(F.StartPairing, {}, 5);
-    const resumed = await usb.next();
-    assert.equal(resumed.type, F.PairRecordReady);
-    assert.deepEqual(parsePayload(resumed.payload), pairRecord);
-    assert.equal((await (await app.api(`/api/sessions/${first.id}`, first.token)).json()).setup.state, 'idle', 'a stored record needs no signing');
-    assert.equal((await app.api('/api/sessions', token, { device, pairRecord })).status, 409, 'the namespace has an active owner');
-    usb.ws.close(); await once(usb.ws, 'close');
-    await until(async () => (await app.api(`/api/sessions/${first.id}`, first.token)).status === 404);
-    const second = await app.session({ device, pairRecord: { ...pairRecord, udid: rawDevice.serialNumber } });
-    const usb2 = await manualPeer(t, second); await ready(app, second);
-    assert.equal((await nativeEnv(app, second)).ICTL_DATA_DIR, echo.env.ICTL_DATA_DIR);
-    usb2.send(F.StartPairing, {}, 6);
-    assert.deepEqual(parsePayload((await usb2.next()).payload), pairRecord);
-    const mapDir = path.join(app.dir, 'runtime', 'record-map');
-    for (const file of await readdir(mapDir)) {
-      const map = await readFile(path.join(mapDir, file), 'utf8');
-      assert.ok(!map.includes(pairRecord.pairRecordBase64)); assert.ok(!map.includes(token));
-    }
+    assert.equal(usb.requests.length, 1);
+    assert.equal((await app.api('/api/sessions', token, { device })).status, 409, 'the device has an active session');
   });
 }
 
-contract('concurrent first use of one pair record reserves a single native namespace', async t => {
+contract('concurrent session creation for one device yields a single session', async t => {
   const app = await harness(t);
-  const pairRecord = { udid: device.serialNumber, pairRecordBase64: Buffer.from(plist.build({ SystemBUID: 'race-buid' })).toString('base64') };
-  const responses = await Promise.all([app.api('/api/sessions', token, { device, pairRecord }), app.api('/api/sessions', token, { device, pairRecord })]);
+  const responses = await Promise.all([app.api('/api/sessions', token, { device }), app.api('/api/sessions', token, { device })]);
   assert.deepEqual(responses.map(r => r.status).sort(), [201, 409]);
 });
 
-contract('SavePairRecord cannot take over a mapping owned by another active session', async t => {
-  const app = await harness(t);
-  const pairRecord = { udid: device.serialNumber, pairRecordBase64: Buffer.from(plist.build({ SystemBUID: 'owned-buid', HostID: 'fixture' })).toString('base64') };
-  const owner = await app.session({ pairRecord }); await peer(t, owner); await ready(app, owner);
-  const other = await app.session(); const usb = await manualPeer(t, other); await ready(app, other);
-  const mux = await muxConnect(t, (await nativeEnv(app, other)).USBMUXD_SOCKET_ADDRESS);
-  mux.write(muxPacket({ MessageType: 'SavePairRecord', PairRecordID: device.serialNumber, PairRecordData: Buffer.from(pairRecord.pairRecordBase64, 'base64') }));
-  await until(async () => (await app.api(`/api/sessions/${other.id}`, other.token)).status === 404);
-  assert.equal((await app.api(`/api/sessions/${owner.id}`, owner.token)).status, 200);
-  await until(() => usb.ws.readyState === WebSocket.CLOSED);
-});
-
-contract('setup input requires a running setup and a single line', async t => {
-  const app = await harness(t), s = await app.session(); await peer(t, s); await ready(app, s);
-  const route = `/api/sessions/${s.id}`;
-  assert.equal((await app.api(route + '/setup/input', s.token, { line: 'no prompt' })).status, 409);
-  assert.equal((await app.api(route + '/setup', s.token, {})).status, 200);
-  assert.equal((await app.api(route + '/setup/input', s.token, { line: 'first\nsecond' })).status, 400);
-});
-
-contract('setup transcript stays bounded and closing the session kills setup descendants', async t => {
-  const app = await harness(t, { FIXTURE_SETUP_BURST: '1', FIXTURE_DESCENDANT: 'setup' });
-  const s = await app.session(); await peer(t, s); await ready(app, s);
-  const route = `/api/sessions/${s.id}`;
-  assert.equal((await app.api(route + '/setup', s.token, {})).status, 200);
-  let setup;
-  await until(async () => { setup = (await (await app.api(route, s.token)).json()).setup; return /descendantPID:\d+/.test(setup.transcript) && setup.transcript.includes('Apple account input'); });
-  assert.ok(Buffer.byteLength(setup.transcript) <= 64 * 1024, `transcript is ${Buffer.byteLength(setup.transcript)} bytes`);
-  const pid = Number(setup.transcript.match(/descendantPID:(\d+)/)[1]);
-  const alive = () => { try { process.kill(pid, 0); return true; } catch (error) { if (error.code === 'ESRCH') return false; throw error; } };
-  t.after(() => { if (alive()) process.kill(pid, 'SIGKILL'); });
-  assert.equal(alive(), true);
-  assert.equal((await app.api(route, s.token, undefined, {}, 'DELETE')).status, 200);
-  await until(() => !alive());
+contract('an iPhone is not ready until its browser reports it, and /api/sessions shows the reported state', async t => {
+  const app = await harness(t), s = await app.session();
+  const usb = await peer(t, s, device, { ready: false });
+  const listed = async () => (await (await app.api('/api/sessions')).json()).sessions.find(x => x.id === s.id);
+  await until(async () => (await listed())?.state === 'connecting');
+  assert.equal((await listed()).ready, false);
+  usb.event({ type: 'state', state: 'pairing', message: 'Tap Trust on the iPhone' });
+  await until(async () => (await listed()).state === 'pairing');
+  const snapshot = await (await app.api(`/api/sessions/${s.id}`, s.token)).json();
+  assert.equal(snapshot.device.message, 'Tap Trust on the iPhone'); assert.equal(snapshot.ready, false);
+  const pending = app.api(`/api/sessions/${s.id}/command`, s.token, { requestId: 'waits', deviceId: s.deviceId, tool: 'iphone_status' });
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.equal(usb.requests.length, 0, 'nothing is sent before the device is ready');
+  usb.event({ type: 'ready', detail: { model: 'iPhone fixture' } });
+  assert.equal((await pending).status, 200);
+  assert.equal((await listed()).ready, true); assert.equal((await listed()).state, 'ready');
+  usb.event({ type: 'busy', busy: true, reason: 'local user' });
+  await until(async () => (await listed()).busy === true);
+  usb.event({ type: 'state', state: 'Bad State!' });
+  await once(usb.ws, 'close');
+  await until(async () => (await app.api(`/api/sessions/${s.id}`, s.token)).status === 404);
 });
 
 contract('relay URL follows the configured HTTPS public base URL', async t => {
@@ -301,14 +272,14 @@ contract('relay accepts the session token from an Authorization header or a subp
   const viaHeader = await app.session();
   const header = new WebSocket(bare(viaHeader.relayUrl), { origin, headers: { Authorization: `Bearer ${viaHeader.token}` } });
   t.after(() => header.terminate());
-  await once(header, 'open'); hello(header); await ready(app, viaHeader);
+  await once(header, 'open'); hello(header); sendEvent(header, viaHeader.deviceId, { type: 'ready' }); await ready(app, viaHeader);
   await (await app.api(`/api/sessions/${viaHeader.id}`, viaHeader.token, undefined, {}, 'DELETE')).text();
   const viaProtocol = await app.session();
   const protocol = new WebSocket(bare(viaProtocol.relayUrl), ['ictl.relay', `ictl.token.${viaProtocol.token}`], { origin });
   t.after(() => protocol.terminate());
   await once(protocol, 'open');
   assert.equal(protocol.protocol, 'ictl.relay');
-  hello(protocol); await ready(app, viaProtocol);
+  hello(protocol); sendEvent(protocol, viaProtocol.deviceId, { type: 'ready' }); await ready(app, viaProtocol);
   const wrong = new WebSocket(bare(viaProtocol.relayUrl), ['ictl.relay', 'ictl.token.wrong'], { origin });
   const [, response] = await once(wrong, 'unexpected-response');
   assert.equal(response.statusCode, 401);

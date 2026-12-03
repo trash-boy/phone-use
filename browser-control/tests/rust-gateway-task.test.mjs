@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
 import { fixtureImageBase64 } from './fixtures/screen-image.mjs';
 import http from 'node:http';
-import WebSocket from 'ws';
-import { encodeFrame, decodeFrame, FrameType as F } from './support/relay-protocol.mjs';
 import {
-  contract, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts,
+  contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts,
 } from './helpers/rust-gateway.mjs';
 
 // AI task loop: WDA recovery, typing focus, plans, goal updates, confirmation and control ownership.
@@ -383,7 +381,7 @@ contract('task attachments validate image bytes, enforce ownership and reach mod
   assert.equal(response.status, 201, await response.clone().text());
   const attachment = await response.json();
   assert.equal(attachment.name, 'posting.png'); assert.equal(attachment.mimeType, 'image/png');
-  const other = await app.session();
+  const other = await app.session({ device: { ...device, serialNumber: '00008110-001234567890002E' } });
   assert.equal((await app.api(`/api/sessions/${other.id}/tasks`, other.token, { instruction: 'Inspect', attachments: [attachment.id] })).status, 404);
   const start = await app.api(route + '/tasks', s.token, { instruction: 'Inspect reference picture', attachments: [attachment.id] });
   assert.equal(start.status, 201);
@@ -404,15 +402,6 @@ contract('task attachments validate image bytes, enforce ownership and reach mod
   assert.equal((await app.api(route + '/tasks', s.token, { instruction: 'Inspect', attachments: [attachment.id] })).status, 404);
 });
 
-contract('control boundaries force bounded capture despite low latency opt-out', async t => {
-  const app = await harness(t, { ICTL_LOW_LATENCY: '0', ICTL_CAPTURE_POLICY: 'local' });
-  const session = await app.session(); await peer(t, session); await ready(app, session);
-  const response = await app.api(`/api/sessions/${session.id}/command`, session.token, { deviceId: session.deviceId, requestId: 'capture-policy', tool: 'iphone_status' });
-  const echo = JSON.parse((await response.json()).text);
-  assert.equal(echo.env.ICTL_LOW_LATENCY, '0');
-  assert.equal(echo.env.ICTL_CAPTURE_POLICY, 'bounded-remote');
-});
-
 contract('control boundaries hold task ownership through model and confirmation waits', async t => {
   for (const confirmation of [false, true]) await t.test(confirmation ? 'confirmation wait' : 'model wait', async t => {
     let release;
@@ -430,12 +419,6 @@ contract('control boundaries hold task ownership through model and confirmation 
       const denied = await command('denied-' + tool, tool, args);
       assert.equal(denied.status, 409, await denied.clone().text());
     }
-    const setup = await fixture.app.api(fixture.route + '/setup', fixture.session.token, {});
-    assert.equal(setup.status, 409, await setup.clone().text());
-    assert.match((await setup.json()).error, /owns session control/i);
-    const setupInput = await fixture.app.api(fixture.route + '/setup/input', fixture.session.token, { line: 'fixture input' });
-    assert.equal(setupInput.status, 409);
-    assert.match((await setupInput.json()).error, /owns session control/i);
     assert.equal((await fixture.app.api(fixture.route + '/screen', fixture.session.token)).status, 409);
     assert.equal((await fixture.app.api(fixture.route + '/preview', fixture.session.token)).status, 200);
     const after = JSON.parse((await (await command('after', 'iphone_status')).json()).text);
@@ -487,19 +470,6 @@ contract('control boundaries anchor action age before reading the HTTP body', as
   assert.ok(response.body.timings.queueMs >= 100, `HTTP body wait missing from action age: ${JSON.stringify(response.body.timings)}`);
 });
 
-contract('control boundaries keep setup child admission until input and completion', async t => {
-  const fixture = await modelReplyTask(t, () => modelCompletion(JSON.stringify({ type: 'done', message: 'Initial task complete' })));
-  await until(async () => (await fixture.snapshot()).task?.state === 'completed');
-  await pause(30);
-  assert.equal((await fixture.app.api(fixture.route + '/setup', fixture.session.token, {})).status, 200);
-  const blocked = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect while setup waits' });
-  assert.equal(blocked.status, 409, await blocked.clone().text());
-  assert.equal((await fixture.app.api(fixture.route + '/setup/input', fixture.session.token, { line: 'fixture input' })).status, 200);
-  await until(async () => (await fixture.snapshot()).setup?.state === 'complete');
-  const fresh = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect after setup completion' });
-  assert.equal(fresh.status, 201, await fresh.clone().text());
-});
-
 contract('control boundaries retain task ownership during WDA recovery and release on stop', async t => {
   const fixture = await modelReplyTask(t, () => modelCompletion(JSON.stringify({ type: 'action', tool: 'iphone_tap', args: { x: 5, y: 7 }, reason: 'Inspect fixture screen' })), { FIXTURE_TAP_WDA_FAILURES: '1', FIXTURE_WDA_RECOVERY_MS: '300000' });
   await until(async () => (await fixture.snapshot()).task?.state === 'recovering');
@@ -513,22 +483,6 @@ contract('control boundaries retain task ownership during WDA recovery and relea
   assert.equal(fresh.status, 200, await fresh.clone().text());
   assert.equal(JSON.parse((await fresh.json()).text).taps, 2);
   assert.equal(fixture.requests.length, 1);
-});
-
-contract('control boundaries block websocket pairing setup while a task owns control', async t => {
-  let release; const gate = new Promise(resolve => { release = resolve; });
-  const fixture = await modelReplyTask(t, async () => { await gate; return modelCompletion(JSON.stringify({ type: 'done', message: 'Fixture done' })); });
-  await until(() => fixture.requests.length === 1);
-  const errors = [];
-  fixture.usb.ws.on('message', bytes => { const frame = decodeFrame(bytes); if (frame.type === F.Error && frame.requestId === 55) errors.push(JSON.parse(frame.payload.toString())); });
-  fixture.usb.ws.send(encodeFrame({ type: F.StartPairing, requestId: 55 }));
-  await pause(150);
-  assert.equal((await fixture.snapshot()).setup.state, 'idle', 'pairing must not start native setup while task owns session');
-  assert.equal(errors.length, 1);
-  assert.match(errors[0].error, /control/i);
-  assert.equal(fixture.usb.ws.readyState, WebSocket.OPEN);
-  release();
-  await until(async () => (await fixture.snapshot()).task?.state === 'completed');
 });
 
 contract('a model plan runs predictable actions from one observation and one model call', async t => {

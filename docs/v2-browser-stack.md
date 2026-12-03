@@ -54,7 +54,7 @@ payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs
   It must match the device the session was created for. The gateway answers **17** `{"ready": true, "deviceId"}`
   (request ID 0) meaning "hello accepted" — not "device ready".
 - **8/9** ping/pong as before.
-- **14** gateway → browser: `{"deviceId", "request": <Request>, "timeoutMs": <remaining budget>, "lang": "en"}`.
+- **14** gateway → browser: `{"deviceId", "request": <Request>, "timeoutMs": <how long the gateway waits, 45 s>, "lang": "en"}`.
   Request IDs increase. Answer with **15** `{"deviceId", "result": <Response>}` using the same request ID;
   the result must parse as `ictl_protocol::Response` (`kind` text/image/error) or the session is closed.
   Results for retired IDs are dropped. **16** (payload `null`) retires a call the gateway gave up on
