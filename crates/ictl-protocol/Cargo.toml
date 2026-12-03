@@ -13,5 +13,11 @@ description = "守护进程控制接口的请求/响应类型和客户端（MCP�
 ictl-l10n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# the daemon's socket client (not in the browser, which uses the request and response types only)
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

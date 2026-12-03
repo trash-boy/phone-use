@@ -1,8 +1,11 @@
 //! 守护进程控制接口：Unix socket（0600，默认位置见 [`default_socket`]），每行一个 JSON。
 //! MCP 进程和 CLI 都通过它访问设备；本机不开 TCP 端口。
 
+// the daemon's Unix socket and the host's paths: not in the browser, where only the request and response types are used
+#[cfg(not(target_arch = "wasm32"))]
 mod client;
 pub mod env;
+#[cfg(not(target_arch = "wasm32"))]
 mod paths;
 mod request;
 mod response;
@@ -10,7 +13,9 @@ mod response;
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use client::*;
+#[cfg(not(target_arch = "wasm32"))]
 pub use paths::*;
 pub use request::*;
 pub use response::*;
@@ -59,6 +64,12 @@ impl ActionDeadline {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn monotonic_ns() -> std::io::Result<u64> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no CLOCK_MONOTONIC in the browser"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn monotonic_ns() -> std::io::Result<u64> {
     let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
     // SAFETY: clock_gettime writes an initialized timespec on success.
