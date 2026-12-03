@@ -7,6 +7,7 @@ pub mod android_text;
 mod client;
 pub mod identity;
 pub mod interaction;
+pub mod ios;
 #[cfg(target_arch = "wasm32")]
 mod js;
 pub mod packets;
