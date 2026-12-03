@@ -16,7 +16,7 @@ impl Daemon {
         if let Some(w) = self.wda(g) {
             // /wda/keys 没有输入框获得焦点时也返回成功，其实什么都没输：先看屏幕上有没有键盘
             let mut before = None;
-            let typed = match w.keyboard_shown().await {
+            let typed = match keyboard_ready(w).await {
                 Ok(false) => {
                     return Err(Error::preflight(ictl_l10n::tr!(
                         "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
@@ -229,6 +229,36 @@ pub(super) enum WdaReplace {
 /// the text (the tree may lag the field a little)
 const READBACK_TRIES: u32 = 5;
 const READBACK_EVERY: Duration = Duration::from_millis(300);
+
+/// 查不到键盘时最多再等这么久：点输入框后紧接着输入（模型一次给出「点击 + 输入」）时，键盘动画还没播完
+const KEYBOARD_WAIT: Duration = Duration::from_millis(1500);
+const KEYBOARD_POLL: Duration = Duration::from_millis(300);
+
+/// 能不能输入：屏幕上有软键盘，或者（键盘在别的进程里画、查不到时）获得焦点的是输入框。
+/// 都不是才报「没有键盘」：`/wda/keys` 没有焦点时也返回成功，什么都没输
+pub(super) async fn keyboard_ready<T: ictl_wda::http::Transport>(w: &mut WdaClient<T>) -> Result<bool, WdaError> {
+    keyboard_ready_within(w, KEYBOARD_WAIT, KEYBOARD_POLL).await
+}
+
+pub(super) async fn keyboard_ready_within<T: ictl_wda::http::Transport>(
+    w: &mut WdaClient<T>,
+    wait: Duration,
+    poll: Duration,
+) -> Result<bool, WdaError> {
+    let deadline = Instant::now() + wait;
+    loop {
+        if w.keyboard_shown().await? {
+            return Ok(true);
+        }
+        if Instant::now() + poll > deadline {
+            break;
+        }
+        tokio::time::sleep(poll).await;
+    }
+    let focused = w.focused_input().await?;
+    tracing::info!(event = "keyboard_not_found", focused_input = focused);
+    Ok(focused)
+}
 
 /// Field types that can be replaced: readable text. A password field can't be read back, so it is refused
 const REPLACEABLE: [&str; 3] = ["TextField", "SearchField", "TextView"];

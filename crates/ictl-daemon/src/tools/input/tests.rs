@@ -90,6 +90,10 @@ struct Fake(Mutex<Field>);
 
 struct Field {
     keyboard: bool,
+    /// number of `/elements` keyboard checks that return empty before reporting a keyboard
+    keyboard_miss_next: usize,
+    /// `/element/active` answers 404 no such element
+    no_active: bool,
     kind: &'static str,
     placeholder: &'static str,
     value: String,
@@ -110,6 +114,8 @@ impl Fake {
     fn new(kind: &'static str, value: &str) -> Self {
         Self(Mutex::new(Field {
             keyboard: true,
+            keyboard_miss_next: 0,
+            no_active: false,
             kind,
             placeholder: "搜索",
             value: value.into(),
@@ -141,9 +147,21 @@ impl ictl_wda::http::Transport for &Fake {
         match (method, path) {
             ("POST", "/session") => Ok((200, br#"{"sessionId":"S"}"#.to_vec())),
             ("POST", "/elements") => {
-                value(if f.keyboard { serde_json::json!([{"ELEMENT": "K"}]) } else { serde_json::json!([]) })
+                let shown = if f.keyboard_miss_next > 0 {
+                    f.keyboard_miss_next -= 1;
+                    false
+                } else {
+                    f.keyboard
+                };
+                value(if shown { serde_json::json!([{"ELEMENT": "K"}]) } else { serde_json::json!([]) })
             }
-            ("GET", "/element/active") => value(serde_json::json!({"ELEMENT": "F"})),
+            ("GET", "/element/active") => {
+                if f.no_active {
+                    Ok((404, br#"{"value":{"error":"no such element","message":"none"}}"#.to_vec()))
+                } else {
+                    value(serde_json::json!({"ELEMENT": "F"}))
+                }
+            }
             ("GET", "/element/F/attribute/type") => value(format!("XCUIElementType{}", f.kind).into()),
             ("GET", "/element/F/attribute/placeholderValue") => value(f.placeholder.into()),
             // an empty field reads its placeholder
@@ -309,4 +327,42 @@ async fn an_unreachable_wda_leaves_the_field_untouched() {
     let f = Fake::new("TextField", "wifi");
     f.0.lock().unwrap().gone = true;
     assert!(replace(&f, "x", false).await.unwrap_err().starts_with("untouched"));
+}
+
+#[tokio::test]
+async fn keyboard_ready_waits_for_keyboard_and_falls_back_to_focused_input() {
+    let wait = Duration::from_millis(50);
+    let poll = Duration::from_millis(10);
+
+    // 点完马上输入：键盘第二次查才出来，无需再查 /element/active
+    let f = Fake::new("TextField", "");
+    f.0.lock().unwrap().keyboard_miss_next = 1;
+    let mut w = WdaClient::new(&f);
+    assert!(keyboard_ready_within(&mut w, wait, poll).await.unwrap());
+    let seen = f.0.into_inner().unwrap().seen;
+    assert_eq!(seen.iter().filter(|s| s.ends_with("/elements")).count(), 2);
+    assert!(!seen.iter().any(|s| s.contains("/element/active")));
+
+    // 一直查不到键盘，但获得焦点的是输入框（键盘在别的进程里画）：允许输入
+    let f = Fake::new("TextField", "");
+    f.0.lock().unwrap().keyboard = false;
+    let mut w = WdaClient::new(&f);
+    assert!(keyboard_ready_within(&mut w, wait, poll).await.unwrap());
+    assert!(f.0.lock().unwrap().seen.iter().any(|s| s.contains("/element/active")));
+
+    // 没有焦点元素：返回 false
+    let f = Fake::new("TextField", "");
+    {
+        let mut inner = f.0.lock().unwrap();
+        inner.keyboard = false;
+        inner.no_active = true;
+    }
+    let mut w = WdaClient::new(&f);
+    assert!(!keyboard_ready_within(&mut w, wait, poll).await.unwrap());
+
+    // 焦点在按钮上也不算输入框
+    let f = Fake::new("Button", "");
+    f.0.lock().unwrap().keyboard = false;
+    let mut w = WdaClient::new(&f);
+    assert!(!keyboard_ready_within(&mut w, wait, poll).await.unwrap());
 }
