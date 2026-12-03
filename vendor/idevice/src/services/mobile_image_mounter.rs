@@ -14,7 +14,7 @@ use crate::RsdService;
 use crate::{Idevice, IdeviceError, IdeviceService, obf};
 use sha2::{Digest, Sha384};
 
-#[cfg(feature = "tss")]
+#[cfg(feature = "tss_request")]
 use crate::tss::TSSRequest;
 
 /// Client for interacting with the iOS mobile image mounter service
@@ -528,6 +528,44 @@ impl ImageMounter {
         Fut: std::future::Future<Output = ()>,
         S: Clone,
     {
+        self.mount_personalized_with_signer(
+            provider,
+            image,
+            trust_cache,
+            build_manifest,
+            info_plist,
+            unique_chip_id,
+            callback,
+            state,
+            |request| async move { request.send().await },
+        )
+        .await
+    }
+
+    #[cfg(feature = "tss_request")]
+    /// [`Self::mount_personalized_with_callback`] with the TSS request (when the phone holds no personalization
+    /// manifest for the image) sent by `sign`, which answers Apple's parsed reply (see
+    /// [`TSSRequest::parse_response`]): for callers that can't reach `gs.apple.com` themselves, like a web page
+    /// going through its server
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mount_personalized_with_signer<Fut, S, F, SignFut>(
+        &mut self,
+        provider: &dyn crate::provider::IdeviceProvider,
+        image: Vec<u8>,
+        trust_cache: Vec<u8>,
+        build_manifest: &[u8],
+        info_plist: Option<plist::Value>,
+        unique_chip_id: u64,
+        callback: impl Fn(((usize, usize), S)) -> Fut,
+        state: S,
+        sign: F,
+    ) -> Result<(), IdeviceError>
+    where
+        Fut: std::future::Future<Output = ()>,
+        S: Clone,
+        F: FnOnce(TSSRequest) -> SignFut,
+        SignFut: std::future::Future<Output = Result<plist::Value, IdeviceError>>,
+    {
         // Try to fetch personalization manifest
         let mut hasher = Sha384::new();
         hasher.update(&image);
@@ -545,7 +583,7 @@ impl ImageMounter {
 
                 // Get manifest from TSS
                 let manifest_dict: plist::Dictionary = plist::from_bytes(build_manifest)?;
-                self.get_manifest_from_tss(&manifest_dict, unique_chip_id)
+                self.get_manifest_with(&manifest_dict, unique_chip_id, sign)
                     .await?
             }
         };
@@ -688,6 +726,49 @@ impl ImageMounter {
         build_manifest: &plist::Dictionary,
         unique_chip_id: u64,
     ) -> Result<Vec<u8>, IdeviceError> {
+        self.get_manifest_with(build_manifest, unique_chip_id, |request| async move {
+            request.send().await
+        })
+        .await
+    }
+
+    #[cfg(feature = "tss_request")]
+    /// [`Self::get_manifest_from_tss`] with the request sent by `sign` (Apple's parsed reply, see
+    /// [`TSSRequest::parse_response`])
+    pub async fn get_manifest_with<F, Fut>(
+        &mut self,
+        build_manifest: &plist::Dictionary,
+        unique_chip_id: u64,
+        sign: F,
+    ) -> Result<Vec<u8>, IdeviceError>
+    where
+        F: FnOnce(TSSRequest) -> Fut,
+        Fut: std::future::Future<Output = Result<plist::Value, IdeviceError>>,
+    {
+        let request = self
+            .personalization_tss_request(build_manifest, unique_chip_id)
+            .await?;
+        let res = match sign(request).await? {
+            plist::Value::Dictionary(r) => r,
+            _ => {
+                warn!("Apple returned a non-dictionary plist");
+                return Err(IdeviceError::UnexpectedResponse(
+                    "TSS response is not a dictionary".into(),
+                ));
+            }
+        };
+
+        crate::tss::extract_img4_ticket(&res)
+    }
+
+    #[cfg(feature = "tss_request")]
+    /// The TSS request personalizing the image described by `build_manifest` for this phone (its identifiers and
+    /// nonce asked from the mounter)
+    pub async fn personalization_tss_request(
+        &mut self,
+        build_manifest: &plist::Dictionary,
+        unique_chip_id: u64,
+    ) -> Result<TSSRequest, IdeviceError> {
         let mut request = TSSRequest::new();
 
         let personalization_identifiers = self.query_personalization_identifiers(None).await?;
@@ -757,19 +838,7 @@ impl ImageMounter {
             .unwrap_or(&[]);
 
         request.populate_from_manifest(build_identity, &parameters, Some(ddi_rules))?;
-
-        let res = request.send().await?;
-        let res = match res {
-            plist::Value::Dictionary(r) => r,
-            _ => {
-                warn!("Apple returned a non-dictionary plist");
-                return Err(IdeviceError::UnexpectedResponse(
-                    "TSS response is not a dictionary".into(),
-                ));
-            }
-        };
-
-        crate::tss::extract_img4_ticket(&res)
+        Ok(request)
     }
 }
 

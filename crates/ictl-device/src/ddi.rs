@@ -25,6 +25,17 @@ pub fn legacy(major: u32) -> bool {
     (1..26).contains(&major)
 }
 
+/// The upstream directory (under `PersonalizedImages/`) holding the cryptex image, iOS 26 and later
+pub const CRYPTEX_DIR: &str = "Xcode_iOS_DDI_Cryptex";
+
+/// The upstream directory holding the classic personalized image, iOS 17–18 ([`PERSONALIZED_FILES`])
+pub const PERSONALIZED_DIR: &str = "Xcode_iOS_DDI_Personalized";
+
+/// The directory of the image the phone takes (see [`legacy`]): where the browser fetches its files from
+pub fn directory(legacy: bool) -> &'static str {
+    if legacy { PERSONALIZED_DIR } else { CRYPTEX_DIR }
+}
+
 /// The files of the image the phone takes (see [`legacy`])
 pub fn files_for(legacy: bool) -> &'static [&'static str] {
     if legacy { &PERSONALIZED_FILES } else { &FILES }
@@ -179,6 +190,10 @@ mod tests {
         assert!(!legacy(26) && !legacy(27) && !legacy(0));
         assert_eq!(files_for(true), PERSONALIZED_FILES);
         assert_eq!(files_for(false), FILES);
+        assert_eq!(directory(legacy(18)), "Xcode_iOS_DDI_Personalized");
+        assert_eq!(directory(legacy(26)), "Xcode_iOS_DDI_Cryptex");
+        assert!(DEFAULT_BASE_URL.ends_with(CRYPTEX_DIR));
+        assert!(personalized_url(DEFAULT_BASE_URL).ends_with(PERSONALIZED_DIR));
         assert_eq!(
             personalized_url("https://mirror.example/ddi/Xcode_iOS_DDI_Cryptex/"),
             "https://mirror.example/ddi/Xcode_iOS_DDI_Personalized"

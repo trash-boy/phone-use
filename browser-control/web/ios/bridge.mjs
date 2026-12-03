@@ -53,10 +53,13 @@ export async function putPairRecord(record) {
   if (record?.udid && record.pairRecordBase64) iosStorePairRecord(record.udid, fromBase64(record.pairRecordBase64));
 }
 
-// The cryptex developer disk image (iOS 27 needs it mounted for its developer services; the phone forgets it at
-// every restart). The page can't reach GitHub or Apple itself (CORS, plain-HTTP TSS): both go through the gateway's
-// `fetch` service, in parts of at most 640 KiB. The files are kept in this browser's Cache Storage afterwards.
-const DDI_BASE = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+// The developer disk image (iOS 26+ takes the cryptex one, iOS 17–18 the classic personalized one; iOS 27 needs it
+// for its developer services, WDA on iOS 17–26 for its background launch; the phone forgets it at every restart).
+// The page can't reach GitHub or Apple itself (CORS, plain-HTTP TSS): both go through the gateway's `fetch` service,
+// in parts of at most 640 KiB. The files are kept in this browser's Cache Storage afterwards.
+const DDI_ROOT = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages";
+export const DDI_CRYPTEX = "Xcode_iOS_DDI_Cryptex";
+export const DDI_PERSONALIZED = "Xcode_iOS_DDI_Personalized";
 const DDI_CACHE = "phone-use-ddi-v1";
 const FETCH_PART = 640 * 1024;
 const TSS_URL = "http://gs.apple.com/TSS/controller?action=2";
@@ -67,8 +70,10 @@ async function viaGateway(relay, call) {
   return { ...result, body: fromBase64(result.bodyBase64 || "") };
 }
 
-export async function ddiFile(relay, path, log = () => {}) {
-  const url = `${DDI_BASE}/${path.split("/").map(encodeURIComponent).join("/")}`;
+/** `path` in the upstream DDI directory `dir` (`DDI_CRYPTEX`, the default, or `DDI_PERSONALIZED`) */
+export async function ddiFile(relay, path, log = () => {}, dir = DDI_CRYPTEX) {
+  if (dir !== DDI_CRYPTEX && dir !== DDI_PERSONALIZED) throw new Error(`unknown developer disk image directory ${dir}`);
+  const url = `${DDI_ROOT}/${dir}/${path.split("/").map(encodeURIComponent).join("/")}`;
   const cache = globalThis.caches ? await globalThis.caches.open(DDI_CACHE).catch(() => null) : null;
   const hit = await cache?.match(url);
   if (hit) return new Uint8Array(await hit.arrayBuffer());
@@ -116,11 +121,12 @@ async function signTss(relay, body) {
 }
 
 /** Mounts the developer disk image if the phone has none; failures are logged, the session goes on (requests then
- * report what is missing) */
-async function ensureDeveloperImage(session, relay, log) {
+ * report what is missing). `session` is an `IosSession` (iOS 27+, cryptex only: calls `fetchFile(path)`) or an
+ * `IosSetup` (iOS 17–26, picks the image: calls `fetchFile(path, dir)`) */
+export async function ensureDeveloperImage(session, relay, log) {
   try {
     const version = await session.ensureDdi(
-      (path) => ddiFile(relay, path, log),
+      (path, dir) => ddiFile(relay, path, log, dir ?? DDI_CRYPTEX),
       (body) => signTss(relay, body),
       () => log("Mounting developer disk image"),
     );

@@ -15,8 +15,12 @@ pub mod tunnel;
 #[cfg(target_arch = "wasm32")]
 pub mod usb;
 pub mod usbmux;
+#[cfg(target_arch = "wasm32")]
+pub mod wda_setup;
 
 #[cfg(target_arch = "wasm32")]
 pub use device::{IosDevice, ios_forget_pair_record, ios_pair_record, ios_store_pair_record};
 #[cfg(target_arch = "wasm32")]
 pub use session::IosSession;
+#[cfg(target_arch = "wasm32")]
+pub use wda_setup::IosSetup;

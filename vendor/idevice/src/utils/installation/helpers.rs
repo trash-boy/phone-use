@@ -1,7 +1,9 @@
 use async_zip::base::read::seek::ZipFileReader;
 use futures::AsyncReadExt as _;
 use plist_macro::plist;
-use std::{io::Cursor, path::Path};
+use std::io::Cursor;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
 use tokio::io::{AsyncBufRead, AsyncSeek, BufReader};
 
 use crate::{
@@ -21,6 +23,7 @@ pub const IPCC_REMOTE_FILE: &str = "idevice.ipcc";
 pub const IPA_REMOTE_FILE: &str = "idevice.ipa";
 
 /// Result of a prepared upload, containing the remote path to use in Install/Upgrade
+#[derive(Debug)]
 pub struct InstallPackage {
     /// Path inside the AFC jail for InstallationProxy `PackagePath`
     pub remote_package_path: String,
@@ -30,6 +33,7 @@ pub struct InstallPackage {
 }
 
 /// Represent the type of package being installed.
+#[derive(Debug)]
 pub enum PackageType {
     Ipcc, // Carrier bundle package
     // an IPA package needs the build id to be installed
@@ -170,6 +174,7 @@ pub async fn afc_upload_file<F: AsRef<[u8]>>(
     res.and(closed)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Recursively upload a directory to device via AFC (mirror contents)
 pub async fn afc_upload_dir(
     afc: &mut AfcClient,
@@ -269,6 +274,7 @@ async fn upload_file_to_public_staging_rsd<P: AsRef<[u8]>>(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Recursively Upload a directory of file to `PublicStaging`
 async fn upload_dir_to_public_staging<P: AsRef<Path>>(
     provider: &dyn IdeviceProvider,
@@ -297,6 +303,7 @@ async fn upload_dir_to_public_staging<P: AsRef<Path>>(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Recursively upload a directory to `PublicStaging` over RSD.
 #[cfg(feature = "rsd")]
 async fn upload_dir_to_public_staging_rsd<P: AsRef<Path>>(
@@ -369,6 +376,7 @@ pub async fn prepare_file_upload_rsd(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn prepare_dir_upload(
     provider: &dyn IdeviceProvider,
     local_path: impl AsRef<Path>,
@@ -390,6 +398,7 @@ pub async fn prepare_dir_upload(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(feature = "rsd")]
 pub async fn prepare_dir_upload_rsd(
     provider: &mut impl RsdProvider,

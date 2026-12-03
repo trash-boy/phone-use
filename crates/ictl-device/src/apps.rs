@@ -68,10 +68,27 @@ pub fn bundle_of_process<'a>(executable: &str, apps: impl IntoIterator<Item = &'
     if norm(exe) == norm(SPRINGBOARD_EXECUTABLE) {
         return Some("com.apple.springboard".into());
     }
-    apps.into_iter()
-        .filter(|a| !a.path.is_empty())
-        .find(|a| norm(exe).strip_prefix(norm(a.path.trim_end_matches('/'))).is_some_and(|rest| rest.starts_with('/')))
-        .map(|a| a.bundle_id.clone())
+    apps.into_iter().find(|a| runs_from(exe, &a.path)).map(|a| a.bundle_id.clone())
+}
+
+/// Whether `executable` (a process's executable URL or path, as CoreDevice's process list gives it) is inside the
+/// app installed at `app_path` (installation_proxy's `Path`). `/private/var` and `/var` are the same
+pub fn runs_from(executable: &str, app_path: &str) -> bool {
+    fn norm(p: &str) -> &str {
+        p.strip_prefix("/private").unwrap_or(p)
+    }
+    let exe = executable.strip_prefix("file://").unwrap_or(executable);
+    let app = norm(app_path.trim_end_matches('/'));
+    !app.is_empty() && norm(exe).strip_prefix(app).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// The processes (pid, executable) running from the app installed at `app_path`; all of them for None
+pub fn processes_in<'a>(procs: &'a [(u64, String)], app_path: Option<&str>) -> Vec<(u64, &'a str)> {
+    procs
+        .iter()
+        .filter(|(_, exe)| app_path.is_none_or(|app| runs_from(exe, app)))
+        .map(|(pid, exe)| (*pid, exe.as_str()))
+        .collect()
 }
 
 /// The app that opens `url`: Safari for web pages, otherwise the first of `apps` (pass the user's apps first) that
@@ -216,6 +233,22 @@ mod tests {
             Some("com.apple.springboard")
         );
         assert_eq!(of("file:///usr/libexec/backboardd"), None);
+    }
+
+    #[test]
+    fn the_processes_of_an_app_are_those_running_from_its_directory() {
+        let wda = "/private/var/containers/Bundle/Application/AB-12/WebDriverAgentRunner-Runner.app";
+        let procs = [
+            (10, "file:///var/containers/Bundle/Application/AB-12/WebDriverAgentRunner-Runner.app/WebDriverAgentRunner-Runner".to_owned()),
+            (11, "file:///var/containers/Bundle/Application/AB-12/WebDriverAgentRunner-Runner.appx/X".to_owned()),
+            (12, "/usr/libexec/testmanagerd".to_owned()),
+            (13, format!("{wda}/PlugIns/x.xctest/x")),
+        ];
+        let pids = |app: Option<&str>| processes_in(&procs, app).into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+        assert_eq!(pids(Some(wda)), [10, 13]);
+        assert_eq!(pids(Some(&format!("{wda}/"))), [10, 13]);
+        assert_eq!(pids(None), [10, 11, 12, 13]);
+        assert!(pids(Some("")).is_empty());
     }
 
     #[test]

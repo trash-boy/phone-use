@@ -183,6 +183,38 @@ impl IosDevice {
         })
     }
 
+    /// Connects (pairing if needed) and resolves to an [`super::wda_setup::IosSetup`]: the developer disk image,
+    /// app install and background launch WebDriverAgent needs on iOS 17–26, without the control session (which
+    /// opens on iOS 27+ only). Like `openSession()`, the probe tunnel of `connect()` is closed first; the setup
+    /// opens its own when a call needs it. Options: `{ hostName?: string }`.
+    #[wasm_bindgen(js_name = openSetup)]
+    pub fn open_setup(&self, options: JsValue) -> Promise {
+        let state = self.state.clone();
+        let host_name = Some(js::text(&options, "hostName")).filter(|s| !s.is_empty());
+        future_to_promise(async move {
+            let mut guard = state.session.lock().await;
+            if !guard.as_ref().is_some_and(Session::alive) {
+                if let Some(s) = guard.take() {
+                    s.shutdown().await;
+                }
+                let s = open_session(&state, host_name.as_deref().unwrap_or(DEFAULT_HOST_NAME), false)
+                    .await
+                    .map_err(js::error)?;
+                *guard = Some(s);
+            }
+            let s = guard.as_mut().ok_or_else(|| js::error("not connected"))?;
+            if let Some(t) = s.tunnel.take() {
+                t.close().await;
+            }
+            let setup = super::wda_setup::IosSetup::new(
+                s.provider.clone(),
+                s.info.udid.clone(),
+                s.info.product_version.clone(),
+            );
+            Ok(setup.into())
+        })
+    }
+
     /// `{ udid, name, productType, productVersion, usb, tunnel: { mtu, services } | null, tunnelError }`.
     pub fn info(&self) -> Promise {
         let state = self.state.clone();

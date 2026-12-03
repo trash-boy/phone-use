@@ -11,10 +11,13 @@
 //! - For directories (developer bundles), we recursively mirror the directory
 //!   into `PublicStaging/<dir_name>` and pass that directory path.
 
-mod helpers;
+pub mod helpers;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
-use helpers::{InstallPackage, prepare_dir_upload, prepare_file_upload};
+#[cfg(not(target_arch = "wasm32"))]
+use helpers::prepare_dir_upload;
+use helpers::{InstallPackage, prepare_file_upload};
 
 use crate::{
     IdeviceError, IdeviceService, provider::IdeviceProvider,
@@ -23,9 +26,12 @@ use crate::{
 
 #[cfg(feature = "rsd")]
 use crate::{RsdService, provider::RsdProvider, rsd};
+#[cfg(all(feature = "rsd", not(target_arch = "wasm32")))]
+use helpers::prepare_dir_upload_rsd;
 #[cfg(feature = "rsd")]
-use helpers::{prepare_dir_upload_rsd, prepare_file_upload_rsd};
+use helpers::prepare_file_upload_rsd;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Install an application by first uploading the local package and then invoking InstallationProxy.
 ///
 /// - Accepts a local file path or directory path.
@@ -38,6 +44,7 @@ pub async fn install_package<P: AsRef<Path>>(
     install_package_with_callback(provider, local_path, options, |_| async {}, ()).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `install_package` but using the RSD transport.
 #[cfg(feature = "rsd")]
 pub async fn install_package_rsd<P: AsRef<Path>>(
@@ -50,6 +57,7 @@ pub async fn install_package_rsd<P: AsRef<Path>>(
         .await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `install_package` but providing a callback that receives `(percent_complete, state)`
 /// updates while InstallationProxy performs the operation.
 pub async fn install_package_with_callback<P: AsRef<Path>, Fut, S>(
@@ -82,6 +90,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `install_package` but providing a callback that receives `(percent_complete, state)`
 /// updates while InstallationProxy performs the operation.
 #[cfg(feature = "rsd")]
@@ -116,6 +125,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Upgrade an application by first uploading the local package and then invoking InstallationProxy.
 ///
 /// - Accepts a local file path or directory path.
@@ -128,6 +138,7 @@ pub async fn upgrade_package<P: AsRef<Path>>(
     upgrade_package_with_callback(provider, local_path, options, |_| async {}, ()).await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `upgrade_package` but using the RSD transport.
 #[cfg(feature = "rsd")]
 pub async fn upgrade_package_rsd<P: AsRef<Path>>(
@@ -140,6 +151,7 @@ pub async fn upgrade_package_rsd<P: AsRef<Path>>(
         .await
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `upgrade_package` but providing a callback that receives `(percent_complete, state)`
 /// updates while InstallationProxy performs the operation.
 pub async fn upgrade_package_with_callback<P: AsRef<Path>, Fut, S>(
@@ -172,6 +184,7 @@ where
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Same as `upgrade_package_with_callback` but using the RSD transport.
 #[cfg(feature = "rsd")]
 pub async fn upgrade_package_with_callback_rsd<P: AsRef<Path>, Fut, S>(

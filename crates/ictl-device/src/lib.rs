@@ -16,6 +16,7 @@ pub mod ax;
 mod coredevice;
 pub mod ddi;
 pub mod hid;
+pub mod install;
 mod media;
 mod models;
 pub mod oslog;
@@ -58,6 +59,7 @@ pub use hid::{Button, HidSession};
 pub use ictl_ui::{Rotation, ScreenSize};
 #[cfg(not(target_arch = "wasm32"))]
 pub use idevice::usbmuxd::UsbmuxdAddr;
+pub use install::{InstalledApp, ProfileSummary};
 pub use media::{FULL_BITRATE, LOW_BANDWIDTH_BITRATE, ScreenFeed, ScreenFrame, hevc_codec};
 #[cfg(not(target_arch = "wasm32"))]
 pub use watch::{UsbEvent, watch_devices, watch_devices_at};
@@ -148,7 +150,6 @@ pub enum DeviceError {
     LaunchRefused(i64),
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 /// 同一时间只装一个包，见 [`Device::install`]
 static INSTALLING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -431,24 +432,64 @@ impl Device {
             tokio::fs::read(dir.join("BuildManifest.plist")).await?,
         );
         limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
-            // the chip id from a lockdown session closed before the mounter connects: idevice's ImageMounter note
-            // wants any lockdown session opened after the mounter (mount_personalized opens its own)
-            let ecid = {
-                let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-                // asked without a session, lockdown may answer GetProhibited
-                let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
-                lockdown.start_session(&pairing).await?;
-                lockdown
-                    .get_value(Some("UniqueChipID"), None)
-                    .await?
-                    .as_unsigned_integer()
-                    .ok_or_else(|| DeviceError::Idevice("the phone gave no UniqueChipID".into()))?
-            };
+            let ecid = self.unique_chip_id().await?;
             let mut mounter = ImageMounter::connect(&*self.provider).await?;
             mounter.mount_personalized(&*self.provider, image, trustcache, &manifest, None, ecid).await?;
             Ok(())
         })
         .await
+    }
+
+    /// iOS 17–18: mounts the classic personalized image ([`ddi::PERSONALIZED_FILES`]: `Image.dmg`,
+    /// `Image.dmg.trustcache`, `BuildManifest.plist`) through lockdown's `mobile_image_mounter`, as
+    /// [`Self::mount_legacy_ddi`] does, with the TSS request (needed when the phone holds no personalization manifest
+    /// for the image) signed by `sign`: Apple's parsed answer, as for [`Tunnel::mount_ddi_with`]. For the browser,
+    /// which goes through its server for Apple
+    pub async fn mount_legacy_ddi_with<F, Fut>(
+        &self,
+        image: Vec<u8>,
+        trustcache: Vec<u8>,
+        build_manifest: &[u8],
+        sign: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(TSSRequest) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<plist::Value, String>>,
+    {
+        let sign = |request| async move { sign(request).await.map_err(IdeviceError::UnexpectedResponse) };
+        limit(ictl_l10n::text!("挂载开发者镜像", "mount the developer disk image"), Duration::from_secs(180), async {
+            let ecid = self.unique_chip_id().await?;
+            let mut mounter = ImageMounter::connect(&*self.provider).await?;
+            mounter
+                .mount_personalized_with_signer(
+                    &*self.provider,
+                    image,
+                    trustcache,
+                    build_manifest,
+                    None,
+                    ecid,
+                    |_| async {},
+                    (),
+                    sign,
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// The chip id (ECID) the image is personalized for, from a lockdown session closed before the mounter connects:
+    /// idevice's ImageMounter note wants any lockdown session opened after the mounter (mounting opens its own)
+    async fn unique_chip_id(&self) -> Result<u64> {
+        let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+        // asked without a session, lockdown may answer GetProhibited
+        let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
+        lockdown.start_session(&pairing).await?;
+        lockdown
+            .get_value(Some("UniqueChipID"), None)
+            .await?
+            .as_unsigned_integer()
+            .ok_or_else(|| DeviceError::Idevice("the phone gave no UniqueChipID".into()))
     }
 
     /// 名称、型号、iOS 版本（不需要配对）

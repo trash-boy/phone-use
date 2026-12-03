@@ -693,3 +693,17 @@ test("iOS developer disk image files download through the gateway in 640 KiB ran
   const missing = { async service() { return { status: 404, headers: {}, bodyBase64: "" }; } };
   await assert.rejects(ddiFile(missing, "nope"), /HTTP 404/);
 });
+
+test("iOS 17–18 developer disk image files come from the personalized directory, other directories are refused", async () => {
+  const { ddiFile, DDI_PERSONALIZED, DDI_CRYPTEX } = await import("../web/ios/bridge.mjs");
+  const urls = [];
+  const relay = { async service(call) { urls.push(call.url); return { status: 200, headers: {}, bodyBase64: Buffer.from("x").toString("base64") }; } };
+  await ddiFile(relay, "Image.dmg.trustcache", () => {}, DDI_PERSONALIZED);
+  await ddiFile(relay, "Image.dmg.trustcache", () => {}, DDI_CRYPTEX);
+  assert.deepEqual(urls, [
+    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Personalized/Image.dmg.trustcache",
+    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Image.dmg.trustcache",
+  ]);
+  await assert.rejects(ddiFile(relay, "Image.dmg", () => {}, "../../other"), /unknown developer disk image directory/);
+  assert.equal(urls.length, 2);
+});

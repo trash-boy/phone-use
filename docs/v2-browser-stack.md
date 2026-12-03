@@ -93,6 +93,23 @@ payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs
   idevice builds the request (`cryptexd::install_ddi_with`, `Cryptex1Assets::load_with`); `browser-control/web/ios/bridge.mjs`
   does this between the relay's hello and the `ready` event.
 
+  iOS 17–26 (WebDriverAgent): `IosSession` opens on iOS 27+ only, so the device-level WDA steps live on
+  `IosSetup` (`crates/ictl-web/src/ios/wda_setup.rs`), from `await iosDevice.openSetup({})`. It holds the WebUSB
+  provider and opens a CoreDevice tunnel only when a call needs one (`closeTunnel()` before anything else opens one):
+  - `ensureDdi(fetchFile(path, dir), signTss(body), onMount)` → mounted version | `"personalized"` | `null`: iOS 17–18
+    take the classic personalized image from `Xcode_iOS_DDI_Personalized` (`BuildManifest.plist`, `Image.dmg`,
+    `Image.dmg.trustcache`) through lockdown's `mobile_image_mounter`; iOS 26 the cryptex one from `Xcode_iOS_DDI_Cryptex`
+    through cryptexd. Both send the TSS request through `signTss` (idevice `mount_personalized_with_signer`,
+    `install_ddi_with`). `bridge.mjs` `ensureDeveloperImage(setupOrSession, relay, log)` and `ddiFile(relay, path, log, dir)`
+    serve either; `IosSession.ensureDdi` calls `fetchFile(path)` (cryptex).
+  - `appInstalled(bundleId, {teamId?})` → `{installed, bundleId, name, version, build, path, signerIdentity,
+    profile: {name, uuid, teamId, appId, expiresMs, devices} | null}` (installation_proxy + misagent).
+  - `installIpa(bytes, onProgress(fraction))` → bundle ID (AFC upload to `PublicStaging`, then installation_proxy
+    `Install`; the upload is the first half of the progress).
+  - `launchInBackground(bundleId, env)` → pid (DVT processcontrol, `ActivateSuspended`, ends a running instance).
+  - `processes(bundleId?)` → `[{pid, executable, started}]` (the processes running from that app's directory: adopting
+    a WDA launched earlier means matching its recorded pid and `started`), `signal(pid, 9)`, `close()`.
+
 Identical queued read-only requests (`screenshot`, `observe`, `list_elements`, and the gateway's own previews/observations)
 share one in-flight device call; a cancelled waiter does not cancel the shared call.
 
