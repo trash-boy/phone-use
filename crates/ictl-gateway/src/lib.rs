@@ -1,3 +1,4 @@
+pub mod apple;
 pub mod attachments;
 pub mod browser;
 pub mod commands;

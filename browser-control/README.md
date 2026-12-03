@@ -140,6 +140,8 @@ WDA HTTP 连接按完整响应边界复用。超时、取消、不完整响应�
 | `RUNTIME_DIR` | 运行目录（按账号保存的 iOS 配对记录 `pair-records/`、附件、模型桥接 socket），默认 `.runtime` |
 | `PUBLIC_BASE_URL` | 反向代理外部 HTTP(S) origin，决定返回的 ws/wss relay 地址 |
 | `ICTL_DDI_URL` | 可选：开发者磁盘镜像镜像站（与上游目录结构相同）；浏览器的 `fetch` 服务调用只允许访问 TSS（`gs.apple.com`）、上游 DDI 仓库和这里配置的目录 |
+| `ICTL_APPLE_ACCOUNT_DIR` | 可选：已登录的 v1 账号目录（`<数据目录>/account`），所有访问账号都用它的 Apple ID 给 WDA 签名；不设时在网页「设备」页登录，存在 `RUNTIME_DIR/apple/` |
+| `ICTL_WDA_UNSIGNED` | 可选：未签名 WDA 的路径，默认镜像里的 `/usr/share/iphone-control/WDA-unsigned.ipa` |
 | `WEB_DIST_DIR` | 前端构建目录，默认 `dist`，从仓库根目录运行时自动识别 `browser-control/dist` |
 | `LLM_BACKEND` | 默认 `cc`；只有显式 `openai` 才启用 Magpie/兼容 API；`codex` 保持可选 |
 | `CC_MODEL` / `CC_MODELS` | CC 默认模型及允许选择的逗号分隔列表，默认 `sonnet` / `opus,sonnet,haiku` |

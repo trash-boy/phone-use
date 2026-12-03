@@ -848,3 +848,42 @@ test('chat copy follows cc, codex and openai backends', async t => {
     assert.match(await page.locator('.ai-notice').textContent(), new RegExp(`^${name} · `));
   }
 });
+
+test("the device tab signs in to the gateway's Apple ID with a verification code and signs out", async (t) => {
+  const page = await pageFor(t, false, { login: false });
+  let state = { signedIn: false };
+  const posted = [];
+  await page.route("**/api/apple**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    assert.equal(request.headers().authorization, "Bearer explicit-fixture-controller");
+    if (request.method() === "GET") return route.fulfill({ json: state });
+    const body = request.postDataJSON();
+    posted.push([path, body]);
+    if (path.endsWith("/login")) { state = { signedIn: false, pending: "code" }; return route.fulfill({ json: { state: "needs_code" } }); }
+    if (path.endsWith("/code") && body.code !== "123456") return route.fulfill({ status: 400, json: { error: "Apple rejected the sign-in" } });
+    if (path.endsWith("/code")) { state = { signedIn: true, email: "me@example.com", team: "TEAM" }; return route.fulfill({ json: { state: "signed_in" } }); }
+    if (path.endsWith("/logout")) { state = { signedIn: false }; return route.fulfill({ json: state }); }
+    return route.fulfill({ status: 404, json: { error: "Route not found" } });
+  });
+  await signIn(page);
+  await openTab(page, "设备");
+  await page.getByRole("heading", { name: "Apple ID（iOS 26 及以下需要）" }).waitFor();
+  const login = page.getByRole("button", { name: "登录 Apple ID", exact: true });
+  assert.equal(await login.isDisabled(), true);
+  await page.locator("#apple-email").fill("me@example.com");
+  await page.locator("#apple-password").fill("pw-123");
+  await login.click();
+  await page.locator("#apple-code").waitFor();
+  assert.deepEqual(posted[0], ["/api/apple/login", { email: "me@example.com", password: "pw-123" }]);
+  await page.locator("#apple-code").fill("000000");
+  await page.getByRole("button", { name: "验证", exact: true }).click();
+  await page.getByText("Apple rejected the sign-in").waitFor();
+  await page.locator("#apple-code").fill("123456");
+  await page.getByRole("button", { name: "验证", exact: true }).click();
+  await page.getByText("me@example.com", { exact: true }).waitFor();
+  assert.deepEqual(posted.at(-1), ["/api/apple/code", { code: "123456" }]);
+  await page.getByRole("button", { name: "退出 Apple ID", exact: true }).click();
+  await page.locator("#apple-email").waitFor();
+  assert.equal(posted.at(-1)[0], "/api/apple/logout");
+});

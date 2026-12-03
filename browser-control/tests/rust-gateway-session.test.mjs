@@ -78,7 +78,7 @@ contract('pair records are stored per account through the service channel and re
     assert.ok(!name.includes(device.serialNumber) && !file.includes(token), 'paths carry no identifiers or secrets');
     assert.ok((await readFile(path.join(app.dir, 'runtime', 'pair-records', file), 'utf8')).includes('fixture-host'));
   }
-  assert.match((await next.service({ service: 'wdaSign' })).error, /not available yet/);
+  assert.match((await next.service({ service: 'wdaSign' })).error, /^apple_signin_required:/);
   assert.match((await next.service({ service: 'fetch', url: 'http://127.0.0.1:1/' })).error, /not allowed/);
 });
 

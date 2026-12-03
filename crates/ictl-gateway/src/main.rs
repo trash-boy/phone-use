@@ -22,6 +22,7 @@ fn start() -> anyhow::Result<()> {
 async fn run() -> anyhow::Result<()> {
     let env: HashMap<String, String> = std::env::vars().collect();
     let value = |key: &str, default: &str| env.get(key).cloned().unwrap_or_else(|| default.to_owned());
+    let setting = |key: &str| env.get(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     let host = value("HOST", "127.0.0.1");
     let port = value("PORT", "8787").parse::<u16>()?;
     let origins = value("ALLOWED_ORIGINS", &format!("http://127.0.0.1:{port},http://localhost:{port}"))
@@ -51,6 +52,13 @@ async fn run() -> anyhow::Result<()> {
             .filter(|s| !s.trim().is_empty())
             .map(|s| reqwest::Url::parse(s.trim()))
             .transpose()?,
+        apple: ictl_gateway::apple::AppleConfig {
+            account_dir: setting(ictl_protocol::env::APPLE_ACCOUNT_DIR).map(PathBuf::from),
+            anisette_url: setting(ictl_protocol::env::ANISETTE_URL),
+            wda_unsigned: setting(ictl_protocol::env::WDA_UNSIGNED)
+                .map_or_else(|| PathBuf::from(ictl_gateway::apple::DEFAULT_WDA_UNSIGNED), PathBuf::from),
+            fixture: setting(ictl_protocol::env::FIXTURE_WDA_SIGN).as_deref() == Some("1"),
+        },
     };
     let model = Model::new(&env)?;
     model.warm_ocr();

@@ -84,7 +84,35 @@ payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs
   - `pairRecord.get` → `{"record": {...}|null}`; `pairRecord.put` `{"record": {...}}` (≤ 64 KiB, `udid` if present must be
     this device) → `{"stored": true}`; `pairRecord.delete` → `{"deleted": bool}`. iOS only; stored per access account
     under `RUNTIME_DIR/pair-records/`, keyed by device, so another browser can reuse them.
-  - `wdaSign` → always `{"ok": false, "error": "WDA signing is not available yet"}` for now.
+  - `wdaSign` `{"force"?: bool}` (iOS only; one per session at a time, outside the 4-call limit) →
+    `{"bundleId": <runner bundle ID to launch>, "expiresAt": RFC 3339, "size", "sha256", "url": "/api/sessions/<id>/wda.ipa"}`.
+    Registers the phone's UDID with the Apple ID's team and signs the unsigned WDA (`ICTL_WDA_UNSIGNED`, default
+    `/usr/share/iphone-control/WDA-unsigned.ipa`) with `ictl_sign`, as v1's re-signing did (certificate created or
+    replaced when needed, bundle ID `<original>.<team>`, profile verified). The package is cached per access account and
+    device and signed again when its profile expires within 24 h, when this machine's certificate is no longer in the
+    team (checked at most every 6 h), or with `force` (the browser's answer to WDA refusing to launch). Signing can take
+    a minute or two (5 min cap). Errors: `apple_signin_required: …` (nobody signed in, or the session expired: the page
+    shows the Apple ID panel), `Apple's services are unavailable …` (transient), `Apple signing failed: …`,
+    `WDA signing did not finish within 5 minutes …`. `GET /api/sessions/<id>/wda.ipa` with the session token (as the
+    relay) streams the package (`application/octet-stream`, `Content-Length`); 404 before it is signed.
+
+#### Apple ID (iOS 17–26 need WDA)
+
+One Apple ID per access account, kept as v1's account directory (`accounts.json`, `keys/<team>/key.pem`, anisette
+state) under `RUNTIME_DIR/apple/<account hash>/account/` (0700); signed packages under `…/wda/`. `ICTL_APPLE_ACCOUNT_DIR`
+uses an existing directory (e.g. the NAS's logged-in v1 `<data dir>/account`) instead, for every access account
+(sign-out is refused then). `ICTL_ANISETTE_URL` applies. With the access token (`Authorization: Bearer`):
+
+- `GET /api/apple` → `{"signedIn", "email"?, "team"?, "pending"?: "code"}` (no network).
+- `POST /api/apple/login` `{"email","password"}` → `{"state":"signed_in"}` or `{"state":"needs_code"}` (2FA: the
+  login waits up to 10 min for the code). 5 attempts per 15 min (429), one sign-in request at a time (409), 504 when
+  Apple doesn't answer within 90 s, 400 when Apple rejects it. The password is never stored, logged or echoed.
+- `POST /api/apple/code` `{"code": 6 digits}` → `{"state":"signed_in"}`; 409 when no sign-in waits for a code; a wrong
+  code fails the sign-in (400), sign in again.
+- `POST /api/apple/logout` → `{"signedIn": false}`; drops the credentials (the signing key stays) and the cached packages.
+
+The page shows this in the 设备 tab (「Apple ID（iOS 26 及以下需要）」). `ICTL_FIXTURE_WDA_SIGN=1` fakes all of it for
+the contract tests (`tests/rust-gateway-apple.test.mjs`: any password asks for a code, `123456` signs in, dummy packages).
 
   The iOS page uses `fetch` to mount the developer disk image when the phone has none (iOS 27 offers its
   accessibility, screenshot and HID services only with it; it is gone after each restart): the cryptex DDI files from

@@ -52,6 +52,7 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             <Show when=move || !d.info.with(|i| i.warning.is_empty())>
                 <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
             </Show>
+            <super::apple::ApplePanel c />
             <div class="button-row">
                 <Show when=move || d.occupied()>
                     <button class="button secondary" on:click=move |_| d.disconnect()>

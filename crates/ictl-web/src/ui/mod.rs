@@ -6,10 +6,12 @@
 //! - `login`: access-token gate
 //! - `stage`: device area: `connect` (platform picker, progress), `screen::LiveScreen`,
 //!   hardware buttons and text input
-//! - side panel tabs: `chat` (任务/对话), `mcp` (MCP 活动, takeover, 连接外部 AI), `device` (设备)
+//! - side panel tabs: `chat` (任务/对话), `mcp` (MCP 活动, takeover, 连接外部 AI), `device` (设备, with
+//!   `apple`: the gateway's Apple ID for WDA signing)
 //!
 //! Desktop: stage left, side panel right. Phone: stage on top, panel as a bottom sheet.
 
+mod apple;
 mod attachments;
 mod chat;
 mod connect;
