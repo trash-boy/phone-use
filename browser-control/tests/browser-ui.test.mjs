@@ -149,7 +149,7 @@ test("production bootstrap loads Rust WASM UI with honest empty phone and access
   );
   assert.equal(await page.locator("#task-instruction").isDisabled(), true);
   assert.equal(await page.getByRole('button', {name:'发送', exact:true}).isDisabled(), true);
-  assert.equal(await page.locator("#device-platform option").count(), 2);
+  assert.equal(await page.locator("#device-platform option").count(), 3);
 });
 
 test("chat has a named conversation log, one composer and a keyboard skip link", async (t) => {
