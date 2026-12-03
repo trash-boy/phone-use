@@ -2468,6 +2468,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-ios"
+version = "0.3.3"
+dependencies = [
+ "base64 0.23.1",
+ "ictl-ax",
+ "ictl-device",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-rt",
+ "ictl-ui",
+ "image",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ictl-l10n"
 version = "0.3.3"
 dependencies = [
