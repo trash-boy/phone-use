@@ -6,10 +6,11 @@
 //! and 2, `docs/dev/ios27-native.md`). Answering as Xcode does (7), acknowledging, and waiting for
 //! `deviceAPIVersion` before `clientNeedsAccessibility:` keeps it answering without WDA (round 3).
 
+use ictl_rt::Instant;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use plist::Value;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -123,7 +124,7 @@ pub struct Session<S> {
     abandoned: AtomicBool,
     requests: tokio::sync::Mutex<()>,
     next_id: AtomicU32,
-    reader: tokio::task::JoinHandle<()>,
+    reader: ictl_rt::JoinHandle<()>,
 }
 
 impl<S> Drop for Session<S> {
@@ -138,7 +139,7 @@ impl<S> Drop for Session<S> {
 struct InFlight<'a> {
     abandoned: &'a AtomicBool,
     waiter: &'a Waiter,
-    reader: &'a tokio::task::JoinHandle<()>,
+    reader: &'a ictl_rt::JoinHandle<()>,
     done: bool,
 }
 
@@ -193,7 +194,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         ]);
         send(&mut writer, &dtx::invocation(1, "_notifyOfPublishedCapabilities:", vec![capabilities], false)).await?;
         send(&mut writer, &dtx::invocation(2, "deviceAPIVersion", Vec::new(), true)).await?;
-        tokio::time::timeout(wait, async {
+        ictl_rt::time::timeout(wait, async {
             loop {
                 let f = dtx::read_frame(&mut reader).await?;
                 if let Some(b) = answer(&f) {
@@ -216,7 +217,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let (push_tx, pushes) = watch::channel(None);
         let (change_tx, changes) = watch::channel(None);
         let (closed_tx, closed) = watch::channel(false);
-        let reader = tokio::spawn(read_loop(reader, writer.clone(), waiter.clone(), push_tx, change_tx, closed_tx));
+        let reader = ictl_rt::spawn(read_loop(reader, writer.clone(), waiter.clone(), push_tx, change_tx, closed_tx));
         Ok(Self {
             writer,
             waiter,
@@ -250,7 +251,7 @@ async fn read_loop<S: AsyncRead + AsyncWrite + Unpin + Send>(
         // a reply that can't be written in time: the link stopped, the session is done
         if let Some(b) = answer(&f)
             && !matches!(
-                tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *writer.lock().await, &b).await }).await,
+                ictl_rt::time::timeout(WRITE_TIMEOUT, async { send(&mut *writer.lock().await, &b).await }).await,
                 Ok(Ok(()))
             )
         {
@@ -333,7 +334,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
     /// returned only when no complete one follows within `timeout`
     pub async fn wait_push(&self, since: Instant, timeout: Duration) -> Option<Arc<PushedAt>> {
         let mut rx = self.pushes.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = ictl_rt::time::Instant::now() + timeout;
         loop {
             let cur = rx.borrow_and_update().clone();
             if let Some(p) = &cur
@@ -342,7 +343,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             {
                 return cur;
             }
-            match tokio::time::timeout_at(deadline, rx.changed()).await {
+            match ictl_rt::time::timeout_at(deadline, rx.changed()).await {
                 Ok(Ok(())) => continue,
                 _ => return cur.filter(|p| p.at > since),
             }
@@ -367,15 +368,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
             let body = archive::encode_data(&archive::encode_request(request_type, 0, object, params, CLIENT_TYPE));
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
             let msg = dtx::invocation(id, "processDataFromHost:", vec![body], false);
-            match tokio::time::timeout(WRITE_TIMEOUT, async { send(&mut *self.writer.lock().await, &msg).await }).await
+            match ictl_rt::time::timeout(WRITE_TIMEOUT, async { send(&mut *self.writer.lock().await, &msg).await })
+                .await
             {
                 Ok(r) => r?,
                 Err(_) => return Err(write_stalled()),
             }
-            let deadline = tokio::time::Instant::now() + request_timeout();
+            let deadline = ictl_rt::time::Instant::now() + request_timeout();
             loop {
                 let r = tokio::select! {
-                    r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
+                    r = ictl_rt::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
                         Err(_) => return Ok(Err(AxError::Timeout("request"))),
@@ -438,16 +440,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
                 Ok::<_, AxError>(())
             };
             let many = WRITE_TIMEOUT + Duration::from_millis(5) * objects.len() as u32;
-            match tokio::time::timeout(many, write).await {
+            match ictl_rt::time::timeout(many, write).await {
                 Ok(r) => r?,
                 Err(_) => return Err(write_stalled()),
             }
             let mut pending: Vec<ObjectRef> = objects.to_vec();
             let deadline =
-                tokio::time::Instant::now() + request_timeout() + Duration::from_millis(20) * objects.len() as u32;
+                ictl_rt::time::Instant::now() + request_timeout() + Duration::from_millis(20) * objects.len() as u32;
             while !pending.is_empty() {
                 let r = tokio::select! {
-                    r = tokio::time::timeout_at(deadline, rx.recv()) => match r {
+                    r = ictl_rt::time::timeout_at(deadline, rx.recv()) => match r {
                         Ok(Some(r)) => r,
                         Ok(None) => return Err(AxError::Closed),
                         Err(_) => return Ok(Err(AxError::Timeout("attributes"))),
@@ -635,7 +637,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Session<S> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = dtx::invocation(id, "clientNeedsAccessibility:", vec![no], false);
         let _ =
-            tokio::time::timeout(Duration::from_secs(1), async { send(&mut *self.writer.lock().await, &msg).await })
+            ictl_rt::time::timeout(Duration::from_secs(1), async { send(&mut *self.writer.lock().await, &msg).await })
                 .await;
         self.reader.abort();
     }
@@ -648,7 +650,7 @@ mod tests {
     /// A phone that answers the handshake and then reads everything without answering, until `hang_up` fires
     async fn phone(hang_up: tokio::sync::oneshot::Receiver<()>) -> Session<tokio::io::DuplexStream> {
         let (ours, theirs) = tokio::io::duplex(1 << 20);
-        tokio::spawn(async move {
+        ictl_rt::spawn(async move {
             let (mut r, mut w) = tokio::io::split(theirs);
             let serve = async {
                 while let Ok(f) = dtx::read_frame(&mut r).await {
@@ -672,14 +674,14 @@ mod tests {
         let (_keep, rx) = tokio::sync::oneshot::channel();
         let s = phone(rx).await;
         assert!(!s.is_closed());
-        let cancelled = tokio::time::timeout(Duration::from_millis(50), s.request(request::FRONTMOST_APP, None, &[]));
+        let cancelled = ictl_rt::time::timeout(Duration::from_millis(50), s.request(request::FRONTMOST_APP, None, &[]));
         assert!(cancelled.await.is_err());
         assert!(s.is_closed(), "abandoned");
         assert!(matches!(s.request(request::FRONTMOST_APP, None, &[]).await, Err(AxError::Closed)));
         // nothing reads or answers on that stream any more
-        tokio::time::timeout(Duration::from_secs(1), async {
+        ictl_rt::time::timeout(Duration::from_secs(1), async {
             while !s.reader.is_finished() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                ictl_rt::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -704,7 +706,7 @@ mod tests {
         let t0 = Instant::now();
         let asked = s.request(request::FRONTMOST_APP, None, &[]);
         let (r, ()) = tokio::join!(asked, async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            ictl_rt::time::sleep(Duration::from_millis(100)).await;
             let _ = hang_up.send(());
         });
         assert!(matches!(r, Err(AxError::Closed)), "{r:?}");
