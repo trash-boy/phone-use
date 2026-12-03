@@ -361,7 +361,7 @@ impl Session {
             loop {
                 {
                     let state = states.borrow_and_update();
-                    if state.ready() {
+                    if state.accepting() {
                         return Ok(controller);
                     }
                     if state.state == "failed" || state.state == "closed" {
@@ -559,7 +559,7 @@ impl Session {
             device_id: self.device.serial_number.clone(),
             platform: self.device.platform,
             state,
-            ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.ready()),
+            ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.accepting()),
             busy: self.control.task_owned() || device.is_some_and(|d| d.busy),
         }
     }

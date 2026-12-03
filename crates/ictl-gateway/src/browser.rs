@@ -32,9 +32,11 @@ const MAX_PENDING: usize = 64;
 /// What the browser last reported about its device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeviceState {
-    /// `ready` means the executor accepts requests; anything else is a progress token
-    /// such as `connecting`, `pairing`, `setup`, `wda_starting` or `failed`.
+    /// `ready`, or a progress token such as `connecting`, `pairing`, `setup`,
+    /// `wda_starting` or `failed`.
     pub state: String,
+    /// The device has been ready since the browser attached.
+    pub was_ready: bool,
     pub message: Option<String>,
     pub detail: Value,
     pub busy: bool,
@@ -44,6 +46,12 @@ pub struct DeviceState {
 impl DeviceState {
     pub fn ready(&self) -> bool {
         self.state == "ready"
+    }
+    /// Whether requests are dispatched. Before the first `ready` only `ready` admits them;
+    /// afterwards transient states (such as `wda_starting`) are informational, the browser
+    /// answers requests itself, and only `failed` or `closed` stop dispatch.
+    pub fn accepting(&self) -> bool {
+        self.ready() || (self.was_ready && !matches!(self.state.as_str(), "failed" | "closed"))
     }
 }
 
@@ -90,6 +98,7 @@ impl BrowserController {
         let initial = if platform == Platform::Android {
             DeviceState {
                 state: "ready".into(),
+                was_ready: true,
                 message: None,
                 detail: Value::Null,
                 busy: false,
@@ -99,6 +108,7 @@ impl BrowserController {
         } else {
             DeviceState {
                 state: "connecting".into(),
+                was_ready: false,
                 message: None,
                 detail: Value::Null,
                 busy: false,
@@ -132,7 +142,7 @@ impl BrowserController {
         let state = self.state();
         let closed = self.0.cancel.is_cancelled();
         json!({
-            "ready": !closed && state.ready(),
+            "ready": !closed && state.accepting(),
             "daemon": if closed { json!("closed") } else { self.daemon(&state) },
             "setup": state.setup,
             "device": {"state":state.state,"message":state.message,"busy":state.busy,"busyReason":state.busy_reason,"detail":state.detail},
@@ -180,7 +190,10 @@ impl BrowserController {
             }
             pending.insert(id, sender);
         }
-        let payload = json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64});
+        // `timeoutMs` is the remaining budget (the browser may abandon the call after it);
+        // `lang` asks for English reply text, which the task loop and agents expect.
+        let payload =
+            json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en"});
         let operation = async {
             self.0
                 .outbound
@@ -251,6 +264,7 @@ impl BrowserController {
                 let detail = detail(&event["detail"])?;
                 self.0.state.send_modify(|s| {
                     s.state = "ready".into();
+                    s.was_ready = true;
                     s.message = None;
                     if !detail.is_null() {
                         s.detail = detail;
@@ -262,6 +276,7 @@ impl BrowserController {
                 let detail = detail(&event["detail"])?;
                 let message = short_text(&event["message"], 500);
                 self.0.state.send_modify(|s| {
+                    s.was_ready |= state == "ready";
                     s.state = state;
                     s.message = message;
                     if !detail.is_null() {
@@ -342,6 +357,7 @@ mod tests {
         let sent: Value = serde_json::from_slice(&frame.payload).unwrap();
         assert_eq!(sent["request"]["op"], "press_button");
         assert!(sent["timeoutMs"].as_u64().unwrap() <= 1000);
+        assert_eq!(sent["lang"], "en");
         let bad = |device: &str, result: Value| {
             Frame::json(FRAME_RESULT, frame.request_id, 0, &json!({"deviceId":device,"result":result}))
         };
@@ -437,9 +453,12 @@ mod tests {
         c.handle_event(&event(json!({"type":"busy","busy":true,"reason":"local user"}))).unwrap();
         assert_eq!(c.snapshot()["device"]["busy"], true);
         c.handle_event(&event(json!({"type":"state","state":"wda_starting"}))).unwrap();
+        assert_eq!(c.snapshot()["ready"], true, "a transient state after ready keeps dispatching");
         let daemon = c.request(json!({"op":"daemon"}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
         assert!(daemon["text"].as_str().unwrap().contains("wda_starting"));
         c.handle_event(&event(json!({"type":"future-thing","x":1}))).unwrap();
+        c.handle_event(&event(json!({"type":"state","state":"failed","message":"unplugged"}))).unwrap();
+        assert_eq!(c.snapshot()["ready"], false);
         for bad in [
             json!({"type":"state","state":"Ready!"}),
             json!({"type":"setup","state":"weird"}),
