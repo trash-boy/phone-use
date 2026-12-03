@@ -151,6 +151,38 @@ impl IosDevice {
         })
     }
 
+    /// Connects (pairing if needed) and starts the control session the gateway's requests go to
+    /// ([`super::session::IosSession`]). The session opens its own CoreDevice tunnel, so the probe tunnel of
+    /// `connect()` is closed first: the phone serves one CoreDeviceProxy at a time.
+    #[wasm_bindgen(js_name = openSession)]
+    pub fn open_control_session(&self, options: JsValue) -> Promise {
+        let state = self.state.clone();
+        let host_name = Some(js::text(&options, "hostName")).filter(|s| !s.is_empty());
+        future_to_promise(async move {
+            let mut guard = state.session.lock().await;
+            let reuse = guard.as_ref().is_some_and(Session::alive);
+            if !reuse {
+                if let Some(s) = guard.take() {
+                    s.shutdown().await;
+                }
+                let s = open_session(&state, host_name.as_deref().unwrap_or(DEFAULT_HOST_NAME), false)
+                    .await
+                    .map_err(js::error)?;
+                *guard = Some(s);
+            }
+            let s = guard.as_mut().ok_or_else(|| js::error("not connected"))?;
+            if let Some(t) = s.tunnel.take() {
+                t.close().await;
+            }
+            let (provider, udid) = (s.provider.clone(), s.info.udid.clone());
+            drop(guard);
+            state.status("starting the control session");
+            let session = super::session::IosSession::open(provider, udid).await.map_err(js::error)?;
+            state.status("ready");
+            Ok(session.into())
+        })
+    }
+
     /// `{ udid, name, productType, productVersion, usb, tunnel: { mtu, services } | null, tunnelError }`.
     pub fn info(&self) -> Promise {
         let state = self.state.clone();

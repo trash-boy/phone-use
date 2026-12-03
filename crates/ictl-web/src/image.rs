@@ -32,6 +32,11 @@ impl Bitmap {
         Ok(Self(resolved(global_call("createImageBitmap", std::slice::from_ref(source))?).await?))
     }
 
+    /// The `ImageBitmap`, for `drawImage`
+    pub fn js(&self) -> &JsValue {
+        &self.0
+    }
+
     pub fn width(&self) -> f64 {
         number(&self.0, "width")
     }
