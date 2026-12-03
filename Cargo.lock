@@ -2604,13 +2604,17 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "ictl-hdc",
+ "idevice",
  "js-sys",
  "leptos",
+ "plist",
  "serde",
  "serde-wasm-bindgen",
  "serde_json",
+ "tokio",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasmtimer",
  "web-sys",
 ]
 

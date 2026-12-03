@@ -11,6 +11,7 @@ pub mod identity;
 #[cfg(target_arch = "wasm32")]
 pub mod image;
 pub mod interaction;
+pub mod ios;
 #[cfg(target_arch = "wasm32")]
 mod js;
 pub mod packets;
