@@ -21,7 +21,6 @@ mod mcp;
 mod progress;
 mod screen;
 mod session;
-mod setup;
 mod stage;
 
 use crate::{BrowserClient, actions::create_task_actions, js::*, polling::start_session_polling};

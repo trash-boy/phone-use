@@ -397,9 +397,6 @@ input[type="checkbox"] { width: 18px; min-height: 18px; height: 18px; accent-col
 .info-row:last-child { border-bottom: 0; }
 .info-row dt { color: var(--muted); }
 .info-list:not(:has(.info-row)) { display: none; }
-.setup-card { display: grid; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); }
-.setup-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.setup-transcript { max-height: 260px; overflow: auto; margin: 0; padding: 10px; border-radius: var(--radius-s); background: var(--surface); white-space: pre-wrap; font-size: .75rem; line-height: 1.5; }
 .setup-input { display: grid; gap: 6px; font-size: .8125rem; }
 
 /* Dialog */

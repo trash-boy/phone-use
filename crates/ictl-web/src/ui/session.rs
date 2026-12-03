@@ -197,6 +197,9 @@ pub enum Frame {
     Stream(String),
 }
 
+/// [`Frame::Stream`] value for the live screen decoded in this page (iOS HEVC via WebCodecs on a canvas)
+pub const LOCAL_LIVE: &str = "local:live";
+
 /// A live MJPEG stream counts as stale after this long without a new frame.
 pub const LIVE_STALE_MS: u64 = 5000;
 
@@ -362,6 +365,10 @@ impl DeviceSession {
     }
     /// The MJPEG stream delivered a frame recently.
     pub fn live_fresh(self) -> bool {
+        // the page-local stream is drawn straight from the phone: no gateway freshness to check
+        if self.stream.with(|u| u == LOCAL_LIVE) {
+            return true;
+        }
         self.session.with(|s| s["preview"]["ageMs"].as_u64().is_some_and(|age| age <= LIVE_STALE_MS))
     }
     /// Device screen size in points, oriented like the given image.
@@ -513,21 +520,30 @@ impl DeviceSession {
         outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
     }
 
-    /// Start the iOS MJPEG stream.
+    /// Start the live screen. iOS decodes the phone's own HEVC video in this page (see [`LOCAL_LIVE`]);
+    /// nothing is streamed through the gateway.
     pub async fn start_live(self) -> Result<(), String> {
-        let session_id = self.session_id();
-        let url = resolved(self.client().preview_stream().into()).await.map_err(|e| message(&e))?;
-        if self.is_current(&session_id) {
-            self.stream.set(url.as_string().unwrap_or_default());
+        let local = self.client().local_session();
+        if local.is_null() {
+            return Err("实时画面需要手机直接连在这个浏览器上".into());
         }
+        self.stream.set(LOCAL_LIVE.into());
         Ok(())
     }
     pub fn stop_live(self) {
         self.stream.set(String::new());
-        let pending = self.client().stop_preview();
-        spawn_local(async move {
-            let _ = resolved(pending.into()).await;
-        });
+        let local = self.client().local_session();
+        if !local.is_null()
+            && let Ok(pending) = crate::js::call(&local, "stopLive", &[])
+        {
+            spawn_local(async move {
+                let _ = resolved(pending).await;
+            });
+        }
+    }
+    /// The page-local session that draws the live screen on a canvas
+    pub fn local_session(self) -> JsValue {
+        self.client().local_session()
     }
 
     /// Drop the shown frame and any image load still in flight.
@@ -662,7 +678,7 @@ impl DeviceSession {
         Effect::new(move |_| {
             self.view.track();
             let url = self.stream.get();
-            if url.is_empty() {
+            if url.is_empty() || url == LOCAL_LIVE {
                 stream_started.set_value((String::new(), 0.0));
                 return;
             }

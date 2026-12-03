@@ -217,10 +217,9 @@ test("cancel pair closes late relay and ignores stale completion", async () => {
   assert.ok(!calls.some((c) => c[0] === "store"));
   assert.equal(client.snapshot().phase, "offline");
 });
-test("setup/task bodies exact; setup input absent from public state", async () => {
+test("task bodies exact", async () => {
   const { client, calls } = fixture();
   await client.connect({ apiBase: "http://cloud", accessToken: "token" });
-  await client.setupInput("secret-2fa");
   await client.startTask("打开设置");
   await client.confirmTask("task", "action", true);
   await client.stopTask("task");
@@ -230,7 +229,6 @@ test("setup/task bodies exact; setup input absent from public state", async () =
       .slice(1)
       .map((c) => JSON.parse(c[2].body)),
     [
-      { line: "secret-2fa" },
       { instruction: "打开设置" },
       { actionId: "action", approved: true },
       {},

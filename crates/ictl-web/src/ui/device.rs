@@ -16,11 +16,6 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             </Show>
         }
     };
-    let show_setup = move || {
-        d.platform.get() == Some(Platform::Ios)
-            && !d.session.with(Value::is_null)
-            && (!d.ready() || d.session.with(|s| !string(&s["setup"], "transcript").is_empty()))
-    };
     view! {
         <section class="device-panel" aria-labelledby="device-heading">
             <header class="panel-header">
@@ -56,9 +51,6 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             </Show>
             <Show when=move || !d.info.with(|i| i.warning.is_empty())>
                 <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
-            </Show>
-            <Show when=show_setup>
-                <setup::SetupPanel c />
             </Show>
             <div class="button-row">
                 <Show when=move || d.occupied()>

@@ -71,14 +71,19 @@ type Shared = Rc<tokio::sync::Mutex<Option<IosExecutor>>>;
 pub struct IosSession {
     executor: Shared,
     alive: Rc<Cell<bool>>,
+    /// bumped by every start/stop of the live view: a running viewer loop exits when it changes
+    live: Rc<Cell<u32>>,
 }
 
 impl IosSession {
     pub(crate) async fn open(provider: MuxProvider, udid: String) -> Result<IosSession, String> {
         let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
         let executor = IosExecutor::open(device, Box::new(BrowserCodec)).await?;
-        let session =
-            IosSession { executor: Rc::new(tokio::sync::Mutex::new(Some(executor))), alive: Rc::new(Cell::new(true)) };
+        let session = IosSession {
+            executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
+            alive: Rc::new(Cell::new(true)),
+            live: Rc::new(Cell::new(0)),
+        };
         session.maintain_loop();
         Ok(session)
     }
@@ -144,8 +149,136 @@ impl IosSession {
         })
     }
 
+    /// Shows the phone's own screen video (hardware HEVC from the HID session's media stream) on `canvas`,
+    /// decoded by WebCodecs in this page: ~60 fps, nothing crosses the WAN. Resolves once the decoder is
+    /// configured; rejects if the browser can't decode HEVC (then fall back to screenshots).
+    /// `on_frame(width, height)` (optional) is called when the picture size changes.
+    #[wasm_bindgen(js_name = startLive)]
+    pub fn start_live(&self, canvas: JsValue, on_size: JsValue) -> Promise {
+        let (executor, alive, live) = (self.executor.clone(), self.alive.clone(), self.live.clone());
+        let generation = live.get().wrapping_add(1);
+        live.set(generation);
+        future_to_promise(async move {
+            if !js::truth(&js::get(&js::global(), "VideoDecoder")) {
+                return Err(js::error("这个浏览器不支持 WebCodecs 视频解码"));
+            }
+            let feed = {
+                let mut guard = executor.lock().await;
+                let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+                e.set_live_viewers(1);
+                e.screen_feed().await.map_err(js::error)?
+            };
+            let mut frames = feed.subscribe().ok_or_else(|| js::error("screen video stopped"))?;
+            feed.request_keyframe();
+            let ctx = js::call(&canvas, "getContext", &["2d".into()])?;
+            let size = Rc::new(Cell::new((0u32, 0u32)));
+            let output = {
+                let (canvas, ctx, size, on_size) = (canvas.clone(), ctx.clone(), size.clone(), on_size.clone());
+                js::callback(move |frame: JsValue| {
+                    let (w, h) =
+                        (js::number(&frame, "displayWidth") as u32, js::number(&frame, "displayHeight") as u32);
+                    if size.get() != (w, h) {
+                        size.set((w, h));
+                        js::set(&canvas, "width", &w.into());
+                        js::set(&canvas, "height", &h.into());
+                        if on_size.is_function() {
+                            let _ = js::apply(&on_size, &JsValue::NULL, &[w.into(), h.into()]);
+                        }
+                    }
+                    let _ = js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+                    let _ = js::call(&frame, "close", &[]);
+                    JsValue::UNDEFINED
+                })
+            };
+            let failed = Rc::new(Cell::new(false));
+            let error = {
+                let failed = failed.clone();
+                js::callback(move |e| {
+                    web_sys::console::warn_2(&"iOS live video decoder error".into(), &e);
+                    failed.set(true);
+                    JsValue::UNDEFINED
+                })
+            };
+            let decoder = js::ctor("VideoDecoder", &[js::obj(&[("output", output), ("error", error)])])?;
+            let (live_loop, executor_loop) = (live.clone(), executor.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut configured = false;
+                let mut timestamp = 0f64;
+                while alive.get() && live_loop.get() == generation {
+                    let frame = match ictl_rt::time::timeout(Duration::from_secs(2), frames.recv()).await {
+                        Err(_) => {
+                            feed.request_keyframe();
+                            continue;
+                        }
+                        Ok(Ok(f)) => f,
+                        Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                            // fell behind: drop to the next keyframe
+                            configured = configured && !failed.get();
+                            feed.request_keyframe();
+                            continue;
+                        }
+                        Ok(Err(_)) => break, // the media stream stopped (HID session closed)
+                    };
+                    if failed.get() {
+                        let _ = js::call(&decoder, "reset", &[]);
+                        failed.set(false);
+                        configured = false;
+                    }
+                    if !configured {
+                        if !frame.key {
+                            continue;
+                        }
+                        let Some(codec) = ictl_device::hevc_codec(&frame.data) else { continue };
+                        let config = js::obj(&[("codec", codec.into()), ("optimizeForLatency", true.into())]);
+                        if js::call(&decoder, "configure", &[config]).is_err() {
+                            break;
+                        }
+                        configured = true;
+                    }
+                    // a decoder that queues up is behind the phone: skip to the next keyframe
+                    if js::number(&decoder, "decodeQueueSize") > 4.0 && !frame.key {
+                        continue;
+                    }
+                    timestamp += 16_666.0;
+                    let chunk = js::ctor(
+                        "EncodedVideoChunk",
+                        &[js::obj(&[
+                            ("type", if frame.key { "key" } else { "delta" }.into()),
+                            ("timestamp", timestamp.into()),
+                            ("data", Uint8Array::from(frame.data.as_slice()).into()),
+                        ])],
+                    );
+                    if let Ok(chunk) = chunk {
+                        let _ = js::call(&decoder, "decode", &[chunk]);
+                    }
+                }
+                let _ = js::call(&decoder, "close", &[]);
+                if live_loop.get() == generation
+                    && let Some(e) = executor_loop.lock().await.as_mut()
+                {
+                    e.set_live_viewers(0);
+                }
+            });
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    /// Stops the live view; the HID session (and its video) then closes after its idle time
+    #[wasm_bindgen(js_name = stopLive)]
+    pub fn stop_live(&self) -> Promise {
+        let (executor, live) = (self.executor.clone(), self.live.clone());
+        live.set(live.get().wrapping_add(1));
+        future_to_promise(async move {
+            if let Some(e) = executor.lock().await.as_mut() {
+                e.set_live_viewers(0);
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     pub fn close(&self) -> Promise {
         let (executor, alive) = (self.executor.clone(), self.alive.clone());
+        self.live.set(self.live.get().wrapping_add(1));
         future_to_promise(async move {
             alive.set(false);
             if let Some(e) = executor.lock().await.take() {

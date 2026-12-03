@@ -1,10 +1,10 @@
 //! Live device screen: shows the session's current [`Frame`], maps pointer
 //! gestures to phone points and draws the external-MCP touch overlay.
 
-use super::session::{DeviceSession, Frame};
+use super::session::{DeviceSession, Frame, LOCAL_LIVE};
 use super::*;
 use crate::interaction::{Pointer, Rect, to_phone_point};
-use web_sys::{HtmlImageElement, PointerEvent};
+use web_sys::{Element, HtmlCanvasElement, HtmlImageElement, PointerEvent};
 
 /// Natural size used for mapping: MJPEG pixels are scaled, so a stream maps
 /// through the device screen size in points; screenshots are already in points.
@@ -19,8 +19,13 @@ fn mapping_size(d: DeviceSession, image: &HtmlImageElement) -> Option<(f64, f64)
 
 fn pointer(event: &PointerEvent, d: DeviceSession) -> Option<Pointer> {
     let image = event.current_target()?.dyn_into::<HtmlImageElement>().ok()?;
-    let rect = image.get_bounding_client_rect();
-    let (width, height) = mapping_size(d, &image)?;
+    let size = mapping_size(d, &image)?;
+    pointer_on(event, image.unchecked_ref(), size)
+}
+
+/// `event` on `element` showing a phone screen of `size` points
+fn pointer_on(event: &PointerEvent, element: &Element, (width, height): (f64, f64)) -> Option<Pointer> {
+    let rect = element.get_bounding_client_rect();
     Some(Pointer {
         point: to_phone_point(
             event.client_x() as f64,
@@ -33,6 +38,86 @@ fn pointer(event: &PointerEvent, d: DeviceSession) -> Option<Pointer> {
         y: event.client_y() as f64,
         time: now(),
     })
+}
+
+/// The phone's own screen video decoded in this page (iOS): a canvas the local session draws on.
+/// Gestures map through the device screen size in points, like the MJPEG stream did.
+#[component]
+fn LocalLive(
+    c: Console,
+    position: RwSignal<String>,
+    disabled: Signal<bool>,
+    screen_size: RwSignal<(f64, f64)>,
+    loaded: RwSignal<bool>,
+    landscape: RwSignal<bool>,
+) -> impl IntoView {
+    let d = c.device;
+    let down = StoredValue::new_local(None::<Pointer>);
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    Effect::new(move |_| {
+        let Some(canvas) = canvas_ref.get() else { return };
+        let session = d.local_session();
+        if session.is_null() {
+            return;
+        }
+        let on_size = crate::js::callback2(move |w, h| {
+            let (w, h) = (w.as_f64().unwrap_or(0.0), h.as_f64().unwrap_or(0.0));
+            if w > 0.0 && h > 0.0 {
+                loaded.set(true);
+                landscape.set(w > h);
+                if let Some(size) = d.screen_points(w > h) {
+                    screen_size.set(size);
+                }
+            }
+            JsValue::UNDEFINED
+        });
+        let canvas: JsValue = canvas.into();
+        if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size]) {
+            spawn_local(async move {
+                if let Err(e) = crate::js::resolved(pending).await {
+                    c.toast(format!("实时画面不可用：{}", crate::js::message(&e)), true);
+                    d.stop_live();
+                }
+            });
+        }
+    });
+    let at = move |e: &PointerEvent| {
+        let canvas = e.current_target()?.dyn_into::<HtmlCanvasElement>().ok()?;
+        let landscape = canvas.width() > canvas.height();
+        pointer_on(e, canvas.unchecked_ref(), d.screen_points(landscape)?)
+    };
+    view! {
+        <canvas
+            node_ref=canvas_ref
+            class="phone-screen"
+            aria-label="手机实时画面"
+            on:pointerdown=move |e| {
+                if disabled.get_untracked() || !loaded.get_untracked() {
+                    return;
+                }
+                if let Some(canvas) = e.current_target().and_then(|v| v.dyn_into::<HtmlCanvasElement>().ok()) {
+                    let _ = canvas.set_pointer_capture(e.pointer_id());
+                }
+                down.set_value(at(&e));
+            }
+            on:pointermove=move |e| {
+                position.set(at(&e).and_then(|p| p.point).map(|p| format!("{}, {}", p.x, p.y)).unwrap_or_default())
+            }
+            on:pointerup=move |e| {
+                let start = down.get_value();
+                down.set_value(None);
+                if disabled.get_untracked() {
+                    return;
+                }
+                if let Some((start, end)) = start.zip(at(&e)) {
+                    spawn_local(async move {
+                        let _ = d.gesture(start, end).await;
+                    });
+                }
+            }
+            on:pointercancel=move |_| down.set_value(None)
+        />
+    }
 }
 
 #[component]
@@ -68,6 +153,7 @@ pub(super) fn LiveScreen(
             measure(&image);
         }
     });
+    let local = move || matches!(d.frame.get(), Frame::Stream(ref url) if url == LOCAL_LIVE);
     let source = move || match d.frame.get() {
         Frame::Stream(url) => Some(url),
         Frame::Still(still) => Some(still.src),
@@ -99,10 +185,14 @@ pub(super) fn LiveScreen(
                     </div>
                 }
             >
+                <Show when=local>
+                    <LocalLive c position disabled screen_size loaded landscape />
+                </Show>
                 <img
                     node_ref=image_ref
+                    hidden=local
                     class="phone-screen"
-                    src=move || source().unwrap_or_default()
+                    src=move || if local() { String::new() } else { source().unwrap_or_default() }
                     alt="手机当前屏幕"
                     draggable="false"
                     on:load=move |e| {
@@ -111,6 +201,9 @@ pub(super) fn LiveScreen(
                         }
                     }
                     on:error=move |_| {
+                        if local() {
+                            return;
+                        }
                         if d.live() {
                             c.toast("实时画面中断，已改回截图", true);
                             d.stop_live();

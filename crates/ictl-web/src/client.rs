@@ -357,13 +357,17 @@ impl BrowserClient {
             obj(&[("requestId", request_id), ("deviceId", device_id), ("tool", tool.into()), ("args", args)]),
         )
     }
-    #[wasm_bindgen(js_name=startSetup)]
-    pub fn start_setup(&self) -> Promise {
-        self.session_promise("/setup", "POST", object())
-    }
-    #[wasm_bindgen(js_name=setupInput)]
-    pub fn setup_input(&self, line: String) -> Promise {
-        self.session_promise("/setup/input", "POST", obj(&[("line", line.into())]))
+    /// The page's own control session for the connected phone (iOS: `IosSession`, which can show the live
+    /// screen locally), or `null`
+    #[wasm_bindgen(js_name=localSession)]
+    pub fn local_session(&self) -> JsValue {
+        self.inner
+            .borrow()
+            .attempt
+            .as_ref()
+            .map(|a| get(&a.borrow().target, "session"))
+            .filter(truth)
+            .unwrap_or(JsValue::NULL)
     }
     #[wasm_bindgen(js_name=startTask)]
     pub fn start_task(

@@ -332,7 +332,7 @@ test("Rust gestures preserve letterbox mapping and pointer gesture bounds", () =
   );
 });
 
-test("iPhone readiness gate, setup labels and prompt input retain current behavior", async (t) => {
+test("iPhone readiness gate keeps controls disabled until the phone is ready", async (t) => {
   const page = await pageFor(t);
   await page.evaluate(() => (fixture.state.daemon.state.state = "needs_trust"));
   await page.getByRole("button", { name: "连接 iPhone", exact: true }).click();
@@ -343,12 +343,6 @@ test("iPhone readiness gate, setup labels and prompt input retain current behavi
       .isDisabled(),
     true,
   );
-  await page.getByRole("button", { name: "查看准备向导", exact: true }).click();
-  await page.getByText("向导已结束", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "重新启动向导", exact: true }).click();
-  await page.locator("#setup-line").fill("explicit-fake-2fa");
-  await page.getByRole("button", { name: "提交", exact: true }).click();
-  assert.equal(await page.locator("#setup-line").inputValue(), "");
   await page.evaluate(() => (fixture.state.daemon.state.state = "ready"));
   await page.waitForFunction(
     () => !document.querySelector(".hardware-buttons button").disabled,
@@ -555,47 +549,6 @@ test("cancelled pending pairing shows USB custody wait until the SDK settles", a
     .waitFor();
 });
 
-test("setup transcript preserves user scroll on status polls and follows actual new output", async (t) => {
-  const page = await pageFor(t);
-  await page.evaluate(
-    () =>
-      (fixture.state.setup.transcript = Array.from(
-        { length: 100 },
-        (_, i) => `line ${i}`,
-      ).join("\n")),
-  );
-  await connect(page);
-  await openTab(page, "设备");
-  const transcript = page.locator(".setup-transcript");
-  await page.waitForFunction(() =>
-    document
-      .querySelector(".setup-transcript")
-      ?.textContent.includes("line 99"),
-  );
-  await transcript.evaluate((node) => (node.scrollTop = 0));
-  await page.waitForTimeout(1300);
-  assert.equal(
-    await transcript.evaluate((node) => node.scrollTop),
-    0,
-    "unchanged polling must preserve the user's scroll position",
-  );
-  await page.evaluate(
-    () => (fixture.state.setup.transcript += "\nnew fixture output"),
-  );
-  await page.waitForFunction(() =>
-    document
-      .querySelector(".setup-transcript")
-      ?.textContent.includes("new fixture output"),
-  );
-  await page.waitForFunction(() => {
-    const node = document.querySelector(".setup-transcript");
-    return (
-      node.scrollTop > 0 &&
-      Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop) <= 1
-    );
-  });
-});
-
 test("a manual preview from a previous session cannot replace a reconnected same-device screen", async (t) => {
   const page = await pageFor(t);
   await connect(page);
@@ -722,47 +675,12 @@ test('on-demand screenshots retain rotation and manual gestures without a contin
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.includes('/preview/stream')).length), 0);
 });
 
-test('opt-in live preview maps MJPEG pixels to phone points and stops back to screenshots', async t => {
+test('live view is decoded in the page: without the phone on this browser it explains and never asks the gateway', async t => {
   const page = await pageFor(t);
-  t.after(() => { streamFixtureBytes = undefined; });
-  streamFixtureBytes = Buffer.from(await page.evaluate(() => {
-    const canvas = document.createElement('canvas'); canvas.width = 400; canvas.height = 800;
-    canvas.getContext('2d').fillRect(0, 0, 400, 800);
-    return canvas.toDataURL('image/jpeg').split(',')[1];
-  }), 'base64');
-  await page.evaluate(() => {
-    fixture.enableStream = true;
-    fixture.state.daemon.persisted = { screen: { width: 100, height: 200 } };
-    fixture.state.preview = { state: 'streaming', ageMs: 10 };
-  });
   await connect(page, 'ios', false);
+  await page.getByRole('button', { name: '实时画面', exact: true }).click();
+  await page.getByText('实时画面需要手机直接连在这个浏览器上', { exact: false }).first().waitFor();
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.includes('/preview/stream')).length), 0);
-  await page.getByRole('button', { name: '实时画面', exact: true }).click();
-  await page.waitForFunction(() => document.querySelector('.phone-screen')?.naturalWidth === 400);
-  await page.getByRole('heading', { name: '实时画面', exact: true }).waitFor();
-  const image = page.locator('.phone-screen');
-  const box = await image.boundingBox();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'iphone_tap'));
-  const tap = await page.evaluate(() => fixture.calls.find(c => c.body?.tool === 'iphone_tap').body);
-  assert.ok(Math.abs(tap.args.x - 50) < 1); assert.ok(Math.abs(tap.args.y - 100) < 1);
-  await page.getByRole('button', { name: '停止实时', exact: true }).click();
-  await page.waitForFunction(() => fixture.calls.some(c => c.url?.endsWith('/preview/stream') && c.method === 'DELETE'));
-  await page.getByRole('heading', { name: '设备截图', exact: true }).waitFor();
-});
-
-test('a stale live preview is released and replaced by one screenshot', async t => {
-  const page = await pageFor(t);
-  t.after(() => { streamFixtureBytes = undefined; });
-  streamFixtureBytes = Buffer.from(await page.evaluate(() => fixture.image.imageBase64), 'base64');
-  await page.evaluate(() => { fixture.enableStream = true; fixture.state.preview = { state: 'streaming', ageMs: 10 }; });
-  await connect(page, 'ios', false);
-  await page.getByRole('button', { name: '实时画面', exact: true }).click();
-  await page.locator('.screen-meta').filter({ hasText: '实时画面' }).waitFor();
-  await page.evaluate(() => { fixture.state.preview = { state: 'waiting' }; });
-  await page.getByText('实时画面暂停', { exact: false }).waitFor({ timeout: 12000 });
-  await page.waitForFunction(() => document.querySelector('.phone-screen')?.src.startsWith('data:image/jpeg;base64,'));
-  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/preview/stream') && c.method === 'DELETE').length), 1);
 });
 
 test('each task observation is shown without the user refreshing', async t => {
