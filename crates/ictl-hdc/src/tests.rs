@@ -1,0 +1,437 @@
+use crate::{
+    Abort, HdcDevice, HdcKeypair, Host, Rect, Transport, View,
+    parse::{collect_layout_elements, jpeg_dimensions, parse_bounds, parse_foreground_bundle, parse_launch_ability},
+    proto::*,
+    wire,
+};
+use anyhow::Result;
+use base64::Engine;
+use futures_channel::mpsc;
+use futures_util::StreamExt;
+use rsa::{RsaPublicKey, pkcs8::DecodePublicKey, pss::VerifyingKey, sha2::Sha512, signature::Verifier};
+use serde_json::{Value, json};
+use std::{cell::RefCell, io::Cursor, rc::Rc, time::Instant};
+
+// ---------- test I/O ----------
+
+struct ChanTransport(mpsc::UnboundedSender<Vec<u8>>);
+impl Transport for ChanTransport {
+    async fn write(&self, transfer: Vec<u8>) -> Result<()> {
+        self.0.unbounded_send(transfer).map_err(|_| anyhow::anyhow!("usb closed"))
+    }
+}
+
+struct TokioHost(Instant);
+impl Host for TokioHost {
+    async fn sleep(&self, ms: u64) {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await
+    }
+    fn now_ms(&self) -> f64 {
+        self.0.elapsed().as_secs_f64() * 1000.0
+    }
+    async fn render_jpeg(&self, jpeg: Vec<u8>, s: Rect, width: u32, height: u32) -> Result<Vec<u8>> {
+        let img = image::load_from_memory(&jpeg)?;
+        let cropped = img.crop_imm(s.x as u32, s.y as u32, s.width.round() as u32, s.height.round() as u32);
+        let scaled = cropped.resize_exact(width, height, image::imageops::FilterType::Triangle);
+        let mut out = Vec::new();
+        scaled.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Jpeg)?;
+        Ok(out)
+    }
+}
+
+type Dev = HdcDevice<ChanTransport, TokioHost>;
+
+fn jpeg(w: u32, h: u32) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb([12, 34, 56]));
+    let mut buf = Vec::new();
+    image::DynamicImage::ImageRgb8(img).write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Jpeg).unwrap();
+    buf
+}
+
+fn layout() -> Vec<u8> {
+    json!({
+        "attributes": {"type": "root", "bounds": "[0,0][1260,2720]"},
+        "children": [
+            {"attributes": {"type": "Button", "text": "搜索", "bounds": "[100,200][300,260]"}},
+            {"attributes": {"type": "Text", "text": "隐藏", "bounds": "[0,0][10,10]", "visible": "false"}}
+        ]
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// A simulated HarmonyOS NEXT hdcd: AUTH_NONE → AUTH_PUBLICKEY (TLV authtype=1) → verifies the RSA-PSS-SHA512
+/// signature → AUTH_OK, then answers shell commands. Commands containing `hang` never complete.
+fn spawn_daemon(dev: Dev, mut out: mpsc::UnboundedReceiver<Vec<u8>>, seen: Rc<RefCell<Vec<String>>>) {
+    tokio::task::spawn_local(async move {
+        let mut dec = UsbStreamDecoder::default();
+        let mut client_pubkey: Option<RsaPublicKey> = None;
+        let challenge = "harmony-challenge-token-01234567";
+        let send = |dev: Dev, cid: u32, cmd: u32, payload: Vec<u8>| async move {
+            // Deliver in odd-sized chunks, as WebUSB transferIn may split them.
+            let mut wire = Vec::new();
+            for t in encode_usb_message(dev.session_id(), cid, cmd, &payload, 512) {
+                wire.extend(t);
+            }
+            for piece in wire.chunks(4093) {
+                dev.feed(piece).await.unwrap();
+            }
+        };
+        while let Some(transfer) = out.next().await {
+            dec.push(&transfer).unwrap();
+            while let Some(msg) = dec.pop() {
+                match msg.command {
+                    CMD_KERNEL_HANDSHAKE => {
+                        let hs = SessionHandShake::decode(&msg.payload).unwrap();
+                        let reply = |auth_type, buf: String| SessionHandShake {
+                            banner: HANDSHAKE_MESSAGE.into(),
+                            auth_type,
+                            session_id: hs.session_id,
+                            connect_key: hs.connect_key.clone(),
+                            buf,
+                            version: HDC_HOST_VERSION.into(),
+                        };
+                        let answer = match hs.auth_type {
+                            AUTH_NONE => reply(AUTH_PUBLICKEY, format!("{:<16}{:<16}1", TAG_AUTH_TYPE, "1")),
+                            AUTH_PUBLICKEY => {
+                                let (host, pem) = hs.buf.split_once('\x0C').expect("hostname\\x0Cpem");
+                                assert_eq!(host, "phone-use");
+                                client_pubkey = Some(RsaPublicKey::from_public_key_pem(pem).unwrap());
+                                reply(AUTH_SIGNATURE, challenge.into())
+                            }
+                            AUTH_SIGNATURE => {
+                                let sig = base64::engine::general_purpose::STANDARD.decode(&hs.buf).unwrap();
+                                let vk = VerifyingKey::<Sha512>::new(client_pubkey.clone().unwrap());
+                                let sig = rsa::pss::Signature::try_from(sig.as_slice()).unwrap();
+                                vk.verify(challenge.as_bytes(), &sig).expect("daemon verifies PSS-SHA512 signature");
+                                reply(
+                                    AUTH_OK,
+                                    format!(
+                                        "{:<16}{:<16}Mate70Pro{:<16}{:<16}SUCCESS",
+                                        TAG_DEVNAME, "9", TAG_DAEMON_AUTHSTATUS, "7"
+                                    ),
+                                )
+                            }
+                            _ => continue,
+                        };
+                        send(dev.clone(), 0, CMD_KERNEL_HANDSHAKE, answer.encode()).await;
+                    }
+                    CMD_UNITY_EXECUTE => {
+                        let cmd = String::from_utf8_lossy(&msg.payload).trim_end_matches('\0').to_owned();
+                        seen.borrow_mut().push(cmd.clone());
+                        if cmd.contains("hang") {
+                            continue;
+                        }
+                        let body: Vec<u8> = if cmd.contains("snapshot_display") {
+                            jpeg(1260, 2720)
+                        } else if cmd.contains("dumpLayout") {
+                            layout()
+                        } else if cmd.starts_with("bm dump -n") {
+                            br#"{"entryModuleName":"entry","hapModuleInfos":[{"moduleName":"entry","mainElementName":"EntryAbility"}]}"#.to_vec()
+                        } else if cmd == "aa dump -l" {
+                            b"Mission ID #1\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n".to_vec()
+                        } else {
+                            b"ok\n".to_vec()
+                        };
+                        send(dev.clone(), msg.channel_id, CMD_KERNEL_ECHO_RAW, body).await;
+                        send(dev.clone(), msg.channel_id, CMD_KERNEL_CHANNEL_CLOSE, vec![0]).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    });
+}
+
+async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
+    let (tx, rx) = mpsc::unbounded();
+    let key = HdcKeypair::generate(2048).unwrap();
+    let dev = HdcDevice::new("harmony:MATE70PRO".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    spawn_daemon(dev.clone(), rx, seen.clone());
+    dev.connect(5000, &Abort::new()).await.expect("HDC handshake");
+    assert!(dev.is_ready());
+    assert_eq!(dev.device_name(), "Mate70Pro");
+    (dev, seen)
+}
+
+fn local<F: std::future::Future>(f: F) -> F::Output {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, f)
+}
+
+fn as_protocol(v: &Value) -> ictl_protocol::Response {
+    serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("not an ictl_protocol::Response: {e}: {v}"))
+}
+
+// ---------- tests ----------
+
+#[test]
+fn handshake_screenshot_downscales_and_taps_map_to_native_pixels() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+
+        let shot = dev.execute(json!({"op":"screenshot","region":null}), &abort).await;
+        assert_eq!(shot["kind"], "image", "{shot}");
+        let geometry = &shot["geometry"];
+        // 1260x2720 → long edge 1280.
+        assert_eq!((geometry["width"].as_u64(), geometry["height"].as_u64()), (Some(593), Some(1280)));
+        assert_eq!(geometry["point_width"], 593.0);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(shot["jpeg_base64"].as_str().unwrap()).unwrap();
+        assert_eq!(jpeg_dimensions(&bytes), Some((593, 1280)));
+        as_protocol(&shot);
+
+        let tap = dev.execute(json!({"op":"tap","x":100.0,"y":200.0}), &abort).await;
+        assert_eq!(tap["kind"], "text", "{tap}");
+        assert!(seen.borrow().iter().any(|c| c == "uitest uiInput click 212 425"), "{:?}", seen.borrow());
+
+        let outside = dev.execute(json!({"op":"tap","x":593.0,"y":10.0}), &abort).await;
+        assert_eq!(outside["kind"], "error");
+
+        let region = dev.execute(json!({"op":"screenshot","region":[10.0,20.0,100.0,50.0]}), &abort).await;
+        assert_eq!(region["kind"], "image", "{region}");
+        assert_eq!(region["geometry"]["region"]["x"], 10.0);
+        assert_eq!(
+            (region["geometry"]["width"].as_u64(), region["geometry"]["height"].as_u64()),
+            (Some(100), Some(50))
+        );
+        as_protocol(&region);
+
+        let swipe =
+            dev.execute(json!({"op":"swipe","from":[100.0,1000.0],"to":[100.0,200.0],"seconds":0.5}), &abort).await;
+        assert_eq!(swipe["kind"], "text", "{swipe}");
+        assert!(
+            seen.borrow().iter().any(|c| c.starts_with("uitest uiInput swipe 212 2125 212 425 ")),
+            "{:?}",
+            seen.borrow()
+        );
+        dev.close();
+        assert_eq!(dev.execute(json!({"op":"status"}), &abort).await["kind"], "error");
+    });
+}
+
+#[test]
+fn elements_input_and_apps_produce_protocol_responses() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+
+        // No screenshot yet: the layout root's bounds set the coordinate space.
+        let els = dev.execute(json!({"op":"list_elements","filter":"","limit":20,"max_age_ms":0}), &abort).await;
+        let text = els["text"].as_str().unwrap();
+        assert!(text.contains("搜索") && !text.contains("隐藏"), "{els}");
+        assert_eq!(els["data"]["type"], "elements");
+        let first = &els["data"]["elements"][0];
+        assert_eq!(
+            (first["x"].as_f64(), first["y"].as_f64(), first["width"].as_f64()),
+            (Some(47.0), Some(94.0), Some(94.0))
+        );
+        as_protocol(&els);
+        assert_eq!(dev.view(), Some(View::for_native(1260.0, 2720.0)));
+
+        let tapped = dev.execute(json!({"op":"tap_element","text":"搜索","index":0}), &abort).await;
+        assert!(tapped["text"].as_str().unwrap().contains("搜索"), "{tapped}");
+        assert!(seen.borrow().iter().any(|c| c == "uitest uiInput click 200 230"), "{:?}", seen.borrow());
+        let missing = dev.execute(json!({"op":"tap_element","text":"不存在","index":0}), &abort).await;
+        assert_eq!(missing["outcome"]["tapped_nothing"], true);
+        as_protocol(&missing);
+
+        let typed = dev.execute(json!({"op":"type_text","text":"你好鸿蒙","submit":true}), &abort).await;
+        assert_eq!(typed["kind"], "text", "{typed}");
+        let launched = dev.execute(json!({"op":"launch_app","app":"com.huawei.hmos.settings"}), &abort).await;
+        assert!(launched["text"].as_str().unwrap().contains("EntryAbility"), "{launched}");
+        let status = dev.execute(json!({"op":"status"}), &abort).await;
+        assert!(status["text"].as_str().unwrap().contains("com.huawei.hmos.settings"), "{status}");
+        let waited = dev.execute(json!({"op":"wait_for","text":"搜索","timeout_ms":1000}), &abort).await;
+        assert!(waited["text"].as_str().unwrap().starts_with("已出现"), "{waited}");
+
+        let observed = dev.execute(json!({"op":"observe","limit":10,"snapshot_timeout_ms":2000}), &abort).await;
+        let obs: Value = serde_json::from_str(observed["text"].as_str().unwrap()).unwrap();
+        assert!(obs["elementsText"].as_str().unwrap().contains("搜索"));
+        assert!(obs["imageBase64"].as_str().unwrap().len() > 100);
+        assert_eq!(obs["deviceId"], "harmony:MATE70PRO");
+
+        let unsupported = dev.execute(json!({"op":"screen_stream"}), &abort).await;
+        assert_eq!(unsupported["kind"], "error");
+        assert!(unsupported["message"].as_str().unwrap().contains("screen_stream"));
+
+        let cmds = seen.borrow().clone();
+        assert!(cmds.iter().any(|c| c == "uitest uiInput text '你好鸿蒙'"), "{cmds:?}");
+        assert!(cmds.iter().any(|c| c == "uitest uiInput keyEvent 2054"), "{cmds:?}");
+        assert!(
+            cmds.iter().any(|c| c == "aa start -a 'EntryAbility' -b 'com.huawei.hmos.settings' -m 'entry'"),
+            "{cmds:?}"
+        );
+    });
+}
+
+#[test]
+fn abort_and_timeout_retire_shell_channels() {
+    local(async {
+        let (dev, _) = connected().await;
+        let abort = Abort::new();
+        let pending = {
+            let dev = dev.clone();
+            let abort = abort.clone();
+            tokio::task::spawn_local(async move { dev.exec_shell("hang forever", 10_000, &abort).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        abort.abort();
+        let err = pending.await.unwrap().unwrap_err().to_string();
+        assert!(err.contains("取消"), "{err}");
+        let err = dev.exec_shell("hang again", 50, &Abort::new()).await.unwrap_err().to_string();
+        assert!(err.contains("timed out"), "{err}");
+        // The session is still usable.
+        assert_eq!(dev.exec_shell_text("echo ok", 2000, &Abort::new()).await.unwrap(), "ok\n");
+        // An aborted signal stops a request before anything is sent.
+        assert_eq!(dev.execute(json!({"op":"press_button","button":"home"}), &abort).await["kind"], "error");
+    });
+}
+
+#[test]
+fn failure_wakes_pending_handshake() {
+    local(async {
+        let (tx, _rx) = mpsc::unbounded();
+        let dev = HdcDevice::new(
+            "harmony:X".into(),
+            512,
+            HdcKeypair::generate(1024).unwrap(),
+            ChanTransport(tx),
+            TokioHost(Instant::now()),
+        );
+        let waiting = {
+            let dev = dev.clone();
+            tokio::task::spawn_local(async move { dev.connect(10_000, &Abort::new()).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        dev.fail("USB 已断开");
+        assert!(waiting.await.unwrap().unwrap_err().to_string().contains("USB 已断开"));
+        assert!(dev.is_closed());
+    });
+}
+
+#[test]
+fn parsers_handle_bounds_layout_foreground_bm_dump_and_jpeg_headers() {
+    assert_eq!(parse_bounds("[10,20][110,70]"), Some((10.0, 20.0, 100.0, 50.0)));
+    assert_eq!(parse_bounds("[10,20][10,20]"), None);
+
+    let layout = json!({
+        "attributes": {"type": "root", "bounds": "[0,0][1080,2340]"},
+        "children": [
+            {"attributes": {"type": "Button", "text": "设置", "bounds": "[40,100][240,180]", "visible": "true"}},
+            {"attributes": {"type": "Text", "text": "隐藏项", "bounds": "[0,0][10,10]", "visible": "false"}}
+        ]
+    });
+    let mut items = Vec::new();
+    collect_layout_elements(&layout, &mut items);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].label, "设置");
+    assert_eq!((items[0].x, items[0].y, items[0].width, items[0].height), (40.0, 100.0, 200.0, 80.0));
+
+    let aa_out = "Mission ID #12\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n";
+    assert_eq!(parse_foreground_bundle(aa_out).as_deref(), Some("com.huawei.hmos.settings"));
+
+    let bm_out = r#"com.demo.app:
+{"entryModuleName":"entry","hapModuleInfos":[{"moduleName":"entry","mainElementName":"EntryAbility"}]}"#;
+    assert_eq!(parse_launch_ability(bm_out, "com.demo.app").unwrap(), ("EntryAbility".into(), Some("entry".into())));
+
+    assert_eq!(jpeg_dimensions(&jpeg(40, 80)), Some((40, 80)));
+    assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
+    assert_eq!(jpeg_dimensions(&[0xff, 0xd8, 0xff, 0xe0, 0x00]), None);
+}
+
+#[test]
+fn view_maps_screenshot_points_to_native_pixels() {
+    let v = View::for_native(1260.0, 2720.0);
+    assert_eq!((v.width, v.height), (593.0, 1280.0));
+    assert_eq!(v.to_native(0.0, 0.0).unwrap(), (0, 0));
+    assert_eq!(v.to_native(592.9, 1279.9).unwrap(), (1259, 2719));
+    assert!(v.to_native(-1.0, 0.0).is_err());
+    assert!(v.to_native(f64::NAN, 0.0).is_err());
+    let small = View::for_native(720.0, 1280.0);
+    assert_eq!((small.width, small.height), (720.0, 1280.0));
+}
+
+#[test]
+fn keypair_pkcs8_roundtrip() {
+    let kp = HdcKeypair::generate(1024).unwrap();
+    let pem = kp.to_pkcs8_pem().unwrap();
+    let again = HdcKeypair::from_pkcs8_pem(&pem).unwrap();
+    assert_eq!(kp.public_key_pem().unwrap(), again.public_key_pem().unwrap());
+    let der_b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+    let der = base64::engine::general_purpose::STANDARD.decode(der_b64).unwrap();
+    assert_eq!(HdcKeypair::from_pkcs8_der(&der).unwrap().public_key_pem().unwrap(), kp.public_key_pem().unwrap());
+}
+
+/// The mirrored wire types accept what `ictl_protocol::Request` serialises and produce what
+/// `ictl_protocol::Response` parses.
+#[test]
+fn protocol_contract() {
+    use ictl_protocol::{ElementSelector, MatchMode, Request as R, ScrollSearch};
+    let requests = vec![
+        R::Status,
+        R::Screenshot { region: None },
+        R::Screenshot { region: Some((1.0, 2.0, 3.0, 4.0)) },
+        R::Observe { limit: 80, snapshot_timeout_ms: 1500 },
+        R::ListElements { filter: "a".into(), limit: 5, max_age_ms: 0, keep_locked: true },
+        R::Tap { x: 1.0, y: 2.0, count: 1 },
+        R::Tap { x: 1.0, y: 2.0, count: 2 },
+        R::TapSequence { points: vec![(1.0, 2.0)] },
+        R::TapElement {
+            text: "OK".into(),
+            index: 1,
+            max_age_ms: 0,
+            scroll: Some(ScrollSearch { down: true, max: 3 }),
+            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
+        },
+        R::LongPress { x: 1.0, y: 2.0, seconds: 1.0 },
+        R::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.5 },
+        R::TypeText { text: "x".into(), submit: true },
+        R::ReplaceText { text: "x".into(), submit: false },
+        R::PressButton { button: "home".into() },
+        R::ListApps { include_system: false },
+        R::LaunchApp { app: "a.b".into() },
+        R::TerminateApp { app: "a.b".into() },
+        R::OpenUrl { url: "https://x".into() },
+        R::Settle { max_ms: 100 },
+        R::AlertCheck,
+        R::WaitFor { text: "x".into(), timeout_ms: 10, selector: Default::default() },
+        R::WaitForDisappearance { text: "x".into(), timeout_ms: 10, selector: Default::default() },
+        R::ListDevices,
+        R::Daemon,
+    ];
+    for r in requests {
+        let v = serde_json::to_value(&r).unwrap();
+        serde_json::from_value::<wire::Request>(v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
+    }
+    let tapped = wire::Request::TapElement {
+        text: "OK".into(),
+        index: 1,
+        scroll: Some(wire::ScrollSearch { down: true, max: 3 }),
+        selector: wire::ElementSelector { kind: Some("Button".into()), id: None, mode: wire::MatchMode::Exact },
+    };
+    let parsed: wire::Request = serde_json::from_value(
+        serde_json::to_value(R::TapElement {
+            text: "OK".into(),
+            index: 1,
+            max_age_ms: 0,
+            scroll: Some(ScrollSearch { down: true, max: 3 }),
+            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed, tapped);
+    for resp in [
+        wire::Response::text("x"),
+        wire::Response::error("e"),
+        wire::Response::Text {
+            text: "t".into(),
+            outcome: Some(wire::Outcome { tapped_nothing: true }),
+            data: Some(wire::Data::Elements { elements: vec![], matched_count: Some(0), truncated: Some(false) }),
+        },
+    ] {
+        as_protocol(&resp.to_value());
+    }
+}

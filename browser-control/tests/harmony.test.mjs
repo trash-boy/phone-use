@@ -1,0 +1,167 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import wasm from "../web/wasm.mjs";
+
+const { HarmonyDevice } = wasm;
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+// ---- minimal HDC wire helpers for a fake hdcd (see crates/ictl-hdc/src/proto.rs) ----
+function varint(out, v) {
+  v = BigInt(v);
+  do { let b = Number(v & 0x7fn); v >>= 7n; if (v) b |= 0x80; out.push(b); } while (v);
+}
+function protoEncode(fields) {
+  const out = [];
+  for (const [num, value] of fields) {
+    if (typeof value === "number") { if (value) { varint(out, num << 3); varint(out, value); } }
+    else { const b = enc.encode(value); if (b.length) { varint(out, (num << 3) | 2); varint(out, b.length); out.push(...b); } }
+  }
+  return Uint8Array.from(out);
+}
+function protoDecode(bytes) {
+  const fields = {}; let i = 0;
+  const rv = () => { let v = 0n, s = 0n; for (;;) { const b = bytes[i++]; v |= BigInt(b & 0x7f) << s; s += 7n; if (!(b & 0x80)) return Number(v); } };
+  while (i < bytes.length) {
+    const tag = rv(); const num = tag >> 3, wire = tag & 7;
+    if (wire === 0) fields[num] = rv();
+    else if (wire === 2) { const len = rv(); fields[num] = dec.decode(bytes.subarray(i, i + len)); i += len; }
+    else throw new Error("wire " + wire);
+  }
+  return fields;
+}
+function frame(sessionId, channel, command, payload) {
+  const protect = protoEncode([[1, channel], [2, command], [4, 9]]);
+  const body = new Uint8Array(11 + protect.length + payload.length);
+  const dv = new DataView(body.buffer);
+  body.set([0x48, 0x57, 0, 0, 1]); dv.setUint16(5, protect.length); dv.setUint32(7, payload.length);
+  body.set(protect, 11); body.set(payload, 11 + protect.length);
+  const usb = new Uint8Array(11 + body.length); const uv = new DataView(usb.buffer);
+  usb.set([0x55, 0x42, 1]); uv.setUint32(3, sessionId); uv.setUint32(7, body.length); usb.set(body, 11);
+  return usb;
+}
+const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).padEnd(16) + v).join("");
+
+/** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
+ * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
+function fakeDevice({ layout }) {
+  const inbox = []; const waiters = []; const commands = [];
+  let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = false; let claimed = null;
+  const challenge = "harmony-challenge-token-01234567";
+  const push = (bytes) => { const w = waiters.shift(); if (w) w.resolve(bytes); else inbox.push(bytes); };
+  const reply = (hs, auth, buf) => push(frame(sessionId, 0, 1, protoEncode([[1, "OHOS HDC"], [2, auth], [3, hs[3]], [4, hs[4] || ""], [5, buf], [6, "Ver: 3.0.0e"]])));
+  async function onMessage(channel, command, payload) {
+    if (command === 1) {
+      const hs = protoDecode(payload); sessionId = hs[3];
+      const auth = hs[2] || 0;
+      if (auth === 0) reply(hs, 3, tlv([["authtype", "1"]]));
+      else if (auth === 3) {
+        const pem = hs[5].split("\x0C")[1];
+        const der = Buffer.from(pem.replace(/-----[^-]+-----|\s/g, ""), "base64");
+        publicKey = await crypto.subtle.importKey("spki", der, { name: "RSA-PSS", hash: "SHA-512" }, false, ["verify"]);
+        reply(hs, 2, challenge);
+      } else if (auth === 2) {
+        const ok = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 64 }, publicKey, Buffer.from(hs[5], "base64"), enc.encode(challenge));
+        reply(hs, ok ? 4 : 5, ok ? tlv([["devname", "Mate70Pro"], ["daemonauthstatus", "SUCCESS"]]) : "bad signature");
+      }
+    } else if (command === 1001) {
+      const cmd = dec.decode(payload).replace(/\0$/, ""); commands.push(cmd);
+      let out = "ok\n";
+      if (cmd.includes("dumpLayout")) out = JSON.stringify(layout);
+      else if (cmd === "aa dump -l") out = "Mission ID #1\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n";
+      else if (cmd.includes("snapshot_display")) out = "fail";
+      push(frame(sessionId, channel, 10, enc.encode(out)));
+      push(frame(sessionId, channel, 2, Uint8Array.of(0)));
+    }
+  }
+  async function parse() {
+    for (;;) {
+      if (stream.length < 11) return;
+      const dv = new DataView(stream.buffer, stream.byteOffset);
+      const option = stream[2], size = dv.getUint32(7);
+      if (option & 2 || size === 0) { stream = stream.subarray(11); continue; }
+      if (stream.length < 11 + size) return;
+      const body = stream.subarray(11, 11 + size); stream = stream.subarray(11 + size);
+      const bv = new DataView(body.buffer, body.byteOffset);
+      const headSize = bv.getUint16(5), dataSize = bv.getUint32(7);
+      const protect = protoDecode(body.subarray(11, 11 + headSize));
+      await onMessage(protect[1] || 0, protect[2] || 0, body.subarray(11 + headSize, 11 + headSize + dataSize));
+    }
+  }
+  const device = {
+    vendorId: 0x12d1, productId: 0x5000, serialNumber: "MATE70PRO", productName: "Mate 70 Pro",
+    get opened() { return opened; },
+    configuration: null,
+    configurations: [{ configurationValue: 1, interfaces: [{ interfaceNumber: 2, alternates: [{ alternateSetting: 0,
+      interfaceClass: 0xff, interfaceSubclass: 0x50, interfaceProtocol: 0x01,
+      endpoints: [{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 }, { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 }] }] }] }],
+    async open() { opened = true; },
+    async close() { opened = false; for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
+    async selectConfiguration(v) { this.configuration = this.configurations.find((c) => c.configurationValue === v); },
+    async claimInterface(n) { claimed = n; },
+    async releaseInterface() { claimed = null; },
+    async transferOut(ep, data) {
+      assert.equal(ep, 2); const bytes = new Uint8Array(data);
+      const next = new Uint8Array(stream.length + bytes.length); next.set(stream); next.set(bytes, stream.length); stream = next;
+      await parse(); return { status: "ok", bytesWritten: bytes.length };
+    },
+    transferIn(ep) {
+      assert.equal(ep, 1);
+      const ready = inbox.shift();
+      const data = (bytes) => ({ status: "ok", data: new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength) });
+      if (ready) return Promise.resolve(data(ready));
+      return new Promise((resolve, reject) => waiters.push({ resolve: (b) => resolve(data(b)), reject }));
+    },
+  };
+  return { device, commands, claimed: () => claimed };
+}
+
+const layout = {
+  attributes: { type: "root", bounds: "[0,0][1260,2720]" },
+  children: [{ attributes: { type: "Button", text: "搜索", bounds: "[100,200][300,260]" } }],
+};
+
+test("HarmonyDevice authenticates over WebUSB and answers gateway requests in the page", { timeout: 60000 }, async () => {
+  const { device, commands, claimed } = fakeDevice({ layout });
+  const logs = []; let closed = 0;
+  const harmony = await HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(m), onClose: () => closed++ });
+  assert.equal(harmony.deviceName, "Mate70Pro");
+  assert.equal(claimed(), 2);
+  assert.ok(logs.includes("Android authorization"), logs.join("|"));
+  const signal = new AbortController().signal;
+
+  const status = await harmony.execute({ op: "status" }, signal);
+  assert.equal(status.kind, "text"); assert.match(status.text, /com\.huawei\.hmos\.settings/);
+
+  const els = await harmony.execute({ op: "list_elements", filter: "", limit: 10 }, signal);
+  assert.equal(els.kind, "text"); assert.equal(els.data.type, "elements");
+  assert.deepEqual([els.data.elements[0].x, els.data.elements[0].y], [47, 94]);
+
+  const tapped = await harmony.execute({ op: "tap_element", text: "搜索", index: 0 }, signal);
+  assert.match(tapped.text, /搜索/);
+  assert.ok(commands.includes("uitest uiInput click 200 230"), commands.join("\n"));
+  const tap = await harmony.execute({ op: "tap", x: 100, y: 200 }, signal);
+  assert.equal(tap.kind, "text");
+  assert.ok(commands.includes("uitest uiInput click 212 425"), commands.join("\n"));
+
+  assert.equal((await harmony.execute({ op: "touch", phase: "down" }, signal)).kind, "error");
+  // Node has no OffscreenCanvas and the fake phone returns no JPEG: an error response, not a rejection.
+  assert.equal((await harmony.execute({ op: "screenshot", region: null }, signal)).kind, "error");
+
+  const aborted = new AbortController(); aborted.abort(new Error("stop"));
+  await assert.rejects(harmony.execute({ op: "press_button", button: "home" }, aborted.signal), /stop/);
+
+  await harmony.close();
+  assert.equal(harmony.closed, true);
+  assert.equal(device.opened, false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(closed, 1);
+  assert.equal((await harmony.execute({ op: "status" }, signal)).kind, "error");
+});
+
+test("HarmonyDevice reports a missing HDC interface without claiming anything", async () => {
+  const { device } = fakeDevice({ layout });
+  device.configurations[0].interfaces[0].alternates[0].interfaceSubclass = 0x42;
+  await assert.rejects(HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO" }), /HDC USB 接口/);
+  await assert.rejects(HarmonyDevice.open(device, { deviceId: "android:X" }), /Invalid HarmonyOS device id/);
+});

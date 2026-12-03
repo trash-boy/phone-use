@@ -16,6 +16,7 @@ members = [
     "apps/iphone-control",
     "crates/ictl-gateway",
     "crates/ictl-web",
+    "crates/ictl-hdc",
 ]
 # vendor/ 下是 Impactor 的组件（MPL-2.0 / MIT），作为路径依赖使用，但不算本 workspace 成员：
 # 不对它们跑 clippy/test，也不把它们的 lint 当成本项目的问题。
@@ -115,6 +116,7 @@ ictl-sign = { path = "crates/ictl-sign" }
 ictl-unlock = { path = "crates/ictl-unlock" }
 ictl-daemon = { path = "crates/ictl-daemon" }
 ictl-mcp = { path = "crates/ictl-mcp" }
+ictl-hdc = { path = "crates/ictl-hdc" }
 
 # Impactor 给 apple-codesign 0.29.0 打的权限补丁（0o755）。作为 git 依赖引用 Impactor 时
 # 它自己的 [patch] 不生效，所以这里 vendor 打过补丁的副本（docs/decisions.md D6）。

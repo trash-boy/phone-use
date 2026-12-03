@@ -2468,6 +2468,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-hdc"
+version = "0.3.3"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-channel",
+ "futures-util",
+ "getrandom 0.2.17",
+ "ictl-protocol",
+ "image",
+ "rsa",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ictl-l10n"
 version = "0.3.3"
 dependencies = [
@@ -2583,8 +2600,10 @@ dependencies = [
 name = "ictl-web"
 version = "0.3.3"
 dependencies = [
+ "anyhow",
  "base64 0.23.1",
  "futures-util",
+ "ictl-hdc",
  "js-sys",
  "leptos",
  "serde",
