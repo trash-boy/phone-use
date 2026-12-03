@@ -2,7 +2,29 @@
 
 use super::*;
 
+/// Field types that accept keyboard input (without the `XCUIElementType` prefix).
+const INPUT_TYPES: [&str; 4] = ["TextField", "SecureTextField", "SearchField", "TextView"];
+
 impl<T: Transport> WdaClient<T> {
+    /// Whether the element with keyboard focus (`/element/active`) is a text input.
+    /// Fallback for `keyboard_shown()` when the keyboard is drawn in another process.
+    pub async fn focused_input(&mut self) -> Result<bool> {
+        let Some(id) = (match self.active_element().await {
+            Ok(id) => id,
+            Err(WdaError::Remote { kind, .. }) if kind.contains("element") => return Ok(false),
+            Err(e) => return Err(e),
+        }) else {
+            return Ok(false);
+        };
+        let kind = match self.attribute(&id, "type").await {
+            Ok(k) => k,
+            Err(WdaError::Remote { kind, .. }) if kind.contains("element") => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let kind = kind.strip_prefix("XCUIElementType").unwrap_or(&kind);
+        Ok(INPUT_TYPES.contains(&kind))
+    }
+
     /// The element with keyboard focus (`GET /element/active`); None when no element has it
     pub async fn focused_field(&mut self) -> Result<Option<FocusedField>> {
         let Some(id) = self.active_element().await? else { return Ok(None) };
