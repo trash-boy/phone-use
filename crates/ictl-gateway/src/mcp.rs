@@ -871,7 +871,6 @@ impl GatewayMcp {
 mod tests {
     use super::*;
     use crate::{
-        controller::Controller,
         gateway::{Config, Gateway},
         model::Model,
         relay::Frame,
@@ -894,8 +893,8 @@ mod tests {
             origins,
             public_url: None,
             runtime: dir.path().join("runtime"),
-            native: dir.path().join("missing-native"),
             web_dist: dir.path().join("missing-dist"),
+            ddi_url: None,
         };
         let model = Model::new(&HashMap::new()).unwrap();
         let gateway = Gateway::new(config, model).await.unwrap();
@@ -928,8 +927,8 @@ mod tests {
                     _ => json!({"kind": "text", "text": format!("ok {op} on {device_id}")}),
                 };
                 let reply = Frame::json(15, frame.request_id, 0, &json!({"deviceId": device_id, "result": result}));
-                if let Some(Controller::Android(c)) = session.controller.get() {
-                    let _ = c.handle(reply).await;
+                if let Some(c) = session.controller.get() {
+                    let _ = c.handle_result(reply).await;
                 }
             }
         });

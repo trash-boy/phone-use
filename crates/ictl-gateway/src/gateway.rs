@@ -1,14 +1,11 @@
 use crate::{
-    android::AndroidController,
+    browser::{BrowserController, FRAME_EVENT, FRAME_RESULT},
     commands::command_request,
-    controller::Controller,
     error::{ApiError, Result},
-    harmony::{FRAME_USB_IN, HarmonyController},
-    identity::{Device, Platform, canonical_uid, device_uid, validate_device},
+    identity::{Device, Platform, device_uid, validate_device},
     model::Model,
-    mux::{PairRecord, VirtualMux, read_pair_record},
-    native::NativeController,
-    relay::{Frame, MAX_PAYLOAD, Relay},
+    relay::{Frame, MAX_PAYLOAD},
+    services::{FRAME_SERVICE_CALL, FRAME_SERVICE_REPLY, Services},
     tasks::TaskManager,
 };
 use axum::{
@@ -34,7 +31,7 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{Mutex, OnceCell, mpsc, watch};
+use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -43,13 +40,15 @@ pub struct Config {
     pub origins: HashSet<String>,
     pub public_url: Option<reqwest::Url>,
     pub runtime: PathBuf,
-    pub native: PathBuf,
     pub web_dist: PathBuf,
+    /// `ICTL_DDI_URL`: a mirror of the developer disk image layout the fetch service may reach.
+    pub ddi_url: Option<reqwest::Url>,
 }
 pub struct Gateway {
     pub config: Config,
     pub model: Model,
     registry: Mutex<Registry>,
+    services: Services,
     mcp: Arc<crate::mcp::HttpMcpService>,
     pub cancel: CancellationToken,
 }
@@ -103,6 +102,25 @@ enum JobRequest {
     Observe { include_elements: bool },
     Preview,
 }
+impl JobRequest {
+    /// Identical read-only captures share one device call: a second screenshot, observation or
+    /// element list queued behind a slow one waits for its result instead of spending its own
+    /// action budget in the queue.
+    fn shared_key(&self) -> Option<String> {
+        match self {
+            Self::Command(request) => match serde_json::from_value::<ictl_protocol::Request>(request.clone()) {
+                Ok(
+                    ictl_protocol::Request::Screenshot { .. }
+                    | ictl_protocol::Request::Observe { .. }
+                    | ictl_protocol::Request::ListElements { .. },
+                ) => Some(format!("command:{request}")),
+                _ => None,
+            },
+            Self::Observe { include_elements } => Some(format!("observe:{include_elements}")),
+            Self::Preview => Some("preview".into()),
+        }
+    }
+}
 struct CapturedScreen {
     at: Instant,
     fresh: bool,
@@ -119,19 +137,16 @@ pub struct Session {
     hello: CancellationToken,
     state: Mutex<String>,
     attached: AtomicBool,
-    pub controller: OnceCell<Controller>,
-    mux: Mutex<Option<VirtualMux>>,
-    relay: OnceCell<Relay>,
-    pair: Mutex<Option<PairRecord>>,
+    pub controller: OnceCell<BrowserController>,
     socket_dir: PathBuf,
-    data_dir: PathBuf,
     commands: Mutex<Commands>,
     pub(crate) control: crate::control::Control,
     jobs: mpsc::Sender<Job>,
+    /// Queued or running shared reads by [`JobRequest::shared_key`].
+    shared_reads: Mutex<HashMap<String, JobResult>>,
+    service_calls: Arc<Semaphore>,
     latest_screen: Mutex<Option<CapturedScreen>>,
     preview_lock: Mutex<()>,
-    mjpeg: crate::mjpeg::Preview,
-    preview_ticket: String,
     attachments: crate::attachments::Attachments,
     close_lock: Mutex<bool>,
     close_reason: crate::heartbeat::CloseReason,
@@ -174,14 +189,14 @@ impl Gateway {
                 "Exact ALLOWED_ORIGINS required"
             );
         }
-        for p in [&config.runtime, &config.runtime.join("data"), &config.runtime.join("record-map")] {
-            private_dir(p).await?;
-        }
+        private_dir(&config.runtime).await?;
+        let services = Services::new(&config.runtime, &config.token, config.ddi_url.as_ref())?;
         let cancel = CancellationToken::new();
         Ok(Arc::new_cyclic(|weak| Self {
             config,
             model,
             registry: Mutex::new(Registry::default()),
+            services,
             mcp: crate::mcp::pool_service(weak.clone(), cancel.clone()),
             cancel,
         }))
@@ -215,11 +230,11 @@ impl Gateway {
             product_id: 0x4ee7,
             product_name: Some(format!("Test Android {serial}")),
         };
-        let session = self.create_session(device, None).await.expect("test session");
+        let session = self.create_session(device).await.expect("test session");
         session.hello.cancel();
         let (outbound, rx) = mpsc::channel::<Frame>(64);
-        let controller = AndroidController::new(serial.to_owned(), outbound, session.cancel.clone());
-        session.controller.set(Controller::Android(controller)).ok().expect("set controller");
+        let controller = BrowserController::new(Platform::Android, serial.to_owned(), outbound, session.cancel.clone());
+        session.controller.set(controller).ok().expect("set controller");
         *session.state.lock().await = "connected".into();
         let token = session.token.clone();
         (session, token, rx)
@@ -227,53 +242,7 @@ impl Gateway {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new().fallback(handle).with_state(self.clone())
     }
-    fn record_path(&self, record: &PairRecord) -> PathBuf {
-        let mut hash = Sha256::new();
-        hash.update(self.config.token.as_bytes());
-        hash.update(record.pair_record_base64.as_bytes());
-        self.config.runtime.join("record-map").join(format!("{}.json", hex::encode(hash.finalize())))
-    }
-    async fn saved_namespace(&self, record: &PairRecord) -> Result<Option<String>> {
-        match tokio::fs::read(self.record_path(record)).await {
-            Ok(bytes) => {
-                let parsed: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| ApiError::new(500, "Could not read native resume state"))?;
-                let namespace = parsed["namespace"]
-                    .as_str()
-                    .filter(|s| Uuid::parse_str(s).is_ok_and(|u| u.to_string() == *s))
-                    .ok_or_else(|| ApiError::new(500, "Could not read native resume state"))?;
-                Ok(Some(namespace.to_owned()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(ApiError::new(500, "Could not read native resume state")),
-        }
-    }
-    async fn save_mapping(&self, record: &PairRecord, namespace: &str, registry: &Registry) -> Result<()> {
-        if let Some(previous) = self.saved_namespace(record).await?
-            && previous != namespace
-            && registry.owners.contains_key(&previous)
-        {
-            return Err(ApiError::new(409, "Native signing state has an active owner"));
-        }
-        let target = self.record_path(record);
-        let temporary = target.with_extension(format!("{}.tmp", id()));
-        let bytes = serde_json::to_vec(&json!({"namespace":namespace})).unwrap();
-        let write = async {
-            use tokio::io::AsyncWriteExt;
-            let mut file =
-                tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary).await?;
-            file.write_all(&bytes).await?;
-            file.sync_all().await?;
-            drop(file);
-            tokio::fs::rename(&temporary, &target).await
-        }
-        .await;
-        if write.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
-        }
-        write.map_err(|_| ApiError::new(500, "Could not save native resume state"))
-    }
-    async fn create_session(self: &Arc<Self>, device: Device, mut pair: Option<PairRecord>) -> Result<Arc<Session>> {
+    async fn create_session(self: &Arc<Self>, device: Device) -> Result<Arc<Session>> {
         let mut registry = self.registry.lock().await;
         if self.cancel.is_cancelled() {
             return Err(ApiError::new(503, "Gateway closing"));
@@ -281,26 +250,15 @@ impl Gateway {
         if registry.sessions.len() >= 32 {
             return Err(ApiError::new(429, "Session limit reached"));
         }
-        let mut namespace = match device.platform {
-            Platform::Android => format!("android-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes()))),
-            Platform::Harmony => format!("harmony-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes()))),
-            Platform::Ios => id(),
+        // One live session per physical device.
+        let platform = match device.platform {
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+            Platform::Harmony => "harmony",
         };
-        if device.platform != Platform::Ios && pair.is_some() {
-            return Err(ApiError::new(400, "Only iOS uses Apple pairing records"));
-        }
-        if let Some(ref mut record) = pair {
-            read_pair_record(record, &device.serial_number).map_err(|_| ApiError::new(400, "Invalid pair record"))?;
-            record.udid = canonical_uid(&record.udid).map_err(|_| ApiError::new(400, "Invalid pair record"))?;
-            if let Some(saved) = self.saved_namespace(record).await? {
-                namespace = saved;
-            }
-        }
+        let namespace = format!("{platform}-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes())));
         if registry.owners.contains_key(&namespace) {
-            return Err(ApiError::new(409, "Native signing state has an active owner"));
-        }
-        if let Some(record) = &pair {
-            self.save_mapping(record, &namespace, &registry).await?;
+            return Err(ApiError::new(409, "Device already has an active session"));
         }
         let sid = id();
         let socket_dir = std::env::temp_dir().join(format!("ictl-{}", &Uuid::new_v4().simple().to_string()[..12]));
@@ -321,19 +279,15 @@ impl Gateway {
             state: Mutex::new("waiting_for_relay".into()),
             attached: AtomicBool::new(false),
             controller: OnceCell::new(),
-            mux: Mutex::new(None),
-            relay: OnceCell::new(),
-            pair: Mutex::new(pair),
             attachments: crate::attachments::Attachments::new(socket_dir.clone()),
             socket_dir,
-            data_dir: self.config.runtime.join("data").join(&namespace),
             commands: Mutex::new(Commands::default()),
             control: crate::control::Control::default(),
             jobs,
+            shared_reads: Mutex::new(HashMap::new()),
+            service_calls: Services::limiter(),
             latest_screen: Mutex::new(None),
             preview_lock: Mutex::new(()),
-            mjpeg: crate::mjpeg::Preview::default(),
-            preview_ticket: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             close_lock: Mutex::new(false),
             close_reason: crate::heartbeat::CloseReason::default(),
             mcp: crate::mcp::session_service(weak.clone(), session_cancel),
@@ -382,14 +336,8 @@ impl Session {
         *self.state.lock().await = "closed".into();
         self.mcp_activity.close().await;
         self.tasks.disconnect().await;
-        if let Some(relay) = self.relay.get() {
-            relay.close().await;
-        }
-        if let Some(native) = self.controller.get() {
-            let _ = native.close().await;
-        }
-        if let Some(mux) = self.mux.lock().await.take() {
-            mux.close().await;
+        if let Some(controller) = self.controller.get() {
+            controller.close().await;
         }
         let _ = tokio::fs::remove_dir_all(&self.socket_dir).await;
         if let Some(g) = self.gateway.upgrade() {
@@ -400,31 +348,36 @@ impl Session {
         }
         self.commands.lock().await.cached.clear();
         *self.latest_screen.lock().await = None;
-        *self.pair.lock().await = None;
         *done = true;
     }
-    pub async fn ready(&self) -> Result<&Controller> {
+    /// The browser executor once it reports the device ready (up to 30 s).
+    pub async fn ready(&self) -> Result<&BrowserController> {
         if self.cancel.is_cancelled() {
             return Err(ApiError::new(410, "Session closed"));
         }
         let controller = self.controller.get().ok_or_else(|| ApiError::new(409, "Device relay is not connected"))?;
+        let mut states = controller.subscribe();
         let probe = async {
             loop {
-                let snapshot = controller.snapshot().await;
-                if snapshot["ready"] == true {
-                    return Ok(controller);
+                {
+                    let state = states.borrow_and_update();
+                    if state.accepting() {
+                        return Ok(controller);
+                    }
+                    if state.state == "failed" || state.state == "closed" {
+                        return Err(ApiError::unavailable("Device control is not ready"));
+                    }
                 }
-                if snapshot["daemon"] == "failed" || snapshot["daemon"] == "closed" {
-                    return Err(ApiError::unavailable("Native control transport is not ready"));
+                if states.changed().await.is_err() {
+                    return Err(ApiError::unavailable("Device control is not ready"));
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         };
         tokio::select! {
             biased;
             _ = self.cancel.cancelled() => Err(ApiError::new(410, "Session closed")),
             result = tokio::time::timeout(Duration::from_secs(30), probe) => {
-                result.unwrap_or_else(|_| Err(ApiError::unavailable("Native control transport is not ready")))
+                result.unwrap_or_else(|_| Err(ApiError::unavailable("Device control is not ready")))
             }
         }
     }
@@ -446,6 +399,27 @@ impl Session {
                 }
             }
         }
+    }
+    /// Queues a job, or joins an identical shared read that has not finished yet.
+    /// Returns the sender that will carry the result.
+    async fn enqueue(&self, mut job: Job) -> Result<JobResult> {
+        let Some(key) = job.request.shared_key() else {
+            let result = job.result.clone();
+            self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
+            return Ok(result);
+        };
+        let mut shared = self.shared_reads.lock().await;
+        if let Some(existing) = shared.get(&key)
+            && existing.borrow().is_none()
+        {
+            return Ok(existing.clone());
+        }
+        // A shared read outlives any one waiter's cancellation; each waiter still stops waiting on its own.
+        job.cancel = self.cancel.clone();
+        let result = job.result.clone();
+        self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
+        shared.insert(key, result.clone());
+        Ok(result)
     }
     pub async fn run_command(&self, input: Value, cancel: CancellationToken) -> Result<Value> {
         self.run_command_at(
@@ -474,7 +448,6 @@ impl Session {
         let entered = Instant::now();
         let deadline =
             ictl_protocol::ActionDeadline::admit().map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        let _pause = if input["tool"] == "iphone_screenshot" { Some(self.mjpeg.pause().await) } else { None };
         self.run_command_admitted(input, cancel, entered, deadline, Some(lease)).await
     }
     fn manual_admission(&self) -> Result<crate::control::Admission> {
@@ -554,17 +527,17 @@ impl Session {
             } else {
                 None
             };
-            let (sender, receiver) = watch::channel(None);
-            self.jobs
-                .try_send(Job {
+            let sender = self
+                .enqueue(Job {
                     request: JobRequest::Command(request),
-                    result: sender.clone(),
+                    result: watch::channel(None).0,
                     cancel: cancel.clone(),
                     queued_at: entered,
                     deadline,
                     admission,
                 })
-                .map_err(|_| ApiError::new(429, "Command queue full"))?;
+                .await?;
+            let receiver = sender.subscribe();
             commands.used.insert(request_id.to_owned());
             commands.order.push_back(request_id.to_owned());
             commands.cached.insert(request_id.to_owned(), CachedCommand { fingerprint, result: sender });
@@ -574,17 +547,20 @@ impl Session {
         self.wait_result(receiver, cancel).await.map(|output| output.value)
     }
     pub(crate) async fn summary(&self) -> SessionSummary {
-        let ready = match self.controller.get() {
-            Some(c) => c.snapshot().await["ready"] == true,
-            None => false,
+        let session_state = self.state.lock().await.clone();
+        let device = self.controller.get().map(BrowserController::state);
+        // Once the browser is attached, the device's own progress is the interesting state.
+        let state = match &device {
+            Some(device) if session_state == "connected" => device.state.clone(),
+            _ => session_state,
         };
         SessionSummary {
             id: self.id.clone(),
             device_id: self.device.serial_number.clone(),
             platform: self.device.platform,
-            state: self.state.lock().await.clone(),
-            ready,
-            busy: self.control.task_owned(),
+            state,
+            ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.accepting()),
+            busy: self.control.task_owned() || device.is_some_and(|d| d.busy),
         }
     }
     /// Execute a validated MCP request through the same admission, job queue, MJPEG pause,
@@ -601,23 +577,18 @@ impl Session {
             .transpose()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
         let admission = if req.requires_control() { Some(self.manual_admission()?) } else { None };
-        let _pause = if matches!(req, ictl_protocol::Request::Screenshot { .. }) {
-            Some(self.mjpeg.pause().await)
-        } else {
-            None
-        };
         let request_value = serde_json::to_value(req).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
-        let (sender, receiver) = watch::channel(None);
-        self.jobs
-            .try_send(Job {
+        let receiver = self
+            .enqueue(Job {
                 request: JobRequest::Command(request_value),
-                result: sender,
+                result: watch::channel(None).0,
                 cancel: cancel.clone(),
                 queued_at: entered,
                 deadline,
                 admission,
             })
-            .map_err(|_| ApiError::new(429, "Command queue full"))?;
+            .await?
+            .subscribe();
         let output = self.wait_result(receiver, cancel).await?;
         let resp: ictl_protocol::Response = serde_json::from_value(output.value.clone())
             .map_err(|_| ApiError::unavailable("Invalid device response"))?;
@@ -654,8 +625,6 @@ impl Session {
         let entered = Instant::now();
         let deadline =
             ictl_protocol::ActionDeadline::admit().map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        // An opt-in live view would hold WDA's single-client MJPEG server and refuse this capture.
-        let _pause = self.mjpeg.pause().await;
         self.screen_admitted(cancel, Some(lease), entered, deadline, include_elements).await
     }
     async fn screen_admitted(
@@ -670,17 +639,17 @@ impl Session {
             Some(task) => self.control.task_job(task)?,
             None => self.manual_admission()?,
         });
-        let (result, receiver) = watch::channel(None);
-        self.jobs
-            .try_send(Job {
+        let receiver = self
+            .enqueue(Job {
                 request: JobRequest::Observe { include_elements },
-                result,
+                result: watch::channel(None).0,
                 cancel: cancel.clone(),
                 queued_at,
                 deadline: Some(deadline),
                 admission,
             })
-            .map_err(|_| ApiError::new(429, "Command queue full"))?;
+            .await?
+            .subscribe();
         self.wait_result(receiver, cancel).await
     }
     // During a task, display its latest real observation without touching the device.
@@ -710,17 +679,17 @@ impl Session {
             Err(error) if error.status == 409 => return Ok(self.cached_preview().await),
             Err(error) => return Err(error),
         };
-        let (result, receiver) = watch::channel(None);
-        self.jobs
-            .try_send(Job {
+        let receiver = self
+            .enqueue(Job {
                 request: JobRequest::Preview,
-                result,
+                result: watch::channel(None).0,
                 cancel: self.cancel.clone(),
                 queued_at,
                 deadline: Some(deadline),
                 admission,
             })
-            .map_err(|_| ApiError::new(429, "Command queue full"))?;
+            .await?
+            .subscribe();
         self.wait_result(receiver, self.cancel.clone()).await.map(|output| output.value)
     }
     /// The latest captured frame's image bytes, capturing first under the same
@@ -753,10 +722,12 @@ impl Session {
                 value["timings"]["queueMs"] = json!(queue_ms);
             }
             job.result.send_replace(Some(result));
+            self.shared_reads.lock().await.retain(|_, result| result.borrow().is_none());
         }
         while let Ok(job) = jobs.try_recv() {
             job.result.send_replace(Some(Err(ApiError::new(410, "Session closed"))));
         }
+        self.shared_reads.lock().await.clear();
     }
     fn check_deadline(
         &self,
@@ -842,37 +813,23 @@ impl Session {
         Ok(Output { value: result, jpeg })
     }
     async fn snapshot(&self) -> Value {
-        let native = match self.controller.get() {
-            Some(c) => c.snapshot().await,
-            None => json!({"ready":false,"setup":{"state":"idle","transcript":"","exitCode":null}}),
-        };
-        let daemon = if native["ready"] == true {
-            match self
-                .controller
-                .get()
-                .unwrap()
-                .request(json!({"op":"daemon"}), Duration::from_secs(3), self.cancel.clone())
-                .await
-            {
-                Ok(v) if v["kind"] == "text" => {
-                    serde_json::from_str::<Value>(v["text"].as_str().unwrap_or("")).unwrap_or(Value::Null)
-                }
-                _ => Value::Null,
+        let device = match self.controller.get() {
+            Some(c) => c.snapshot(),
+            None => {
+                json!({"ready":false,"daemon":null,"setup":{"state":"idle","transcript":"","exitCode":null},"device":null})
             }
-        } else {
-            Value::Null
         };
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
             "platform": self.device.platform,
             "state": *self.state.lock().await,
-            "ready": native["ready"],
-            "daemon": daemon,
-            "setup": native["setup"],
+            "ready": device["ready"],
+            "daemon": device["daemon"],
+            "setup": device["setup"],
+            "device": device["device"],
             "task": self.tasks.snapshot().await,
             "conversation": self.tasks.conversation().await,
-            "preview": self.mjpeg.status().await,
             "mcpActivity": self.mcp_activity.snapshot().await
         })
     }
@@ -886,120 +843,58 @@ impl Session {
                 && device.vendor_id == self.device.vendor_id,
             "DeviceHello identity mismatch"
         );
+        anyhow::ensure!(device.platform == self.device.platform, "Device platform mismatch");
         self.hello.cancel();
-        *self.state.lock().await = "connecting".into();
-        if self.device.platform == Platform::Android {
-            anyhow::ensure!(device.platform == Platform::Android, "Device platform mismatch");
-            let controller =
-                AndroidController::new(self.device.serial_number.clone(), outbound.clone(), self.cancel.clone());
-            self.controller
-                .set(Controller::Android(controller))
-                .map_err(|_| anyhow::anyhow!("Android controller already started"))?;
-            *self.state.lock().await = "connected".into();
-            outbound
-                .send(Frame::json(17, 0, 0, &json!({"ready":true,"deviceId":self.device.serial_number})))
-                .await
-                .map_err(|_| anyhow::anyhow!("Android relay closed"))?;
+        let controller = BrowserController::new(
+            self.device.platform,
+            self.device.serial_number.clone(),
+            outbound.clone(),
+            self.cancel.clone(),
+        );
+        self.controller.set(controller).map_err(|_| anyhow::anyhow!("Duplicate DeviceHello"))?;
+        *self.state.lock().await = "connected".into();
+        // Hello accepted. Device readiness then follows the browser's frame 17 events
+        // (Android is ready at once: its executor predates events).
+        outbound
+            .send(Frame::json(FRAME_EVENT, 0, 0, &json!({"ready":true,"deviceId":self.device.serial_number})))
+            .await
+            .map_err(|_| anyhow::anyhow!("Relay closed"))?;
+        Ok(())
+    }
+    /// A frame 19 service call runs beside the executor traffic; its frame 18 reply carries the call's ID.
+    fn service_call(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
+        anyhow::ensure!(frame.stream_id == 0 && frame.request_id != 0, "Invalid service call");
+        let id = frame.request_id;
+        let input: Value = serde_json::from_slice(&frame.payload)?;
+        let Ok(permit) = self.service_calls.clone().try_acquire_owned() else {
+            let busy = json!({"ok":false,"error":"Too many service calls in flight"});
+            let _ = outbound.try_send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &busy));
             return Ok(());
-        }
-        if self.device.platform == Platform::Harmony {
-            anyhow::ensure!(device.platform == Platform::Harmony, "Device platform mismatch");
-            let mps = hello_json["maxPacketSize"].as_u64().unwrap_or(512) as usize;
-            let controller = HarmonyController::new(
-                self.device.serial_number.clone(),
-                mps,
-                self.data_dir.clone(),
-                outbound.clone(),
-                self.cancel.clone(),
+        };
+        let session = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Some(gateway) = session.gateway.upgrade() else {
+                return;
+            };
+            let started = Instant::now();
+            let call = gateway.services.call(session.device.platform, &session.device.serial_number, &input);
+            let reply = tokio::select! {
+                biased;
+                _ = session.cancel.cancelled() => return,
+                reply = call => reply,
+            };
+            // Only known names reach the log; the call itself may carry caller content.
+            const KNOWN: [&str; 5] = ["fetch", "pairRecord.get", "pairRecord.put", "pairRecord.delete", "wdaSign"];
+            let service = input["service"].as_str().filter(|name| KNOWN.contains(name)).unwrap_or("unknown");
+            eprintln!(
+                "{} event=service_call session={} service={service} ok={} duration_ms={}",
+                chrono::Utc::now().to_rfc3339(),
+                session.id,
+                reply["ok"] == true,
+                started.elapsed().as_millis()
             );
-            self.controller
-                .set(Controller::Harmony(controller.clone()))
-                .map_err(|_| anyhow::anyhow!("HarmonyOS controller already started"))?;
-            *self.state.lock().await = "connected".into();
-            let session = self.clone();
-            tokio::spawn(async move {
-                if let Err(err) = controller.start().await
-                    && !session.cancel.is_cancelled()
-                {
-                    eprintln!(
-                        "{} event=harmony_start_failed session={} err={}",
-                        chrono::Utc::now().to_rfc3339(),
-                        session.id,
-                        err
-                    );
-                    session.close_with_reason("harmony_start_failed").await;
-                }
-            });
-            return Ok(());
-        }
-        anyhow::ensure!(device.platform == Platform::Ios, "Device platform mismatch");
-        let relay = Relay::new(outbound.clone(), self.cancel.clone(), self.id.clone());
-        self.relay.set(relay.clone()).map_err(|_| anyhow::anyhow!("Duplicate DeviceHello"))?;
-        let (pair_sender, mut records) = mpsc::channel::<PairRecord>(8);
-        let mux = VirtualMux::start(
-            self.device.clone(),
-            self.pair.lock().await.clone(),
-            relay,
-            pair_sender,
-            self.cancel.clone(),
-            &self.socket_dir.join("mux.sock"),
-        )
-        .await?;
-        let address = mux.address();
-        *self.mux.lock().await = Some(mux);
-        let gateway = self.gateway.upgrade().ok_or_else(|| anyhow::anyhow!("Gateway closed"))?;
-        let controller = NativeController::new(
-            gateway.config.native.clone(),
-            self.device.clone(),
-            self.data_dir.clone(),
-            self.socket_dir.join("ctl.sock"),
-            address,
-            self.cancel.clone(),
-        )
-        .with_signing_runtime(gateway.config.runtime.clone());
-        self.controller
-            .set(Controller::Ios(controller.clone()))
-            .map_err(|_| anyhow::anyhow!("Native already started"))?;
-        let session = self.clone();
-        tokio::spawn(async move {
-            let result = controller.start().await;
-            if !session.cancel.is_cancelled() {
-                if result.is_ok() {
-                    *session.state.lock().await = "connected".into();
-                } else {
-                    eprintln!(
-                        "{} event=session_close_requested session={} reason=native_start_failed",
-                        chrono::Utc::now().to_rfc3339(),
-                        session.id
-                    );
-                    session.close_with_reason("native_start_failed").await;
-                }
-            }
-        });
-        let session = self.clone();
-        tokio::spawn(async move {
-            loop {
-                let record = tokio::select! {biased;_=session.cancel.cancelled()=>break,r=records.recv()=>match r{Some(r)=>r,None=>break}};
-                let Some(g) = session.gateway.upgrade() else {
-                    break;
-                };
-                let registry = g.registry.lock().await;
-                let result = g.save_mapping(&record, &session.namespace, &registry).await;
-                drop(registry);
-                if result.is_err() {
-                    eprintln!(
-                        "{} event=session_close_requested session={} reason=pair_mapping_save_failed",
-                        chrono::Utc::now().to_rfc3339(),
-                        session.id
-                    );
-                    session.close_with_reason("pair_mapping_save_failed").await;
-                    break;
-                }
-                *session.pair.lock().await = Some(record.clone());
-                if outbound.send(Frame::json(12, 0, 0, &serde_json::to_value(record).unwrap())).await.is_err() {
-                    break;
-                }
-            }
+            let _ = outbound.send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &reply)).await;
         });
         Ok(())
     }
@@ -1047,69 +942,20 @@ impl Session {
                         self.hello(frame, outbound.clone()).await
                     }
                     Ok(frame) => match frame.kind {
-                        2..=5 if frame.kind != 2 => match self.relay.get() {
-                            Some(relay) => relay.handle(frame).await,
-                            None => Err(anyhow::anyhow!("USB mux frames are invalid for Android")),
+                        FRAME_RESULT => match self.controller.get() {
+                            Some(c) => c.handle_result(frame).await,
+                            None => Err(anyhow::anyhow!("Result before DeviceHello")),
                         },
-                        15 => match self.controller.get() {
-                            Some(Controller::Android(c)) => c.handle(frame).await,
-                            _ => Err(anyhow::anyhow!("Android result on non-Android session")),
+                        FRAME_EVENT => match self.controller.get() {
+                            Some(c) => c.handle_event(&frame),
+                            None => Err(anyhow::anyhow!("Event before DeviceHello")),
                         },
-                        k if k == FRAME_USB_IN => match self.controller.get() {
-                            Some(Controller::Harmony(c)) => c.handle_usb_in(frame).await,
-                            _ => Err(anyhow::anyhow!("HarmonyOS USB frame on non-HarmonyOS session")),
-                        },
+                        FRAME_SERVICE_CALL => self.service_call(frame, outbound.clone()),
                         8 => outbound
                             .send(Frame::json(9, frame.request_id, 0, &Value::Null))
                             .await
                             .map_err(|_| anyhow::anyhow!("Relay closed")),
                         9 => Ok(()),
-                        10 if self.device.platform == Platform::Ios => {
-                            let entered = Instant::now();
-                            let deadline = ictl_protocol::ActionDeadline::admit();
-                            if let Some(record) = self.pair.lock().await.clone() {
-                                outbound
-                                    .send(Frame::json(12, 0, 0, &serde_json::to_value(record).unwrap()))
-                                    .await
-                                    .map_err(|_| anyhow::anyhow!("Relay closed"))
-                            } else {
-                                let admitted = self.manual_admission().and_then(|admission| {
-                                    deadline
-                                        .map(|deadline| (admission, deadline))
-                                        .map_err(|_| ApiError::unavailable("Control admission unavailable"))
-                                });
-                                match admitted {
-                                    Err(_) => outbound.send(Frame::json(7, frame.request_id, 0, &json!({"error":"Session control is busy or unavailable; stop the task before setup"}))).await
-                                        .map_err(|_| anyhow::anyhow!("Relay closed")),
-                                    Ok((admission, deadline)) => {
-                                        let session = self.clone(); let response = outbound.clone(); let request_id = frame.request_id;
-                                        tokio::spawn(async move {
-                                            let result = async {
-                                                let controller = session.ready().await?;
-                                                session.check_deadline(Some(deadline), entered, "pairing_ready")?;
-                                                controller.start_setup_admitted(admission, deadline).await.map_err(native_error)
-                                            }.await;
-                                            if result.is_err() {
-                                                eprintln!("{} event=control_rejected session={} namespace={} category=setup_unavailable stage=pairing_setup", chrono::Utc::now().to_rfc3339(), session.id, session.namespace);
-                                                if response.try_send(Frame::json(7, request_id, 0, &json!({"error":"Native setup unavailable; request was not retried"}))).is_err() {
-                                                    eprintln!("{} event=control_response_dropped session={} category=relay_unavailable", chrono::Utc::now().to_rfc3339(), session.id);
-                                                }
-                                            }
-                                        });
-                                        Ok(())
-                                    }
-                                }
-                            }
-                        }
-                        11 => outbound
-                            .send(Frame::json(
-                                7,
-                                frame.request_id,
-                                0,
-                                &json!({"error":"Asset installation is unsupported; use native setup for WDA"}),
-                            ))
-                            .await
-                            .map_err(|_| anyhow::anyhow!("Relay closed")),
                         _ => Err(anyhow::anyhow!("Invalid relay message")),
                     },
                     Err(e) => Err(e),
@@ -1128,9 +974,9 @@ impl Session {
                 // Only fixed categories leave this boundary: SDK/device error strings
                 // may contain caller-supplied content or access-bearing URLs.
                 let category = match error.to_string().as_str() {
-                    "Unknown or unopened stream" | "Unknown relay stream" => "unknown_stream",
                     "Invalid relay header" | "Invalid relay length" => "invalid_frame",
-                    "Invalid OpenResult" | "Unexpected OpenResult" => "invalid_open_result",
+                    "Invalid device event" | "Device event identity mismatch" => "invalid_event",
+                    "Invalid service call" => "invalid_service_call",
                     "Relay closed" => "relay_closed",
                     _ => "invalid_protocol_or_hello",
                 };
@@ -1223,10 +1069,7 @@ async fn handle(State(gateway): State<Arc<Gateway>>, request: Request<Body>) -> 
 }
 async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     let entered = Instant::now();
-    let control_path = request.method() == Method::POST
-        && (request.uri().path().ends_with("/command")
-            || request.uri().path().ends_with("/setup")
-            || request.uri().path().ends_with("/setup/input"))
+    let control_path = request.method() == Method::POST && request.uri().path().ends_with("/command")
         || request.method() == Method::GET
             && (request.uri().path().ends_with("/screen")
                 || request.uri().path().ends_with("/screen.jpg")
@@ -1307,10 +1150,6 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         let host = request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1").to_owned();
         let input = body(request).await?;
         let device = validate_device(&input["device"]).map_err(|_| ApiError::new(400, "Invalid device identity"))?;
-        let pair = match input.get("pairRecord").filter(|v| !v.is_null()) {
-            Some(v) => Some(serde_json::from_value(v.clone()).map_err(|_| ApiError::new(400, "Invalid pair record"))?),
-            None => None,
-        };
         let base = g
             .config
             .public_url
@@ -1324,7 +1163,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         relay
             .set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })
             .map_err(|_| ApiError::new(400, "Invalid host"))?;
-        let s = g.create_session(device, pair).await?;
+        let s = g.create_session(device).await?;
         relay.query_pairs_mut().append_pair("token", &s.token);
         return Ok(reply(
             201,
@@ -1350,11 +1189,9 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return s.attachments.serve(key).await;
     }
-    let preview_access =
-        method == Method::GET && matches!(route, ["preview", "mjpeg", ticket] if equal(ticket, &s.preview_ticket));
     let admin_takeover_access =
         method == Method::POST && matches!(route, ["takeover", _, "resume"]) && equal(&token, &g.config.token);
-    if s.cancel.is_cancelled() || (!preview_access && !admin_takeover_access && !equal(&token, &s.token)) {
+    if s.cancel.is_cancelled() || (!admin_takeover_access && !equal(&token, &s.token)) {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
@@ -1384,47 +1221,6 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         (Method::DELETE, ["attachments", attachment]) => {
             s.attachments.delete(attachment).await?;
             Ok(reply(200, json!({"deleted":true})))
-        }
-        (Method::GET, ["preview", "stream"]) => {
-            if s.device.platform != Platform::Ios {
-                return Err(ApiError::new(400, "MJPEG preview requires iPhone"));
-            }
-            s.ready().await?;
-            Ok(reply(200, json!({"url":format!("/api/sessions/{}/preview/mjpeg/{}", s.id, s.preview_ticket)})))
-        }
-        (Method::DELETE, ["preview", "stream"]) => {
-            s.mjpeg.stop().await;
-            eprintln!(
-                "{} event=preview_stopped session={} reason=client_request",
-                chrono::Utc::now().to_rfc3339(),
-                s.id
-            );
-            Ok(reply(200, json!({"stopped":true})))
-        }
-        (Method::GET, ["preview", "mjpeg", _]) => {
-            if !preview_access {
-                return Err(ApiError::new(401, "Authentication required"));
-            }
-            s.ready().await?;
-            let address = s
-                .mux
-                .lock()
-                .await
-                .as_ref()
-                .map(VirtualMux::address)
-                .ok_or_else(|| ApiError::new(409, "Device relay is not ready"))?;
-            let mut receiver = s.mjpeg.subscribe(address, s.cancel.clone()).await;
-            let first = tokio::select! {
-                biased;
-                _ = s.cancel.cancelled() => return Err(ApiError::new(410, "Session closed")),
-                result = tokio::time::timeout(Duration::from_secs(15), receiver.wait_for(|frame| frame.is_some())) => result,
-            };
-            if !matches!(first, Ok(Ok(_))) {
-                return Err(ApiError::unavailable("MJPEG unavailable; use screenshot preview"));
-            }
-            drop(first);
-            receiver.mark_changed();
-            Ok(crate::mjpeg::response(receiver, s.cancel.clone()))
         }
         (Method::GET, []) => Ok(reply(200, s.snapshot().await)),
         (Method::DELETE, []) => {
@@ -1471,35 +1267,6 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
                 fields.remove("imageBase64");
             }
             Ok(reply(200, preview))
-        }
-        (Method::POST, ["setup"]) => {
-            let deadline = control_deadline
-                .expect("control route captured admission")
-                .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-            let admission = s.manual_admission()?;
-            body(request).await?;
-            let c = s.ready().await?;
-            s.check_deadline(Some(deadline), entered, "setup_ready")?;
-            c.start_setup_admitted(admission, deadline).await.map_err(native_error)?;
-            Ok(reply(200, c.snapshot().await["setup"].clone()))
-        }
-        (Method::POST, ["setup", "input"]) => {
-            let deadline = control_deadline
-                .expect("control route captured admission")
-                .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-            let _admission = s.manual_admission()?;
-            let input = body(request).await?;
-            let line = input["line"]
-                .as_str()
-                .filter(|s| s.chars().count() <= 4096 && !s.contains(['\r', '\n', '\0']))
-                .ok_or_else(|| ApiError::new(400, "Invalid setup input"))?;
-            let c = s.ready().await?;
-            if c.snapshot().await["setup"]["state"] != "running" {
-                return Err(ApiError::new(409, "Setup is not running"));
-            }
-            s.check_deadline(Some(deadline), entered, "setup_input_ready")?;
-            c.setup_input_with_deadline(line, deadline).await.map_err(native_error)?;
-            Ok(reply(200, json!({"accepted":true})))
         }
         (Method::POST, ["tasks"]) | (Method::POST, ["messages"]) => {
             let base = g.config.public_url.as_ref().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| {
@@ -1591,7 +1358,6 @@ pub(crate) fn coordinate_mapping(image: &Value) -> Value {
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
-    use crate::android::AndroidController;
     use std::sync::atomic::AtomicUsize;
 
     async fn fixture() -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
@@ -1602,8 +1368,8 @@ mod boundary_tests {
                 origins: HashSet::from(["http://localhost".into()]),
                 public_url: None,
                 runtime: dir.path().into(),
-                native: "/bin/false".into(),
                 web_dist: dir.path().into(),
+                ddi_url: None,
             },
             Model::new(&HashMap::new()).unwrap(),
         )
@@ -1616,22 +1382,37 @@ mod boundary_tests {
             product_id: 1,
             product_name: None,
         };
-        let session = gateway.create_session(device, None).await.unwrap();
+        let session = gateway.create_session(device).await.unwrap();
         let (outbound, mut frames) = mpsc::channel(10);
-        let controller = AndroidController::new(session.device.serial_number.clone(), outbound, session.cancel.clone());
-        assert!(session.controller.set(Controller::Android(controller.clone())).is_ok());
+        let controller = BrowserController::new(
+            Platform::Android,
+            session.device.serial_number.clone(),
+            outbound,
+            session.cancel.clone(),
+        );
+        assert!(session.controller.set(controller.clone()).is_ok());
         let sent = Arc::new(AtomicUsize::new(0));
         let counter = sent.clone();
         tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
                 if frame.kind == 14 {
                     counter.fetch_add(1, Ordering::SeqCst);
+                    let request: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    // Screenshots answer slowly so identical reads can pile up behind them.
+                    if request["request"]["op"] == "screenshot" {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let result = if request["request"]["op"] == "screenshot" {
+                        json!({"kind":"image","jpeg_base64":"/9j/","caption":"fixture"})
+                    } else {
+                        json!({"kind":"text","text":"dispatched"})
+                    };
                     controller
-                        .handle(crate::relay::Frame::json(
+                        .handle_result(crate::relay::Frame::json(
                             15,
                             frame.request_id,
                             0,
-                            &json!({"deviceId":"android:fixture","result":{"kind":"text","text":"dispatched"}}),
+                            &json!({"deviceId":"android:fixture","result":result}),
                         ))
                         .await
                         .unwrap();
@@ -1650,16 +1431,11 @@ mod boundary_tests {
             product_id: 4776,
             product_name: None,
         };
-        let session = gateway.create_session(device.clone(), None).await.unwrap();
-        let native = NativeController::new(
-            "/bin/false".into(),
-            device,
-            "/tmp/unused-boundary".into(),
-            session.socket_dir.join("unused.sock"),
-            "127.0.0.1:1".into(),
-            session.cancel.clone(),
-        );
-        assert!(session.controller.set(Controller::Ios(native)).is_ok());
+        let session = gateway.create_session(device.clone()).await.unwrap();
+        // The browser never reports this iPhone ready.
+        let (outbound, _frames) = mpsc::channel(10);
+        let browser = BrowserController::new(Platform::Ios, device.serial_number, outbound, session.cancel.clone());
+        assert!(session.controller.set(browser).is_ok());
         let deadline =
             ictl_protocol::ActionDeadline::parse(json!(ictl_protocol::monotonic_ns().unwrap() + 40_000_000)).unwrap();
         tokio::time::pause();
@@ -1713,6 +1489,55 @@ mod boundary_tests {
         let replay = session.run_command(tap("used-7"), session.cancel.clone()).await.unwrap_err();
         assert!(replay.message.contains("cannot be replayed"), "{}", replay.message);
         assert_eq!(sent.load(Ordering::SeqCst), 0);
+        session.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn identical_queued_reads_share_one_device_call() {
+        let (_gateway, session, sent, _dir) = fixture().await;
+        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_screenshot","args":{}});
+        let (a, b, c) = tokio::join!(
+            session.run_command(shot("shot-a"), session.cancel.clone()),
+            session.run_command(shot("shot-b"), session.cancel.clone()),
+            session.run_command(shot("shot-c"), session.cancel.clone()),
+        );
+        assert_eq!(a.unwrap()["kind"], "image");
+        assert_eq!(b.unwrap()["kind"], "image");
+        assert_eq!(c.unwrap()["kind"], "image");
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "identical reads must not each reach the device");
+        assert!(session.shared_reads.lock().await.is_empty());
+        // Once finished, the next read is a fresh device call; actions are never shared.
+        session.run_command(shot("shot-d"), session.cancel.clone()).await.unwrap();
+        let (x, y) = tokio::join!(
+            session.run_command(tap("tap-x"), session.cancel.clone()),
+            session.run_command(tap("tap-y"), session.cancel.clone()),
+        );
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 4);
+        session.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_waiter_does_not_fail_the_shared_read() {
+        let (_gateway, session, sent, _dir) = fixture().await;
+        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_screenshot","args":{}});
+        let cancel = CancellationToken::new();
+        let first = {
+            let session = session.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move { session.run_command(shot("first"), cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = {
+            let session = session.clone();
+            tokio::spawn(async move { session.run_command(shot("second"), session.cancel.clone()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        assert_eq!(first.await.unwrap().unwrap_err().status, 409);
+        assert_eq!(second.await.unwrap().unwrap()["kind"], "image");
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
         session.cancel.cancel();
     }
 }

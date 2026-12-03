@@ -59,13 +59,13 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 ## 本地开发
 
-需要 Rust（由 `rust-toolchain.toml` 选定）、Node 22.13+、Mac Chrome，以及服务器侧可执行的 `iphone-control`。Node 用于 SDK 打包和浏览器测试，运行中的网关为 Rust 可执行文件。当前源码基于 0.1.4，包含 Apple 登录连接复用和网页管道输入的兼容补丁。使用 Rust 1.88+ 在仓库根目录执行 `cargo build --release --locked -p iphone-control -p ictl-gateway`，将 `ICTL_BIN` 指向生成的 `target/release/iphone-control`。然后从仓库根目录执行：
+需要 Rust（由 `rust-toolchain.toml` 选定）、Node 22.13+、Mac Chrome。v2 网关不再启动服务器侧 `iphone-control` 守护进程（设备协议栈在浏览器里，见 `docs/v2-browser-stack.md`）。Node 用于 SDK 打包和浏览器测试，运行中的网关为 Rust 可执行文件。当前源码基于 0.1.4，包含 Apple 登录连接复用和网页管道输入的兼容补丁。使用 Rust 1.88+ 在仓库根目录执行 `cargo build --release --locked -p ictl-gateway`。然后从仓库根目录执行：
 
 ```bash
 cd browser-control
 npm ci
 cp .env.example .env
-# 编辑 .env：替换 CONTROL_ACCESS_TOKEN，并设置 ICTL_BIN 为原生二进制路径
+# 编辑 .env：替换 CONTROL_ACCESS_TOKEN
 npm run build
 GATEWAY_BIN="$(cd ../target/release && pwd)/iphone-control-gateway" npm start
 ```
@@ -137,10 +137,9 @@ WDA HTTP 连接按完整响应边界复用。超时、取消、不完整响应�
 | `ALLOWED_ORIGINS` | 逗号分隔的完整允许 origin，包含协议和端口；部署时只填写实际 HTTPS 网站 |
 | `HOST` | Rust HTTP 监听地址，默认 `127.0.0.1`；容器内为 `0.0.0.0` |
 | `PORT` | HTTP 与 WebSocket 共用端口，默认 `8787` |
-| `RUNTIME_DIR` | 每会话原生数据和配对恢复索引目录，默认 `.runtime` |
+| `RUNTIME_DIR` | 运行目录（按账号保存的 iOS 配对记录 `pair-records/`、附件、模型桥接 socket），默认 `.runtime` |
 | `PUBLIC_BASE_URL` | 反向代理外部 HTTP(S) origin，决定返回的 ws/wss relay 地址 |
-| `ICTL_BIN` | 从当前源码构建的 `iphone-control` 可执行路径 |
-| `ICTL_LOW_LATENCY` | 浏览器启动的原生引擎默认 `1`；`0` 关闭设备端 JPEG/持久等待配置，重连生效 |
+| `ICTL_DDI_URL` | 可选：开发者磁盘镜像镜像站（与上游目录结构相同）；浏览器的 `fetch` 服务调用只允许访问 TSS（`gs.apple.com`）、上游 DDI 仓库和这里配置的目录 |
 | `WEB_DIST_DIR` | 前端构建目录，默认 `dist`，从仓库根目录运行时自动识别 `browser-control/dist` |
 | `LLM_BACKEND` | 默认 `cc`；只有显式 `openai` 才启用 Magpie/兼容 API；`codex` 保持可选 |
 | `CC_MODEL` / `CC_MODELS` | CC 默认模型及允许选择的逗号分隔列表，默认 `sonnet` / `opus,sonnet,haiku` |

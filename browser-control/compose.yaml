@@ -10,7 +10,6 @@ services:
       HOST: 0.0.0.0
       PORT: 8787
       RUNTIME_DIR: /app/.runtime
-      ICTL_BIN: /usr/local/bin/iphone-control
       OCR_PYTHON: /opt/ocr/bin/python3
       OCR_WORKER: /app/ocr/worker.py
     ports:
