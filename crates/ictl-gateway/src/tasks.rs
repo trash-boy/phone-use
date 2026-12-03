@@ -103,6 +103,7 @@ pub(crate) enum TaskPhase {
     Observing,
     Thinking,
     AwaitingConfirmation,
+    AwaitingReply,
     Executing,
     Recovering,
     Completed,
@@ -211,6 +212,8 @@ struct TaskState {
     observation_id: Option<String>,
     attachments: Vec<String>,
     instruction_updates: Vec<InstructionUpdate>,
+    user_messages: Vec<Value>,
+    question: Option<String>,
     plan: Vec<PlanView>,
     discarded_plan_actions: u64,
     auto_confirm: bool,
@@ -235,6 +238,8 @@ impl TaskState {
             observation_id: None,
             attachments,
             instruction_updates: Vec::new(),
+            user_messages: Vec::new(),
+            question: None,
             plan: Vec::new(),
             discarded_plan_actions: 0,
             auto_confirm,
@@ -267,15 +272,54 @@ struct Task {
     /// Armed only while a goal update may safely abandon the current phase:
     /// model planning, a confirmation wait or a read-only iphone_wait_for.
     interrupt: Option<CancellationToken>,
+    pending_images: Vec<crate::attachments::ReferenceImage>,
+    image_urls: Vec<String>,
+    image_bytes: usize,
 }
 pub struct TaskManager {
     task: Mutex<Option<Task>>,
     /// Summaries of this session's finished tasks, oldest first, so a new task
     /// knows what the user asked and what happened before it.
     previous: Mutex<Vec<Value>>,
+    conversation: Mutex<Vec<Value>>,
 }
 /// Finished tasks of a session repeated to the model for context.
 const PREVIOUS_TASKS: usize = 3;
+const MAX_CONVERSATION: usize = 200;
+fn chat_message(role: &str, kind: &str, text: &str, task: &str) -> Value {
+    json!({"id":uuid::Uuid::new_v4().to_string(),"role":role,"kind":kind,"text":text,"taskId":task,"at":now()})
+}
+fn append_message(conversation: &mut Vec<Value>, message: Value) {
+    conversation.push(message);
+    if conversation.len() > MAX_CONVERSATION {
+        conversation.drain(..conversation.len() - MAX_CONVERSATION);
+    }
+}
+fn sync_steps(conversation: &mut Vec<Value>, state: &TaskState) {
+    // Only the current step changes. Borrow the typed state: do not serialize the
+    // bounded snapshot and copy older tool arguments/results on every update.
+    let Some(step) = state.steps.back() else { return };
+    let mut message = chat_message("assistant", "action", step.reason.as_str().unwrap_or(""), &state.id);
+    message["id"] = json!(step.id);
+    message["at"] = json!(step.started_at);
+    message["tool"] = step.tool.clone();
+    message["state"] = json!(step.state);
+    message["timings"] = json!(step.timings);
+    message["planned"] = json!(step.planned);
+    message["number"] = json!(step.number);
+    if let Some(existing) = conversation.iter_mut().find(|m| m["id"] == message["id"]) {
+        *existing = message;
+    } else if matches!(step.state, StepState::Pending | StepState::AwaitingConfirmation) {
+        append_message(conversation, message);
+    }
+}
+fn reference_bytes(image: &crate::attachments::ReferenceImage) -> usize {
+    let data = image.content["image_url"]["url"].as_str().unwrap_or("").split_once(',').map_or("", |(_, data)| data);
+    (data.len() / 4 * 3).saturating_sub(data.bytes().rev().take_while(|byte| *byte == b'=').count())
+}
+fn image_metadata(images: &[crate::attachments::ReferenceImage]) -> Value {
+    json!(images.iter().map(|i| json!({"name":i.name,"url":i.url})).collect::<Vec<_>>())
+}
 fn now() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -286,10 +330,13 @@ impl Default for TaskManager {
 }
 impl TaskManager {
     pub fn new() -> Self {
-        Self { task: Mutex::new(None), previous: Mutex::new(Vec::new()) }
+        Self { task: Mutex::new(None), previous: Mutex::new(Vec::new()), conversation: Mutex::new(Vec::new()) }
     }
     pub async fn snapshot(&self) -> Value {
         self.task.lock().await.as_ref().map(|t| t.state.to_value()).unwrap_or(Value::Null)
+    }
+    pub async fn conversation(&self) -> Value {
+        json!(*self.conversation.lock().await)
     }
     pub async fn active(&self) -> bool {
         self.task.lock().await.as_ref().is_some_and(|t| !t.state.state.terminal())
@@ -301,12 +348,15 @@ impl TaskManager {
         state: TaskState,
         cancel: CancellationToken,
         lease: Option<crate::control::TaskLease>,
+        images: &[crate::attachments::ReferenceImage],
     ) -> Result<Value> {
         let mut guard = self.task.lock().await;
         if guard.as_ref().is_some_and(|t| !t.state.state.terminal()) {
             return Err(ApiError::new(409, "Session already has an active task"));
         }
         let snapshot = state.to_value();
+        let mut message = chat_message("user", "start", &state.instruction, &state.id);
+        message["attachments"] = image_metadata(images);
         *guard = Some(Task {
             session_id: session_id.to_owned(),
             started: Instant::now(),
@@ -315,7 +365,12 @@ impl TaskManager {
             confirmation: None,
             lease,
             interrupt: None,
+            pending_images: Vec::new(),
+            image_urls: images.iter().map(|image| image.url.clone()).collect(),
+            image_bytes: images.iter().map(reference_bytes).sum(),
         });
+        // Publish the first message before another request can steer or stop the task.
+        append_message(&mut *self.conversation.lock().await, message);
         Ok(snapshot)
     }
     pub async fn start(
@@ -343,7 +398,7 @@ impl TaskManager {
             images.iter().map(|i| i.name.clone()).collect(),
             auto_confirm,
         );
-        let snapshot = match self.install(&session.id, state, cancel.clone(), Some(lease.clone())).await {
+        let snapshot = match self.install(&session.id, state, cancel.clone(), Some(lease.clone()), &images).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 lease.cancel();
@@ -398,8 +453,24 @@ impl TaskManager {
         state.error = error;
         state.finished_at = Some(now());
         state.confirmation = None;
+        state.question = None;
         state.plan.clear();
-        let summary = task_summary(&state.to_value());
+        let snapshot = state.to_value();
+        {
+            let mut conversation = self.conversation.lock().await;
+            sync_steps(&mut conversation, state);
+            let kind = match phase {
+                TaskPhase::Completed => "completed",
+                TaskPhase::Stopped => "stopped",
+                _ => "failed",
+            };
+            let text = state.error.as_deref().or(state.message.as_deref()).unwrap_or(kind);
+            let mut message =
+                chat_message(if phase == TaskPhase::Completed { "assistant" } else { "system" }, kind, text, id);
+            message["task"] = json!({"instruction":state.instruction,"model":state.model,"autoConfirm":state.auto_confirm,"error":state.error,"message":state.message});
+            append_message(&mut conversation, message);
+        }
+        let summary = task_summary(&snapshot);
         {
             let mut previous = self.previous.lock().await;
             previous.push(summary);
@@ -450,6 +521,10 @@ impl TaskManager {
             .ok_or_else(|| ApiError::new(409, "Invalid or stale confirmation"))?;
         let sender = task.confirmation.take().ok_or_else(|| ApiError::new(409, "Invalid or stale confirmation"))?;
         task.state.confirmation = None;
+        append_message(
+            &mut *self.conversation.lock().await,
+            chat_message("user", "confirmation", if approved { "确认这一步" } else { "拒绝并停止" }, id),
+        );
         if approved {
             task.state.state = TaskPhase::Executing;
             let _ = sender.send(());
@@ -464,14 +539,43 @@ impl TaskManager {
     /// next plan uses the new goal, and phases that sent nothing to the phone
     /// (planning, a pending confirmation, a read-only wait) are abandoned now.
     pub async fn steer(&self, id: &str, instruction: &str) -> Result<Value> {
+        self.message(id, instruction, vec![]).await
+    }
+    pub async fn message(
+        &self,
+        id: &str,
+        instruction: &str,
+        images: Vec<crate::attachments::ReferenceImage>,
+    ) -> Result<Value> {
         let instruction = valid_instruction(instruction)?;
         let mut guard = self.task.lock().await;
         let task = guard.as_mut().filter(|t| t.state.id == id).ok_or_else(|| ApiError::new(404, "Task not found"))?;
         if task.state.state.terminal() || task.cancel.is_cancelled() {
             return Err(ApiError::new(409, "Task is not running"));
         }
-        if task.state.instruction_updates.len() >= MAX_INSTRUCTION_UPDATES {
+        if task.state.user_messages.len() >= MAX_INSTRUCTION_UPDATES {
             return Err(ApiError::new(429, "本次任务的目标更新次数已达上限，请停止后重新开始。"));
+        }
+        let new_images: Vec<_> = images.iter().filter(|image| !task.image_urls.contains(&image.url)).collect();
+        let added_bytes: usize = new_images.iter().map(|image| reference_bytes(image)).sum();
+        if task.image_urls.len() + new_images.len() > 6 || task.image_bytes + added_bytes > 20 * 1024 * 1024 {
+            return Err(ApiError::new(413, "每个任务最多使用 6 张图片，总计不能超过 20 MiB"));
+        }
+        task.image_urls.extend(new_images.iter().map(|image| image.url.clone()));
+        task.image_bytes += added_bytes;
+        let replying = task.state.state == TaskPhase::AwaitingReply;
+        let mut message = chat_message("user", if replying { "reply" } else { "steer" }, instruction, id);
+        message["attachments"] = image_metadata(&images);
+        append_message(&mut *self.conversation.lock().await, message);
+        task.pending_images.extend(images);
+        task.state.user_messages.push(json!({"role":"user","text":instruction}));
+        if replying {
+            task.state.question = None;
+            task.state.state = TaskPhase::Thinking;
+            if let Some(interrupt) = task.interrupt.take() {
+                interrupt.cancel();
+            }
+            return Ok(task.state.to_value());
         }
         let previous = std::mem::replace(&mut task.state.instruction, instruction.to_owned());
         let after_step = task.state.total_steps;
@@ -486,6 +590,30 @@ impl TaskManager {
         }
         Ok(task.state.to_value())
     }
+    async fn ask(&self, id: &str, question: &str, cancel: &CancellationToken, seen_updates: usize) -> Result<()> {
+        let interrupt = cancel.child_token();
+        {
+            let mut guard = self.task.lock().await;
+            let task = guard
+                .as_mut()
+                .filter(|t| t.state.id == id && !t.cancel.is_cancelled())
+                .ok_or_else(|| ApiError::new(409, "Task cancelled"))?;
+            if task.state.user_messages.len() != seen_updates {
+                return Ok(());
+            }
+            task.interrupt = Some(interrupt.clone());
+            task.state.state = TaskPhase::AwaitingReply;
+            task.state.question = Some(question.to_owned());
+            append_message(&mut *self.conversation.lock().await, chat_message("assistant", "ask", question, id));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ApiError::new(409, "Task cancelled")),
+            _ = interrupt.cancelled() => {},
+        }
+        self.disarm_interrupt(id).await;
+        Ok(())
+    }
     /// Arms a goal-update interrupt for a phase that has sent nothing to the phone.
     /// A goal update that arrived after `seen_updates` was read, but before
     /// arming, interrupts at once instead of being missed.
@@ -498,7 +626,7 @@ impl TaskManager {
         let interrupt = cancel.child_token();
         let armed = interrupt.clone();
         self.update(id, move |t| {
-            if t.state.instruction_updates.len() == seen_updates {
+            if t.state.user_messages.len() == seen_updates {
                 t.interrupt = Some(armed);
             } else {
                 armed.cancel();
@@ -517,7 +645,9 @@ impl TaskManager {
             .as_mut()
             .filter(|t| t.state.id == id && !t.state.state.terminal() && !t.cancel.is_cancelled())
             .ok_or_else(|| ApiError::new(409, "Task cancelled"))?;
-        Ok(operation(task))
+        let result = operation(task);
+        sync_steps(&mut *self.conversation.lock().await, &task.state);
+        Ok(result)
     }
     async fn state<R>(&self, id: &str, read: impl FnOnce(&TaskState) -> R) -> Result<R> {
         self.update(id, |t| read(&t.state)).await
@@ -910,6 +1040,9 @@ struct TaskLoop<'a, D, P> {
     queue: VecDeque<Value>,
     plan_observation_id: String,
     seen_updates: usize,
+    seen_messages: usize,
+    seen_goal_updates: usize,
+    sent_images: usize,
     /// The goal a bridge thread last received, so follow-ups repeat it only after a change.
     sent_instruction: Option<String>,
     gate: GateContext,
@@ -948,6 +1081,9 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             queue: VecDeque::new(),
             plan_observation_id: String::new(),
             seen_updates: 0,
+            seen_messages: 0,
+            seen_goal_updates: 0,
+            sent_images: 0,
             sent_instruction: None,
             gate: GateContext::default(),
         }
@@ -1062,12 +1198,32 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
 
     /// The next action: from the current plan, or from a fresh observation and model call.
     async fn next_action(&mut self) -> Result<Next> {
-        let (updates, instruction, total_steps) =
-            self.tasks.state(self.id, |t| (t.instruction_updates.len(), t.instruction.clone(), t.total_steps)).await?;
+        let (updates, goal_updates, instruction, total_steps, messages, pending_images) = self
+            .update(|t| {
+                (
+                    t.state.user_messages.len(),
+                    t.state.instruction_updates.len(),
+                    t.state.instruction.clone(),
+                    t.state.total_steps,
+                    t.state.user_messages.clone(),
+                    std::mem::take(&mut t.pending_images),
+                )
+            })
+            .await?;
+        for image in pending_images {
+            if !self.images.iter().any(|old| old.url == image.url) {
+                self.images.push(image);
+            }
+        }
+        for message in &messages[self.seen_messages..] {
+            self.history.push(message.clone(), None);
+        }
+        self.seen_messages = messages.len();
         if updates != self.seen_updates {
             // The user changed the goal: actions planned for the old goal are void.
             self.seen_updates = updates;
-            self.steered = true;
+            self.steered = goal_updates != self.seen_goal_updates;
+            self.seen_goal_updates = goal_updates;
             self.counters.no_effect = 0;
             self.discard_plan().await?;
         }
@@ -1148,15 +1304,17 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 instruction: &instruction,
                 observation: &observation,
                 history: model_history(&self.previous_tasks, &self.step_log, &self.history.entries),
-                follow_up: Some(follow_up),
+                // New reference images must reach an already-live bridge conversation too.
+                follow_up: (self.sent_images == self.images.len()).then_some(follow_up),
                 images: &self.images,
-                // A Codex bridge keeps one agent thread per connection; other backends ignore this.
+                // Host bridges keep one planner conversation per connection; OpenAI ignores this.
                 session: Some(self.session_id),
             };
             let result = self.planner.plan(request, interrupt).await.and_then(validate_reply);
             self.tasks.disarm_interrupt(self.id).await;
             if result.is_ok() {
                 self.sent_instruction = Some(instruction.clone());
+                self.sent_images = self.images.len();
                 self.history.unsent.clear();
             }
             result
@@ -1167,7 +1325,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         }
         // Kept to re-plan from the same screen when the goal changes during planning.
         let reusable = (timings["direct"] != true).then_some(observation);
-        if self.tasks.state(self.id, |t| t.instruction_updates.len()).await? != self.seen_updates {
+        if self.tasks.state(self.id, |t| t.user_messages.len()).await? != self.seen_updates {
             // Nothing was dispatched for the old goal: plan again for the new one.
             self.next_observation = reusable;
             return Ok(Next::Again);
@@ -1176,6 +1334,14 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         timings["modelMs"] = json!(thinking.elapsed().as_millis() as u64);
         let shown = timings.clone();
         self.update(|t| t.state.timings = shown).await?;
+        if action["type"] == "ask" {
+            let question = action["question"].as_str().unwrap();
+            self.tasks.ask(self.id, question, &self.cancel, self.seen_updates).await?;
+            self.history.push(json!({"role":"assistant","type":"ask","question":question}), None);
+            self.next_observation = None;
+            self.steered = false;
+            return Ok(Next::Again);
+        }
         if action["type"] == "done" {
             if self.input_pending {
                 return Err(ApiError::unavailable("Text input is still pending; task halted"));
@@ -1460,7 +1626,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             // The just-captured full frame/crop IS the next observation; do not
             // fetch another full image and send two pictures for the same query.
             self.next_observation = Some(Observation::from_value(
-                json!({"deviceId":self.device.device_id(),"imageBase64":result["jpeg_base64"],"caption":result["caption"],"coordinateMapping":result["coordinateMapping"],"elementsText":""}),
+                json!({"deviceId":self.device.device_id(),"imageBase64":result["jpeg_base64"],"caption":result["caption"],"coordinateMapping":crate::gateway::coordinate_mapping(&result),"elementsText":""}),
             ));
         } else if matches!(tool, "iphone_status" | "iphone_list_apps" | "iphone_list_devices" | "iphone_list_elements")
             && !failed
@@ -1755,7 +1921,7 @@ fn continue_after_element_miss(misses: u32) -> bool {
     misses <= MAX_ELEMENT_MISSES
 }
 
-const DONE_IS_NOT_CONFIRMATION: &str = "Not finished: your done message asked the user for confirmation, but done ends the task and the user cannot answer it. Return the next action itself with requiresConfirmation:true so the user can approve it in the interface, or continue the task if no confirmation is needed.";
+const DONE_IS_NOT_CONFIRMATION: &str = "Not finished: your done message asked the user for confirmation, but done ends the task and the user cannot answer it. Return type:ask with a question when information or a choice is needed, or return the next action with requiresConfirmation:true when it needs approval.";
 /// Whether a done message asks the user to confirm or choose instead of reporting a result.
 fn asks_for_confirmation(message: &str) -> bool {
     static ASKS: LazyLock<Regex> = LazyLock::new(|| {
@@ -1799,6 +1965,121 @@ fn inference_result(result: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    async fn manager() -> Arc<TaskManager> {
+        let manager = Arc::new(TaskManager::new());
+        *manager.task.lock().await = Some(Task {
+            session_id: "s".into(),
+            started: Instant::now(),
+            cancel: CancellationToken::new(),
+            confirmation: None,
+            lease: None,
+            interrupt: None,
+            pending_images: vec![],
+            image_urls: vec![],
+            image_bytes: 0,
+            state: {
+                let mut state = TaskState::new("t".into(), "original goal", None, vec![], false);
+                state.state = TaskPhase::Thinking;
+                state
+            },
+        });
+        manager
+    }
+    #[tokio::test]
+    async fn awaiting_reply_preserves_goal_resumes_and_records_answer() {
+        let manager = manager().await;
+        let cancel = manager.task.lock().await.as_ref().unwrap().cancel.clone();
+        let asking = manager.clone();
+        let wait = tokio::spawn(async move { asking.ask("t", "Which one?", &cancel, 0).await });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while manager.snapshot().await["state"] != "awaiting_reply" {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(manager.active().await);
+        manager.steer("t", "the second one").await.unwrap();
+        wait.await.unwrap().unwrap();
+        let task = manager.snapshot().await;
+        assert_eq!(task["state"], "thinking");
+        assert_eq!(task["instruction"], "original goal");
+        assert_eq!(task["userMessages"][0]["text"], "the second one");
+        let conversation = manager.conversation().await;
+        assert_eq!(conversation[0]["kind"], "ask");
+        assert_eq!(conversation[1]["kind"], "reply");
+        assert_eq!(conversation[1]["role"], "user");
+        assert!(conversation[1]["id"].is_string() && conversation[1]["at"].is_string());
+    }
+    #[tokio::test]
+    async fn waiting_for_reply_is_stoppable_and_disconnect_is_recorded() {
+        for disconnect in [false, true] {
+            let manager = manager().await;
+            let cancel = manager.task.lock().await.as_ref().unwrap().cancel.clone();
+            let asking = manager.clone();
+            let wait = tokio::spawn(async move { asking.ask("t", "Question?", &cancel, 0).await });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while manager.snapshot().await["state"] != "awaiting_reply" {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            if disconnect {
+                manager.disconnect().await;
+            } else {
+                manager.stop("t").await.unwrap();
+            }
+            assert!(wait.await.unwrap().is_err());
+            assert!(!manager.active().await);
+            assert_eq!(manager.conversation().await[1]["role"], "system");
+        }
+    }
+    #[tokio::test]
+    async fn message_images_are_bounded_across_the_whole_task() {
+        let manager = manager().await;
+        let image = |index| crate::attachments::ReferenceImage {
+            name: format!("{index}.png"),
+            url: format!("https://example.test/{index}"),
+            content: json!({"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}),
+        };
+        manager.message("t", "use references", (0..6).map(image).collect()).await.unwrap();
+        assert!(manager.message("t", "reuse", vec![image(0)]).await.is_ok());
+        assert_eq!(manager.message("t", "too many", vec![image(6)]).await.unwrap_err().status, 413);
+        assert_eq!(manager.conversation().await.as_array().unwrap().len(), 2);
+    }
+    #[test]
+    fn conversation_is_bounded_and_action_updates_do_not_duplicate_messages() {
+        let mut conversation = Vec::new();
+        for n in 0..250 {
+            append_message(&mut conversation, chat_message("user", "steer", &n.to_string(), "t"));
+        }
+        assert_eq!(conversation.len(), MAX_CONVERSATION);
+        assert_eq!(conversation[0]["text"], "50");
+        let mut state = TaskState::new("t".into(), "goal", None, vec![], false);
+        state.push_step(StepView {
+            id: "step".into(),
+            number: 0,
+            tool: json!("iphone_tap"),
+            args: json!({}),
+            reason: json!("Open settings"),
+            state: StepState::Pending,
+            started_at: now(),
+            finished_at: None,
+            result: None,
+            planned: false,
+            timings: None,
+        });
+        sync_steps(&mut conversation, &state);
+        let step = state.current_step().unwrap();
+        step.state = StepState::Succeeded;
+        step.timings = Some(json!({"actionMs":5}));
+        sync_steps(&mut conversation, &state);
+        assert_eq!(conversation.len(), MAX_CONVERSATION);
+        assert_eq!(conversation.last().unwrap()["state"], "succeeded");
+        assert_eq!(conversation.last().unwrap()["timings"]["actionMs"], 5);
+        assert_eq!(conversation.last().unwrap()["text"], "Open settings");
+    }
     #[test]
     fn task_stage_events_include_only_trace_and_timing_metadata() {
         let stage = TaskStage::start("session-fixture", "task-fixture", "observation-fixture", "model");
@@ -2164,6 +2445,8 @@ mod tests {
         replies: StdMutex<VecDeque<Value>>,
         follow_ups: StdMutex<Vec<FollowUp>>,
         histories: StdMutex<Vec<Vec<Value>>>,
+        image_counts: StdMutex<Vec<usize>>,
+        full_turns: StdMutex<Vec<bool>>,
     }
     #[derive(Clone, Default)]
     struct FakePlanner(Arc<FakePlannerState>);
@@ -2175,6 +2458,8 @@ mod tests {
             None
         }
         async fn plan(&self, request: PlanRequest<'_>, _cancel: CancellationToken) -> Result<Value> {
+            self.0.image_counts.lock().unwrap().push(request.images.len());
+            self.0.full_turns.lock().unwrap().push(request.follow_up.is_none());
             self.0.follow_ups.lock().unwrap().push(request.follow_up.clone().unwrap_or_default());
             self.0.histories.lock().unwrap().push(request.history.clone());
             let reply = self.0.replies.lock().unwrap().pop_front();
@@ -2198,7 +2483,7 @@ mod tests {
         let tasks = TaskManager::new();
         let cancel = CancellationToken::new();
         let state = TaskState::new("task".into(), "Play the game", Some("fake".into()), vec![], auto_confirm);
-        tasks.install("session", state, cancel.clone(), None).await.unwrap();
+        tasks.install("session", state, cancel.clone(), None, &[]).await.unwrap();
         let device = FakeDevice(Arc::new(FakeDeviceState {
             elements: elements.map(str::to_owned),
             results: StdMutex::new(results.into()),
@@ -2315,6 +2600,52 @@ mod tests {
         assert_eq!(follow_ups[1].steps[0]["tool"], "iphone_press_button");
         assert_eq!(follow_ups[2].steps.len(), 1);
         assert_eq!(follow_ups[2].steps[0]["tool"], "iphone_launch_app");
+    }
+
+    #[tokio::test]
+    async fn task_loop_resumes_asks_with_answers_and_new_references_without_replacing_the_goal() {
+        let f = fixture(
+            vec![
+                json!({"type":"ask","question":"Which item?"}),
+                json!({"type":"ask","question":"Which color?"}),
+                json!({"type":"done","message":"Selected item verified"}),
+            ],
+            vec![],
+            None,
+            false,
+        )
+        .await;
+        let answer = async {
+            for (question, text) in [("Which item?", "the second item"), ("Which color?", "blue")] {
+                loop {
+                    let task = f.tasks.snapshot().await;
+                    if task["state"] == "awaiting_reply" && task["question"] == question {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(f.device.0.executed.lock().unwrap().is_empty());
+                let images = if text == "blue" {
+                    vec![crate::attachments::ReferenceImage {
+                        name: "color.png".into(),
+                        url: "https://example.test/color.png".into(),
+                        content: json!({"type":"image_url","image_url":{"url":"data:image/png;base64,aGk="}}),
+                    }]
+                } else {
+                    vec![]
+                };
+                f.tasks.message("task", text, images).await.unwrap();
+            }
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(f.task().run(), answer) }).await.unwrap();
+        assert_eq!(result.unwrap(), "Selected item verified");
+        assert_eq!(f.tasks.snapshot().await["instruction"], "Play the game");
+        let histories = f.planner.0.histories.lock().unwrap();
+        assert!(histories[1].iter().any(|entry| entry["role"] == "user" && entry["text"] == "the second item"));
+        assert!(histories[2].iter().any(|entry| entry["role"] == "user" && entry["text"] == "blue"));
+        assert_eq!(*f.planner.0.image_counts.lock().unwrap(), [0, 0, 1]);
+        assert_eq!(*f.planner.0.full_turns.lock().unwrap(), [false, false, true]);
     }
 
     #[tokio::test]
@@ -2474,11 +2805,13 @@ mod tests {
                 "model",
                 "observationId",
                 "plan",
+                "question",
                 "startedAt",
                 "state",
                 "steps",
                 "timings",
-                "totalSteps"
+                "totalSteps",
+                "userMessages"
             ]
         );
         assert_eq!(value["state"], "observing");

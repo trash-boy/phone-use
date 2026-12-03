@@ -259,11 +259,9 @@ impl CertificateIdentity {
         priv_key: &RsaPrivateKey,
     ) -> Result<Cert, Error> {
         let priv_key_der = priv_key.to_pkcs8_der()?;
-        let priv_key_pair = KeyPair::from_der(priv_key_der.as_bytes())?;
+        let priv_key_pair = KeyPair::from_pkcs8_der_and_sign_algo(&priv_key_der.as_bytes().into(), &PKCS_RSA_SHA256)?;
 
-        let mut params = rcgen::CertificateParams::new(vec![]);
-        params.alg = &PKCS_RSA_SHA256;
-        params.key_pair = Some(priv_key_pair);
+        let mut params = rcgen::CertificateParams::new(vec![])?;
 
         let dn = &mut params.distinguished_name;
         dn.push(DnType::CountryName, "US");
@@ -272,7 +270,7 @@ impl CertificateIdentity {
         dn.push(DnType::OrganizationName, "ORGNIZATION");
         dn.push(DnType::CommonName, "CN");
 
-        let cert_csr = rcgen::Certificate::from_params(params)?.serialize_request_pem()?;
+        let cert_csr = params.serialize_request(&priv_key_pair)?.pem()?;
 
         // Never revoke another device's signing identity to make quota room.
         let cert_id = session.submit(team_id, cert_csr, machine_name).await.map_err(certificate_request_error)?;
@@ -441,10 +439,9 @@ mod tests {
         }
     }
     fn fixture(key: &RsaPrivateKey, status: &str) -> Cert {
-        let mut params = rcgen::CertificateParams::new(vec![]);
-        params.alg = &PKCS_RSA_SHA256;
-        params.key_pair = Some(KeyPair::from_der(key.to_pkcs8_der().unwrap().as_bytes()).unwrap());
-        let der = rcgen::Certificate::from_params(params).unwrap().serialize_der().unwrap();
+        let params = rcgen::CertificateParams::new(vec![]).unwrap();
+        let pair = KeyPair::from_pkcs8_der_and_sign_algo(&key.to_pkcs8_der().unwrap().as_bytes().into(), &PKCS_RSA_SHA256).unwrap();
+        let der = params.self_signed(&pair).unwrap().der().to_vec();
         plist::from_value(&plist::Value::Dictionary(
             [
                 ("name".to_string(), plist::Value::String("fixture".into())),

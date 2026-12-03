@@ -21,4 +21,4 @@ wasm-bindgen-futures = "=0.4.80"
 js-sys = "=0.3.107"
 serde-wasm-bindgen = "=0.6.5"
 futures-util = "=0.3.34"
-web-sys = { version = "=0.3.107", features = ["Window", "Document", "Element", "HtmlElement", "Event", "EventTarget", "AbortController", "AbortSignal", "Performance", "console", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlImageElement", "DomRect", "PointerEvent", "SubmitEvent", "Location", "File", "FileList", "Blob", "ClipboardEvent", "DataTransfer", "DragEvent"] }
+web-sys = { version = "=0.3.107", features = ["Window", "Document", "Element", "HtmlElement", "Event", "EventTarget", "AbortController", "AbortSignal", "Performance", "console", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlImageElement", "DomRect", "PointerEvent", "SubmitEvent", "Location", "File", "FileList", "Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "KeyboardEvent", "CompositionEvent"] }

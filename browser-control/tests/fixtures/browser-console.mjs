@@ -24,6 +24,7 @@ const fixture = (window.fixture = {
       exitCode: 0,
     },
     task: null,
+    conversation: [],
   },
   image: {
     deviceId: UID,
@@ -64,6 +65,23 @@ const sdk = {
   },
   closeDeviceRelayTarget: async () => {},
 };
+function recordTask() {
+  const task = fixture.state.task;
+  if (!task) return;
+  const conversation = fixture.state.conversation;
+  if (!conversation.some(m => m.kind === 'start' && m.taskId === task.id)) {
+    conversation.push({ id: `user-${task.id}`, role: 'user', kind: 'start', text: task.instruction, taskId: task.id });
+  }
+  for (const [index, step] of (task.steps || []).entries()) {
+    const message = { ...step, number: step.number ?? index + 1, role: 'assistant', kind: 'action', text: step.reason, taskId: task.id };
+    const messageIndex = conversation.findIndex(m => m.id === step.id);
+    if (messageIndex < 0) conversation.push(message); else conversation[messageIndex] = message;
+  }
+  if (['failed', 'stopped', 'completed'].includes(task.state) && !conversation.some(m => m.id === `end-${task.id}`)) {
+    conversation.push({id: `end-${task.id}`, role: task.state === 'completed' ? 'assistant' : 'system', kind: task.state,
+      text: task.error || task.message || (task.state === 'stopped' ? '任务已停止' : task.state), taskId: task.id, task});
+  }
+}
 const fetchImpl = async (url, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : null;
   fixture.calls.push({ url, method: options.method, body });
@@ -137,7 +155,16 @@ const fetchImpl = async (url, options = {}) => {
     fixture.state.setup.state = "running";
     return reply(fixture.state.setup);
   }
-  if (url.endsWith("/tasks")) {
+  if (url.endsWith('/messages') && fixture.state.task && !['completed','failed','stopped'].includes(fixture.state.task.state)) {
+    const task = fixture.state.task;
+    const replying = task.state === 'awaiting_reply';
+    fixture.state.conversation.push({id: `message-${fixture.calls.length}`, role:'user', kind: replying ? 'reply' : 'steer', text:body.instruction, taskId:task.id});
+    if (!replying) task.instruction = body.instruction;
+    task.state = 'thinking';
+    task.question = null;
+    return reply(task);
+  }
+  if (url.endsWith("/tasks") || url.endsWith('/messages')) {
     fixture.state.task = {
       id: "task",
       instruction: body.instruction,
@@ -159,6 +186,9 @@ const fetchImpl = async (url, options = {}) => {
         reason: "发送前确认",
       },
     };
+    recordTask();
+    const uploaded = fixture.calls.filter(c => c.url?.endsWith("/attachments") && c.body);
+    fixture.state.conversation.find(m => m.kind === "start").attachments = uploaded.map(c => ({name:c.body.name,url:`data:${c.body.mimeType};base64,${c.body.dataBase64}`}));
     return reply(fixture.state.task);
   }
   if (url.endsWith("/instruction")) {
@@ -187,6 +217,7 @@ const fetchImpl = async (url, options = {}) => {
     return reply(fixture.state.task);
   }
   if (options.method === "DELETE") return reply({});
+  recordTask();
   return reply(fixture.state);
 };
 mount({

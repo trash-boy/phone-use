@@ -2,7 +2,7 @@
 """Local, bounded HTTP-to-planner bridge over an explicitly selected Unix socket.
 
 The planner is the host Claude Code CLI by default, or the host Codex agent with
---codex-bin. Codex keeps one agent thread per gateway session, so the agent's
+--codex-bin. Both keep one conversation per gateway session, so the planner's
 own conversation memory carries across the steps and tasks of a connection."""
 
 import argparse
@@ -20,6 +20,7 @@ import socket
 import stat
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 MAX_REQUEST = 16 * 1024 * 1024
@@ -59,10 +60,9 @@ CODEX_DISABLED_FEATURES = (
     "goals", "hooks", "view_image",
 )
 IMAGE_SUFFIX = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
-# A pre-started CLI waits on stdin for the next step of the same task. Unused
-# ones are reclaimed after this long (a task step normally follows in seconds).
-WARM_IDLE = 300
-
+# Idle planner processes expire; screenshots require periodic context rebuilds.
+SESSION_IDLE = 300
+MAX_SESSION_STEPS = 40
 
 class BridgeError(Exception):
     def __init__(self, status, message):
@@ -137,25 +137,57 @@ def translate_plan(body):
     return plan.model, plan.system, plan.blocks
 
 
+class InvalidReply(BridgeError):
+    """Claude finished a turn whose text holds no JSON object; `text` is kept for logs and the retry."""
+
+    def __init__(self, text):
+        super().__init__(502, "Invalid Claude response")
+        self.text = text
+
+
+# Sent in the same conversation when a reply has no JSON object, so the model answers again once.
+JSON_CORRECTION = ("Your previous reply was not a single valid JSON object. Reply again with exactly one JSON "
+                   "object that follows the rules and schema from the start of this conversation, with no "
+                   "prose, comments or code fences around it.")
+INVALID_EXCERPT = 200
+
+
+def log_invalid_reply(attempt, text):
+    """One stderr line with a bounded excerpt of the rejected reply (repr keeps it on one line)."""
+    excerpt = text[:INVALID_EXCERPT] if isinstance(text, str) else repr(type(text))
+    print(f"event=claude_invalid_reply attempt={attempt} chars={len(text) if isinstance(text, str) else 0} "
+          f"excerpt={excerpt!r}", file=sys.stderr, flush=True)
+
+
+class ClaudeQuotaError(BridgeError):
+    """A result rejected by an upstream account, eligible for one fresh process."""
+
+
+def upstream_quota_error(text):
+    return any(marker in text.lower() for marker in
+               ("quota", "resource_exhausted", "429", "rate limit", "rate_limit", "capacity"))
+
+
 def parse_result(output):
     try:
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         envelope = next(event for event in reversed(events) if isinstance(event, dict) and event.get("type") == "result")
-        if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
-            raise ValueError
-        text = envelope["result"]
-        if not isinstance(text, str):
-            raise ValueError
-        text = text.strip()
-        fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL)
-        if fenced:
-            text = fenced[1]
-        reply = json.loads(text)
-        if not isinstance(reply, dict):
-            raise ValueError
-        return {"reply": reply}
-    except (ValueError, KeyError, TypeError, UnicodeError, StopIteration):
+    except (ValueError, UnicodeError, StopIteration):
         raise BridgeError(502, "Invalid Claude response") from None
+    text = envelope.get("result")
+    if envelope.get("is_error") or envelope.get("subtype", "success") != "success":
+        print(f"event=claude_error_result subtype={envelope.get('subtype')!r} "
+              f"excerpt={str(text)[:INVALID_EXCERPT]!r}", file=sys.stderr, flush=True)
+        if upstream_quota_error(str(text) + " " + str(envelope.get("errors", ""))):
+            raise ClaudeQuotaError(502, "Claude upstream quota or rate limit exhausted")
+        raise BridgeError(502, "Claude returned an error")
+    if not isinstance(text, str):
+        raise InvalidReply(text)
+    try:
+        # Tolerate code fences and prose around the object, as for Codex replies.
+        return {"reply": json_reply(text)}
+    except (ValueError, TypeError):
+        raise InvalidReply(text) from None
 
 
 def plan_session(body):
@@ -269,17 +301,20 @@ async def read_request(reader):
 
 
 class Bridge:
-    def __init__(self, claude_bin, work_dir, timeout=TIMEOUT, warm_idle=WARM_IDLE):
+    def __init__(self, claude_bin, work_dir, timeout=TIMEOUT, session_idle=SESSION_IDLE, reasoning_effort="low"):
         self.claude_bin = claude_bin
+        # Claude Code defaults to high effort; one short JSON reply per step needs little thinking.
+        self.reasoning_effort = reasoning_effort
         self.work_dir = str(work_dir)
         self.timeout = timeout
-        self.warm_idle = warm_idle
+        self.session_idle = session_idle
         self.active = 0
         self.handlers = set()
-        # (key, process, expiry task) of at most one pre-started CLI.
-        self.warm = None
-        self.background = set()
+        self.sessions = {}  # session -> process state, oldest use first (LRU)
+        self.session_locks = {}
+        self.live_sessions = 0
         self.closed = False
+        self.background = set()
 
     async def spawn(self, model, system):
         env = os.environ.copy()
@@ -304,12 +339,13 @@ class Bridge:
                    "--disable-slash-commands", "--no-session-persistence", "--safe-mode",
                    "--permission-mode", "dontAsk", *prompt,
                    "--model", model, "--settings", '{"disableAllHooks":true}']
+        if self.reasoning_effort:
+            command += ["--effort", self.reasoning_effort]
         try:
-            # Nobody reads stderr while a pre-started CLI waits, so a pipe could fill and block it.
             proc = await asyncio.create_subprocess_exec(
                 *command, cwd=self.work_dir, env=env, start_new_session=True,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL)
+                stderr=asyncio.subprocess.PIPE, limit=MAX_OUTPUT)
         except (OSError, ValueError):
             if prompt_file:
                 os.unlink(prompt_file)
@@ -349,19 +385,33 @@ class Bridge:
         return min(budget, self.timeout, cap or budget)
 
     async def close_session(self, session):
-        """Claude keeps no per-session state: its pre-started CLI is keyed by model and system prompt."""
+        lock, users = self.session_locks.get(session, (asyncio.Lock(), 0))
+        self.session_locks[session] = (lock, users + 1)
+        try:
+            async with lock:
+                state = self.sessions.get(session)
+                if state is not None:
+                    await self.release_session(session, state)
+        finally:
+            current_lock, users = self.session_locks[session]
+            if users == 1:
+                del self.session_locks[session]
+            else:
+                self.session_locks[session] = (current_lock, users - 1)
 
-    def take_warm(self, key):
-        """Return the pre-started CLI for key, or None. A mismatched one is released."""
-        warm, self.warm = self.warm, None
-        if warm is None:
-            return None
-        warm_key, proc, expiry = warm
-        expiry.cancel()
-        if warm_key == key and proc.returncode is None:
-            return proc
-        self.run_background(self.kill(proc))
-        return None
+    async def release_session(self, session, state):
+        if state.get("released"):
+            return
+        state["released"] = True
+        if self.sessions.get(session) is state:
+            del self.sessions[session]
+        expiry = state.get("expiry")
+        if expiry is not None and expiry is not asyncio.current_task():
+            expiry.cancel()
+        self.live_sessions -= 1
+        await self.kill(state["proc"])
+        state["stderr"].cancel()
+        await asyncio.gather(state["stderr"], return_exceptions=True)
 
     def run_background(self, coroutine):
         task = asyncio.create_task(coroutine)
@@ -369,104 +419,169 @@ class Bridge:
         task.add_done_callback(self.background.discard)
         return task
 
-    async def prewarm(self, key):
-        """Start the CLI for the next step now, so its startup overlaps device work."""
-        if self.closed:
-            return
-        try:
-            proc = await self.spawn(*key)
-        except BridgeError:
-            return
-        if self.closed:
-            await self.kill(proc)
-            return
-        self.take_warm(None)  # Keep at most one: release any other pre-started CLI.
-
-        async def expire():
-            await asyncio.sleep(self.warm_idle)
-            if self.warm is not None and self.warm[1] is proc:
-                self.warm = None
-                await self.kill(proc)
-
-        self.warm = (key, proc, self.run_background(expire()))
-
     async def close(self):
         self.closed = True
-        warm, self.warm = self.warm, None
-        if warm is not None:
-            warm[2].cancel()
-            await self.kill(warm[1])
+        for session, state in list(self.sessions.items()):
+            await self.release_session(session, state)
         pending = list(self.background)
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
 
+    async def start_session(self, model, system):
+        # Never evict a turn in flight; those are not in the idle cache.
+        while self.live_sessions >= MAX_THREADS:
+            if not self.sessions:
+                raise BridgeError(503, "Bridge session limit reached")
+            oldest, old = next(iter(self.sessions.items()))
+            await self.release_session(oldest, old)
+        self.live_sessions += 1
+        try:
+            proc = await self.spawn(model, system)
+        except BaseException:
+            self.live_sessions -= 1
+            raise
+        state = {"proc": proc, "key": (model, system), "steps": 0, "expiry": None,
+                 "stderr_bytes": 0}
+
+        async def stderr_drain():
+            while chunk := await proc.stderr.read(65536):
+                state["stderr_bytes"] += len(chunk)
+                if state["stderr_bytes"] > MAX_OUTPUT:
+                    raise BridgeError(502, "Claude output exceeded limit")
+        state["stderr"] = asyncio.create_task(stderr_drain())
+        return state
+
     async def plan(self, body, reader):
-        plan = load_plan(body)  # followUp is a Codex thread delta: Claude always plans from full content.
-        model, system, blocks = plan.model, plan.system, plan.blocks
+        plan = load_plan(body)
+        model, system, blocks, session = plan.model, plan.system, plan.blocks, plan.session
         if self.active >= 2:
             raise BridgeError(503, "Bridge is busy")
         self.active += 1
-        proc = None
+        # Locks only live while requests use them, including requests queued for this session.
+        lock, users = self.session_locks.get(session, (asyncio.Lock(), 0)) if session else (asyncio.Lock(), 0)
+        if session:
+            self.session_locks[session] = (lock, users + 1)
+        state = None
         tasks = []
         succeeded = False
         try:
             deadline = self.deadline(plan)
-            proc = self.take_warm((model, system)) or await self.spawn(model, system)
-            used = 0
+            async with lock:
+                state = self.sessions.pop(session, None) if session else None
+                if state is not None:
+                    state["expiry"].cancel()
+                    if (state["key"] != (model, system) or state["steps"] >= MAX_SESSION_STEPS
+                            or state["proc"].returncode is not None
+                            or time.monotonic() - state["used_at"] >= self.session_idle):
+                        await self.release_session(session, state)
+                        state = None
+                reused = state is not None
+                if state is None:
+                    state = await self.start_session(model, system)
+                proc = state["proc"]
+                # Retain the current goal, observation, answers and tool results; skip repeated
+                # older history on a live conversation. Rebuilds receive the complete history.
+                if reused and plan.follow_up is not None:
+                    blocks = plan.follow_up[0]
+                content = ([{"type": "text", "text": CODEX_FOLLOW_UP}] if reused else []) + blocks
 
-            async def drain(stream, retain):
-                nonlocal used
-                chunks = []
-                while True:
-                    chunk = await stream.read(65536)
-                    if not chunk:
-                        break
-                    used += len(chunk)
-                    if used > MAX_OUTPUT:
-                        raise BridgeError(502, "Claude output exceeded limit")
-                    if retain:
-                        chunks.append(chunk)
-                return b"".join(chunks)
+                async def turn(turn_content):
+                    outgoing = {"type": "user", "message": {"role": "user", "content": turn_content}}
+                    try:
+                        proc.stdin.write((json.dumps(outgoing) + "\n").encode())
+                        await proc.stdin.drain()
+                        used = 0
+                        while True:
+                            line = await proc.stdout.readline()
+                            if not line:
+                                raise BridgeError(502, "Claude execution failed")
+                            used += len(line)
+                            if used + state["stderr_bytes"] > MAX_OUTPUT:
+                                raise BridgeError(502, "Claude output exceeded limit")
+                            event = json.loads(line)
+                            if isinstance(event, dict) and event.get("type") == "result":
+                                return parse_result(line)
+                    except BridgeError:
+                        raise
+                    except (ValueError, ConnectionError, OSError):
+                        raise BridgeError(502, "Invalid Claude response") from None
 
-            async def exchange():
-                outgoing = {"type": "user", "message": {"role": "user", "content": blocks}}
-                proc.stdin.write((json.dumps(outgoing) + "\n").encode())
-                try:
-                    await proc.stdin.drain()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                finally:
-                    proc.stdin.close()
-                stdout = await drain(proc.stdout, True)
-                await proc.wait()
-                if proc.returncode != 0:
-                    raise BridgeError(502, "Claude execution failed")
-                return parse_result(stdout)
+                async def exchange():
+                    try:
+                        return await turn(content)
+                    except InvalidReply as invalid:
+                        log_invalid_reply(1, invalid.text)
+                    # No device action depends on the rejected reply: ask once more in the same conversation.
+                    try:
+                        return await turn([{"type": "text", "text": JSON_CORRECTION}])
+                    except InvalidReply as invalid:
+                        log_invalid_reply(2, invalid.text)
+                        raise
 
-            # Additional data is also rejected: each connection carries one request.
-            work = asyncio.create_task(exchange())
-            disconnected = asyncio.create_task(reader.read(1))
-            tasks = [work, disconnected]
-            done, _ = await asyncio.wait(tasks, timeout=self.budget(deadline), return_when=asyncio.FIRST_COMPLETED)
-            if disconnected in done:
-                raise BridgeError(499, "Client disconnected")
-            if work not in done:
-                raise BridgeError(504, "Claude request timed out")
-            result = work.result()
-            succeeded = True
-            return result
+                for quota_attempt in range(2):
+                    work = asyncio.create_task(exchange())
+                    disconnected = asyncio.create_task(reader.read(1))
+                    tasks = [work, disconnected]
+                    done, _ = await asyncio.wait([*tasks, state["stderr"]], timeout=self.budget(deadline),
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                    if disconnected in done:
+                        raise BridgeError(499, "Client disconnected")
+                    if state["stderr"] in done:
+                        state["stderr"].result()
+                        if work not in done:
+                            raise BridgeError(502, "Claude execution failed")
+                    if work not in done:
+                        raise BridgeError(504, "Claude request timed out")
+                    try:
+                        result = work.result()
+                    except ClaudeQuotaError:
+                        if quota_attempt:
+                            raise BridgeError(502, "Claude upstream quota or rate limit exhausted after a fresh session retry") from None
+                        print("event=claude_session_retry reason=upstream_quota attempt=1", file=sys.stderr, flush=True)
+                        for task in tasks:
+                            task.cancel()
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                        tasks = []
+                        await self.release_session(session, state)
+                        state = None
+                        self.budget(deadline)
+                        state = await self.start_session(model, system)
+                        proc = state["proc"]
+                        # A new Magpie session binds another account; it has no prior conversation.
+                        content = plan.blocks
+                        continue
+                    break
+                state["steps"] += 1
+                state["stderr_bytes"] = 0
+                succeeded = True
+                if session and not self.closed:
+                    state["used_at"] = time.monotonic()
+                    self.sessions[session] = state
+                    # Include in-flight turns in the total session budget on return as well.
+                    while len(self.sessions) > MAX_THREADS:
+                        oldest, old = next(iter(self.sessions.items()))
+                        await self.release_session(oldest, old)
+
+                    async def expire():
+                        await asyncio.sleep(self.session_idle)
+                        if self.sessions.get(session) is state:
+                            await self.release_session(session, state)
+                    state["expiry"] = asyncio.create_task(expire())
+                return result
         finally:
-            if proc is not None:
-                await self.kill(proc)
             for task in tasks:
                 task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if state is not None and (not succeeded or not session or self.closed):
+                await self.release_session(session, state)
             self.active -= 1
-            # A task plans step after step with the same model and system prompt.
-            if succeeded and not self.closed:
-                self.run_background(self.prewarm((model, system)))
+            if session:
+                current_lock, users = self.session_locks[session]
+                if users == 1:
+                    del self.session_locks[session]
+                else:
+                    self.session_locks[session] = (current_lock, users - 1)
 
     async def handle(self, reader, writer):
         task = asyncio.current_task()
@@ -1096,7 +1211,7 @@ async def serve(args):
         bridge = engine(args.codex_bin, work_dir, default_model=args.codex_model,
                         reasoning_effort=args.reasoning_effort)
     else:
-        bridge = Bridge(args.claude_bin, work_dir)
+        bridge = Bridge(args.claude_bin, work_dir, reasoning_effort=args.reasoning_effort)
     # Bind synchronously so no client can connect before permissions are restricted.
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     identity = None
@@ -1162,7 +1277,7 @@ def main():
     parser.add_argument("--codex-mode", choices=("app-server", "exec"), default="app-server",
                         help="Keep one Codex app-server (default) or start `codex exec` for every step")
     parser.add_argument("--reasoning-effort", default="low",
-                        help="Codex model_reasoning_effort for planning steps, or empty to keep the CLI's own")
+                        help="Planning effort (Claude --effort, Codex model_reasoning_effort), or empty to keep the CLI's own")
     parser.add_argument("--work-dir", help="Dedicated empty absolute working directory (required unless --check)")
     parser.add_argument("--check", action="store_true", help="Check an already running bridge and exit")
     args = parser.parse_args()

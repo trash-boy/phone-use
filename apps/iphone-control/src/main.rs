@@ -1,56 +1,133 @@
 //! iphone-control：唯一的可执行程序。守护进程、MCP 服务和运维命令都在这里。
 //!
+//! 不带参数运行是首次运行引导（[`guide`]）：没设置好就一步步引导，设置好以后只显示状态。
 //! 运维命令（status、doctor、resign、unlock-reset）经控制接口问守护进程；
-//! setup、login、passcode 需要交互，直接在本进程里做。
+//! setup、login、passcode 需要交互，直接在本进程里做。除静态补全外，命令启动时先读 ~/.config/iphone-control/env（[`envfile`]）。
 
-use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, bail};
+use account::{login, passcode, read_line, read_secret};
+use anyhow::bail;
+use bridge::{HEAD_TIMEOUT, MAX_HEAD, wda_bridge};
 use clap::{Parser, Subcommand};
+use client::{print_text, snapshot};
 use ictl_daemon::config::env as env_nonempty;
-use ictl_daemon::protocol::{self, Request, Response};
-mod phone_logs;
+use ictl_daemon::protocol::{self, Request};
+use service_cmd::service_cmd;
+use setup::{device_setup, wait_until};
+use status::{notify_test, status};
+use viewer_cmd::{ViewerAt, viewer_token};
 
+mod account;
+mod agent;
+mod bridge;
+mod client;
+mod completions;
 #[cfg(feature = "debug-cmds")]
 mod debug;
+mod envfile;
+mod guide;
+mod instance_cmd;
+mod mcp_bridge;
+mod phone_logs;
+mod procgroup;
+mod remote;
+mod schedule;
+mod service;
+mod service_cmd;
+mod setup;
+mod status;
+mod task;
+mod update;
+mod video;
+mod viewer;
+mod viewer_cmd;
 
 #[derive(Parser)]
 #[command(name = "iphone-control", version, about = ictl_l10n::tr!("在 Linux 或 macOS 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux or macOS, with MCP tools"))]
 struct Cli {
     #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：root 是 /var/lib/iphone-control，普通用户是 ~/.local/share/iphone-control", "Data directory (account, provisioning profiles, logs, ...). Default: /var/lib/iphone-control for root, ~/.local/share/iphone-control for a regular user"))]
-    #[arg(long, env = "ICTL_DATA_DIR", default_value_os_t = protocol::default_data_dir())]
+    #[arg(long, env = ictl_daemon::protocol::env::DATA_DIR, default_value_os_t = protocol::default_data_dir())]
     data_dir: PathBuf,
     #[arg(help = ictl_l10n::tr!("守护进程控制接口。默认：root 是 /run/iphone-control/ctl.sock，普通用户是 $XDG_RUNTIME_DIR/iphone-control/ctl.sock", "Daemon control socket. Default: /run/iphone-control/ctl.sock for root, $XDG_RUNTIME_DIR/iphone-control/ctl.sock for a regular user"))]
-    #[arg(long, env = "ICTL_SOCKET", default_value_os_t = protocol::default_socket())]
+    #[arg(long, env = ictl_daemon::protocol::env::SOCKET, default_value_os_t = protocol::default_socket())]
     socket: PathBuf,
+    /// Read off the raw arguments before the settings are, with IPHONE_CONTROL_INSTANCE ([`invocation`]); here so
+    /// clap takes it and lists it
+    #[arg(long, value_name = "NAME", help = ictl_l10n::tr!("命名实例（一台设备一个守护进程，instance add 登记的）；也可以用 IPHONE_CONTROL_INSTANCE。不给就是默认实例。命令行上的 --socket 优先于环境和设置文件里的实例名", "A named instance (one daemon per device, registered by instance add); IPHONE_CONTROL_INSTANCE too. The default instance without it. A --socket on the command line wins over an instance named in the environment or the settings file"))]
+    #[allow(dead_code)]
+    instance: Option<String>,
+    /// 不给就是首次运行引导（设置好以后显示状态）
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    #[command(about = ictl_l10n::tr!("常驻守护进程（容器入口；从源码运行时由 systemd 或手动启动）", "The long-running daemon (the container's entry point; for a source install started by systemd or by hand)"))]
-    Daemon,
-    #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）", "MCP stdio server (started by the agent)"))]
-    Mcp,
-    #[command(about = ictl_l10n::tr!("打印把 MCP 注册到 Claude Code 的命令：在容器里打印 docker exec 的写法，否则直接调用本程序", "Print the command that registers the MCP server with Claude Code: a docker exec form inside a container, otherwise this program directly"))]
-    McpConfig {
-        #[arg(help = ictl_l10n::tr!("容器名；给了就按容器部署打印", "Container name; if given, print the container form"))]
-        #[arg(long)]
-        container: Option<String>,
+    #[command(about = ictl_l10n::tr!("生成 Bash、Zsh 或 Fish 补全脚本到标准输出（不读取设置或连接设备）", "Generate Bash, Zsh or Fish completions on stdout (without loading settings or connecting to devices)"))]
+    #[command(after_help = ictl_l10n::tr!("用法示例：iphone-control completions bash > iphone-control.bash\n通过 IPHONE_CONTROL_LANG=en 或 zh 选择补全说明的语言。升级后重新生成脚本。", "Example: iphone-control completions bash > iphone-control.bash\nSet IPHONE_CONTROL_LANG=en or zh to choose completion descriptions. Regenerate after upgrading."))]
+    Completions {
+        #[arg(value_enum, help = ictl_l10n::tr!("要生成补全脚本的 shell", "Shell to generate completions for"))]
+        shell: completions::Shell,
     },
+    #[command(about = ictl_l10n::tr!("检查主机软件版本，有新版时升级", "Check for a new host software release and install it if available"))]
+    Update {
+        #[arg(short, long, help = ictl_l10n::tr!("不询问，直接升级（脚本里或没有终端时用）", "Upgrade without asking (for scripts, or without a terminal)"))]
+        yes: bool,
+        #[command(subcommand)]
+        action: Option<UpdateAction>,
+    },
+    #[command(about = ictl_l10n::tr!("常驻守护进程（安装时装成用户服务：macOS 是 launchd，Linux 是 systemd；也可以手动启动）", "The long-running daemon (installed as a user service: launchd on macOS, systemd on Linux; can also be started by hand)"))]
+    Daemon,
+    #[command(about = ictl_l10n::tr!("MCP stdio 服务（由 agent 拉起）。--url（或 IPHONE_CONTROL_URL）时转接另一台机器的控制台 /mcp：给只能填命令的 MCP 客户端用", "MCP stdio server (started by the agent). With --url (or IPHONE_CONTROL_URL), a bridge to another machine's viewer /mcp, for MCP clients that only start a command"))]
+    Mcp {
+        #[arg(long, value_name = "URL", env = ictl_daemon::protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址。有任务口令（IPHONE_CONTROL_TASK_TOKEN）就只带它，否则用 IPHONE_CONTROL_VIEWER_TOKEN 登录；task run --url 启动的命令会自动设好", "The phone is on another machine: that machine's viewer. With a task's token (IPHONE_CONTROL_TASK_TOKEN) only that is sent, otherwise the login from IPHONE_CONTROL_VIEWER_TOKEN; a command under task run --url has it set already"))]
+        url: Option<String>,
+        #[arg(long, value_name = "PEM", env = ictl_daemon::protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书", "With --url and a self-signed certificate: trust it"))]
+        ca: Option<PathBuf>,
+        /// The task's token, from this file instead of IPHONE_CONTROL_TASK_TOKEN: the control page starts its agent's
+        /// MCP server this way, so the token isn't on a command line every user can read
+        #[arg(long, value_name = "FILE", hide = true, conflicts_with = "url")]
+        task_token_file: Option<PathBuf>,
+        /// Read off the raw arguments before the settings are ([`invocation`]): it changes what is read
+        #[arg(long, conflicts_with = "url", help = ictl_l10n::tr!("只连本机的 --socket：不管设置文件和环境里的 IPHONE_CONTROL_URL、IPHONE_CONTROL_CA、IPHONE_CONTROL_INSTANCE（mcp-config 生成的命令带它）", "Only this machine's --socket: IPHONE_CONTROL_URL, IPHONE_CONTROL_CA and IPHONE_CONTROL_INSTANCE in the settings file or the environment are ignored (the command mcp-config prints has it)"))]
+        #[allow(dead_code)]
+        local: bool,
+    },
+    #[command(about = ictl_l10n::tr!("打印把 MCP 注册到 Claude Code 的命令", "Print the command that registers the MCP server with Claude Code"))]
+    McpConfig,
     #[command(about = ictl_l10n::tr!("守护进程和设备状态、最近的日志", "Daemon and device state, recent log"))]
-    Status,
+    Status {
+        #[arg(long, help = ictl_l10n::tr!("所有实例，各一行", "Every instance, one line each"))]
+        all: bool,
+    },
+    #[command(about = ictl_l10n::tr!("命名实例（一台设备一个守护进程）：add / list / remove", "Named instances (one daemon per device): add / list / remove"))]
+    Instance {
+        #[command(subcommand)]
+        action: instance_cmd::InstanceAction,
+    },
     #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法", "Layer-by-layer health check with a fix for each failure"))]
     Doctor,
-    #[command(about = ictl_l10n::tr!("首次安装向导：配对 → 开发者模式 → 登录 Apple ID → 签名安装 WDA（可重复运行）", "Guided setup: pairing → Developer Mode → Apple ID sign-in → sign and install WDA (safe to re-run)"))]
-    Setup,
+    #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
+    Setup {
+        #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
+        #[arg(long)]
+        reconfigure: bool,
+    },
+    #[command(about = ictl_l10n::tr!("后台服务（macOS 是 launchd，Linux 是 systemd 用户服务）：install / uninstall / start / stop / restart / status", "The background service (launchd on macOS, a systemd user service on Linux): install / uninstall / start / stop / restart / status"))]
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
     #[command(about = ictl_l10n::tr!("登录 Apple ID（密码和双重认证验证码只在这里输入）", "Sign in to the Apple ID (the password and two-factor code are only entered here)"))]
     Login {
         #[arg(help = ictl_l10n::tr!("Apple ID 邮箱；不给就交互输入", "Apple ID email; asked for interactively if not given"))]
         email: Option<String>,
+        #[arg(long, conflicts_with_all = ["email", "confirm_anisette_origin"], help = ictl_l10n::tr!("不登录：丢掉 anisette 状态，用现在配置的地址重新生成（旧版本生成的状态没记来源，多实例下要先做这一步或 --confirm-anisette-origin）", "Don't sign in: discard the anisette state and make a new one with the address configured now (a state an older version made has no recorded origin; with several instances do this or --confirm-anisette-origin first)"))]
+        reprovision_anisette: bool,
+        #[arg(long, conflicts_with = "email", help = ictl_l10n::tr!("不登录：确认现在的 anisette 状态就是用现在配置的地址生成的，记下来（只在确知时用；拿不准就用 --reprovision-anisette）", "Don't sign in: confirm the anisette state was made with the address configured now, and record it (only if you know; otherwise use --reprovision-anisette)"))]
+        confirm_anisette_origin: bool,
     },
     #[command(about = ictl_l10n::tr!("立即签名并安装 WDA", "Sign and install WDA now"))]
     Sign,
@@ -64,8 +141,12 @@ enum Command {
         #[command(subcommand)]
         action: PasscodeAction,
     },
-    #[command(about = ictl_l10n::tr!("解除自动解锁的停用（输错或中途出错后停用）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock after it was disabled (by a wrong passcode or an error midway). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
-    UnlockReset,
+    #[command(about = ictl_l10n::tr!("解除一台设备的自动解锁停用（输错或中途出错后停用，只停用出错的那台）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock for one device after it was disabled there (by a wrong passcode or an error midway; only that device is disabled). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
+    UnlockReset {
+        #[arg(help = ictl_l10n::tr!("哪台设备的 UDID（iphone-control devices 列出；只收 UDID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The UDID of the device (listed by iphone-control devices; a UDID only, not a name: names change); defaults to the one the daemon controls"))]
+        #[arg(long, value_name = "UDID")]
+        device: Option<String>,
+    },
     #[command(about = ictl_l10n::tr!("列出 USB 上接着的设备，标出正在控制哪台", "List devices connected over USB and mark the one being controlled"))]
     Devices,
     #[command(about = ictl_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
@@ -78,15 +159,129 @@ enum Command {
         #[arg(long, default_value_t = 8100)]
         port: u16,
     },
+    #[command(about = ictl_l10n::tr!("浏览器里的控制台：实时画面上直接操作手机、看设备状态，把任务交给本机的 Claude Code 或 Codex 执行。默认只开在 127.0.0.1（--lan 也对局域网开放，走 HTTPS），要用令牌登录（iphone-control viewer token），操作都经守护进程（不开控制台时不监听任何端口）", "Control page in a browser: act on the live screen, see the device's state, and hand tasks to a local Claude Code or Codex. Serves 127.0.0.1 by default (--lan opens it to the local network too, over HTTPS), behind a login token (iphone-control viewer token); every action goes through the daemon (without the viewer no port is opened)"))]
+    Viewer {
+        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_PORT, default_value_t = 8200)]
+        port: u16,
+        // from the settings file as 1/0, yes/no, on/off or true/false (a plain flag's parser only takes true/false)
+        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_LAN, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("也对局域网开放（同一个端口，局域网里用 HTTPS，要令牌登录：iphone-control viewer token），只接受局域网地址来的连接", "Also open to the local network (same port, HTTPS there, login with the token: iphone-control viewer token); only connections from local-network addresses"))]
+        lan: bool,
+        #[arg(long = "lan-host", value_name = "HOST", env = ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, value_delimiter = ',', help = ictl_l10n::tr!("--lan 时还认可的主机名（可写多次）；本机主机名、<主机名>.local 和各网卡 IP 已自动认可", "With --lan, another host name the page answers to (repeatable); this machine's name, <name>.local and its addresses are already accepted"))]
+        lan_hosts: Vec<String>,
+        #[arg(long, value_enum, env = ictl_daemon::protocol::env::VIEWER_TLS, default_value = "auto", help = ictl_l10n::tr!("HTTPS（同一个端口，本机仍可用 http://127.0.0.1）：auto 在 --lan 或给了证书时开启；on、off", "HTTPS (same port; http://127.0.0.1 still works on this machine): auto turns it on with --lan or a certificate; on, off"))]
+        tls: viewer::tls::Mode,
+        #[arg(long = "tls-cert", value_name = "PEM", env = ictl_daemon::protocol::env::VIEWER_TLS_CERT, requires = "tls_key", help = ictl_l10n::tr!("自己的证书（PEM，可带证书链），比如 mkcert 或 tailscale cert 生成的；不给就用本机生成的自签证书", "Your own certificate (PEM, chain allowed), such as one from mkcert or tailscale cert; without it a self-signed one made on this machine"))]
+        tls_cert: Option<PathBuf>,
+        #[arg(long = "tls-key", value_name = "PEM", env = ictl_daemon::protocol::env::VIEWER_TLS_KEY, requires = "tls_cert", help = ictl_l10n::tr!("--tls-cert 的私钥（PEM）", "The private key of --tls-cert (PEM)"))]
+        tls_key: Option<PathBuf>,
+        #[arg(long, env = ictl_daemon::protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
+        mcp: bool,
+        #[command(subcommand)]
+        action: Option<ViewerAction>,
+    },
+    #[command(about = ictl_l10n::tr!("AI 任务：在任务里运行外部 agent（task run），查看、暂停、接管、停止、确认任务", "AI tasks: run an external agent in a task (task run); list, pause, take over, stop and confirm tasks"))]
+    Task {
+        #[arg(long, global = true, value_name = "URL", env = ictl_daemon::protocol::env::URL, help = ictl_l10n::tr!("手机接在另一台机器上：那台机器的控制台地址，比如 https://192.168.1.5:8200；登录令牌放在 IPHONE_CONTROL_VIEWER_TOKEN 里（task finish 用任务口令）", "The phone is on another machine: that machine's viewer, such as https://192.168.1.5:8200; the login token goes in IPHONE_CONTROL_VIEWER_TOKEN (task finish uses the task's token)"))]
+        url: Option<String>,
+        #[arg(long, global = true, value_name = "PEM", env = ictl_daemon::protocol::env::CA, help = ictl_l10n::tr!("--url 是本机生成的自签证书时，信任这张证书（那台机器上的 viewer-tls/cert.pem）", "With --url and a self-signed certificate made there: trust it (viewer-tls/cert.pem on that machine)"))]
+        ca: Option<PathBuf>,
+        #[command(subcommand)]
+        action: task::TaskAction,
+    },
     #[command(about = ictl_l10n::tr!("真机诊断（开发用，要用 `--features debug-cmds` 编译）。`wda`/`e2e`/`hid` 会和守护进程抢 XCTest、HID，先停掉守护进程", "Real-device diagnostics (for development, build with `--features debug-cmds`). `wda`/`e2e`/`hid` compete with the daemon for XCTest and HID, so stop the daemon first"))]
     #[cfg(feature = "debug-cmds")]
     #[command(hide = true)]
     Debug(debug::DebugArgs),
     #[command(about = ictl_l10n::tr!("按已配置的渠道发测试通知：每类事件各一条（标题带「[测试]」），或只发指定的一类", "Send test notifications over the configured channels: one per event type (title starts with “[test]”), or only the given one"))]
     NotifyTest {
-        #[arg(help = ictl_l10n::tr!("resign / session / pin / pin-recovered / unlock / offline / online；不给就全发", "resign / session / pin / pin-recovered / unlock / offline / online; all if not given"))]
+        #[arg(help = ictl_l10n::tr!("resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon；不给就全发", "resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon; all if not given"))]
         event: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum UpdateAction {
+    /// Check the latest stable release for this build and installation
+    Check {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Save the local update policy and configure its user job
+    Policy { policy: update::Policy },
+    /// Install a verified release without asking (managed user service only)
+    Apply,
+    /// Release an explicit installer version pin without enabling automatic updates
+    Unpin,
+    /// Recover an interrupted replacement
+    Recover {
+        #[arg(long, hide = true)]
+        scheduled: bool,
+    },
+    #[command(hide = true)]
+    Schedule,
+    #[command(hide = true)]
+    Run,
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    #[command(about = ictl_l10n::tr!("装成登录后自动启动的后台服务并启动（已有就直接启动）", "Set up the service that starts at login and start it (just start it if it exists)"))]
+    Install,
+    #[command(about = ictl_l10n::tr!("停止并移除本程序装的后台服务（数据保留），后台启动的 WDA 也一并结束", "Stop and remove the service this program set up (data is kept), and the WDA launched in the background with it"))]
+    Uninstall,
+    Start,
+    #[command(about = ictl_l10n::tr!("停止后台服务；守护进程在后台启动的 WDA 也一并结束（restart 和升级不会）", "Stop the service, and the WDA the daemon launched in the background with it (restart and updates leave it running)"))]
+    Stop,
+    #[command(about = ictl_l10n::tr!("重启，改过 ~/.config/iphone-control/env 后用", "Restart, after editing ~/.config/iphone-control/env"))]
+    Restart,
+    Status,
+    #[command(about = ictl_l10n::tr!("控制台（viewer）的后台服务：install / uninstall / start / stop / restart。设置在 ~/.config/iphone-control/env 的 IPHONE_CONTROL_VIEWER_*", "The viewer's own service: install / uninstall / start / stop / restart. Settings: IPHONE_CONTROL_VIEWER_* in ~/.config/iphone-control/env"))]
+    Viewer {
+        #[command(subcommand)]
+        action: ViewerServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ViewerAction {
+    #[command(about = ictl_l10n::tr!("控制台的登录令牌。不带子命令：显示 owner 令牌、点开就能登录的链接和 HTTP MCP 的接入方式（--new 换一个新的）；add / list / show / remove 管理有名字的令牌，可以是只读的", "The viewer's login tokens. Alone: show the owner token, links that log in and how to connect to its HTTP MCP (--new replaces it); add / list / show / remove manage named tokens, which may be read-only"))]
+    Token {
+        #[command(subcommand)]
+        action: Option<TokenAction>,
+        #[arg(long, help = ictl_l10n::tr!("换一个新的 owner 令牌（用它登录的浏览器都要重新登录）", "Replace the owner token (browsers logged in with it log in again)"))]
+        new: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TokenAction {
+    #[command(about = ictl_l10n::tr!("加一个有名字的令牌（比如每人一个、每台设备一个），显示它和登录链接；--read-only 只能看画面、设备状态和任务，不能操作", "Add a named token (one per person or device, say) and show it with links that log in; --read-only can watch the picture, the device's state and tasks but not act"))]
+    Add {
+        name: String,
+        #[arg(long)]
+        read_only: bool,
+    },
+    #[command(about = ictl_l10n::tr!("列出令牌的名字和权限（不显示令牌本身）", "List the tokens' names and roles (not the tokens)"))]
+    List,
+    #[command(about = ictl_l10n::tr!("显示一个令牌和它的登录链接；--new 换一个新的", "Show a token and links that log in with it; --new replaces it"))]
+    Show {
+        name: String,
+        #[arg(long)]
+        new: bool,
+    },
+    #[command(about = ictl_l10n::tr!("删掉一个令牌，用它登录的浏览器和程序马上进不来；最后一个能操作的令牌不能删", "Remove a token: browsers and programs logged in with it are out at once; the last token that may operate stays"))]
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum ViewerServiceAction {
+    #[command(about = ictl_l10n::tr!("装成登录后自动启动的服务并启动；会记下当前终端的 PATH（找 claude、codex 用），PATH 变了再装一次", "Set up the service that starts at login and start it; it keeps this shell's PATH (to find claude and codex), so install again if that changes"))]
+    Install,
+    Uninstall,
+    Start,
+    Stop,
+    #[command(about = ictl_l10n::tr!("重启，改过 IPHONE_CONTROL_VIEWER_* 设置后用", "Restart, after changing the IPHONE_CONTROL_VIEWER_* settings"))]
+    Restart,
 }
 
 /// 锁屏密码按设备分开存：一台的密码不会输进另一台
@@ -107,15 +302,137 @@ enum PasscodeAction {
     },
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Set by the browser gateway (`ICTL_REMOTE_SETUP=1`) when it runs `setup` for a relayed phone.
+fn remote_setup() -> bool {
+    std::env::var(ictl_daemon::protocol::env::REMOTE_SETUP).is_ok_and(|v| v == "1")
+}
+
+fn main() -> anyhow::Result<()> {
+    // 静态补全必须在读含密钥的设置、创建线程和维护锁之前返回。
+    if completions::requested(std::env::args_os().skip(1)) {
+        let cli = Cli::parse();
+        if let Some(Command::Completions { shell }) = cli.command {
+            return completions::write(shell, &mut std::io::stdout().lock());
+        }
+    }
+    // 设置文件先读进环境（命令行上已设的优先），要在启动任何线程之前：语言、代理、通知等对所有命令都生效。
+    // 命名实例再叠上它自己的登记（instances/<名字>.env）。只连本机的 MCP 服务（`mcp --local`，控制台给它的 agent 起的
+    // `mcp --task-token-file`）不读连别处用的地址和实例名：读了会连到别处，或者和这个参数冲突、服务起不来
+    let named = envfile::load_into_process(&invocation(std::env::args_os().skip(1)))?;
+    tokio::runtime::Runtime::new()?.block_on(run(named))
+}
+
+/// What decides which settings are read, off the raw arguments before clap (which caches the language, known only
+/// once the settings are loaded): the root options `--instance`, `--socket`, `--data-dir` (either form), and `mcp
+/// --local` or `--task-token-file` (or `=FILE`). Not taken for an argument of another command that happens to read the
+/// same (a prompt of `task run`), and arguments that aren't UTF-8 are read too
+fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> ictl_daemon::instance::Invocation {
+    let mut inv = ictl_daemon::instance::Invocation::default();
+    let mut args = args.into_iter();
+    let mut command = None;
+    while let Some(arg) = args.next() {
+        let b = arg.as_encoded_bytes();
+        let (name, value) = match b.iter().position(|c| *c == b'=') {
+            Some(i) if b.starts_with(b"--") => {
+                (&b[..i], Some(std::ffi::OsString::from(String::from_utf8_lossy(&b[i + 1..]).into_owned())))
+            }
+            _ => (b, None),
+        };
+        let slot = match name {
+            b"--instance" => 0,
+            b"--socket" => 1,
+            b"--data-dir" => 2,
+            _ => {
+                command = Some(arg);
+                break;
+            }
+        };
+        let Some(v) = value.or_else(|| args.next()) else { break };
+        match slot {
+            0 => inv.instance = Some(v.to_string_lossy().into_owned()),
+            1 => inv.socket = Some(v.into()),
+            _ => inv.data_dir = Some(v.into()),
+        }
+    }
+    inv.service = command.as_ref().is_some_and(|c| c == "daemon" || c == "viewer");
+    if command.is_none_or(|c| c != "mcp") {
+        return inv;
+    }
+    while let Some(arg) = args.next() {
+        if arg == "--local" || arg == "--task-token-file" || arg.as_encoded_bytes().starts_with(b"--task-token-file=") {
+            inv.local = true;
+            break;
+        }
+        if arg == "--" {
+            break;
+        }
+        // an option's value isn't an option (`--ca --task-token-file` is a certificate of that name)
+        if arg == "--url" || arg == "--ca" {
+            args.next();
+        }
+    }
+    inv
+}
+
+/// Commands that ask once, print the result and end; see [`restore_sigpipe`]
+fn prints_and_exits(command: Option<&Command>) -> bool {
+    matches!(
+        command,
+        Some(
+            Command::Status { .. }
+                | Command::Doctor
+                | Command::Devices
+                | Command::McpConfig
+                | Command::Select { .. }
+                | Command::UnlockReset { .. }
+                | Command::NotifyTest { .. }
+                | Command::Update { action: Some(UpdateAction::Check { .. }), .. }
+        )
+    ) || matches!(command, Some(Command::Task { action, .. }) if task::prints_and_exits(action))
+}
+
+/// Rust starts every program with SIGPIPE ignored, so once the reader of stdout has gone (`iphone-control status |
+/// head -1`), the next write is an EPIPE error and `println!` panics on it (exit 101 and a panic message). Commands
+/// that only print a result get the usual behaviour back: the reader going away ends the process quietly, like any
+/// other command-line tool. Not for the long-running commands (daemon, mcp, viewer, wda-bridge), nor for those
+/// that keep talking to the daemon across its restarts (update, service, setup): there a write to a socket or a
+/// child's pipe whose other end closed would end the process instead of returning an error it handles
+fn restore_sigpipe() {
+    // SAFETY: setting a signal's disposition back to its default, before any other thread exists that writes
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+/// The task's token from `mcp --task-token-file`. Given the file, there must be a token in it: without one the server
+/// would run outside the task (no scope, no pause, no confirmation), so it doesn't start at all
+fn read_task_token(f: &std::path::Path) -> anyhow::Result<String> {
+    let t = std::fs::read_to_string(f).map_err(|e| anyhow::anyhow!("{}: {e}", f.display()))?;
+    let t = t.trim();
+    anyhow::ensure!(
+        !t.is_empty(),
+        "{}: {}",
+        f.display(),
+        ictl_l10n::tr!("任务口令文件是空的", "the task token file is empty")
+    );
+    Ok(t.to_owned())
+}
+
+/// `named`: the named instance this command is for ([`envfile::load_into_process`])
+async fn run(named: Option<String>) -> anyhow::Result<()> {
     // 依赖树里 rustls 的 ring 和 aws-lc-rs 都开着，不装默认 provider 的话第一个 HTTPS 请求就 panic
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cli = Cli::parse();
-    let quiet = matches!(cli.command, Command::Mcp);
-    // ICTL_LOG 留空（.env 里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
-    let filter =
-        env_nonempty("ICTL_LOG").and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok()).unwrap_or_else(|| {
+    let mut cli = Cli::parse();
+    // the leases a command takes itself are where its daemon's are, for the data directory given (`client`)
+    client::set_data_dir(&cli.data_dir);
+    if prints_and_exits(cli.command.as_ref()) {
+        restore_sigpipe();
+    }
+    let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
+    // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
+    let filter = env_nonempty(ictl_daemon::protocol::env::LOG)
+        .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| {
             tracing_subscriber::EnvFilter::new(if quiet { "warn" } else { "info,idevice=warn,apple_codesign=warn" })
         });
     tracing_subscriber::fmt()
@@ -124,116 +441,172 @@ async fn main() -> anyhow::Result<()> {
         .event_format(phone_logs::PhoneEvents)
         .with_env_filter(filter)
         .init();
-    tracing::info!(
-        event = "phone_diagnostics_enabled",
-        schema = 3,
-        native_start_id = ictl_daemon::native_start_id(),
-        phone_process_observation = true,
-        native_pid = std::process::id(),
-        callback_events = true,
-        phone_process_launch = true,
-        launch_error_details = true,
-        raw_phone_debug = false
-    );
 
-    match cli.command {
+    // Lifetime clients hold this through pauses and confirmations, and direct-device CLI
+    // commands participate even when they bypass the daemon. The MCP server, which agents keep running for hours,
+    // takes it for each tool call instead (`ictl_mcp::serve_stdio`); over --url it talks to another machine.
+    let _client = match &cli.command {
+        Some(
+            Command::Daemon
+            | Command::Update { .. }
+            | Command::McpConfig
+            | Command::Mcp { .. }
+            | Command::Status { .. }
+            | Command::Instance { action: instance_cmd::InstanceAction::Check { .. } }
+            | Command::Completions { .. },
+        ) => None,
+        _ => Some(ictl_daemon::maintenance::shared()?),
+    };
+    let Some(command) = cli.command.take() else {
+        refuse_for_named(named.as_deref(), "instance add")?;
+        return guide::first_run(&cli).await;
+    };
+    match command {
+        Command::Completions { shell } => completions::write(shell, &mut std::io::stdout().lock()),
+        // the program and the services of every instance: from the default instance only (its socket is the one
+        // checked for tasks), not one named instance's
+        Command::Update { .. } if named.is_some() => anyhow::bail!(
+            "{}",
+            ictl_l10n::tr!(
+                "升级在默认实例上运行，会一起处理所有实例：去掉 --instance（和 IPHONE_CONTROL_INSTANCE）再运行",
+                "An update runs on the default instance and takes every instance through it: run it without --instance (and IPHONE_CONTROL_INSTANCE)"
+            )
+        ),
+        Command::Update { action: None, yes } => update::upgrade(&cli.socket, update::check(false).await?, yes).await,
+        Command::Update { action: Some(action), .. } => update_command(action, &cli.socket).await,
         Command::Daemon => {
             let mut cfg = ictl_daemon::Config::from_env(&cli.data_dir);
             cfg.socket = cli.socket;
             ictl_daemon::run(cfg).await
         }
-        Command::Mcp => ictl_mcp::serve_stdio(cli.socket).await,
-        Command::McpConfig { container } => {
-            println!("{}", mcp_config(container, &cli.socket)?);
+        Command::Mcp { url: Some(url), ca, .. } => mcp_bridge::run(&url, ca.as_deref()).await,
+        Command::Mcp { url: None, task_token_file, .. } => {
+            let token = task_token_file.as_deref().map(read_task_token).transpose()?;
+            ictl_mcp::serve_stdio(cli.socket, Some(ictl_daemon::maintenance::shared), token).await
+        }
+        Command::McpConfig => {
+            println!("{}", mcp_config(&cli.socket, named.as_deref())?);
             Ok(())
         }
-        Command::Status => status(&cli.socket).await,
+        Command::Status { all: false } => status(&cli.socket).await,
+        Command::Status { all: true } => {
+            instance_cmd::run(&cli.socket, named.as_deref(), instance_cmd::InstanceAction::List).await
+        }
+        Command::Instance { action } => instance_cmd::run(&cli.socket, named.as_deref(), action).await,
         Command::Doctor => print_text(&cli.socket, Request::Doctor).await,
-        Command::Setup => setup(&cli).await,
-        Command::Login { email } => login(&cli.data_dir, email).await,
+        // a named instance's setup is its phone's: the guide's other parts (language, proxy, the background service,
+        // MCP registration) are the default instance's, and its services are `instance add`'s
+        // the browser gateway's setup is the phone part too: its answers come through a pipe, and the
+        // guide's machine-wide steps (services, MCP registration) don't belong in its container
+        Command::Setup { .. } if named.is_some() || remote_setup() => setup::device_setup(&cli).await,
+        Command::Setup { reconfigure } => guide::setup(&cli, reconfigure).await,
+        Command::Service { action } => {
+            refuse_for_named(named.as_deref(), "instance")?;
+            service_cmd(&cli.socket, &cli.data_dir, action).await
+        }
+        Command::Login { reprovision_anisette: true, .. } => account::reprovision_anisette(&cli.data_dir).await,
+        Command::Login { confirm_anisette_origin: true, .. } => account::confirm_anisette_origin(&cli.data_dir).await,
+        Command::Login { email, .. } => login(&cli.data_dir, email).await,
         Command::Sign => print_text(&cli.socket, Request::Resign { force: true }).await,
         Command::Resign { force } => print_text(&cli.socket, Request::Resign { force }).await,
         Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
-        Command::UnlockReset => print_text(&cli.socket, Request::UnlockReset).await,
+        // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
+        Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
         Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
-        #[cfg(feature = "debug-cmds")]
-        Command::Debug(args) => debug::run(env_nonempty("IPHONE_UDID").as_deref(), args).await,
-        Command::NotifyTest { event } => notify_test(&cli.data_dir, event.as_deref()).await,
-    }
-}
-
-async fn notify_test(data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
-    use ictl_daemon::notify::{Event, send};
-    let cfg = ictl_daemon::Config::from_env(data_dir).notify;
-    let channels =
-        usize::from(cfg.bark_key.is_some()) + usize::from(cfg.tg_bot_token.is_some() && cfg.tg_chat_id.is_some());
-    if channels == 0 {
-        bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "没有配置通知渠道：填 BARK_KEY，或 TG_BOT_TOKEN + TG_CHAT_ID（容器部署在 .env 里填、重建容器；\
-             从源码运行在守护进程的环境文件里填、重启守护进程）",
-                "No notification channel configured: set BARK_KEY, or TG_BOT_TOKEN + TG_CHAT_ID (container: in .env, then recreate the container; source install: in the daemon's env file, then restart the daemon)"
-            )
-        );
-    }
-    let events: Vec<Event> =
-        Event::samples().into_iter().filter(|e| only.is_none_or(|n| e.sample_name() == n)).collect();
-    if events.is_empty() {
-        let names: Vec<&str> = Event::samples().iter().map(|e| e.sample_name()).collect();
-        bail!("{}", ictl_l10n::trf!("没有这类事件，可选：{}", "No such event; choose from: {}", names.join(" / ")));
-    }
-    let mut failed = 0;
-    for e in &events {
-        let (title, body) = e.title_body();
-        let ok = send(&cfg, &ictl_l10n::trf!("[测试] {title}", "[test] {title}"), &body).await;
-        println!(
-            "{}",
-            ictl_l10n::trf!(
-                "{} {:<14} {title}（{ok}/{channels} 个渠道成功）",
-                "{} {:<14} {title} ({ok}/{channels} channels succeeded)",
-                if ok == channels { "✅" } else { "❌" },
-                e.sample_name()
-            )
-        );
-        failed += usize::from(ok < channels);
-        // Bark 同组消息太密会被手机合并，隔一下
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-    if failed > 0 {
-        bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "{failed} 条没有全部发出去，详见上面的 WARN 日志",
-                "{failed} notification(s) were not sent to every channel, see the WARN log above"
-            )
-        );
-    }
-    Ok(())
-}
-
-/// 容器部署：MCP 进程由 `docker exec -i` 在容器里拉起。从源码运行：直接调用本程序，
-/// 显式带上 socket，免得 Claude Code 的环境里没有 XDG_RUNTIME_DIR 时算出别的位置
-fn mcp_config(container: Option<String>, socket: &Path) -> anyhow::Result<String> {
-    let in_container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    let container = container
-        .or_else(|| in_container.then(|| env_nonempty("CONTAINER_NAME").unwrap_or_else(|| "iphone-control".into())));
-    Ok(match container {
-        Some(c) => format!("claude mcp add iphone -s user -- docker exec -i {c} iphone-control mcp"),
-        None => {
-            let exe = std::env::current_exe()
-                .context(ictl_l10n::tr!("找不到本程序的路径", "can't find the path of this program"))?;
-            // 容器里的 MCP 进程继承容器的 .env；直接调用时语言要写进 MCP 配置
-            let lang = if ictl_l10n::is_en() { format!("-e {}=en ", ictl_l10n::ENV) } else { String::new() };
-            format!(
-                "claude mcp add iphone -s user {lang}-- {} --socket {} mcp",
-                shell_quote(&exe.to_string_lossy()),
-                shell_quote(&socket.to_string_lossy())
-            )
+        Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
+            let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
+            match action {
+                Some(ViewerAction::Token { action, new }) => {
+                    let at = ViewerAt { port, lan, lan_hosts: &lan_hosts, tls: &tls, mcp };
+                    // the tokens are every instance's
+                    viewer_token(&ictl_daemon::Config::from_env(&cli.data_dir).root, &at, action, new)
+                }
+                None => viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp).await,
+            }
         }
-    })
+        Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,
+        #[cfg(feature = "debug-cmds")]
+        Command::Debug(args) => debug::run(env_nonempty(ictl_daemon::protocol::env::UDID).as_deref(), args).await,
+        Command::NotifyTest { event } => notify_test(&cli.socket, &cli.data_dir, event.as_deref()).await,
+    }
+}
+
+async fn report_daemon(report: &mut update::Report, socket: &Path) {
+    report.daemon_version = tokio::time::timeout(Duration::from_secs(1), snapshot(socket))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|s| s.version);
+}
+
+async fn update_command(action: UpdateAction, socket: &Path) -> anyhow::Result<()> {
+    use update::transaction;
+    match action {
+        UpdateAction::Check { json } => {
+            let mut report = update::check(false).await?;
+            report_daemon(&mut report, socket).await;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{report}");
+            }
+            if let Some(code) = report.error_code {
+                bail!("{}", ictl_l10n::trf!("检查更新失败：{code}", "Update check failed: {code}"))
+            }
+            Ok(())
+        }
+        UpdateAction::Policy { policy } => schedule::set_policy(socket, policy),
+        UpdateAction::Schedule => schedule::configure(socket),
+        UpdateAction::Apply => transaction::apply(socket, false, update::check(false).await?).await,
+        UpdateAction::Unpin => transaction::unpin(),
+        // a package manager's installation (APT, Homebrew) has no receipt: only the instances' part is left to recover
+        UpdateAction::Recover { .. } if !update::receipt_path().exists() => update::recover_fleet().await,
+        UpdateAction::Recover { scheduled } => transaction::recover(socket, scheduled).await,
+        UpdateAction::Run => {
+            let report = update::check(true).await?;
+            if report.automatic_patch() {
+                transaction::apply(socket, true, report).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// A named instance's services and first setup are `instance add`'s and `instance remove`'s
+/// (docs/dev/multi-instance-plan.md 4.5): the `service` commands and the first-run guide are the default instance's
+fn refuse_for_named(named: Option<&str>, instead: &str) -> anyhow::Result<()> {
+    match named {
+        Some(n) => anyhow::bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "这是默认实例的命令，实例 {} 不用：它的服务和设置用 iphone-control {} 管",
+                "This is the default instance's command, not for the instance {}: its services and setup are iphone-control {}'s",
+                n,
+                instead
+            )
+        ),
+        None => Ok(()),
+    }
+}
+
+/// MCP 进程由客户端直接拉起本程序：显式带上 socket，免得 Claude Code 的环境里没有 XDG_RUNTIME_DIR 时算出别的位置；
+/// 带 --local，设置文件或环境里连别处的地址、别的实例名都不会把它带走。命名实例的服务名是 iphone-<名字>。
+/// 英文、开发者工具开关写进注册命令：MCP 客户端不带用户 shell 的环境
+fn mcp_config(socket: &Path, named: Option<&str>) -> anyhow::Result<String> {
+    Ok(mcp_command(&service::stable_exe()?, socket, named))
+}
+
+fn mcp_command(exe: &Path, socket: &Path, named: Option<&str>) -> String {
+    let lang = if ictl_l10n::is_en() { format!("-e {}=en ", ictl_l10n::ENV) } else { String::new() };
+    let dev = if ictl_mcp::dev_tools_enabled() { "-e IPHONE_CONTROL_DEV_TOOLS=1 " } else { "" };
+    let server = named.map(|n| format!("iphone-{n}")).unwrap_or_else(|| "iphone".into());
+    format!(
+        "claude mcp add {server} -s user {lang}{dev}-- {} --socket {} mcp --local",
+        shell_quote(&exe.to_string_lossy()),
+        shell_quote(&socket.to_string_lossy())
+    )
 }
 
 fn shell_quote(s: &str) -> String {
@@ -244,782 +617,189 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
-async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
-    // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
-    let timeout = match req {
-        Request::Resign { .. } => None,
-        _ => Some(Duration::from_secs(180)),
-    };
-    protocol::call(socket, &req, timeout).await.with_context(|| {
-        ictl_l10n::trf!("连不上守护进程（{}）：先启动 iphone-control daemon（容器里是入口进程）；\
-             守护进程以别的用户运行时，用 --socket 或 ICTL_SOCKET 指到它的控制接口", "Can't reach the daemon ({}): start iphone-control daemon first (in the container it is the entry process); if the daemon runs as another user, point --socket or ICTL_SOCKET at its control socket",
-            socket.display()
-        )
-    })
-}
-
-async fn print_text(socket: &Path, req: Request) -> anyhow::Result<()> {
-    match ask(socket, req).await? {
-        Response::Text { text, .. } => {
-            println!("{text}");
-            Ok(())
-        }
-        Response::Error { message } => bail!("{message}"),
-        Response::Image { caption, .. } => {
-            println!("{caption}");
-            Ok(())
-        }
-        Response::TextAndImage { text, caption, .. } => {
-            println!(
-                "{text}
-{caption}"
-            );
-            Ok(())
-        }
-    }
-}
-
-async fn snapshot(socket: &Path) -> anyhow::Result<ictl_daemon::Snapshot> {
-    match ask(socket, Request::Daemon).await? {
-        Response::Text { text, .. } => Ok(serde_json::from_str(&text)?),
-        Response::Error { message } => bail!("{message}"),
-        Response::Image { .. } | Response::TextAndImage { .. } => {
-            bail!("{}", ictl_l10n::tr!("守护进程返回了意外的响应", "The daemon sent an unexpected response"))
-        }
-    }
-}
-
-async fn status(socket: &Path) -> anyhow::Result<()> {
-    let s = snapshot(socket).await?;
-    println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state.describe()));
-    if let Some(d) = &s.device {
-        println!(
-            "{}",
-            ictl_l10n::trf!(
-                "手机      {} {} iOS {}",
-                "Phone     {} {} iOS {}",
-                d.udid,
-                d.product_type,
-                d.product_version
-            )
-        );
-    }
-    let current = s.device.as_ref().map(|d| d.udid.as_str());
-    let others: Vec<String> =
-        s.devices.iter().filter(|d| Some(d.udid.as_str()) != current).map(ictl_daemon::core::device_label).collect();
-    if !others.is_empty() {
-        println!(
-            "{}",
-            ictl_l10n::trf!(
-                "另外接着  {}（iphone-control select 切换）",
-                "Also on   {} (switch with iphone-control select)",
-                others.join(ictl_l10n::tr!("、", ", "))
-            )
-        );
-    }
-    match (&s.pinned, s.pinned_by_env) {
-        (Some(p), true) => println!(
-            "{}",
-            ictl_l10n::trf!("选设备    IPHONE_UDID 固定为 {p}", "Device    pinned by IPHONE_UDID to {p}")
-        ),
-        (Some(p), false) => println!(
-            "{}",
-            ictl_l10n::trf!(
-                "选设备    选定了 {p}（iphone-control select auto 改回自动选）",
-                "Device    {p} selected (iphone-control select auto for automatic)"
-            )
-        ),
-        (None, _) if !others.is_empty() => println!(
-            "{}",
-            ictl_l10n::tr!(
-                "选设备    自动（正在控制的那台断开才换）",
-                "Device    automatic (switches only when the controlled one disconnects)"
-            )
-        ),
-        (None, _) => {}
-    }
-    let p = &s.persisted;
-    println!("WDA       {}", p.wda_bundle.as_deref().unwrap_or(ictl_l10n::tr!("未签名", "not signed")));
-    match &s.device_profile {
-        ictl_daemon::core::DeviceProfile::Missing => {
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "描述文件  这台手机上没有装当前 Apple ID 签的 WDA（iphone-control setup）",
-                    "Profile   no WDA signed by the current Apple ID on this phone (iphone-control setup)"
-                )
-            )
-        }
-        dp => {
-            if let Some(left) = dp.left(p) {
-                let whose = if matches!(dp, ictl_daemon::core::DeviceProfile::Expires(_)) {
-                    ictl_l10n::tr!("手机上的", "on the phone, ")
-                } else {
-                    ictl_l10n::tr!("上次签的", "last signed, ")
-                };
-                println!(
-                    "{}",
-                    ictl_l10n::trf!(
-                        "描述文件  {whose}还剩 {} 小时",
-                        "Profile   {whose}{} hours left",
-                        left.as_secs() / 3600
-                    )
-                );
-            }
-        }
-    }
-    if let Some(r) = &p.last_resign {
-        println!("{}", ictl_l10n::trf!("上次重签  {r}", "Re-signed {r}"));
-    }
-    let unlock = match (s.auto_unlock, s.unlock_disabled) {
-        (_, true) => ictl_l10n::tr!(
-            "已停用（之前输错过，iphone-control unlock-reset）",
-            "disabled (a wrong passcode earlier; iphone-control unlock-reset)"
-        ),
-        (true, false) => ictl_l10n::tr!("已启用", "enabled"),
-        (false, false) => ictl_l10n::tr!("未启用", "off"),
-    };
-    println!("{}", ictl_l10n::trf!("自动解锁  {unlock}", "Unlock    {unlock}"));
-    println!(
-        "{}",
-        ictl_l10n::trf!(
-            "通知      {}",
-            "Notify    {}",
-            if s.notify_configured {
-                ictl_l10n::tr!("已配置", "configured")
-            } else {
-                ictl_l10n::tr!("未配置", "not configured")
-            }
-        )
-    );
-    println!("{}", ictl_l10n::tr!("\n最近日志：", "\nRecent log:"));
-    for l in s.log_tail {
-        println!("  {l}");
-    }
-    Ok(())
-}
-
-fn read_line(prompt: &str) -> anyhow::Result<String> {
-    print!("{prompt}");
-    std::io::stdout().flush()?;
-    let mut s = String::new();
-    if std::io::stdin().lock().read_line(&mut s)? == 0 {
-        bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "读不到输入（标准输入已关闭）：在终端里运行；容器部署用 docker exec -it",
-                "Can't read input (stdin is closed): run it in a terminal; for a container use docker exec -it"
-            )
-        );
-    }
-    Ok(s.trim().to_owned())
-}
-
-/// 不回显地读一行（用 stty 关回显，不引入额外依赖）
-fn read_secret(prompt: &str) -> anyhow::Result<String> {
-    if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-        return read_line(prompt);
-    }
-    let stty = |arg: &str| {
-        std::process::Command::new("stty")
-            .arg(arg)
-            .stdin(
-                std::fs::File::open("/dev/tty").map(std::process::Stdio::from).unwrap_or(std::process::Stdio::null()),
-            )
-            .status()
-    };
-    let echo_off = stty("-echo").map(|s| s.success()).unwrap_or(false);
-    let r = read_line(prompt);
-    if echo_off {
-        let _ = stty("echo");
-        println!();
-    }
-    r
-}
-
-/// 账号目录和 anisette 地址：与守护进程同一份配置（路径、环境变量的读法都在 Config 里）
-fn account_dir(data_dir: &Path) -> ictl_sign::AccountDir {
-    let cfg = ictl_daemon::Config::from_env(data_dir);
-    ictl_sign::AccountDir { dir: cfg.account_dir(), anisette_url: cfg.anisette_url }
-}
-
-async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Result<()> {
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "建议用一个专门的免费 Apple ID，不要用主账号。",
-            "Use a dedicated free Apple ID, not your main account."
-        )
-    );
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "密码和验证码由本程序直接发给苹果；登录时会请求 anisette 服务生成设备标识（默认第三方，可用 ICTL_ANISETTE_URL 改成自建）。",
-            "The password and verification code go straight from this program to Apple; signing in asks an anisette service for device identifiers (a third-party one by default, set ICTL_ANISETTE_URL to use your own)."
-        )
-    );
-    let email = match email {
-        Some(e) => e,
-        None => read_line(ictl_l10n::tr!("Apple ID 邮箱: ", "Apple ID email: "))?,
-    };
-    if email.is_empty() {
-        bail!("{}", ictl_l10n::tr!("没有输入 Apple ID 邮箱", "No Apple ID email entered"));
-    }
-    let password = read_secret(ictl_l10n::tr!("密码(输入不显示): ", "Password (hidden): "))?;
-    if password.is_empty() {
-        bail!("{}", ictl_l10n::tr!("没有输入密码", "No password entered"));
-    }
-    let two_factor = |req: ictl_sign::TwoFactorRequest| -> Result<ictl_sign::TwoFactorAction, String> {
-        let sms = !req.trusted_phone_numbers.is_empty();
-        let prompt = match req.method {
-            ictl_sign::TwoFactorMethod::Sms => ictl_l10n::tr!("短信验证码: ", "SMS code: "),
-            ictl_sign::TwoFactorMethod::Device if sms => ictl_l10n::tr!(
-                "设备上收到的验证码(输入 sms 改为短信接收): ",
-                "Code shown on your device (enter sms to get it by text message): "
-            ),
-            ictl_sign::TwoFactorMethod::Device => ictl_l10n::tr!("设备上收到的验证码: ", "Code shown on your device: "),
-        };
-        let code = read_line(prompt).map_err(|e| e.to_string())?;
-        if sms && code.eq_ignore_ascii_case("sms") {
-            return Ok(ictl_sign::TwoFactorAction::SendSms(req.trusted_phone_numbers[0].id));
-        }
-        Ok(ictl_sign::TwoFactorAction::SubmitCode(code))
-    };
-    account_dir(data_dir).login(&email, &password, two_factor).await?;
-    println!(
-        "{}",
-        ictl_l10n::trf!(
-            "登录成功，会话已保存到 {}",
-            "Signed in, session saved to {}",
-            account_dir(data_dir).dir.display()
-        )
-    );
-    Ok(())
-}
-
-/// 命令要针对哪台设备：`IPHONE_UDID` > 守护进程正在控制的（或选定的）> USB 上唯一的一台。
-/// 给了 `query`（UDID 或设备名）就在接着的设备里找
-async fn target_device(socket: &Path, query: Option<&str>) -> anyhow::Result<ictl_device::DeviceInfo> {
-    let snap = snapshot(socket).await.ok();
-    let mut infos = snap.as_ref().map(|s| s.devices.clone()).unwrap_or_default();
-    if infos.is_empty() {
-        for d in ictl_device::list_devices().await.unwrap_or_default() {
-            let i = ictl_device::Device::from_usb(&d).info().await.unwrap_or_default();
-            infos.push(ictl_device::DeviceInfo { udid: d.udid, ..i });
-        }
-    }
-    let pick = |u: &str| {
-        infos
-            .iter()
-            .find(|d| d.udid.eq_ignore_ascii_case(u))
-            .cloned()
-            .unwrap_or_else(|| ictl_device::DeviceInfo { udid: u.to_owned(), ..Default::default() })
-    };
-    if let Some(q) = query {
-        let i = ictl_daemon::devices::resolve_device(&infos, q).map_err(anyhow::Error::msg)?;
-        return Ok(infos[i].clone());
-    }
-    if let Some(u) = env_nonempty("IPHONE_UDID") {
-        return Ok(pick(&u));
-    }
-    if let Some(s) = &snap {
-        if let Some(d) = &s.device {
-            return Ok(d.clone());
-        }
-        if let Some(p) = &s.pinned {
-            return Ok(pick(p));
-        }
-    }
-    match &infos[..] {
-        [one] => Ok(one.clone()),
-        [] => bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "没接设备：用数据线接好并解锁",
-                "No device connected: plug it in with a data cable and unlock it"
-            )
-        ),
-        _ => bail!(
-            "{}",
-            ictl_l10n::trf!(
-                "接着 {} 台设备，不知道是哪台：先用 iphone-control select 选一台，或加 --device 指定",
-                "{} devices connected, not sure which one: choose one with iphone-control select, or pass --device",
-                infos.len()
-            )
-        ),
-    }
-}
-
-async fn passcode(data_dir: &Path, socket: &Path, action: PasscodeAction) -> anyhow::Result<()> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let cfg = ictl_daemon::Config::from_env(data_dir);
-    match action {
-        PasscodeAction::Clear { all: true, .. } => {
-            let _ = std::fs::remove_dir_all(cfg.passcodes_dir());
-            let _ = std::fs::remove_file(cfg.legacy_passcode_file());
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "已删除所有设备的锁屏密码，自动解锁关闭。",
-                    "Deleted the passcodes of all devices, auto-unlock is off."
-                )
-            );
-        }
-        PasscodeAction::Clear { device, .. } => {
-            let d = target_device(socket, device.as_deref()).await?;
-            let _ = std::fs::remove_file(cfg.passcode_file_for(&d.udid));
-            println!(
-                "{}",
-                ictl_l10n::trf!(
-                    "已删除 {} 的锁屏密码，这台的自动解锁关闭。",
-                    "Deleted the passcode of {}, auto-unlock is off for it.",
-                    ictl_daemon::core::device_label(&d)
-                )
-            );
-        }
-        PasscodeAction::Set { device } => {
-            let d = target_device(socket, device.as_deref()).await?;
-            let path = cfg.passcode_file_for(&d.udid);
-            println!("{}", ictl_l10n::trf!("设备：{}", "Device: {}", ictl_daemon::core::device_label(&d)));
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "自动解锁：锁屏后，MCP 操作前会用这个密码解锁手机。",
-                    "Auto-unlock: when the phone is locked, MCP actions use this passcode to unlock it first."
-                )
-            );
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "风险：能登录这台机器、或能调用这个 MCP 的人，都能解锁你的手机。",
-                    "Risk: anyone who can log in to this machine or call this MCP server can unlock your phone."
-                )
-            );
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "保护：每按一位都核对；整串输完仍锁着就停用自动解锁并推送通知，不会累计输错。只支持纯数字。",
-                    "Safeguards: every digit is checked; if the phone is still locked after the whole passcode, auto-unlock is disabled and a notification is sent, so wrong attempts don't pile up. Numeric passcodes only."
-                )
-            );
-            let p = read_secret(ictl_l10n::tr!("锁屏密码(输入不显示): ", "Passcode (hidden): "))?;
-            if p.len() < 4 || !p.bytes().all(|b| b.is_ascii_digit()) {
-                bail!(
-                    "{}",
-                    ictl_l10n::tr!(
-                        "只支持 4 位以上的纯数字密码",
-                        "Only numeric passcodes with 4 or more digits are supported"
-                    )
-                );
-            }
-            cfg.ensure_passcodes_dir()?;
-            let mut f = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&path)?;
-            // mode() 只在新建时生效：已有文件也收紧
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f.write_all(p.as_bytes())?;
-            println!(
-                "{}",
-                ictl_l10n::tr!(
-                    "已保存（只用于这台设备）。别忘了在手机上把「自动锁定」从「永不」改回较短时间。",
-                    "Saved (for this device only). Remember to set Auto-Lock on the phone back from “Never” to a shorter time."
-                )
-            );
-        }
-    }
-    Ok(())
-}
-
-/// 每隔 `every` 检查一次，直到 `check` 返回 true 或超时
-async fn wait_until<F, Fut>(timeout: Duration, every: Duration, mut check: F) -> bool
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if check().await {
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(every).await;
-    }
-}
-
-fn installed_wda_is_reusable(
-    persisted: &ictl_daemon::core::Persisted,
-    apps: &[ictl_device::AppInfo],
-    profiles: &[Vec<u8>],
-    udid: &str,
-    now: std::time::SystemTime,
-) -> bool {
-    let Some(bundle) = &persisted.wda_bundle else { return false };
-    apps.iter().any(|app| &app.bundle_id == bundle)
-        && ictl_daemon::core::wda_profile_expiry(profiles, persisted.team_id.as_deref(), bundle, udid)
-            .is_some_and(|expires| expires > now)
-}
-
-async fn setup(cli: &Cli) -> anyhow::Result<()> {
-    use ictl_device::{Device, DeviceError};
-    let socket = &cli.socket;
-    snapshot(socket)
-        .await
-        .context(ictl_l10n::tr!("setup 需要守护进程在运行", "setup needs the daemon to be running"))?;
-
-    println!("{}", ictl_l10n::tr!("[1/6] 等待手机连接", "[1/6] Waiting for the phone"));
-    let found = wait_until(Duration::from_secs(600), Duration::from_secs(5), || async {
-        ictl_device::list_devices().await.map(|d| !d.is_empty()).unwrap_or(false)
-    })
-    .await;
-    if !found {
-        bail!(
-            "{}",
-            ictl_l10n::tr!(
-                "10 分钟内没检测到手机：用数据线接好并解锁手机",
-                "No phone detected within 10 minutes: plug it in with a data cable and unlock it"
-            )
-        );
-    }
-    // 和守护进程控制同一台：第 5 步的签名安装是守护进程对它正在控制的那台做的
-    let target = target_device(socket, None).await?;
-    let udid = Some(target.udid.clone());
-    let device = Device::find(udid.as_deref()).await?;
-    println!("{}", ictl_l10n::trf!("  手机 {}", "  Phone {}", ictl_daemon::core::device_label(&target)));
-
-    println!("{}", ictl_l10n::tr!("[2/6] 配对", "[2/6] Pairing"));
-    if device.paired().await? {
-        println!("{}", ictl_l10n::tr!("  已配对", "  Already paired"));
-    } else {
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "  手机上会弹出「要信任此电脑吗?」:点「信任」,再输入锁屏密码。",
-                "  The phone shows “Trust This Computer?”: tap “Trust” and enter the passcode."
-            )
-        );
-        let ok = wait_until(Duration::from_secs(300), Duration::from_secs(5), || async {
-            match device.pair("iphone-control").await {
-                Ok(()) => true,
-                Err(DeviceError::PairingPending | DeviceError::PasswordProtected) => false,
-                Err(e) => {
-                    eprintln!("  {e}");
-                    false
-                }
-            }
-        })
-        .await;
-        if !ok {
-            bail!("{}", ictl_l10n::tr!("5 分钟内没完成配对", "Pairing not completed within 5 minutes"));
-        }
-        println!("{}", ictl_l10n::tr!("  配对成功", "  Paired"));
-    }
-
-    println!("{}", ictl_l10n::tr!("[3/6] 开发者模式", "[3/6] Developer Mode"));
-    if device.developer_mode_enabled().await.unwrap_or(false) {
-        println!("{}", ictl_l10n::tr!("  已打开", "  Already on"));
-    } else {
-        let _ = device.reveal_developer_mode().await;
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "  请在手机上:设置 → 隐私与安全性 → 开发者模式 → 打开 → 重新启动;",
-                "  On the phone: Settings → Privacy & Security → Developer Mode → on → Restart;"
-            )
-        );
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "  重启后解锁,在弹窗里点「打开」并输入密码。手机重启期间连接会断开,会自动恢复。",
-                "  after the restart, unlock it, tap “Turn On” in the prompt and enter the passcode. The connection drops while the phone restarts and recovers by itself."
-            )
-        );
-        let ok = wait_until(Duration::from_secs(900), Duration::from_secs(10), || async {
-            match Device::find(udid.as_deref()).await {
-                Ok(d) => d.developer_mode_enabled().await.unwrap_or(false),
-                Err(_) => false,
-            }
-        })
-        .await;
-        if !ok {
-            bail!(
-                "{}",
-                ictl_l10n::tr!("15 分钟内没检测到开发者模式打开", "Developer Mode not turned on within 15 minutes")
-            );
-        }
-        println!("{}", ictl_l10n::tr!("  已打开", "  Turned on"));
-    }
-
-    // Enabling Developer Mode can reboot the phone and change its usbmuxd device ID.
-    let device = Device::find(udid.as_deref()).await?;
-    let persisted = snapshot(socket).await?.persisted;
-    let reuse_wda = if persisted.wda_bundle.is_some() {
-        let profiles = device.installed_profiles().await.context(ictl_l10n::tr!(
-            "检查手机上的 WDA 描述文件失败，请保持手机解锁后重试",
-            "Could not check the installed WDA profile; keep the phone unlocked and retry"
-        ))?;
-        let apps = device.list_apps(false).await.context(ictl_l10n::tr!(
-            "检查手机上已安装的 WDA 失败，请保持手机解锁后重试",
-            "Could not check the installed WDA app; keep the phone unlocked and retry"
-        ))?;
-        installed_wda_is_reusable(&persisted, &apps, &profiles, &device.udid, std::time::SystemTime::now())
-    } else {
-        false
-    };
-    if reuse_wda {
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "[4/6] 已安装的 WDA 签名有效，直接复用",
-                "[4/6] Reusing installed WDA with a valid provisioning profile"
-            )
-        );
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "[5/6] 跳过 Apple ID 登录、重签和安装",
-                "[5/6] Skipping Apple ID sign-in, signing and installation"
-            )
-        );
-    } else {
-        println!("{}", ictl_l10n::tr!("[4/6] 登录 Apple ID", "[4/6] Apple ID sign-in"));
-        match account_dir(&cli.data_dir).selected_email().await {
-            Ok(e) => println!("{}", ictl_l10n::trf!("  已登录 {e}", "  Signed in as {e}")),
-            Err(_) => login(&cli.data_dir, None).await?,
-        }
-
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "[5/6] 注册设备、签名 WDA 并安装到手机（手机要保持解锁）",
-                "[5/6] Registering the device, signing WDA and installing it on the phone (keep the phone unlocked)"
-            )
-        );
-        // 前几步直接问 usbmuxd，重签却由守护进程做：它每 10 秒巡检一次才认到手机。手机刚重启完、usbmuxd 刚重启时
-        // 这里会先看到手机，马上请求重签就报「手机未连接」，所以先等守护进程认到同一台
-        let target = device.udid.clone();
-        let seen = wait_until(Duration::from_secs(60), Duration::from_secs(2), || async {
-            snapshot(socket).await.is_ok_and(|s| {
-                s.state != ictl_daemon::machine::DeviceState::Absent
-                    && s.device.as_ref().is_none_or(|d| d.udid == target)
-            })
-        })
-        .await;
-        if !seen {
-            bail!(
-                "{}",
-                ictl_l10n::trf!(
-                    "守护进程 1 分钟内没认到手机 {}，运行 iphone-control doctor 看看卡在哪",
-                    "The daemon didn't pick up the phone {} within a minute; run iphone-control doctor to see where it is stuck",
-                    device.udid
-                )
-            );
-        }
-        print_text(socket, Request::Resign { force: true }).await?;
-    }
-
-    println!("{}", ictl_l10n::tr!("[6/6] 等待 WDA 启动", "[6/6] Waiting for WDA to start"));
-    if !reuse_wda {
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "  首次安装:在手机 设置 → 通用 → VPN 与设备管理 里找到你的 Apple ID,点「信任」(需要联网)。",
-                "  First install: on the phone, open Settings → General → VPN & Device Management, find your Apple ID and tap “Trust” (needs internet)."
-            )
-        );
-    }
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "  如果弹出「为 XCTest 输入 iPhone 密码」,输入锁屏密码。",
-            "  If “Enter iPhone passcode for XCTest” appears, enter the passcode."
-        )
-    );
-    // Print each daemon state change (failure reasons, trust or passcode prompts) instead of
-    // waiting silently for up to 10 minutes.
-    let shown = std::cell::RefCell::new(String::new());
-    let shown = &shown;
-    let device = &device;
-    let ready = wait_until(Duration::from_secs(600), Duration::from_secs(10), move || async move {
-        let Ok(s) = snapshot(socket).await else { return false };
-        let ready = s.state == ictl_daemon::machine::DeviceState::Ready
-            && s.device.as_ref().is_some_and(|d| d.udid == device.udid);
-        let status = s.state.describe();
-        if !ready && *shown.borrow() != status {
-            println!("  {}{status}", ictl_l10n::tr!("状态：", "Status: "));
-            *shown.borrow_mut() = status;
-        }
-        ready
-    })
-    .await;
-    println!(
-        "  {}",
-        if ready {
-            ictl_l10n::tr!("WDA 就绪", "WDA ready")
-        } else {
-            ictl_l10n::tr!(
-                "10 分钟内 WDA 没就绪,运行 iphone-control doctor 看看卡在哪",
-                "WDA wasn't ready within 10 minutes; run iphone-control doctor to see where it is stuck"
-            )
-        }
-    );
-
-    println!("{}", ictl_l10n::tr!("\n可选设置", "\nOptional"));
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "  通知:填 TG_* 或 BARK_*(容器部署在 .env 里,然后重建容器;从源码运行在守护进程的环境文件里,然后重启它)",
-            "  Notifications: set TG_* or BARK_* (container: in .env, then recreate the container; source install: in the daemon's env file, then restart it)"
-        )
-    );
-    println!(
-        "{}",
-        ictl_l10n::tr!("  自动解锁:iphone-control passcode set", "  Auto-unlock: iphone-control passcode set")
-    );
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "  注册到 Claude Code:iphone-control mcp-config",
-            "  Register with Claude Code: iphone-control mcp-config"
-        )
-    );
-    println!();
-    print_text(socket, Request::Doctor).await
-}
-
-/// 显式开启：127.0.0.1:port → 手机上的 WDA 8100。只绑本机回环地址。
-/// 容器用 host 网络，所以这就是宿主机的回环地址：本机的其他用户、浏览器里的网页都能访问到，而 WDA 没有认证。
-/// 浏览器那条路（DNS rebinding）靠检查 Host 头挡住；本机其他用户挡不住，用完就停。
-async fn wda_bridge(socket: &Path, port: u16) -> anyhow::Result<()> {
-    // 和守护进程控制同一台（WDA 只在那台上跑着）
-    let target = target_device(socket, None).await?;
-    let device = ictl_device::Device::find(Some(&target.udid)).await?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    println!(
-        "{}",
-        ictl_l10n::trf!(
-            "WDA 桥接 127.0.0.1:{port} → 手机 {} 的 8100 端口（Ctrl-C 停止）",
-            "WDA bridge 127.0.0.1:{port} → port 8100 on phone {} (Ctrl-C to stop)",
-            device.udid
-        )
-    );
-    println!(
-        "{}",
-        ictl_l10n::tr!(
-            "注意：本机所有用户都能经这个端口控制手机（WDA 没有认证），用完就停掉。",
-            "Note: every user on this machine can control the phone through this port (WDA has no authentication); stop it when you're done."
-        )
-    );
-    loop {
-        let (client, _) = listener.accept().await?;
-        let device = device.clone();
-        tokio::spawn(async move {
-            if let Err(e) = bridge_conn(client, &device).await {
-                tracing::warn!("桥接连接出错：{e}");
-            }
-        });
-    }
-}
-
-/// 先读到第一个请求的头部，Host 必须是本机回环地址才转发：恶意网页借 DNS rebinding 发到 127.0.0.1 的请求，
-/// Host 头是它自己的域名
-async fn bridge_conn(mut client: tokio::net::TcpStream, device: &ictl_device::Device) -> anyhow::Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut head = Vec::new();
-    let mut buf = [0u8; 4096];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
-        if head.len() > 64 * 1024 {
-            bail!("{}", ictl_l10n::tr!("请求头太长", "request headers too long"));
-        }
-        let n = client.read(&mut buf).await?;
-        if n == 0 {
-            return Ok(());
-        }
-        head.extend_from_slice(&buf[..n]);
-    }
-    if !host_is_loopback(&head) {
-        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
-        return Ok(());
-    }
-    let mut remote = device.connect_port(8100).await?;
-    remote.write_all(&head).await?;
-    tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
-    Ok(())
-}
-
-/// HTTP 请求头里的 Host 是不是 localhost / 127.0.0.1 / [::1]（端口不限）
-fn host_is_loopback(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(head);
-    let Some(host) = text.split("\r\n").skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
-    }) else {
-        return false;
-    };
-    let name = match host.strip_prefix('[') {
-        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or_default()),
-        None => host.split(':').next().unwrap_or_default().to_owned(),
-    };
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{host_is_loopback, installed_wda_is_reusable};
-    use ictl_daemon::core::Persisted;
-    use ictl_device::AppInfo;
-    use std::time::{Duration, UNIX_EPOCH};
+    use super::mcp_command;
 
+    /// The viewer's settings come from the settings file as environment variables (also for the viewer service):
+    /// `IPHONE_CONTROL_VIEWER_LAN=1` turns `--lan` on. A plain flag only took true/false, so the service didn't start
+    /// `--url` anywhere in `task …`, or from IPHONE_CONTROL_URL (which `task run --url` gives its command), and for
+    /// `mcp`
+    /// Given a token file, the server works for that task or doesn't start: an empty one isn't "no task"
     #[test]
-    fn setup_reuses_only_an_installed_wda_with_a_valid_matching_device_profile() {
-        let bundle = "com.facebook.WebDriverAgentRunner.xctrunner.TEAM1";
-        let persisted =
-            Persisted { wda_bundle: Some(bundle.into()), team_id: Some("TEAM1".into()), ..Default::default() };
-        let app = AppInfo { name: "WebDriverAgentRunner".into(), bundle_id: bundle.into() };
-        let profile = |team: &str, device: &str, expires: &str| {
-            format!(
-                r#"<?xml version="1.0"?><plist version="1.0"><dict>
-            <key>ExpirationDate</key><date>{expires}</date>
-            <key>ProvisionedDevices</key><array><string>{device}</string></array>
-            <key>Entitlements</key><dict><key>application-identifier</key><string>{team}.{bundle}</string></dict>
-            </dict></plist>"#
-            )
-            .into_bytes()
-        };
-        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        let valid = profile("TEAM1", "fixture-device", "2099-01-01T00:00:00Z");
-        assert!(installed_wda_is_reusable(
-            &persisted,
-            std::slice::from_ref(&app),
-            std::slice::from_ref(&valid),
-            "fixture-device",
-            now
-        ));
-        assert!(!installed_wda_is_reusable(&persisted, &[], std::slice::from_ref(&valid), "fixture-device", now));
-        assert!(!installed_wda_is_reusable(&persisted, std::slice::from_ref(&app), &[], "fixture-device", now));
-        for profile in [
-            profile("TEAM1", "fixture-device", "2000-01-01T00:00:00Z"),
-            profile("TEAM2", "fixture-device", "2099-01-01T00:00:00Z"),
-            profile("TEAM1", "different-device", "2099-01-01T00:00:00Z"),
-        ] {
-            assert!(!installed_wda_is_reusable(
-                &persisted,
-                std::slice::from_ref(&app),
-                &[profile],
-                "fixture-device",
-                now
-            ));
+    fn an_empty_task_token_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ictl-token-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("t.token");
+        for (content, ok) in [("", false), (" \n\t", false), ("abc\n", true)] {
+            std::fs::write(&f, content).unwrap();
+            assert_eq!(super::read_task_token(&f).ok().as_deref(), ok.then_some("abc"), "{content:?}");
         }
-        assert!(!installed_wda_is_reusable(&Persisted::default(), &[app], &[valid], "fixture-device", now));
+        assert!(super::read_task_token(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn bridge_only_accepts_loopback_host() {
-        assert!(host_is_loopback(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:8100\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nHost: [::1]:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: evil.example:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\n\r\n"));
+    fn the_remote_viewer_from_a_flag_or_the_environment() {
+        use clap::Parser;
+        let task = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
+            Some(super::Command::Task { url, .. }) => url,
+            _ => panic!("not task"),
+        };
+        let mcp = |args: &[&str]| match super::Cli::try_parse_from(args).unwrap().command {
+            Some(super::Command::Mcp { url, .. }) => url,
+            _ => panic!("not mcp"),
+        };
+        // SAFETY: only this test sets this variable
+        unsafe { std::env::remove_var(ictl_daemon::protocol::env::URL) };
+        assert_eq!(task(&["i", "task", "pause", "abc"]), None);
+        assert_eq!(mcp(&["i", "mcp"]), None, "the local stdio server, as before");
+        assert_eq!(task(&["i", "task", "--url", "https://a:1", "pause", "abc"]).as_deref(), Some("https://a:1"));
+        assert_eq!(task(&["i", "task", "approve", "abc", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
+        assert_eq!(mcp(&["i", "mcp", "--url", "https://a:1"]).as_deref(), Some("https://a:1"));
+        // the token file is for the local server only: never silently dropped for a bridge
+        let both = ["i", "mcp", "--url", "https://a:1", "--task-token-file", "/x/t.token"];
+        assert!(super::Cli::try_parse_from(both).is_err());
+        assert!(super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_ok());
+        unsafe { std::env::set_var(ictl_daemon::protocol::env::URL, "https://b:2") };
+        assert!(
+            super::Cli::try_parse_from(["i", "mcp", "--task-token-file", "/x/t.token"]).is_err(),
+            "nor for one from the environment"
+        );
+        assert_eq!(task(&["i", "task", "finish", "done"]).as_deref(), Some("https://b:2"));
+        assert_eq!(mcp(&["i", "mcp"]).as_deref(), Some("https://b:2"));
+        unsafe { std::env::remove_var(ictl_daemon::protocol::env::URL) };
+    }
+
+    #[test]
+    fn viewer_settings_from_the_environment() {
+        use clap::Parser;
+        let parse = |lan: Option<&str>| {
+            // SAFETY: only this test sets these variables
+            unsafe {
+                match lan {
+                    Some(v) => std::env::set_var(ictl_daemon::protocol::env::VIEWER_LAN, v),
+                    None => std::env::remove_var(ictl_daemon::protocol::env::VIEWER_LAN),
+                }
+                std::env::set_var(ictl_daemon::protocol::env::VIEWER_PORT, "8202");
+                std::env::set_var(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS, "nas.example,nas2");
+            }
+            match super::Cli::try_parse_from(["iphone-control", "viewer"]).map(|c| c.command) {
+                Ok(Some(super::Command::Viewer { port, lan, lan_hosts, action: None, .. })) => (port, lan, lan_hosts),
+                other => panic!("{lan:?}: {:?}", other.err()),
+            }
+        };
+        for v in ["1", "yes", "on", "true"] {
+            assert!(parse(Some(v)).1, "{v}");
+        }
+        for v in ["0", "no", "off", "false"] {
+            assert!(!parse(Some(v)).1, "{v}");
+        }
+        assert_eq!(parse(None), (8202, false, vec!["nas.example".to_owned(), "nas2".to_owned()]));
+        unsafe {
+            std::env::remove_var(ictl_daemon::protocol::env::VIEWER_PORT);
+            std::env::remove_var(ictl_daemon::protocol::env::VIEWER_LAN_HOSTS);
+        }
+    }
+    use ictl_l10n::{Lang, with_lang};
+    use std::path::Path;
+
+    /// Only the commands that print once and end get SIGPIPE's default disposition back
+    #[test]
+    fn sigpipe_default_only_for_commands_that_print_and_end() {
+        use super::{Cli, prints_and_exits};
+        use clap::Parser;
+
+        let prints = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("iphone-control").chain(args.iter().copied())).unwrap();
+            prints_and_exits(cli.command.as_ref())
+        };
+        for args in [&["status"][..], &["doctor"], &["devices"], &["mcp-config"], &["update", "check", "--json"]] {
+            assert!(prints(args), "{args:?}");
+        }
+        for args in [
+            &["daemon"][..],
+            &["mcp"],
+            &["viewer"],
+            &["wda-bridge"],
+            &["update"],
+            &["update", "apply"],
+            &["service", "restart"],
+            &["setup"],
+            &[],
+        ] {
+            assert!(!prints(args), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn update_accepts_no_subcommand_and_preserves_read_only_check() {
+        use super::{Cli, Command, UpdateAction};
+        use clap::Parser;
+
+        let parse = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(matches!(parse(&["iphone-control", "update"]), Some(Command::Update { action: None, yes: false })));
+        assert!(matches!(
+            parse(&["iphone-control", "update", "-y"]),
+            Some(Command::Update { action: None, yes: true })
+        ));
+        assert!(matches!(
+            parse(&["iphone-control", "update", "check", "--json"]),
+            Some(Command::Update { action: Some(UpdateAction::Check { json: true }), .. })
+        ));
+        assert!(Cli::try_parse_from(["iphone-control", "update", "rollback"]).is_err(), "rollback was removed");
+    }
+
+    /// 英文时注册命令带上语言（MCP 客户端不带用户 shell 的环境）；中文时不带
+    #[test]
+    fn mcp_config_carries_english() {
+        let cmd = |l| with_lang(l, || mcp_command(Path::new("/b/iphone-control"), Path::new("/s"), None));
+        assert_eq!(cmd(Lang::Zh), "claude mcp add iphone -s user -- /b/iphone-control --socket /s mcp --local");
+        assert_eq!(
+            cmd(Lang::En),
+            "claude mcp add iphone -s user -e IPHONE_CONTROL_LANG=en -- /b/iphone-control --socket /s mcp --local"
+        );
+        let named = with_lang(Lang::Zh, || mcp_command(Path::new("/b/i"), Path::new("/run/ipad.sock"), Some("ipad")));
+        assert_eq!(named, "claude mcp add iphone-ipad -s user -- /b/i --socket /run/ipad.sock mcp --local");
+    }
+
+    /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the
+    /// same, and an argument that isn't UTF-8 doesn't stop it
+    #[test]
+    fn local_mcp_is_found_only_for_mcp() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let found = |args: &[&str]| super::invocation(args.iter().map(OsString::from)).local;
+        assert!(found(&["mcp", "--task-token-file", "/t"]));
+        assert!(found(&["mcp", "--task-token-file=/t"]));
+        assert!(found(&["mcp", "--local"]));
+        assert!(found(&["--socket", "/s.sock", "--data-dir=/d", "mcp", "--task-token-file", "/t"]));
+        assert!(found(&["--instance", "ipad", "--socket=/s", "mcp", "--local"]));
+        assert!(!found(&["mcp"]));
+        assert!(!found(&["task", "run", "--", "echo", "--task-token-file"]), "another command's argument");
+        assert!(!found(&["--socket", "mcp", "status", "--local"]), "a root option's value isn't the command");
+        assert!(!found(&["mcp", "--ca", "--task-token-file"]), "an option's value");
+        let odd =
+            vec![OsString::from("mcp"), OsString::from_vec(vec![0xff, 0xfe]), OsString::from("--task-token-file=/t")];
+        assert!(super::invocation(odd).local);
+    }
+
+    /// The root options that decide which settings are read, in either form; none after the command
+    #[test]
+    fn the_instance_and_socket_are_read_before_the_command() {
+        use std::ffi::OsString;
+        let inv = |args: &[&str]| super::invocation(args.iter().map(OsString::from));
+        let i = inv(&["--instance", "ipad", "--socket=/s", "--data-dir", "/d", "status"]);
+        assert_eq!(i.instance.as_deref(), Some("ipad"));
+        assert_eq!(i.socket.as_deref(), Some(Path::new("/s")));
+        assert_eq!(i.data_dir.as_deref(), Some(Path::new("/d")));
+        assert_eq!(inv(&["--instance=phone", "devices"]).instance.as_deref(), Some("phone"));
+        assert!(inv(&["daemon"]).service && inv(&["--data-dir", "/d", "viewer"]).service, "a service's role");
+        assert!(!inv(&["status"]).service && !inv(&["mcp"]).service);
+        let after = inv(&["task", "run", "--instance", "x"]);
+        assert!(after.instance.is_none() && after.socket.is_none());
+        use clap::Parser;
+        assert!(super::Cli::try_parse_from(["i", "--instance", "ipad", "status"]).is_ok(), "clap takes it too");
+        assert!(super::Cli::try_parse_from(["i", "mcp", "--local", "--url", "https://a:1"]).is_err());
     }
 }

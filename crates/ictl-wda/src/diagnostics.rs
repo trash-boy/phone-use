@@ -78,6 +78,11 @@ impl RunnerDiagnostics {
             process_time: None,
         })))
     }
+    /// An attached background process has a known PID but no XCTest observer owned by this host.
+    pub fn detached_process(&self, pid: u64) {
+        lock_unpoisoned(&self.0).snapshot.phone_pid = Some(pid);
+        self.event("wda_background_attached");
+    }
     pub fn snapshot(&self) -> RunnerSnapshot {
         let s = lock_unpoisoned(&self.0);
         let mut snapshot = s.snapshot.clone();

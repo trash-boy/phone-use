@@ -21,7 +21,7 @@
     "src/lib.rs": "1ed6976e8658799a87e5e342cf283e4f93fc45525f1713a8ff15473c44a28fc4"
   },
   "modifiedFiles": {
-    "Cargo.toml": "b952d122c58191eb3e882ecbaed61135ec39422d8a79a297a3c37a583c2e197f",
-    "src/lib.rs": "422b21d7c984aad02bc64686b7d4565b4cceffc1632b1784305fae4ee43e8e01"
+    "Cargo.toml": "74f22766852a6fb2eb262b3d29adbc1cf2e76d7155c8661b6dd5e81b48f9cb7e",
+    "src/lib.rs": "581a8f3d4cb8eda97c253b2fd98d707be3a89d6e854386103e8f39f50eb4f2be"
   }
 }

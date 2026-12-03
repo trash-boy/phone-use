@@ -1,6 +1,6 @@
 //! `iphone-control debug …`：真机诊断（`--features debug-cmds` 才编译）。直接调用设备层和 WDA 客户端，
 //! 不经守护进程。`wda`、`e2e` 会启动 XCTest、`hid` 会开屏幕媒体流，和守护进程同时跑会互相干扰：
-//! 先停掉守护进程（例如在另一个只跑 usbmuxd 的容器里运行）。
+//! 先停掉守护进程。
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -30,8 +30,31 @@ enum Check {
     },
     /// 2. HID：媒体流 + universalhidservice tap，再按 Home（以截图对比为准，调用成功不代表生效）
     Hid { x: f64, y: f64 },
+    /// 2a. HID 键盘：逐键输入美式键盘按得出来的文字（先在手机上点中一个输入框，以截图为准）
+    Type { text: String },
+    /// 2b. HID 粘贴：存下剪贴板、写入文字、按 Cmd-V，等一会再还原剪贴板（先在手机上点中一个输入框；
+    /// 手机会弹「允许粘贴」，要在还原之前点掉，以截图为准）
+    Paste {
+        text: String,
+        /// 按完 Cmd-V 后等几秒还原剪贴板
+        #[arg(long, default_value_t = 30)]
+        restore_after: u64,
+    },
+    /// 2c. 不经 WDA 读界面（remoteAXService，iOS 27 起）：打印用时、元素和 SpringBoard 盖在上面的东西，
+    /// 把转成的 WDA 式 XML 存到 `out`（含屏幕文字，用完删）。`watch` 秒内每次推送都再读一次
+    AxScreen {
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        watch: u64,
+        /// 每秒重新读一次（走一遍树），不等推送
+        #[arg(long)]
+        dump: bool,
+    },
     /// 3. 截图：screencaptureservice PNG
     Screenshot { out: PathBuf },
+    /// 3a. 截屏服务认哪些格式名（`requestedFormat`）：逐个试，打印大小、用时和文件头，或手机的报错
+    ShotFormats { formats: Vec<String> },
     /// 4. 隧道稳定性：同一条隧道持续截图 N 分钟
     Soak {
         #[arg(long, default_value_t = 30)]
@@ -80,13 +103,17 @@ fn check(step: &str, t0: Instant, ok: bool, detail: String) -> anyhow::Result<()
     }
 }
 
-async fn e2e(device: &Device, bundle_id: &str, out: &std::path::Path) -> anyhow::Result<()> {
+async fn e2e(device: &Device, legacy_ddi: bool, bundle_id: &str, out: &std::path::Path) -> anyhow::Result<()> {
     let t = Instant::now();
     let mut tunnel = device.open_tunnel().await?;
     check(ictl_l10n::tr!("建隧道", "open tunnel"), t, true, String::new())?;
 
     let t = Instant::now();
-    let ddi = tunnel.ddi_mounted().await?;
+    let ddi = if legacy_ddi {
+        device.legacy_ddi_mounted().await?.then(|| "personalized".to_owned())
+    } else {
+        tunnel.ddi_mounted().await?
+    };
     check(
         ictl_l10n::tr!("开发者镜像", "developer disk image"),
         t,
@@ -166,7 +193,7 @@ async fn e2e_with_wda(
     // HID 路线：同样的点击和 Home，以 WDA 的前台 App 判断是否生效
     let screen = wda.screen_size().await?;
     let t = Instant::now();
-    let hid = tunnel.hid(screen).await?;
+    let hid = tunnel.hid(screen, ictl_device::FULL_BITRATE).await?;
     check(ictl_l10n::tr!("打开 HID 会话", "open HID session"), t, true, String::new())?;
     let r = async {
         let t = Instant::now();
@@ -191,13 +218,39 @@ async fn e2e_with_wda(
 
 pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
     let device = Device::find(udid).await?;
+    // the device's lease for as long as this runs: not while a daemon (of any instance) controls it
+    // (docs/dev/multi-instance-plan.md 4.5)
+    let _lease = match ictl_daemon::lease::try_claim(
+        &crate::client::devices_dir(),
+        &device.udid,
+        ictl_daemon::lease::Holder::probe("debug"),
+    )? {
+        ictl_daemon::lease::Claim::Got(l) => l,
+        ictl_daemon::lease::Claim::Held(h) => anyhow::bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "{} 正被 {} 使用：先停掉它（debug 会和它争 XCTest、HID）",
+                "{} is in use by {}: stop it first (debug would compete with it for XCTest and HID)",
+                device.udid,
+                h.map(|h| h.by).unwrap_or_else(|| "?".into())
+            )
+        ),
+    };
     let info = device.info().await?;
     println!("{}", ictl_l10n::trf!("手机 {} iOS {}", "Phone {} iOS {}", info.product_type, info.product_version));
     let screen = ScreenSize { width: args.width, height: args.height };
     match args.check {
         Check::Ddi { restore_dir, url } => {
+            // iOS 17–18: the classic personalized image through mobile_image_mounter, in `<restore_dir>/personalized`
+            let legacy = ictl_device::ddi::legacy(info.major_version());
+            let files = ictl_device::ddi::files_for(legacy);
             let mut t = device.open_tunnel().await?;
-            match t.ddi_mounted().await? {
+            let mounted = if legacy {
+                device.legacy_ddi_mounted().await?.then(|| "personalized".to_owned())
+            } else {
+                t.ddi_mounted().await?
+            };
+            match mounted {
                 Some(v) => println!(
                     "{}",
                     ictl_l10n::trf!(
@@ -206,9 +259,20 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
                     )
                 ),
                 None => {
-                    let dir = ictl_device::ddi::ensure_cache(&restore_dir, &url).await?;
                     let t0 = Instant::now();
-                    let v = t.mount_ddi(&dir).await?;
+                    let v = if legacy {
+                        let dir = ictl_device::ddi::ensure_cache(
+                            &restore_dir.join("personalized"),
+                            &ictl_device::ddi::personalized_url(&url),
+                            files,
+                        )
+                        .await?;
+                        device.mount_legacy_ddi(&dir).await?;
+                        "personalized".to_owned()
+                    } else {
+                        let dir = ictl_device::ddi::ensure_cache(&restore_dir, &url, files).await?;
+                        t.mount_ddi(&dir).await?
+                    };
                     println!(
                         "{}",
                         ictl_l10n::trf!(
@@ -219,13 +283,14 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
                     );
                 }
             }
+            t.close().await;
             let t = device.open_tunnel().await?;
             println!("universalhidservice: {}", t.has_service("com.apple.coredevice.hid.universalhidservice"));
         }
         Check::Hid { x, y } => {
             let mut t = device.open_tunnel().await?;
             let r = async {
-                let hid = t.hid(screen).await?;
+                let hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
                 hid.tap(x, y).await?;
                 println!(
                     "{}",
@@ -245,6 +310,134 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
                     "Done: confirm with a screenshot or by eye that it really worked"
                 )
             );
+        }
+        Check::Type { text } => {
+            let mut t = device.open_tunnel().await?;
+            let r = async {
+                let hid = t.hid(screen, ictl_device::FULL_BITRATE).await?;
+                hid.type_ascii(&text).await
+            }
+            .await;
+            t.close().await;
+            r?;
+            println!("{}", ictl_l10n::tr!("已发出按键", "Keys sent"));
+        }
+        Check::Paste { text, restore_after } => {
+            let mut t = device.open_tunnel().await?;
+            let r = async {
+                t.hid(screen, ictl_device::FULL_BITRATE).await?;
+                let pending = t.paste_text(&text).await?;
+                println!(
+                    "{}",
+                    ictl_l10n::trf!(
+                        "已按 Cmd-V：在手机上点「允许粘贴」，{restore_after} 秒后还原剪贴板",
+                        "Cmd-V pressed: tap “Allow Paste” on the phone; the pasteboard is restored in {restore_after} s"
+                    )
+                );
+                tokio::time::sleep(Duration::from_secs(restore_after)).await;
+                Ok::<_, ictl_device::DeviceError>(match pending {
+                    Some(p) => format!("{:?}", t.restore_pasteboard(p).await),
+                    None => {
+                        ictl_l10n::tr!("原来的剪贴板没存下，不还原", "The old pasteboard wasn't saved; not restored")
+                            .into()
+                    }
+                })
+            }
+            .await;
+            t.close().await;
+            println!("{}", r?);
+        }
+        Check::AxScreen { out, watch, dump } => {
+            let mut t = device.open_tunnel().await?;
+            let r = async {
+                let t0 = Instant::now();
+                t.ax().await?;
+                println!("connected in {:.2}s", t0.elapsed().as_secs_f64());
+                let mut after: Option<Instant> = None;
+                let end = Instant::now() + Duration::from_secs(watch);
+                loop {
+                    let s = match after {
+                        Some(_) if dump => {
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            let asked = Instant::now();
+                            let s = t.ax_screen(Duration::from_secs(5), true).await?;
+                            println!("  read in {:.0} ms", asked.elapsed().as_secs_f64() * 1000.0);
+                            s
+                        }
+                        Some(at) => {
+                            let left = end.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+                            if t.ax().await?.wait_push(at, left).await.is_none() {
+                                break;
+                            }
+                            t.ax_screen(Duration::from_secs(5), true).await?
+                        }
+                        None => t.ax_screen(Duration::from_secs(5), true).await?,
+                    };
+                    let xml = ictl_ax::node::to_node(
+                        &s.app,
+                        &s.overlays,
+                        args.width,
+                        args.height,
+                        &Default::default(),
+                        s.springboard_front,
+                    )
+                    .to_xml();
+                    let labelled: Vec<&str> =
+                        s.app.iter().filter(|e| !e.label.is_empty()).map(|e| e.label.as_str()).take(6).collect();
+                    println!(
+                        "{:7.2}s app pid {} with {} elements ({} typed), {} over it: {} | {}",
+                        t0.elapsed().as_secs_f64(),
+                        s.app_pid,
+                        s.app.len(),
+                        s.app.iter().filter(|e| e.xc_type > 0).count(),
+                        s.overlays.len(),
+                        labelled.join(" / "),
+                        s.overlays
+                            .iter()
+                            .filter(|e| !e.label.is_empty())
+                            .map(|e| e.label.as_str())
+                            .take(6)
+                            .collect::<Vec<_>>()
+                            .join(" / "),
+                    );
+                    if let Some(p) = &out {
+                        std::fs::write(p, &xml)?;
+                    }
+                    if Instant::now() >= end {
+                        break;
+                    }
+                    after = Some(s.at);
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            t.close().await;
+            r?;
+        }
+        Check::ShotFormats { formats } => {
+            let mut t = device.open_tunnel().await?;
+            for i in 0..3 {
+                let t0 = Instant::now();
+                let png = t.screenshot_png().await?;
+                println!(
+                    "png #{i} (kept connection after the first): {} bytes in {:.2}s",
+                    png.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            for f in formats {
+                let t0 = Instant::now();
+                match t.screenshot_as(&f).await {
+                    Ok(b) => println!(
+                        "{f}: {} bytes in {:.2}s, starts {:02x?}",
+                        b.len(),
+                        t0.elapsed().as_secs_f64(),
+                        &b[..b.len().min(4)]
+                    ),
+                    Err(e) => println!("{f}: {}", e.to_string().chars().take(200).collect::<String>()),
+                }
+            }
+            t.close().await;
         }
         Check::Screenshot { out } => {
             let mut t = device.open_tunnel().await?;
@@ -327,7 +520,7 @@ pub async fn run(udid: Option<&str>, args: DebugArgs) -> anyhow::Result<()> {
         }
         Check::E2e { bundle_id, out } => {
             let t0 = Instant::now();
-            e2e(&device, &bundle_id, &out).await?;
+            e2e(&device, ictl_device::ddi::legacy(info.major_version()), &bundle_id, &out).await?;
             println!(
                 "{}",
                 ictl_l10n::trf!("全部通过，总耗时 {:.1}s", "All passed in {:.1}s", t0.elapsed().as_secs_f64())

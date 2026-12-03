@@ -31,12 +31,15 @@ impl TaskImages {
         });
         images
     }
+    pub fn clear(self) {
+        self.entries.set(vec![]);
+    }
     pub fn ids(self) -> JsValue {
         let ids: Vec<_> = self.entries.get_untracked().into_iter().map(|i| i.id).collect();
         if ids.is_empty() { JsValue::UNDEFINED } else { json(value!(ids)) }
     }
     pub fn add(self, ui: Ui, files: FileList) {
-        if self.uploading.get_untracked() || ui.running() {
+        if self.uploading.get_untracked() {
             return;
         }
         let session = ui.session.with(|s| string(s, "id"));
@@ -106,7 +109,7 @@ impl TaskImages {
         });
     }
     fn remove(self, ui: Ui, id: String) {
-        if self.uploading.get_untracked() || ui.running() {
+        if self.uploading.get_untracked() {
             return;
         }
         let session = ui.session.with(|s| string(s, "id"));
@@ -136,7 +139,7 @@ pub(super) fn ImageInputs(ui: Ui, images: TaskImages) -> impl IntoView {
                 "添加图片"
                 <input type="file" accept="image/jpeg,image/png" multiple
                     aria-label="添加任务图片"
-                    disabled=move || images.uploading.get() || ui.running() || ui.session.with(Value::is_null)
+                    disabled=move || images.uploading.get() || ui.session.with(Value::is_null)
                     on:change=move |event| {
                         if let Some(input) = event.current_target().and_then(|v| v.dyn_into::<HtmlInputElement>().ok()) {
                             if let Some(files) = input.files() { images.add(ui, files); }
@@ -153,7 +156,7 @@ pub(super) fn ImageInputs(ui: Ui, images: TaskImages) -> impl IntoView {
                         <figure>
                             <img src=image.preview alt=image.name.clone() />
                             <figcaption>{image.name}</figcaption>
-                            <button type="button" aria-label="移除图片" disabled=move || images.uploading.get() || ui.running()
+                            <button type="button" aria-label="移除图片" disabled=move || images.uploading.get()
                                 on:click=move |_| images.remove(ui, id.clone())><Icon name="close" /></button>
                         </figure>
                     }

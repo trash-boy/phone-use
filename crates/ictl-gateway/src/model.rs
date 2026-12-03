@@ -124,7 +124,7 @@ impl Model {
             path
         };
         let cc = match backend.as_str() {
-            "" => socket.exists(),
+            "" => true,
             "cc" | "codex" => true,
             "openai" => false,
             _ => anyhow::bail!("LLM_BACKEND must be openai, cc or codex"),
@@ -296,7 +296,7 @@ impl Model {
                     .get("http://localhost/health")
                     .send()
                     .await
-                    .map_err(|_| ApiError::unavailable("CC bridge is unavailable"))?;
+                    .map_err(|_| ApiError::unavailable("Claude Code 暂不可用，请检查 CC 桥接服务"))?;
                 let bytes = bounded_cc_body(response, 4096).await?;
                 let value: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| ApiError::unavailable("CC bridge returned invalid health"))?;
@@ -308,7 +308,7 @@ impl Model {
                 config["aiError"] = json!(if self.bridge == "codex" {
                     "Codex bridge is unavailable"
                 } else {
-                    "CC bridge is unavailable"
+                    "Claude Code 暂不可用，请检查 CC 桥接服务"
                 });
             }
             return config;
@@ -466,13 +466,13 @@ impl Model {
                 if let Some(follow_up) = follow_up {
                     body["followUp"] = json!(follow_up);
                 }
-                let response = self
-                    .client
-                    .post(endpoint)
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|_| ApiError::unavailable("CC bridge request failed"))?;
+                let response = self.client.post(endpoint).json(&body).send().await.map_err(|_| {
+                    ApiError::unavailable(if self.bridge == "codex" {
+                        "Codex bridge is unavailable"
+                    } else {
+                        "Claude Code 暂不可用，请检查 CC 桥接服务"
+                    })
+                })?;
                 let bytes = bounded_cc_body(response, 1024 * 1024).await?;
                 let envelope: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| ApiError::unavailable("CC bridge returned an invalid JSON envelope"))?;
@@ -703,22 +703,66 @@ impl Model {
     }
 }
 
-/// Never expose bridge response bodies or transport details to API consumers.
+/// Only the bounded JSON `error` field is user-visible, after credential redaction.
 async fn bounded_cc_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>> {
-    if !response.status().is_success() {
-        return Err(ApiError::unavailable(format!("CC bridge returned HTTP {}", response.status().as_u16())));
-    }
+    let status = response.status();
+    let success = status.is_success();
+    let limit = if success { limit } else { limit.min(16 * 1024) };
+    let fallback = || ApiError::unavailable(format!("CC bridge returned HTTP {}", status.as_u16()));
     if response.content_length().is_some_and(|length| length > limit as u64) {
-        return Err(ApiError::unavailable("CC bridge response too large"));
+        return Err(if success { ApiError::unavailable("CC bridge response too large") } else { fallback() });
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| ApiError::unavailable("CC bridge request failed"))? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| if success { ApiError::unavailable("CC bridge response failed") } else { fallback() })?
+    {
         if chunk.len() > limit - bytes.len() {
-            return Err(ApiError::unavailable("CC bridge response too large"));
+            return Err(if success { ApiError::unavailable("CC bridge response too large") } else { fallback() });
         }
         bytes.extend_from_slice(&chunk);
     }
+    if !success {
+        let detail = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(sanitize_bridge_error))
+            .filter(|s| !s.is_empty());
+        return Err(detail.map_or_else(fallback, ApiError::unavailable));
+    }
     Ok(bytes)
+}
+
+fn sanitize_bridge_error(input: &str) -> String {
+    use std::sync::LazyLock;
+    static SECRETS: LazyLock<Vec<regex::Regex>> = LazyLock::new(|| {
+        [
+            r"(?s)-----BEGIN [^-]+-----.*?-----END [^-]+-----",
+            r#"(?i)\b(?:authorization|api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|token|secret|password)\b\s*[:=]\s*(?:bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)"#,
+            r"(?i)\bbearer\s+[a-z0-9._~+/-]+=*",
+            r"\b(?:sk-[A-Za-z0-9_-]{6,}|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|ya29\.[A-Za-z0-9_.-]+|xox[baprs]-[A-Za-z0-9-]+)\b",
+            r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+            r"[A-Za-z0-9_+/=-]{32,}",
+            r"(?i)(?:https?://)[^\s/@]+:[^\s/@]+@",
+        ].into_iter().map(|p| regex::Regex::new(p).expect("valid credential redaction pattern")).collect()
+    });
+    let mut safe = input.to_owned();
+    for pattern in SECRETS.iter() {
+        safe = pattern.replace_all(&safe, "[已隐藏]").into_owned();
+    }
+    safe = safe
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = safe.to_ascii_lowercase();
+    if ["quota", "resource_exhausted", "429", "rate limit", "rate_limit", "capacity"].iter().any(|m| lower.contains(m))
+    {
+        safe = format!("模型账号额度已用尽，请稍后重试或在 Magpie 中启用其他账号（{safe}）");
+    }
+    safe.chars().take(300).collect()
 }
 
 // Deliberately names no concrete tool. A concrete example (formerly
@@ -726,7 +770,7 @@ async fn bounded_cc_body(mut response: reqwest::Response, limit: usize) -> Resul
 fn correction_message(error: &str) -> String {
     format!("Your previous reply failed validation: {error}. {CORRECTION_INSTRUCTIONS}")
 }
-const CORRECTION_INSTRUCTIONS: &str = "Return exactly one complete JSON object using the response schema and nothing after it. If your previous reply contained several separate objects, return only the first action you intended, or combine at most 4 predictable actions into one plan object. Keep the tool and arguments you intended when they were valid; otherwise choose the actual tool and arguments from the original tool catalog. An action has type \"action\", a string tool name from the catalog, object args, a string reason and a boolean requiresConfirmation. A plan has type \"plan\" and an actions array of 2 to 4 such actions without type fields. For completion or inability to proceed, use type \"done\" with a string message. Preserve the original task, safety and confirmation requirements. Do not include markdown or extra text.";
+const CORRECTION_INSTRUCTIONS: &str = "Return exactly one complete JSON object using the response schema and nothing after it. If your previous reply contained several separate objects, return only the first action you intended, or combine at most 4 predictable actions into one plan object. Keep the tool and arguments you intended when they were valid; otherwise choose the actual tool and arguments from the original tool catalog. An action has type \"action\", a string tool name from the catalog, object args, a string reason and a boolean requiresConfirmation. A plan has type \"plan\" and an actions array of 2 to 4 such actions without type fields. For completion or inability to proceed, use type \"done\" with a string message. When you need user information or a choice, use type \"ask\" with a string question. Preserve the original task, safety and confirmation requirements. Do not include markdown or extra text.";
 
 fn decode_logged_reply(choice: &Value, attempt: u8, observation_id: &str) -> Result<Value> {
     let mut decoded = DecodeDiagnostics::default();
@@ -746,6 +790,7 @@ fn protocol_decode_category(result: &Result<Value>) -> &'static str {
     match result {
         Ok(action) if action["type"] == "done" => "done",
         Ok(action) if action["type"] == "plan" => "plan",
+        Ok(action) if action["type"] == "ask" => "ask",
         Ok(_) => "action",
         Err(error) if error.message.contains("response was truncated") => "truncated",
         Err(error) if error.message.contains("message.content") => "content_shape",
@@ -1134,6 +1179,15 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
         }
         return Ok(json!({"type":"plan","actions":validated}));
     }
+    if obj.get("type").and_then(Value::as_str) == Some("ask") {
+        if obj.keys().any(|k| !["type", "question"].contains(&k.as_str())) {
+            return Err(invalid_reply("ask only accepts type and question fields"));
+        }
+        if !valid_string(&value["question"], 4000) {
+            return Err(invalid_reply("question must be nonempty text of at most 4000 characters"));
+        }
+        return Ok(value);
+    }
     if obj.get("type").and_then(Value::as_str) == Some("done") {
         if obj.keys().any(|k| !["type", "message"].contains(&k.as_str())) {
             return Err(invalid_reply("done only accepts type and message fields"));
@@ -1144,7 +1198,7 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
         return Ok(value);
     }
     if value["type"] != "action" {
-        return Err(invalid_reply("type must be action or done"));
+        return Err(invalid_reply("type must be action, plan, ask or done"));
     }
     if obj.keys().any(|k| !["type", "tool", "args", "reason", "requiresConfirmation"].contains(&k.as_str())) {
         return Err(invalid_reply("action contains unsupported fields"));
@@ -1210,6 +1264,7 @@ for line in sys.stdin:
         let app = Router::new().route("/chat/completions", post(completion)).with_state(requests.clone());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let model = Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
             ("LLM_BASE_URL".into(), format!("http://{endpoint}")),
             ("LLM_MODEL".into(), "fixture".into()),
             ("LLM_API_KEY".into(), "secret".into()),
@@ -1285,6 +1340,7 @@ for line in sys.stdin:
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
             ("LLM_BASE_URL".into(), format!("http://{}", listener.local_addr().unwrap())),
             ("LLM_MODEL".into(), "fixture".into()),
             ("LLM_API_KEY".into(), "secret".into()),
@@ -1318,6 +1374,7 @@ for line in sys.stdin:
             axum::serve(listener, Router::new().route("/chat/completions", post(completion))).await.unwrap()
         });
         let model = Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
             ("LLM_BASE_URL".into(), format!("http://{endpoint}")),
             ("LLM_MODEL".into(), "fixture".into()),
             ("LLM_API_KEY".into(), "secret".into()),
@@ -1352,6 +1409,7 @@ for line in sys.stdin:
     }
     fn mode_model(endpoint: &str, mode: &str, worker: &std::path::Path) -> Model {
         Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
             ("LLM_BASE_URL".into(), endpoint.to_owned()),
             ("LLM_MODEL".into(), "fixture".into()),
             ("LLM_API_KEY".into(), "secret".into()),

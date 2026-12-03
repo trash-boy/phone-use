@@ -65,6 +65,7 @@ COPY vendor/omnisette/LICENSE /usr/share/licenses/omnisette/LICENSE
 COPY vendor/apple-codesign/LICENSE /usr/share/licenses/apple-codesign/LICENSE
 # usbmuxd 把配对记录写在 /var/lib/lockdown，指到数据目录里，删掉重建容器也不丢
 RUN rm -rf /var/lib/lockdown && ln -s /var/lib/iphone-control/lockdown /var/lib/lockdown
+ENV ICTL_MANAGE_USBMUXD=1
 ENV ICTL_DATA_DIR=/var/lib/iphone-control
 # 截图处理时临时分配几十 MB；glibc 默认按线程开很多 arena，释放后也不还给系统，看起来像内存涨了不回落
 ENV MALLOC_ARENA_MAX=2

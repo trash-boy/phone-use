@@ -1,4 +1,4 @@
-//! 工具调用（工具名 + JSON 参数）→ 守护进程 [`Request`]。MCP 和网关共用这一份参数检查。
+//! 工具调用（工具名 + JSON 参数）→ 守护进程 [`Request`]。网关保留严格类型与 URL 策略，适配上游原生请求。
 //!
 //! 两种口径（[`ArgPolicy`]）只在「怎么读参数」和「允许打开哪些网址」上不同，取值范围一律按严格的来：
 //! - [`ArgPolicy::Compatible`]：本机 MCP。与 toolkit 一致，写成字符串的数字、`"true"`/`"false"` 照收；
@@ -196,6 +196,14 @@ impl Args<'_> {
         Ok(n)
     }
 
+    fn count(&mut self) -> Result<u32, ToolArgError> {
+        let count = self.integer("count", 1, crate::MAX_TAP_COUNT as u64)?;
+        if count == 0 {
+            return Err(ToolArgError::OutOfRange { key: "count", min: 1., max: crate::MAX_TAP_COUNT as f64 });
+        }
+        Ok(count as u32)
+    }
+
     fn coordinate(&mut self, key: &'static str) -> Result<f64, ToolArgError> {
         self.number_in(key, None, MAX_COORDINATE)
     }
@@ -284,13 +292,15 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
             filter: a.text("filter", Some(""), MAX_TEXT)?,
             limit: a.integer("limit", 150, MAX_LIMIT)? as usize,
             max_age_ms: 0,
-            snapshot_timeout_ms: 0,
+            keep_locked: false,
         },
-        "iphone_tap" => Request::Tap { x: a.coordinate("x")?, y: a.coordinate("y")? },
+        "iphone_tap" => Request::Tap { x: a.coordinate("x")?, y: a.coordinate("y")?, count: a.count()? },
         "iphone_tap_element" => Request::TapElement {
             text: a.text("text", None, MAX_TEXT)?,
             index: a.integer("index", 0, MAX_INDEX)? as usize,
             max_age_ms: 0,
+            scroll: None,
+            selector: Default::default(),
         },
         "iphone_long_press" => Request::LongPress {
             x: a.coordinate("x")?,
@@ -301,8 +311,17 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
             from: (a.coordinate("from_x")?, a.coordinate("from_y")?),
             to: (a.coordinate("to_x")?, a.coordinate("to_y")?),
             seconds: a.number_in("seconds", Some(0.3), MAX_GESTURE_SECONDS)?,
+            hold: a.number_in("hold", Some(0.0), MAX_GESTURE_SECONDS)?,
         },
-        "iphone_type_text" => Request::TypeText { text: a.text("text", None, MAX_TEXT)?, submit: a.boolean("submit")? },
+        "iphone_type_text" => {
+            let text = a.text("text", None, MAX_TEXT)?;
+            let submit = a.boolean("submit")?;
+            if a.boolean("replace")? {
+                Request::ReplaceText { text, submit }
+            } else {
+                Request::TypeText { text, submit }
+            }
+        }
         "iphone_press_button" => {
             let button = a.text("button", None, MAX_TEXT)?;
             if !BUTTONS.contains(&button.as_str()) {
@@ -332,7 +351,7 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
             if text.is_empty() {
                 return Err(ToolArgError::Empty("text"));
             }
-            Request::WaitFor { text, timeout_ms: (secs * 1000.0).floor() as u64 }
+            Request::WaitFor { text, timeout_ms: (secs * 1000.0).floor() as u64, selector: Default::default() }
         }
         "iphone_list_devices" => Request::ListDevices,
         "iphone_select_device" => Request::SelectDevice { device: a.text("device", None, MAX_APP)? },
@@ -358,7 +377,10 @@ mod tests {
     #[test]
     fn values_are_bounded_under_both_policies() {
         for policy in [ArgPolicy::Compatible, ArgPolicy::Strict] {
-            assert_eq!(call("iphone_tap", json!({"x": 2, "y": 3}), policy), Ok(Request::Tap { x: 2.0, y: 3.0 }));
+            assert_eq!(
+                call("iphone_tap", json!({"x": 2, "y": 3}), policy),
+                Ok(Request::Tap { x: 2.0, y: 3.0, count: 1 })
+            );
             for bad in [json!({"x": -1, "y": 3}), json!({"x": 1e300, "y": 3}), json!({"x": 1})] {
                 assert!(call("iphone_tap", bad, policy).is_err());
             }
@@ -404,7 +426,13 @@ mod tests {
         let c = ArgPolicy::Compatible;
         assert_eq!(
             call("iphone_tap_element", json!({"text": "设置", "index": "2", "then": "elements"}), c),
-            Ok(Request::TapElement { text: "设置".into(), index: 2, max_age_ms: 0 })
+            Ok(Request::TapElement {
+                text: "设置".into(),
+                index: 2,
+                max_age_ms: 0,
+                scroll: None,
+                selector: Default::default()
+            })
         );
         assert_eq!(
             call("iphone_type_text", json!({"text": "a", "submit": "TRUE"}), c),

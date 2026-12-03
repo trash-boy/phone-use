@@ -1,5 +1,7 @@
 """Stdlib-only tests; subprocess fixtures never invoke the authenticated CLI."""
 import asyncio
+import contextlib
+import io
 import importlib.util
 import json
 import os
@@ -22,6 +24,13 @@ FAKE = '''#!/usr/bin/env python3
 import json, os, subprocess, sys, time
 args = sys.argv[1:]
 model = args[args.index('--model') + 1]
+quota_spawn = 0
+if model.startswith('quota-'):
+    from pathlib import Path
+    count_file = Path('quota-spawns')
+    quota_spawn = int(count_file.read_text()) + 1 if count_file.exists() else 1
+    count_file.write_text(str(quota_spawn))
+turn_number = 0
 if model in ('sleep', 'descendant'):
     if model == 'descendant':
         child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
@@ -39,13 +48,33 @@ if model == 'stderr-overflow':
 if model == 'failure':
     sys.stderr.write('SECRET AUTH PAYLOAD')
     sys.exit(1)
-message = json.loads(sys.stdin.readline())
-system_file = args[args.index('--system-prompt-file') + 1] if '--system-prompt-file' in args else None
-system = open(system_file).read() if system_file else args[args.index('--system-prompt') + 1]
-reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
-         'nested': [os.environ.get('CLAUDECODE'), os.environ.get('CLAUDE_CODE_ENTRYPOINT')],
-         'auth': os.environ.get('BRIDGE_TEST_AUTH'), 'system_file': system_file, 'system_length': len(system)}
-print(json.dumps({'type': 'result', 'result': json.dumps(reply)}))
+for line in sys.stdin:
+    message = json.loads(line)
+    turn_number += 1
+    if model.startswith('quota-'):
+        with open('quota-attempts.jsonl', 'a') as log:
+            log.write(json.dumps({'pid': os.getpid(), 'message': message}) + '\\n')
+        if model == 'quota-always' or quota_spawn == 1 and (model == 'quota-once' or turn_number == 2):
+            print(json.dumps({'type': 'result', 'is_error': True, 'subtype': 'error_during_execution',
+                              'result': 'RESOURCE_EXHAUSTED 429: account quota / capacity reached'}), flush=True)
+            continue
+    system_file = args[args.index('--system-prompt-file') + 1] if '--system-prompt-file' in args else None
+    system = open(system_file).read() if system_file else args[args.index('--system-prompt') + 1]
+    reply = {'args': args, 'message': message, 'cwd': os.getcwd(), 'pid': os.getpid(),
+             'nested': [os.environ.get('CLAUDECODE'), os.environ.get('CLAUDE_CODE_ENTRYPOINT')],
+             'auth': os.environ.get('BRIDGE_TEST_AUTH'), 'system_file': system_file, 'system_length': len(system)}
+    text = json.dumps(reply)
+    if model == 'prose':
+        text = 'Here is the next step:\\n' + text + '\\nGood luck.'
+    elif model in ('retry', 'never'):
+        first = message['message']['content'][0].get('text', '')
+        if model == 'never' or not first.startswith('Your previous reply was not'):
+            text = 'I will tap the button now.'
+    elif model == 'error-result':
+        print(json.dumps({'type': 'result', 'subtype': 'error_during_execution', 'is_error': True,
+                          'result': 'upstream failed'}), flush=True)
+        continue
+    print(json.dumps({'type': 'result', 'result': text}), flush=True)
 '''
 
 
@@ -88,6 +117,15 @@ class ParsingTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(bridge.BridgeError) as error:
                 bridge.translate_plan(body)
             self.assertEqual(error.exception.status, 400)
+
+    def test_quota_markers_only_classify_error_results(self):
+        for marker in ["quota", "RESOURCE_EXHAUSTED", "429", "Rate Limit", "capacity"]:
+            with self.subTest(marker=marker), self.assertRaises(bridge.ClaudeQuotaError):
+                bridge.parse_result(json.dumps({"type": "result", "is_error": True, "result": marker}))
+        self.assertEqual(bridge.parse_result(json.dumps({"type": "result", "result": '{"message":"quota"}'})),
+                         {"reply": {"message": "quota"}})
+        with self.assertRaises(bridge.ClaudeQuotaError):
+            bridge.parse_result(json.dumps({"type": "result", "is_error": True, "errors": ["429 capacity"]}))
 
     def test_cli_response_json_and_fences(self):
         for text in ('{"x":1}', '```json\n{"x":1}\n```', '```\n{"x":1}\n```'):
@@ -210,56 +248,154 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         args = reply["args"]
         for key, value in (("--tools", ""), ("--mcp-config", '{"mcpServers":{}}'),
                            ("--setting-sources", ""), ("--permission-mode", "dontAsk"),
-                           ("--settings", '{"disableAllHooks":true}'), ("--system-prompt", PLAN["system"])):
+                           ("--settings", '{"disableAllHooks":true}'), ("--system-prompt", PLAN["system"]),
+                           ("--effort", "low")):
             self.assertEqual(args[args.index(key) + 1], value)
         for flag in ("--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--safe-mode"):
             self.assertIn(flag, args)
 
-    async def wait_warm(self):
-        async with asyncio.timeout(3):
-            while self.bridge.warm is None:
-                await asyncio.sleep(0.01)
-        return self.bridge.warm[1]
-
-    async def test_next_step_reuses_a_prestarted_cli(self):
-        reader, _ = await self.connect()
-        first = (await self.response(reader))[1]["reply"]["pid"]
-        warm = await self.wait_warm()
-        self.assertNotEqual(warm.pid, first)
-        reader, _ = await self.connect()
+    async def test_prose_around_the_json_object_is_tolerated(self):
+        reader, _ = await self.connect(model="prose")
         status, result = await self.response(reader)
-        self.assertEqual(status, 200)
-        self.assertEqual(result["reply"]["pid"], warm.pid)
-        self.assertEqual(result["reply"]["message"]["message"]["content"], PLAN["content"])
-        replacement = await self.wait_warm()
-        self.assertNotEqual(replacement.pid, warm.pid)
+        self.assertEqual(status, 200, result)
+        self.assertIn("args", result["reply"])
 
-    async def test_prestarted_cli_is_not_used_for_another_model(self):
-        reader, _ = await self.connect()
-        await self.response(reader)
-        warm = await self.wait_warm()
-        reader, _ = await self.connect(model="haiku")
+    async def test_a_reply_without_json_is_corrected_once_in_the_same_conversation(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="retry", session="r1")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 200, result)
+        correction = result["reply"]["message"]["message"]["content"][0]["text"]
+        self.assertEqual(correction, bridge.JSON_CORRECTION)
+        self.assertIn("event=claude_invalid_reply attempt=1", stderr.getvalue())
+        self.assertIn("I will tap the button now.", stderr.getvalue())
+        self.assertNotIn("attempt=2", stderr.getvalue())
+
+    async def test_a_second_reply_without_json_fails_and_logs_a_bounded_excerpt(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="never")
+            status, result = await self.response(reader)
+        self.assertEqual((status, result), (502, {"error": "Invalid Claude response"}))
+        log = stderr.getvalue()
+        self.assertIn("attempt=1", log)
+        self.assertIn("attempt=2", log)
+        for line in log.splitlines():
+            if "claude_invalid_reply" in line:
+                self.assertLessEqual(len(line), 120 + bridge.INVALID_EXCERPT * 2)
+
+    async def test_an_error_result_is_not_retried(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="error-result")
+            status, result = await self.response(reader)
+        self.assertEqual((status, result), (502, {"error": "Claude returned an error"}))
+        self.assertIn("event=claude_error_result", stderr.getvalue())
+        self.assertNotIn("claude_invalid_reply", stderr.getvalue())
+        self.assertNotIn("claude_session_retry", stderr.getvalue())
+
+    async def test_quota_retries_once_in_a_new_process_with_the_original_request(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="quota-once", session="q1")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 200, result)
+        attempts = [json.loads(line) for line in (self.work / "quota-attempts.jsonl").read_text().splitlines()]
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0]["pid"], attempts[1]["pid"])
+        self.assertEqual(attempts[0]["message"], attempts[1]["message"])
+        with self.assertRaises(ProcessLookupError):
+            os.kill(attempts[0]["pid"], 0)
+        self.assertEqual(stderr.getvalue().count("event=claude_session_retry"), 1)
+        self.assertEqual(self.bridge.live_sessions, 1)
+
+    async def test_quota_retry_of_a_reused_process_restores_full_history_and_images(self):
+        await self.plan_session("q2", "quota-followup")
+        full = [{"type": "text", "text": "complete original history and goal"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}}]
+        request = dict(PLAN, model="quota-followup", session="q2", content=full,
+                       followUp=[{"type": "text", "text": "delta only"}])
+        reader = asyncio.StreamReader()
+        result = await self.bridge.plan(json.dumps(request).encode(), reader)
+        self.assertEqual(result["reply"]["message"]["message"]["content"], bridge.load_plan(json.dumps(request).encode()).blocks)
+        attempts = [json.loads(line) for line in (self.work / "quota-attempts.jsonl").read_text().splitlines()]
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(attempts[0]["pid"], attempts[1]["pid"])
+        self.assertNotEqual(attempts[1]["pid"], attempts[2]["pid"])
+        self.assertEqual(attempts[1]["message"]["message"]["content"][-1]["text"], "delta only")
+        self.assertEqual(self.bridge.live_sessions, 1)
+
+    async def test_repeated_quota_failure_is_explicit_and_releases_both_processes(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            reader, _ = await self.connect(model="quota-always", session="q3")
+            status, result = await self.response(reader)
+        self.assertEqual(status, 502)
+        self.assertIn("quota or rate limit exhausted after a fresh session retry", result["error"])
+        self.assertEqual((self.work / "quota-spawns").read_text(), "2")
+        self.assertEqual(stderr.getvalue().count("event=claude_session_retry"), 1)
+        self.assertNotIn("q3", self.bridge.sessions)
+        self.assertEqual(self.bridge.live_sessions, 0)
+        for attempt in map(json.loads, (self.work / "quota-attempts.jsonl").read_text().splitlines()):
+            with self.assertRaises(ProcessLookupError):
+                os.kill(attempt["pid"], 0)
+
+    async def plan_session(self, session="s1", model="sonnet"):
+        reader, _ = await self.connect(model=model, session=session)
         status, result = await self.response(reader)
-        self.assertEqual(status, 200)
-        self.assertNotEqual(result["reply"]["pid"], warm.pid)
-        self.assertEqual(result["reply"]["args"][result["reply"]["args"].index("--model") + 1], "haiku")
-        async with asyncio.timeout(3):
-            await warm.wait()
+        self.assertEqual(status, 200, result)
+        return result["reply"]
 
-    async def test_failed_plans_do_not_prestart(self):
-        reader, _ = await self.connect(model="failure")
-        self.assertEqual((await self.response(reader))[0], 502)
-        await asyncio.sleep(0.2)
-        self.assertIsNone(self.bridge.warm)
+    async def test_same_session_reuses_process_and_different_sessions_are_isolated(self):
+        first = await self.plan_session()
+        second = await self.plan_session()
+        self.assertEqual(first["pid"], second["pid"])
+        self.assertEqual(second["message"]["message"]["content"][0]["text"], bridge.CODEX_FOLLOW_UP)
+        self.assertNotEqual(first["pid"], (await self.plan_session("s2"))["pid"])
+        self.assertEqual(len(self.bridge.sessions), 2)
 
-    async def test_idle_prestarted_cli_expires(self):
-        self.bridge.warm_idle = 0.2
-        reader, _ = await self.connect()
-        await self.response(reader)
-        warm = await self.wait_warm()
+    async def test_model_change_and_step_limit_rebuild_session(self):
+        first = await self.plan_session()
+        changed = await self.plan_session(model="haiku")
+        self.assertNotEqual(first["pid"], changed["pid"])
+        with mock.patch.object(bridge, "MAX_SESSION_STEPS", 1):
+            rebuilt = await self.plan_session(model="haiku")
+        self.assertNotEqual(changed["pid"], rebuilt["pid"])
+        self.assertEqual(rebuilt["message"]["message"]["content"], PLAN["content"])
+
+    async def test_lru_session_cap_reclaims_oldest_process(self):
+        with mock.patch.object(bridge, "MAX_THREADS", 2):
+            first = await self.plan_session("s1")
+            await self.plan_session("s2")
+            await self.plan_session("s1")  # s2 is now least recently used.
+            second_proc = self.bridge.sessions["s2"]["proc"]
+            await self.plan_session("s3")
+            self.assertEqual(set(self.bridge.sessions), {"s1", "s3"})
+            await asyncio.wait_for(second_proc.wait(), 3)
+            self.assertEqual((await self.plan_session("s1"))["pid"], first["pid"])
+        self.assertEqual(self.bridge.session_locks, {})
+
+    async def test_idle_session_expires(self):
+        self.bridge.session_idle = .1
+        await self.plan_session()
+        proc = self.bridge.sessions["s1"]["proc"]
+        await asyncio.wait_for(proc.wait(), 3)
+        self.assertEqual(self.bridge.sessions, {})
+
+    async def test_disconnect_discards_session_and_next_step_starts_fresh(self):
+        first = await self.plan_session()
+        # Reuse the process but withhold this turn's response.
+        self.bridge.sessions["s1"]["proc"].send_signal(signal.SIGSTOP)
+        _, writer = await self.connect(session="s1")
         async with asyncio.timeout(3):
-            await warm.wait()
-        self.assertIsNone(self.bridge.warm)
+            while not self.bridge.active:
+                await asyncio.sleep(.01)
+        writer.close()
+        await writer.wait_closed()
+        await self.wait_idle()
+        self.assertNotIn("s1", self.bridge.sessions)
+        self.assertNotEqual(first["pid"], (await self.plan_session())["pid"])
 
     async def test_health_and_not_found(self):
         reader, _ = await self.connect(method="GET", target="/health")
@@ -278,20 +414,26 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply["system_length"], len(system))
         self.assertTrue(reply["system_file"].startswith(str(self.work)))
         self.assertFalse(Path(reply["system_file"]).exists(), "the file goes with its process")
-        warm = await self.wait_warm()
-        self.assertIsNone(warm.stderr, "an idle pre-started CLI must not block on an unread stderr pipe")
         await self.bridge.close()
         self.assertEqual(list(self.work.iterdir()), [])
 
     async def test_session_close_and_follow_up_are_accepted(self):
+        first = await self.plan_session()
         reader, _ = await self.connect(followUp=[{"type": "text", "text": "delta"}], session="s1")
         status, result = await self.response(reader)
         self.assertEqual(status, 200)
-        self.assertEqual(result["reply"]["message"]["message"]["content"], PLAN["content"], "Claude ignores followUp")
+        self.assertEqual(result["reply"]["pid"], first["pid"])
+        self.assertEqual(result["reply"]["message"]["message"]["content"],
+                         [{"type": "text", "text": bridge.CODEX_FOLLOW_UP}, {"type": "text", "text": "delta"}])
+        proc = self.bridge.sessions["s1"]["proc"]
         reader, writer = await asyncio.open_unix_connection(str(self.path))
         self.writers.append(writer)
         writer.write(b'POST /session/close HTTP/1.1\r\nContent-Length: 16\r\n\r\n{"session":"s1"}')
         self.assertEqual(await self.response(reader), (200, {"ok": True}))
+        self.assertNotIn("s1", self.bridge.sessions)
+        self.assertEqual(self.bridge.live_sessions, 0)
+        self.assertIsNotNone(proc.returncode)
+        self.assertNotEqual((await self.plan_session())["pid"], first["pid"])
 
     async def test_deadline_bounds_the_plan(self):
         self.bridge.timeout = 30

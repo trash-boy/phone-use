@@ -45,7 +45,7 @@ async fn run() -> anyhow::Result<()> {
         origins,
         public_url,
         runtime: PathBuf::from(value("RUNTIME_DIR", ".runtime")),
-        native: PathBuf::from(value("ICTL_BIN", "iphone-control")),
+        native: PathBuf::from(value(ictl_protocol::env::BIN, "iphone-control")),
         web_dist: PathBuf::from(value("WEB_DIST_DIR", default_dist)),
     };
     let model = Model::new(&env)?;

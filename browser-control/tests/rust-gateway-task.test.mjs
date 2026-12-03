@@ -793,3 +793,45 @@ contract('stopping while an action executes reports it as uncertain and never re
   assert.equal((await nativeCounts(fixture)).taps, 1);
   assert.equal(fixture.requests.length, 1);
 });
+
+contract('ask pauses without holding a model request, replies preserve the goal and conversation spans tasks', async t => {
+  const fixture = await modelReplyTask(t, call => modelCompletion(JSON.stringify(call === 1
+    ? { type: 'ask', question: 'Which alarm should I inspect?' }
+    : { type: 'done', message: 'Selected alarm inspected' })));
+  let state;
+  await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'awaiting_reply'; });
+  assert.equal(fixture.requests.length, 1);
+  assert.equal(state.conversation[0].role, 'user');
+  assert.equal(state.conversation[0].kind, 'start');
+  assert.equal(state.conversation[1].text, 'Which alarm should I inspect?');
+  assert.equal(state.conversation[1].kind, 'ask');
+  const answer = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'The second alarm'});
+  assert.equal(answer.status, 200, await answer.clone().text());
+  assert.equal((await answer.json()).instruction, 'Inspect the fixture safely');
+  await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed'; });
+  assert.equal(state.task.id, fixture.task.id);
+  assert.equal(fixture.requests.length, 2);
+  const context = JSON.parse(fixture.requests[1].messages[1].content[0].text);
+  assert.equal(context.instruction, 'Inspect the fixture safely');
+  assert.ok(context.recentHistory.some(m => m.role === 'user' && m.text === 'The second alarm'));
+  assert.deepEqual(state.conversation.map(m => m.kind), ['start','ask','reply','completed']);
+  for (const message of state.conversation) {
+    assert.ok(message.id && message.at && message.taskId);
+  }
+  const next = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'Inspect another alarm'});
+  assert.equal(next.status, 201, await next.clone().text());
+  await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed' && state.task.id !== fixture.task.id; });
+  assert.deepEqual(state.conversation.map(m => m.kind), ['start','ask','reply','completed','start','completed']);
+});
+
+contract('an awaiting_reply task can be stopped and records a system message', async t => {
+  const fixture = await modelReplyTask(t, () => modelCompletion(JSON.stringify({type:'ask',question:'Choose one?'})));
+  let state;
+  await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'awaiting_reply'; });
+  assert.equal((await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/stop`,fixture.session.token,{})).status,200);
+  state = await fixture.snapshot();
+  assert.equal(state.task.state,'stopped');
+  assert.equal(state.conversation.at(-1).role,'system');
+  assert.equal(state.conversation.at(-1).kind,'stopped');
+  assert.equal(fixture.requests.length,1);
+});

@@ -696,3 +696,29 @@ test('task attachments are uploaded and sent by ID while text-only calls stay co
   assert.match(last[1], /\/attachments\/image-id$/); assert.equal(last[2].method, 'DELETE');
   await client.disconnect();
 });
+
+test("USB diagnostics log both arguments and summarize every failed claim candidate", async t => {
+  const logs = [];
+  t.mock.method(console, 'info', (...args) => logs.push(args));
+  const details = ['configuration 1, interface 0: NetworkError: busy', 'configuration 5, interface 1: SecurityError: access denied'];
+  const { client } = fixture({ sdk: { requestUSBAccess: async ({ log }) => {
+    log('Claiming usbmux interface', 'configuration 1, interface 0');
+    for (const detail of details) log('USB interface claim failed', detail);
+    throw new Error('Could not get exclusive USB access to the iPhone');
+  } } });
+  await assert.rejects(client.connect({ apiBase: 'http://cloud', accessToken: 'token' }), /USB 接口候选失败原因/);
+  assert.deepEqual(logs.at(-1), ['[usb]', 'USB interface claim failed', details[1]]);
+  for (const detail of details) assert.ok(client.snapshot().error.includes(detail));
+  assert.equal(client.snapshot().transportStatus, '此接口暂不可用，SDK 正在尝试其他接口');
+});
+
+test("a successful claim clears earlier diagnostics from unrelated connection errors", async t => {
+  t.mock.method(console, 'info', () => {});
+  const { client } = fixture({ sdk: { requestUSBAccess: async ({ log }) => {
+    log('USB interface claim failed', 'configuration 1, interface 0: busy');
+    log('Claimed usbmux interface', 'configuration 5, interface 1');
+    throw new Error('later failure');
+  } } });
+  await assert.rejects(client.connect({ apiBase: 'http://cloud', accessToken: 'token' }), /later failure/);
+  assert.ok(!client.snapshot().error.includes('configuration 1'));
+});
