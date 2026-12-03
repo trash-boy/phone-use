@@ -145,7 +145,7 @@ contract('service calls answer on frame 18 with the call ID and refuse what is n
     usb.service({ service: 'shell', command: 'id' }),
   ]);
   assert.deepEqual(blocked, { ok: false, error: 'Fetch destination is not allowed' });
-  assert.deepEqual(sign, { ok: false, error: 'WDA signing is not available yet' });
+  assert.deepEqual(sign, { ok: false, error: 'Invalid wdaSign call' });
   assert.deepEqual(unknown, { ok: false, error: 'Unknown service' });
   await until(() => app.logs().includes('event=service_call') && app.logs().includes('service=unknown'));
   assert.ok(!app.logs().includes('example.com') && !app.logs().includes('shell'), 'logs carry only known service names');

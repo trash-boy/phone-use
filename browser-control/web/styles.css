@@ -398,6 +398,11 @@ input[type="checkbox"] { width: 18px; min-height: 18px; height: 18px; accent-col
 .info-row dt { color: var(--muted); }
 .info-list:not(:has(.info-row)) { display: none; }
 .setup-input { display: grid; gap: 6px; font-size: .8125rem; }
+.apple-panel { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
+.apple-panel h3 { font-size: .875rem; font-weight: 600; }
+.apple-panel > p.muted, .apple-form p.muted { font-size: .75rem; line-height: 1.5; }
+.apple-form { display: grid; gap: 6px; }
+.apple-form .button { justify-self: start; margin-top: 4px; }
 
 /* Dialog */
 .dialog {

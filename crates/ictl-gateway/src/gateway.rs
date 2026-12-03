@@ -5,7 +5,7 @@ use crate::{
     identity::{Device, Platform, device_uid, validate_device},
     model::Model,
     relay::{Frame, MAX_PAYLOAD},
-    services::{FRAME_SERVICE_CALL, FRAME_SERVICE_REPLY, Services},
+    services::{Caller, FRAME_SERVICE_CALL, FRAME_SERVICE_REPLY, Services},
     tasks::TaskManager,
 };
 use axum::{
@@ -43,12 +43,15 @@ pub struct Config {
     pub web_dist: PathBuf,
     /// `ICTL_DDI_URL`: a mirror of the developer disk image layout the fetch service may reach.
     pub ddi_url: Option<reqwest::Url>,
+    /// The Apple ID and WDA signing settings.
+    pub apple: crate::apple::AppleConfig,
 }
 pub struct Gateway {
     pub config: Config,
     pub model: Model,
     registry: Mutex<Registry>,
     services: Services,
+    apple: Arc<crate::apple::Apple>,
     mcp: Arc<crate::mcp::HttpMcpService>,
     pub cancel: CancellationToken,
 }
@@ -145,6 +148,8 @@ pub struct Session {
     /// Queued or running shared reads by [`JobRequest::shared_key`].
     shared_reads: Mutex<HashMap<String, JobResult>>,
     service_calls: Arc<Semaphore>,
+    /// `wdaSign` runs for up to minutes: one per session, beside the other service calls.
+    sign_calls: Arc<Semaphore>,
     latest_screen: Mutex<Option<CapturedScreen>>,
     preview_lock: Mutex<()>,
     attachments: crate::attachments::Attachments,
@@ -179,7 +184,7 @@ fn reply(status: u16, value: Value) -> Response {
     response
 }
 impl Gateway {
-    pub async fn new(config: Config, model: Model) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(mut config: Config, model: Model) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(!config.token.trim().is_empty(), "CONTROL_ACCESS_TOKEN required");
         anyhow::ensure!(!config.origins.is_empty(), "Exact ALLOWED_ORIGINS required");
         for origin in &config.origins {
@@ -190,13 +195,19 @@ impl Gateway {
             );
         }
         private_dir(&config.runtime).await?;
-        let services = Services::new(&config.runtime, &config.token, config.ddi_url.as_ref())?;
+        let apple = Arc::new(crate::apple::Apple::new(
+            &config.runtime,
+            &Services::scope(&config.token),
+            std::mem::take(&mut config.apple),
+        ));
+        let services = Services::new(&config.runtime, &config.token, config.ddi_url.as_ref(), apple.clone())?;
         let cancel = CancellationToken::new();
         Ok(Arc::new_cyclic(|weak| Self {
             config,
             model,
             registry: Mutex::new(Registry::default()),
             services,
+            apple,
             mcp: crate::mcp::pool_service(weak.clone(), cancel.clone()),
             cancel,
         }))
@@ -286,6 +297,7 @@ impl Gateway {
             jobs,
             shared_reads: Mutex::new(HashMap::new()),
             service_calls: Services::limiter(),
+            sign_calls: Arc::new(Semaphore::new(1)),
             latest_screen: Mutex::new(None),
             preview_lock: Mutex::new(()),
             close_lock: Mutex::new(false),
@@ -866,8 +878,14 @@ impl Session {
         anyhow::ensure!(frame.stream_id == 0 && frame.request_id != 0, "Invalid service call");
         let id = frame.request_id;
         let input: Value = serde_json::from_slice(&frame.payload)?;
-        let Ok(permit) = self.service_calls.clone().try_acquire_owned() else {
-            let busy = json!({"ok":false,"error":"Too many service calls in flight"});
+        let signing = input["service"] == "wdaSign";
+        let limiter = if signing { &self.sign_calls } else { &self.service_calls };
+        let Ok(permit) = limiter.clone().try_acquire_owned() else {
+            let busy = json!({"ok":false,"error": if signing {
+                "WDA signing is already in progress for this session"
+            } else {
+                "Too many service calls in flight"
+            }});
             let _ = outbound.try_send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &busy));
             return Ok(());
         };
@@ -878,7 +896,12 @@ impl Session {
                 return;
             };
             let started = Instant::now();
-            let call = gateway.services.call(session.device.platform, &session.device.serial_number, &input);
+            let caller = Caller {
+                session_id: &session.id,
+                platform: session.device.platform,
+                device_id: &session.device.serial_number,
+            };
+            let call = gateway.services.call(caller, &input);
             let reply = tokio::select! {
                 biased;
                 _ = session.cancel.cancelled() => return,
@@ -1170,6 +1193,24 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             json!({"id":s.id,"deviceId":s.device.serial_number,"token":s.token,"relayUrl":relay.as_str(),"state":"waiting_for_relay"}),
         ));
     }
+    if path == "/api/apple" || path.starts_with("/api/apple/") {
+        if !equal(&token, &g.config.token) {
+            return Err(ApiError::new(401, "Authentication required"));
+        }
+        return match (method, path.as_str()) {
+            (Method::GET, "/api/apple") => Ok(reply(200, g.apple.status().await)),
+            (Method::POST, "/api/apple/login") => {
+                let input = body_with_limit(request, 4096).await?;
+                Ok(reply(200, g.apple.login(&input).await?))
+            }
+            (Method::POST, "/api/apple/code") => {
+                let input = body_with_limit(request, 1024).await?;
+                Ok(reply(200, g.apple.code(&input).await?))
+            }
+            (Method::POST, "/api/apple/logout") => Ok(reply(200, g.apple.logout().await?)),
+            _ => Err(ApiError::new(404, "Route not found")),
+        };
+    }
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
     if parts.len() < 3 || parts[0] != "api" || parts[1] != "sessions" || Uuid::parse_str(parts[2]).is_err() {
         return Err(ApiError::new(404, "Route not found"));
@@ -1223,6 +1264,34 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             Ok(reply(200, json!({"deleted":true})))
         }
         (Method::GET, []) => Ok(reply(200, s.snapshot().await)),
+        (Method::GET, ["wda.ipa"]) if s.device.platform == Platform::Ios => {
+            let (path, size) = g
+                .apple
+                .signed_ipa(&s.device.serial_number)
+                .await
+                .ok_or_else(|| ApiError::new(404, "WDA has not been signed for this device yet"))?;
+            let file = tokio::fs::File::open(&path).await.map_err(|_| ApiError::new(404, "WDA package not found"))?;
+            // Streamed; the package is tens of MB.
+            let chunks = futures_util::stream::unfold(file, |mut file| async move {
+                use tokio::io::AsyncReadExt;
+                let mut buffer = vec![0; 256 * 1024];
+                match file.read(&mut buffer).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buffer.truncate(n);
+                        Some((Ok::<_, std::io::Error>(bytes::Bytes::from(buffer)), file))
+                    }
+                    Err(e) => Some((Err(e), file)),
+                }
+            });
+            let mut response = Response::new(Body::from_stream(chunks));
+            let headers = response.headers_mut();
+            headers.insert("content-type", "application/octet-stream".parse().unwrap());
+            headers.insert("content-length", size.into());
+            headers.insert("content-disposition", "attachment; filename=\"WDA.ipa\"".parse().unwrap());
+            headers.insert("cache-control", "no-store".parse().unwrap());
+            Ok(response)
+        }
         (Method::DELETE, []) => {
             eprintln!(
                 "{} event=session_close_requested session={} reason=api_delete",
@@ -1370,6 +1439,7 @@ mod boundary_tests {
                 runtime: dir.path().into(),
                 web_dist: dir.path().into(),
                 ddi_url: None,
+                apple: Default::default(),
             },
             Model::new(&HashMap::new()).unwrap(),
         )

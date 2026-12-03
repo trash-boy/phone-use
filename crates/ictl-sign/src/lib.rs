@@ -320,6 +320,31 @@ impl AccountDir {
         store.selected_account().map(|a| a.email().clone()).ok_or(SignError::NotLoggedIn)
     }
 
+    /// The selected Apple ID's email and the team stored with it at login (may be empty), without the network.
+    /// `None` when nobody is signed in
+    pub async fn selected_account(&self) -> Result<Option<(String, String)>> {
+        let store = AccountStore::load(&Some(self.store_path()))
+            .await
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
+        Ok(store.selected_account().map(|a| (a.email().clone(), a.team_id().clone())))
+    }
+
+    /// Sign out: the selected Apple ID's credentials removed from `accounts.json` under the account lock. The signing
+    /// keys stay (signing in again keeps using this machine's certificate). Returns the email signed out, if any
+    pub async fn logout(&self) -> Result<Option<String>> {
+        restrict_dir(&self.dir)?;
+        let _lock = self.lock().await?;
+        let mut store = AccountStore::load_sync(&Some(self.store_path()))
+            .map_err(|e| SignError::Developer(e.to_string().into()))?;
+        let Some(email) = store.selected_account().map(|a| a.email().clone()) else {
+            return Ok(None);
+        };
+        store.accounts_remove_sync(&email).map_err(|e| SignError::Developer(e.to_string().into()))?;
+        self.commit_locked()?;
+        restrict_tree(&self.dir)?;
+        Ok(Some(email))
+    }
+
     /// 用保存的令牌恢复会话，取第一个团队；对 Anisette / 苹果服务的瞬断做有限次退避重试，避免单次抖动误判会话失效
     pub async fn session(&self) -> Result<Session> {
         restrict_dir(&self.dir)?;

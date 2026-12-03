@@ -76,6 +76,11 @@ pub const DDI_URL: &str = "ICTL_DDI_URL";
 pub const DDI_DIR: &str = "ICTL_DDI_DIR";
 pub const FFMPEG: &str = "ICTL_FFMPEG";
 pub const WDA_UNSIGNED: &str = "ICTL_WDA_UNSIGNED";
+/// The browser gateway: an existing account directory (v1's `<data dir>/account`) whose Apple ID signs WDA for every
+/// access account, instead of the one signed in on the gateway's page
+pub const APPLE_ACCOUNT_DIR: &str = "ICTL_APPLE_ACCOUNT_DIR";
+/// `1`: the browser gateway fakes the Apple ID and WDA signing (contract tests); never set it in production
+pub const FIXTURE_WDA_SIGN: &str = "ICTL_FIXTURE_WDA_SIGN";
 /// How iOS 27 and later are driven: `auto` (the default: natively, without WDA), `native`, `wda`
 pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
@@ -147,6 +152,7 @@ pub const ALL: &[Var] = &[
     var(DDI_DIR, Kind::Setting, true),
     var(FFMPEG, Kind::Setting, false),
     var(WDA_UNSIGNED, Kind::Setting, true),
+    var(APPLE_ACCOUNT_DIR, Kind::Setting, false),
     var(IOS_BACKEND, Kind::Setting, true),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
@@ -176,6 +182,7 @@ pub const ALL: &[Var] = &[
     var("ICTL_UPDATE_TAP", Kind::Build, false),
     var(RECORDING, Kind::Dev, false),
     var(QPS, Kind::Dev, false),
+    var(FIXTURE_WDA_SIGN, Kind::Dev, false),
 ];
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a

@@ -2,7 +2,7 @@
 //! cannot do itself because of CORS or secrets. Each call is
 //! `{"service": "<name>", ...}`; the reply is `{"ok": true, "result": ...}` or
 //! `{"ok": false, "error": "..."}` with the call's request ID.
-use crate::identity::Platform;
+use crate::{apple::Apple, identity::Platform};
 use base64::Engine;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,14 @@ pub struct Services {
     client: reqwest::Client,
     allowed: Arc<Vec<Allowed>>,
     pair_dir: PathBuf,
+    apple: Arc<Apple>,
+}
+
+/// The session a service call comes from.
+pub struct Caller<'a> {
+    pub session_id: &'a str,
+    pub platform: Platform,
+    pub device_id: &'a str,
 }
 
 fn ok(result: Value) -> Value {
@@ -66,8 +74,17 @@ fn fail(error: impl Into<String>) -> Value {
 }
 
 impl Services {
+    /// The directory name an access account's files are kept under (pair records, Apple ID).
+    pub fn scope(account: &str) -> String {
+        hex::encode(&Sha256::digest(account.as_bytes())[..16])
+    }
     /// `ddi_url` is `ICTL_DDI_URL` (a mirror of the upstream DDI layout), if set.
-    pub fn new(runtime: &std::path::Path, account: &str, ddi_url: Option<&reqwest::Url>) -> anyhow::Result<Self> {
+    pub fn new(
+        runtime: &std::path::Path,
+        account: &str,
+        ddi_url: Option<&reqwest::Url>,
+        apple: Arc<Apple>,
+    ) -> anyhow::Result<Self> {
         let mut allowed = vec![
             // TSS personalization; Apple's endpoint is plain HTTP.
             Allowed { schemes: &["http", "https"], host: "gs.apple.com".into(), port: None, path: "/".into() },
@@ -93,13 +110,13 @@ impl Services {
             .user_agent("InetURL/1.0")
             .build()?;
         // Pair records are scoped to the access account that stored them.
-        let account = hex::encode(&Sha256::digest(account.as_bytes())[..16]);
-        Ok(Self { client, allowed, pair_dir: runtime.join("pair-records").join(account) })
+        Ok(Self { client, allowed, pair_dir: runtime.join("pair-records").join(Self::scope(account)), apple })
     }
     pub fn limiter() -> Arc<Semaphore> {
         Arc::new(Semaphore::new(SESSION_CALLS))
     }
-    pub async fn call(&self, platform: Platform, device_id: &str, input: &Value) -> Value {
+    pub async fn call(&self, caller: Caller<'_>, input: &Value) -> Value {
+        let Caller { session_id, platform, device_id } = caller;
         let Some(call) = input.as_object() else {
             return fail("Invalid service call");
         };
@@ -115,7 +132,16 @@ impl Services {
             Some("pairRecord.get" | "pairRecord.put" | "pairRecord.delete") => {
                 fail("Pair records are stored for iOS devices only")
             }
-            Some("wdaSign") => fail("WDA signing is not available yet"),
+            Some("wdaSign") if platform == Platform::Ios => {
+                if call.keys().any(|k| !["service", "force"].contains(&k.as_str()))
+                    || call.get("force").is_some_and(|f| !f.is_boolean() && !f.is_null())
+                {
+                    return fail("Invalid wdaSign call");
+                }
+                let force = call.get("force").and_then(Value::as_bool).unwrap_or(false);
+                self.apple.wda_sign(session_id, device_id, force).await.map_or_else(fail, ok)
+            }
+            Some("wdaSign") => fail("WDA signing is for iOS devices only"),
             _ => fail("Unknown service"),
         }
     }
@@ -253,9 +279,16 @@ mod tests {
     use super::*;
     const IOS: &str = "00008110-001234567890001E";
 
+    fn apple(dir: &std::path::Path) -> Arc<Apple> {
+        let config = crate::apple::AppleConfig { fixture: true, ..Default::default() };
+        Arc::new(Apple::new(dir, "scope", config))
+    }
     fn services(dir: &std::path::Path, ddi: Option<&str>) -> Services {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        Services::new(dir, "account", ddi.map(|u| reqwest::Url::parse(u).unwrap()).as_ref()).unwrap()
+        Services::new(dir, "account", ddi.map(|u| reqwest::Url::parse(u).unwrap()).as_ref(), apple(dir)).unwrap()
+    }
+    fn ios() -> Caller<'static> {
+        Caller { session_id: "s", platform: Platform::Ios, device_id: IOS }
     }
 
     #[test]
@@ -291,12 +324,18 @@ mod tests {
             (json!({"service":"nope"}), "Unknown service"),
             (json!("fetch"), "Invalid service call"),
         ] {
-            let reply = s.call(Platform::Ios, IOS, &call).await;
+            let reply = s.call(ios(), &call).await;
             assert_eq!(reply["ok"], false, "{call}");
             assert!(reply["error"].as_str().unwrap().contains(error), "{call} -> {reply}");
         }
-        let sign = s.call(Platform::Ios, IOS, &json!({"service":"wdaSign"})).await;
-        assert_eq!(sign["error"], "WDA signing is not available yet");
+        let sign = s.call(ios(), &json!({"service":"wdaSign"})).await;
+        assert!(sign["error"].as_str().unwrap().starts_with(crate::apple::SIGNIN_REQUIRED), "{sign}");
+        let android = Caller { session_id: "s", platform: Platform::Android, device_id: "android:X" };
+        assert_eq!(
+            s.call(android, &json!({"service":"wdaSign"})).await["error"],
+            "WDA signing is for iOS devices only"
+        );
+        assert_eq!(s.call(ios(), &json!({"service":"wdaSign","force":"yes"})).await["error"], "Invalid wdaSign call");
     }
 
     #[tokio::test]
@@ -304,26 +343,26 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = services(dir.path(), None);
         let get = json!({"service":"pairRecord.get"});
-        assert_eq!(s.call(Platform::Ios, IOS, &get).await, json!({"ok":true,"result":{"record":null}}));
+        assert_eq!(s.call(ios(), &get).await, json!({"ok":true,"result":{"record":null}}));
         let record = json!({"udid":IOS.to_lowercase(),"hostId":"H","pairRecordBase64":"cGxpc3Q="});
         let put = json!({"service":"pairRecord.put","record":record});
-        assert_eq!(s.call(Platform::Ios, IOS, &put).await["ok"], true);
+        assert_eq!(s.call(ios(), &put).await["ok"], true);
         // Another browser of the same account reads it back.
         let other = services(dir.path(), None);
-        assert_eq!(other.call(Platform::Ios, IOS, &get).await["result"]["record"], record);
+        assert_eq!(other.call(ios(), &get).await["result"]["record"], record);
         // Another account cannot.
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let foreign = Services::new(dir.path(), "other-account", None).unwrap();
-        assert!(foreign.call(Platform::Ios, IOS, &get).await["result"]["record"].is_null());
+        let foreign = Services::new(dir.path(), "other-account", None, apple(dir.path())).unwrap();
+        assert!(foreign.call(ios(), &get).await["result"]["record"].is_null());
         let wrong = json!({"service":"pairRecord.put","record":{"udid":"00008110-00123456789000FF"}});
-        assert!(s.call(Platform::Ios, IOS, &wrong).await["error"].as_str().unwrap().contains("another device"));
+        assert!(s.call(ios(), &wrong).await["error"].as_str().unwrap().contains("another device"));
         let big = json!({"service":"pairRecord.put","record":{"blob":"x".repeat(MAX_PAIR_RECORD)}});
-        assert!(s.call(Platform::Ios, IOS, &big).await["error"].as_str().unwrap().contains("too large"));
-        assert_eq!(s.call(Platform::Android, "android:X", &get).await["ok"], false);
+        assert!(s.call(ios(), &big).await["error"].as_str().unwrap().contains("too large"));
         assert_eq!(
-            s.call(Platform::Ios, IOS, &json!({"service":"pairRecord.delete"})).await["result"]["deleted"],
-            true
+            s.call(Caller { session_id: "s", platform: Platform::Android, device_id: "android:X" }, &get).await["ok"],
+            false
         );
-        assert!(s.call(Platform::Ios, IOS, &get).await["result"]["record"].is_null());
+        assert_eq!(s.call(ios(), &json!({"service":"pairRecord.delete"})).await["result"]["deleted"], true);
+        assert!(s.call(ios(), &get).await["result"]["record"].is_null());
     }
 }

@@ -895,6 +895,7 @@ mod tests {
             runtime: dir.path().join("runtime"),
             web_dist: dir.path().join("missing-dist"),
             ddi_url: None,
+            apple: Default::default(),
         };
         let model = Model::new(&HashMap::new()).unwrap();
         let gateway = Gateway::new(config, model).await.unwrap();

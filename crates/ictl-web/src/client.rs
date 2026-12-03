@@ -124,6 +124,27 @@ impl BrowserClient {
             .await
         })
     }
+    /// The gateway's Apple ID (signs WDA for iOS 26 and earlier) with the access token: `action` is
+    /// `status` (GET `/api/apple`), `login` (`{email,password}`), `code` (`{code}`) or `logout`.
+    pub fn apple(&self, api_base: Option<String>, token: String, action: String, data: JsValue) -> Promise {
+        let this = self.clone();
+        future_to_promise(async move {
+            let (route, method) = match action.as_str() {
+                "status" => ("/api/apple", "GET"),
+                "login" => ("/api/apple/login", "POST"),
+                "code" => ("/api/apple/code", "POST"),
+                "logout" => ("/api/apple/logout", "POST"),
+                _ => return Err(error("未知的 Apple ID 操作")),
+            };
+            let data = match method {
+                "GET" => JsValue::UNDEFINED,
+                _ if data.is_undefined() || data.is_null() => object(),
+                _ => data,
+            };
+            let base = api_base.unwrap_or_default();
+            this.request(base.trim_end_matches('/'), route, &token, method, data, JsValue::UNDEFINED).await
+        })
+    }
     pub fn connect(&self, options: JsValue) -> Promise {
         let result = (|| -> Result<(Rc<RefCell<Attempt>>, JsValue), JsValue> {
             let platform = get(&options, "platform").as_string().unwrap_or("ios".into());
