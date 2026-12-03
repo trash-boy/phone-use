@@ -135,6 +135,7 @@ pub struct Session {
     close_lock: Mutex<bool>,
     close_reason: crate::heartbeat::CloseReason,
     mcp: Arc<crate::mcp::HttpMcpService>,
+    pub(crate) mcp_activity: crate::mcp_activity::McpActivity,
     pub tasks: TaskManager,
 }
 
@@ -335,6 +336,7 @@ impl Gateway {
             close_lock: Mutex::new(false),
             close_reason: crate::heartbeat::CloseReason::default(),
             mcp: crate::mcp::session_service(weak.clone(), session_cancel),
+            mcp_activity: crate::mcp_activity::McpActivity::default(),
             tasks: TaskManager::new(),
         });
         registry.owners.insert(namespace, sid.clone());
@@ -377,6 +379,7 @@ impl Session {
             self.close_reason.get()
         );
         *self.state.lock().await = "closed".into();
+        self.mcp_activity.close().await;
         self.tasks.disconnect().await;
         if let Some(relay) = self.relay.get() {
             relay.close().await;
@@ -868,7 +871,8 @@ impl Session {
             "setup": native["setup"],
             "task": self.tasks.snapshot().await,
             "conversation": self.tasks.conversation().await,
-            "preview": self.mjpeg.status().await
+            "preview": self.mjpeg.status().await,
+            "mcpActivity": self.mcp_activity.snapshot().await
         })
     }
     async fn hello(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
@@ -1312,11 +1316,25 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     }
     let preview_access =
         method == Method::GET && matches!(route, ["preview", "mjpeg", ticket] if equal(ticket, &s.preview_ticket));
-    if s.cancel.is_cancelled() || (!preview_access && !equal(&token, &s.token)) {
+    let admin_takeover_access =
+        method == Method::POST && matches!(route, ["takeover", _, "resume"]) && equal(&token, &g.config.token);
+    if s.cancel.is_cancelled() || (!preview_access && !admin_takeover_access && !equal(&token, &s.token)) {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
         (Method::GET | Method::POST | Method::DELETE, ["mcp"]) => crate::mcp::serve_http(&s.mcp, request).await,
+        (Method::POST, ["takeover", takeover_id, "resume"]) => {
+            let input = body(request).await?;
+            if input.as_object().unwrap().keys().any(|k| !["approved", "note"].contains(&k.as_str()))
+                || !input["approved"].is_boolean()
+                || input.get("note").is_some_and(|v| !v.is_string() && !v.is_null())
+            {
+                return Err(ApiError::new(400, "Invalid takeover resume request"));
+            }
+            let approved = input["approved"].as_bool().unwrap();
+            let note = input.get("note").and_then(Value::as_str).unwrap_or("");
+            Ok(reply(200, s.mcp_activity.resolve_takeover(takeover_id, approved, note).await?))
+        }
         (Method::POST, ["diagnostics"]) => {
             // Allow all 64 streams with the expanded, strictly numeric window metrics.
             let input = body_with_limit(request, 64 * 1024).await?;

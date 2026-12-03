@@ -7,6 +7,7 @@ pub mod error;
 pub mod gateway;
 pub mod identity;
 pub mod mcp;
+pub mod mcp_activity;
 pub mod mjpeg;
 pub mod model;
 pub mod mux;

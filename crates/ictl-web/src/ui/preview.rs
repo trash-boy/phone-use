@@ -53,6 +53,7 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
     let position = RwSignal::new(String::new());
     let loaded = RwSignal::new(false);
     let landscape = RwSignal::new(false);
+    let screen_dim = RwSignal::new((0.0_f64, 0.0_f64));
     let live_error = RwSignal::new(String::new());
     let stream_started = StoredValue::new_local((String::new(), 0.0));
     let image_ref = NodeRef::<leptos::html::Img>::new();
@@ -88,7 +89,15 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
             && image.natural_height() > 0
         {
             loaded.set(true);
-            landscape.set(image.natural_width() > image.natural_height());
+            let (nw, nh) = (image.natural_width() as f64, image.natural_height() as f64);
+            landscape.set(nw > nh);
+            let session = ui.session.read();
+            let screen = &session["daemon"]["persisted"]["screen"];
+            if let (Some(w), Some(h)) = (screen["width"].as_f64(), screen["height"].as_f64()) {
+                screen_dim.set(if nw > nh { (h.max(w), h.min(w)) } else { (h.min(w), h.max(w)) });
+            } else {
+                screen_dim.set((nw, nh));
+            }
         }
     });
     let disabled = move || !ui.can_control() || ui.busy.get() || (live() && !live_fresh());
@@ -176,7 +185,9 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                                     .and_then(|v| v.dyn_into::<HtmlImageElement>().ok())
                                 {
                                     loaded.set(true);
-                                    landscape.set(image.natural_width() > image.natural_height());
+                                    let (nw, nh) = (image.natural_width() as f64, image.natural_height() as f64);
+                                    landscape.set(nw > nh);
+                                    screen_dim.set((nw, nh));
                                 }
                             }
                             on:error=move |_| {
@@ -223,6 +234,58 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                             }
                             on:pointercancel=move |_| down.set_value(None)
                         />
+                        {move || {
+                            let (w, h) = screen_dim.get();
+                            if !loaded.get() || w <= 0.0 || h <= 0.0 {
+                                return None;
+                            }
+                            let latest = ui.session.with(|s| {
+                                s["mcpActivity"]["events"].as_array().and_then(|arr| {
+                                    arr.iter().rev().find(|ev| ev["point"].is_object()).cloned()
+                                })
+                            })?;
+                            let p = &latest["point"];
+                            let (x, y) = (p["x"].as_f64()?, p["y"].as_f64()?);
+                            let to = p["toX"].as_f64().zip(p["toY"].as_f64());
+                            let r = (w.min(h) * 0.032).clamp(8.0, 22.0);
+                            let vb = format!("0 0 {w} {h}");
+                            Some(view! {
+                                <svg
+                                    class="mcp-touch-overlay"
+                                    viewBox=vb
+                                    preserveAspectRatio="xMidYMid meet"
+                                    aria-hidden="true"
+                                >
+                                    {to.map(|(x2, y2)| view! {
+                                        <line
+                                            class="mcp-touch-line"
+                                            x1=format!("{x}")
+                                            y1=format!("{y}")
+                                            x2=format!("{x2}")
+                                            y2=format!("{y2}")
+                                        />
+                                        <circle
+                                            class="mcp-touch-end"
+                                            cx=format!("{x2}")
+                                            cy=format!("{y2}")
+                                            r=format!("{:.1}", r * 0.65)
+                                        />
+                                    })}
+                                    <circle
+                                        class="mcp-touch-ring"
+                                        cx=format!("{x}")
+                                        cy=format!("{y}")
+                                        r=format!("{:.1}", r * 1.45)
+                                    />
+                                    <circle
+                                        class="mcp-touch-dot"
+                                        cx=format!("{x}")
+                                        cy=format!("{y}")
+                                        r=format!("{:.1}", r * 0.55)
+                                    />
+                                </svg>
+                            })
+                        }}
                     </Show>
                 </div>
             </div>

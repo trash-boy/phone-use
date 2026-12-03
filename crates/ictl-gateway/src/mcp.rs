@@ -13,6 +13,7 @@ use crate::{
     error::{ApiError, Result as ApiResult},
     gateway::{Gateway, Session},
     identity::Platform,
+    mcp_activity::TouchOverlay,
 };
 use axum::{
     body::{Body, to_bytes},
@@ -29,7 +30,7 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeResult, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, Tool,
+        PaginatedRequestParams, ServerCapabilities, Tool, ToolAnnotations,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -39,7 +40,7 @@ use rmcp::{
 use serde_json::{Map, Value, json};
 use std::{
     sync::{Arc, Weak},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -62,6 +63,13 @@ const BLOCKED_TOOLS: [&str; 6] = [
 
 const REMOTE_URL_SCHEMES: [&str; 5] = ["http", "https", "tel", "sms", "mailto"];
 const MAX_URL_LEN: usize = 4096;
+
+/// Human-in-the-loop takeover tool for external MCP agents.
+pub const TAKEOVER_TOOL: &str = "phone_request_human_takeover";
+const DEFAULT_TAKEOVER_TIMEOUT_SECS: f64 = 300.0;
+const MIN_TAKEOVER_TIMEOUT_SECS: f64 = 1.0;
+const MAX_TAKEOVER_TIMEOUT_SECS: f64 = 600.0;
+const MAX_TAKEOVER_REASON_CHARS: usize = 500;
 
 pub type HttpMcpService = StreamableHttpService<GatewayMcp, LocalSessionManager>;
 
@@ -122,14 +130,160 @@ fn header_session(context: &RequestContext<RoleServer>) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+fn takeover_tool() -> Tool {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "description": ictl_l10n::tr!(
+                    "告诉操作者需要帮忙完成什么（例如：请输入短信验证码、完成刷脸/支付或账号登录）",
+                    "What the human should do on the phone (e.g. enter SMS code, complete Face ID / payment, or sign in)"
+                )
+            },
+            "timeout_seconds": {
+                "type": "number",
+                "default": DEFAULT_TAKEOVER_TIMEOUT_SECS,
+                "description": ictl_l10n::tr!(
+                    "最长等待人工操作多少秒（默认 300，范围 1–600）",
+                    "Maximum seconds to wait for the human (default 300, range 1–600)"
+                )
+            },
+            "then": {
+                "type": "string",
+                "enum": ["none", "screenshot", "elements"],
+                "default": "screenshot",
+                "description": ictl_l10n::tr!(
+                    "人工交回后是否顺带返回最新屏幕（默认 screenshot）",
+                    "Whether to return the updated screen when the human hands control back (default screenshot)"
+                )
+            }
+        },
+        "required": ["reason"]
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    Tool::new(
+        TAKEOVER_TOOL,
+        ictl_l10n::tr!(
+            "遇到登录、短信/图形验证码、人脸识别、付款或敏感确认等必须由人手操作的步骤时调用。\
+             调用后会挂起等待，并在网页控制台高亮提示用户接管手机；用户在网页直接操作完手机并点击「交回给 AI」后，\
+             本工具立即返回（附带用户留言与最新屏幕），以便继续后续任务。",
+            "Pause and ask a human to operate the phone directly (for logins, SMS/CAPTCHA codes, Face ID, payments, or sensitive steps). \
+             The web console highlights the request and lets the human control the screen; once they click Resume, this tool returns with their optional note and the updated screen."
+        ),
+        Arc::new(schema),
+    )
+    .with_annotations(
+        ToolAnnotations::with_title("Request Human Takeover")
+            .read_only(false)
+            .destructive(false)
+            .idempotent(false)
+            .open_world(true),
+    )
+}
+
 fn remote_tools(include_select: bool) -> Vec<Tool> {
-    tools()
+    let mut list: Vec<Tool> = tools()
         .into_iter()
         .filter(|t| {
             let name = t.name.as_ref();
             !BLOCKED_TOOLS.contains(&name) && (include_select || name != "iphone_select_device")
         })
-        .collect()
+        .collect();
+    list.push(takeover_tool());
+    list
+}
+
+fn num_arg(args: &Map<String, Value>, key: &str) -> Option<f64> {
+    let v = args.get(key)?;
+    v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n| n.is_finite())
+}
+
+fn extract_overlay(name: &str, args: &Map<String, Value>) -> Option<TouchOverlay> {
+    match name {
+        "iphone_tap" | "iphone_long_press" => {
+            Some(TouchOverlay { x: num_arg(args, "x")?, y: num_arg(args, "y")?, to_x: None, to_y: None })
+        }
+        "iphone_swipe" => Some(TouchOverlay {
+            x: num_arg(args, "from_x")?,
+            y: num_arg(args, "from_y")?,
+            to_x: Some(num_arg(args, "to_x")?),
+            to_y: Some(num_arg(args, "to_y")?),
+        }),
+        "iphone_batch" => args.get("steps").and_then(Value::as_array)?.iter().rev().find_map(|step| {
+            let obj = step.as_object()?;
+            extract_overlay(obj.get("tool")?.as_str()?, obj)
+        }),
+        _ => None,
+    }
+}
+
+fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
+    let short = |s: &str, n: usize| -> String {
+        let mut out: String = s.chars().take(n).collect();
+        if s.chars().count() > n {
+            out.push('…');
+        }
+        out
+    };
+    match name {
+        "iphone_tap" => match (num_arg(args, "x"), num_arg(args, "y")) {
+            (Some(x), Some(y)) => format!("点击 ({x:.0}, {y:.0})"),
+            _ => "点击坐标".into(),
+        },
+        "iphone_long_press" => match (num_arg(args, "x"), num_arg(args, "y")) {
+            (Some(x), Some(y)) => format!("长按 ({x:.0}, {y:.0})"),
+            _ => "长按坐标".into(),
+        },
+        "iphone_swipe" => {
+            match (num_arg(args, "from_x"), num_arg(args, "from_y"), num_arg(args, "to_x"), num_arg(args, "to_y")) {
+                (Some(x1), Some(y1), Some(x2), Some(y2)) => format!("滑动 ({x1:.0},{y1:.0})→({x2:.0},{y2:.0})"),
+                _ => "滑动屏幕".into(),
+            }
+        }
+        "iphone_tap_element" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            format!("按文字点击「{}」", short(text, 30))
+        }
+        "iphone_type_text" => {
+            let len = args.get("text").and_then(Value::as_str).map(|s| s.chars().count()).unwrap_or(0);
+            if args.get("replace").and_then(Value::as_bool) == Some(true) {
+                format!("替换输入 ({len} 字)")
+            } else {
+                format!("输入文字 ({len} 字)")
+            }
+        }
+        "iphone_press_button" => format!("按键 {}", args.get("button").and_then(Value::as_str).unwrap_or("")),
+        "iphone_launch_app" => format!("打开「{}」", short(args.get("app").and_then(Value::as_str).unwrap_or(""), 30)),
+        "iphone_terminate_app" => {
+            format!("结束「{}」", short(args.get("app").and_then(Value::as_str).unwrap_or(""), 30))
+        }
+        "iphone_open_url" => "打开链接".into(),
+        "iphone_screenshot" => "获取截图".into(),
+        "iphone_list_elements" => "读取界面元素".into(),
+        "iphone_scroll_collect" => "滚动收集元素".into(),
+        "iphone_wait_for" => format!("等待「{}」", short(args.get("text").and_then(Value::as_str).unwrap_or(""), 30)),
+        "iphone_batch" => {
+            let n = args.get("steps").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
+            format!("批量执行 {n} 步")
+        }
+        "iphone_status" => "查看设备状态".into(),
+        "iphone_list_apps" => "列出已安装 App".into(),
+        TAKEOVER_TOOL => {
+            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("");
+            format!("请求人工接管：{}", short(reason, 60))
+        }
+        other => other.to_owned(),
+    }
+}
+
+fn first_text(result: &CallToolResult) -> Option<String> {
+    result.content.iter().find_map(|c| {
+        let v = serde_json::to_value(c).ok()?;
+        v.get("text").and_then(Value::as_str).map(str::to_owned)
+    })
 }
 
 fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), String> {
@@ -178,10 +332,12 @@ impl ServerHandler for GatewayMcp {
         let extra = match &self.target {
             Target::Pool { .. } => {
                 "\n\nRemote Gateway Mode: connected phones (iOS or Android) are bridged from a browser session. \
-                 Use iphone_list_devices to inspect connected sessions and iphone_select_device (by deviceId, session ID, or 'auto') to switch."
+                 Use iphone_list_devices to inspect connected sessions and iphone_select_device (by deviceId, session ID, or 'auto') to switch. \
+                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover."
             }
             Target::Pinned(_) => {
-                "\n\nRemote Gateway Mode (Pinned Session): scoped to a single browser-connected phone (iOS or Android)."
+                "\n\nRemote Gateway Mode (Pinned Session): scoped to a single browser-connected phone (iOS or Android). \
+                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover."
             }
         };
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
@@ -203,14 +359,7 @@ impl ServerHandler for GatewayMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let cancel = context.ct.clone();
-        let fut = self.call_tool_inner(request, &context, cancel.clone());
-        let result = tokio::select! {
-            biased;
-            r = fut => r,
-            _ = cancel.cancelled() => CallToolResult::error(vec![ContentBlock::text(
-                ictl_l10n::tr!("调用已取消", "Call cancelled")
-            )]),
-        };
+        let result = self.call_tool_inner(request, &context, cancel).await;
         Ok(result.into())
     }
 }
@@ -234,6 +383,14 @@ impl GatewayMcp {
             ));
         }
 
+        if name == TAKEOVER_TOOL {
+            let session = match self.resolve_session(context).await {
+                Ok(s) => s,
+                Err(msg) => return to_result(Response::error(msg)),
+            };
+            return self.handle_human_takeover(&session, &args, cancel).await;
+        }
+
         if let Err(e) = check_args(name, &args, &[], true) {
             return to_result(Response::error(e));
         }
@@ -254,32 +411,146 @@ impl GatewayMcp {
             Err(msg) => return to_result(Response::error(msg)),
         };
 
-        if name == "iphone_batch" {
-            return self.handle_batch(&session, &args, then, cancel).await;
-        }
+        let started = Instant::now();
+        let event_id =
+            session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
-        let req = match to_request(name, &args) {
-            Ok(r) => r,
-            Err(e) => return to_result(Response::error(e)),
+        let result = if name == "iphone_batch" {
+            self.handle_batch(&session, &args, then, cancel).await
+        } else {
+            match to_request(name, &args) {
+                Err(e) => to_result(Response::error(e)),
+                Ok(req) => match validate_remote_request(&req, session.device.platform) {
+                    Err(e) => to_result(Response::error(e)),
+                    Ok(()) => {
+                        let resp = self.dispatch(&session, &req, cancel.clone()).await;
+                        match resp {
+                            Response::Text { text, outcome, .. } if req.is_device_action() => {
+                                let check = session.device.platform == Platform::Ios
+                                    && wants_alert_check(&req)
+                                    && !outcome.is_some_and(|o| o.alert_reported);
+                                let settle = !tap_missed(outcome);
+                                self.finish(&session, text, false, then, check, settle, cancel).await
+                            }
+                            Response::Error { message, .. } if then.then != Then::None && req.is_device_action() => {
+                                self.finish(&session, message, true, then, false, false, cancel).await
+                            }
+                            other => to_result(other),
+                        }
+                    }
+                },
+            }
         };
-        if let Err(e) = validate_remote_request(&req, session.device.platform) {
-            return to_result(Response::error(e));
-        }
 
-        let resp = self.dispatch(&session, &req, cancel.clone()).await;
-        match resp {
-            Response::Text { text, outcome, .. } if req.is_device_action() => {
-                let check = session.device.platform == Platform::Ios
-                    && wants_alert_check(&req)
-                    && !outcome.is_some_and(|o| o.alert_reported);
-                let settle = !tap_missed(outcome);
-                self.finish(&session, text, false, then, check, settle, cancel).await
-            }
-            Response::Error { message, .. } if then.then != Then::None && req.is_device_action() => {
-                self.finish(&session, message, true, then, false, false, cancel).await
-            }
-            other => to_result(other),
+        let ok = result.is_error != Some(true);
+        let err_text = (!ok).then(|| first_text(&result)).flatten();
+        session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
+        result
+    }
+
+    async fn handle_human_takeover(
+        &self,
+        session: &Session,
+        args: &Map<String, Value>,
+        cancel: CancellationToken,
+    ) -> CallToolResult {
+        if let Some(unknown) = args.keys().find(|k| !matches!(k.as_str(), "reason" | "timeout_seconds" | "then")) {
+            return to_result(Response::error(format!("Unknown argument '{unknown}' for {TAKEOVER_TOOL}")));
         }
+        let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+        if reason.is_empty() || reason.chars().count() > MAX_TAKEOVER_REASON_CHARS || reason.contains('\0') {
+            return to_result(Response::error(format!(
+                "Parameter 'reason' must be a non-empty string (at most {MAX_TAKEOVER_REASON_CHARS} characters)"
+            )));
+        }
+        let timeout_secs = match args.get("timeout_seconds") {
+            None | Some(Value::Null) => DEFAULT_TAKEOVER_TIMEOUT_SECS,
+            Some(_) => match num_arg(args, "timeout_seconds") {
+                Some(v) if (MIN_TAKEOVER_TIMEOUT_SECS..=MAX_TAKEOVER_TIMEOUT_SECS).contains(&v) => v,
+                _ => {
+                    return to_result(Response::error(format!(
+                        "Parameter 'timeout_seconds' must be a number between {MIN_TAKEOVER_TIMEOUT_SECS} and {MAX_TAKEOVER_TIMEOUT_SECS}"
+                    )));
+                }
+            },
+        };
+        let then_mode = match args.get("then") {
+            None | Some(Value::Null) => Then::Screenshot(None),
+            Some(Value::String(s)) => match s.as_str() {
+                "none" | "" => Then::None,
+                "screenshot" => Then::Screenshot(None),
+                "elements" => Then::Elements(String::new()),
+                other => {
+                    return to_result(Response::error(format!(
+                        "Parameter 'then' must be none, screenshot, or elements (got '{other}')"
+                    )));
+                }
+            },
+            Some(_) => return to_result(Response::error("Parameter 'then' must be a string")),
+        };
+
+        let started = Instant::now();
+        let event_id = session.mcp_activity.begin(TAKEOVER_TOOL, summarize_tool(TAKEOVER_TOOL, args), None).await;
+        let (takeover_id, rx) = match session.mcp_activity.request_takeover(reason.to_owned()).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                session
+                    .mcp_activity
+                    .finish(event_id, false, started.elapsed().as_millis() as u64, Some(&e.message))
+                    .await;
+                return to_result(Response::error(e.message));
+            }
+        };
+
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                session.mcp_activity.cancel_takeover(&takeover_id).await;
+                Err("Human takeover cancelled by MCP client".to_owned())
+            }
+            _ = session.cancel.cancelled() => {
+                session.mcp_activity.cancel_takeover(&takeover_id).await;
+                Err("Session closed while waiting for human takeover".to_owned())
+            }
+            res = tokio::time::timeout(Duration::from_secs_f64(timeout_secs), rx) => match res {
+                Ok(Ok(resolution)) => Ok(resolution),
+                Ok(Err(_)) => Err("Human takeover ended unexpectedly".to_owned()),
+                Err(_) => {
+                    session.mcp_activity.cancel_takeover(&takeover_id).await;
+                    Err(format!("Timed out after {timeout_secs:.0}s waiting for human takeover"))
+                }
+            }
+        };
+
+        let result = match outcome {
+            Err(err) => to_result(Response::error(err)),
+            Ok(resolution) if !resolution.approved => {
+                let msg = if resolution.note.is_empty() {
+                    "Human cancelled the takeover request".to_owned()
+                } else {
+                    format!("Human cancelled the takeover request: {}", resolution.note)
+                };
+                to_result(Response::error(msg))
+            }
+            Ok(resolution) => {
+                let text = if resolution.note.is_empty() {
+                    "Human completed manual takeover and handed control back.".to_owned()
+                } else {
+                    format!("Human completed manual takeover and handed control back. Note: {}", resolution.note)
+                };
+                if then_mode == Then::None {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                } else {
+                    let opts = ThenOpts { then: then_mode, settle_ms: 0 };
+                    self.finish(session, text, false, opts, false, false, cancel).await
+                }
+            }
+        };
+
+        let ok = result.is_error != Some(true);
+        let err_text = (!ok).then(|| first_text(&result)).flatten();
+        session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
+        result
     }
 
     async fn handle_list_devices(&self, context: &RequestContext<RoleServer>) -> CallToolResult {
@@ -996,6 +1267,159 @@ mod tests {
         )
         .await;
         assert!(st1["result"]["content"][0]["text"].as_str().unwrap().contains("android:phone-a"), "{st1}");
+
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_activity_trace_and_human_takeover_roundtrip() {
+        let (g, _dir) = test_gateway().await;
+        let (session, token, rx) = g.create_test_android_session("android:takeover-1").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(session.clone(), rx, seen.clone());
+
+        let path = format!("/api/sessions/{}/mcp", session.id);
+        let sid = init_mcp(&g, &path, &token).await;
+
+        // 1. Tool calls record activity events and touch overlay coordinates in session snapshot.
+        let (_, tap) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":180,"y":360}}}),
+        )
+        .await;
+        assert_ne!(tap["result"]["isError"], true);
+
+        let (st, _, snap_body) = http_call(
+            &g,
+            Method::GET,
+            &format!("/api/sessions/{}", session.id),
+            &[("Authorization", &format!("Bearer {token}"))],
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let snap: Value = serde_json::from_str(&snap_body).unwrap();
+        let events = snap["mcpActivity"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["tool"], "iphone_tap");
+        assert_eq!(events[0]["status"], "ok");
+        assert_eq!(events[0]["point"]["x"], 180.0);
+        assert_eq!(events[0]["point"]["y"], 360.0);
+
+        // 2. Human takeover pauses MCP call, exposes pending request, keeps manual control usable,
+        //    and resumes with user note + fresh screenshot.
+        let g_bg = g.clone();
+        let path_bg = path.clone();
+        let token_bg = token.clone();
+        let sid_bg = sid.clone();
+        let takeover_task = tokio::spawn(async move {
+            mcp_post(
+                &g_bg,
+                &path_bg,
+                &token_bg,
+                &sid_bg,
+                &[],
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":TAKEOVER_TOOL,"arguments":{"reason":"请输入短信验证码","timeout_seconds":30,"then":"screenshot"}}}),
+            )
+            .await
+        });
+
+        // Wait until the takeover shows up in session snapshot.
+        let mut takeover_id = String::new();
+        for _ in 0..40 {
+            let act = session.mcp_activity.snapshot().await;
+            if let Some(id) = act["takeover"]["id"].as_str() {
+                assert_eq!(act["takeover"]["reason"], "请输入短信验证码");
+                takeover_id = id.to_owned();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!takeover_id.is_empty(), "takeover did not appear in snapshot");
+
+        // While waiting for human takeover, manual browser commands still succeed without conflict.
+        let (st, _, cmd_body) = http_call(
+            &g,
+            Method::POST,
+            &format!("/api/sessions/{}/command", session.id),
+            &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")],
+            &json!({"deviceId":"android:takeover-1","requestId":"manual-during-takeover","tool":"iphone_tap","args":{"x":50,"y":60}}).to_string(),
+        )
+        .await;
+        assert_eq!(st, 200, "manual control during takeover failed: {cmd_body}");
+
+        // Duplicate takeover request is rejected cleanly.
+        let (_, dup) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":TAKEOVER_TOOL,"arguments":{"reason":"dup","timeout_seconds":10}}}),
+        )
+        .await;
+        assert_eq!(dup["result"]["isError"], true);
+
+        // Resume takeover using ADMIN_TOKEN (also works for external bot callbacks).
+        let (st, _, resume_body) = http_call(
+            &g,
+            Method::POST,
+            &format!("/api/sessions/{}/takeover/{takeover_id}/resume", session.id),
+            &[("Authorization", &format!("Bearer {ADMIN_TOKEN}")), ("Content-Type", "application/json")],
+            &json!({"approved": true, "note": "已输入验证码并登录"}).to_string(),
+        )
+        .await;
+        assert_eq!(st, 200, "takeover resume failed: {resume_body}");
+
+        let (mcp_st, takeover_resp) = takeover_task.await.unwrap();
+        assert_eq!(mcp_st, 200);
+        assert_ne!(takeover_resp["result"]["isError"], true, "{takeover_resp}");
+        let blocks = takeover_resp["result"]["content"].as_array().unwrap();
+        assert!(blocks[0]["text"].as_str().unwrap().contains("已输入验证码并登录"), "{takeover_resp}");
+        assert!(blocks.iter().any(|b| b["type"] == "image" && b["mimeType"] == "image/jpeg"), "{takeover_resp}");
+        assert!(session.mcp_activity.snapshot().await["takeover"].is_null());
+
+        // 3. Cancelled takeover returns isError=true with reason.
+        let g_bg = g.clone();
+        let path_bg = path.clone();
+        let token_bg = token.clone();
+        let sid_bg = sid.clone();
+        let cancel_task = tokio::spawn(async move {
+            mcp_post(
+                &g_bg,
+                &path_bg,
+                &token_bg,
+                &sid_bg,
+                &[],
+                json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":TAKEOVER_TOOL,"arguments":{"reason":"确认支付","timeout_seconds":30,"then":"none"}}}),
+            )
+            .await
+        });
+        let mut tid2 = String::new();
+        for _ in 0..40 {
+            if let Some(id) = session.mcp_activity.snapshot().await["takeover"]["id"].as_str() {
+                tid2 = id.to_owned();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!tid2.is_empty());
+        let (st, _, _) = http_call(
+            &g,
+            Method::POST,
+            &format!("/api/sessions/{}/takeover/{tid2}/resume", session.id),
+            &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")],
+            &json!({"approved": false, "note": "不支付"}).to_string(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let (_, cancel_resp) = cancel_task.await.unwrap();
+        assert_eq!(cancel_resp["result"]["isError"], true);
+        assert!(cancel_resp["result"]["content"][0]["text"].as_str().unwrap().contains("不支付"), "{cancel_resp}");
 
         g.close().await;
     }
