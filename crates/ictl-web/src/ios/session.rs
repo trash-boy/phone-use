@@ -113,6 +113,14 @@ impl Executor {
         }
     }
 
+    /// Asks the phone again whether control works (WDA: `/status` within `wait`); whether it is ready
+    async fn prepare(&mut self, wait: Duration) -> bool {
+        match self {
+            Self::Native(e) => e.prepare().await,
+            Self::Wda(e) => e.wait_ready(wait).await,
+        }
+    }
+
     async fn close(self) {
         match self {
             Self::Native(e) => e.close().await,
@@ -256,6 +264,17 @@ impl IosSession {
                 Ok(version) => Ok(version.map_or(JsValue::NULL, JsValue::from)),
                 Err(message) => Err(js::error(message)),
             }
+        })
+    }
+
+    /// Tries again to get control working (after the user enabled UI Automation, trusted the developer, …), for up
+    /// to `wait_ms` on a WDA session; resolves to whether it is ready
+    pub fn prepare(&self, wait_ms: u32) -> Promise {
+        let executor = self.executor.clone();
+        future_to_promise(async move {
+            let mut guard = executor.lock().await;
+            let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+            Ok(JsValue::from_bool(e.prepare(Duration::from_millis(wait_ms.into())).await))
         })
     }
 

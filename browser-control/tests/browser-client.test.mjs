@@ -707,3 +707,59 @@ test("iOS 17–18 developer disk image files come from the personalized director
   await assert.rejects(ddiFile(relay, "Image.dmg", () => {}, "../../other"), /unknown developer disk image directory/);
   assert.equal(urls.length, 2);
 });
+
+test("iOS 17–26: WebDriverAgent is signed by the gateway, installed when missing or older, adopted or launched", async () => {
+  const { prepareWda } = await import("../web/ios/bridge.mjs");
+  const ipa = new Uint8Array([1, 2, 3, 4]);
+  const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", ipa))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const expiresAt = "2026-12-11T00:00:00Z";
+  const run = async ({ app, running = [], launch = async () => 42, sign } = {}) => {
+    const calls = [];
+    const relay = {
+      async service(call) {
+        calls.push(["service", call.service, call.force ?? false]);
+        if (sign) return sign(call);
+        return { bundleId: "com.facebook.WebDriverAgentRunner.xctrunner.TEAM123", expiresAt, size: 4, sha256: digest, url: "/api/sessions/s/wda.ipa" };
+      },
+    };
+    const setup = {
+      ensureDdi: async () => { calls.push(["ddi"]); return null; },
+      appInstalled: async (bundle, opts) => { calls.push(["installed?", bundle, opts.teamId]); return app; },
+      installIpa: async (bytes, progress) => { calls.push(["install", [...bytes].join()]); progress(1); },
+      processes: async () => running,
+      launchInBackground: async (bundle, env) => { calls.push(["launch", bundle, env.USE_IP]); return launch(); },
+    };
+    const previous = globalThis.fetch;
+    globalThis.fetch = async (url, init) => { calls.push(["fetch", String(url), init.headers.Authorization]); return new Response(ipa); };
+    try {
+      const steps = [];
+      const bundle = await prepareWda({ setup, relay, registryApiUrl: "https://gw.test/", token: "tok", progress: (s) => steps.push(s), log: () => {} });
+      return { bundle, calls, steps };
+    } finally { globalThis.fetch = previous; }
+  };
+  const fresh = await run({ app: { installed: false } });
+  assert.equal(fresh.bundle, "com.facebook.WebDriverAgentRunner.xctrunner.TEAM123");
+  assert.deepEqual(fresh.calls.map((c) => c[0]), ["ddi", "service", "installed?", "fetch", "install", "launch"]);
+  assert.equal(fresh.calls[2][2], "TEAM123");
+  assert.deepEqual(fresh.calls[3], ["fetch", "https://gw.test/api/sessions/s/wda.ipa", "Bearer tok"]);
+  assert.equal(fresh.calls.at(-1)[2], "127.0.0.1");
+
+  const current = { installed: true, profile: { expiresMs: Date.parse(expiresAt) } };
+  const adopted = await run({ app: current, running: [{ pid: 7 }] });
+  assert.deepEqual(adopted.calls.map((c) => c[0]), ["ddi", "service", "installed?"]);
+  const launched = await run({ app: current });
+  assert.deepEqual(launched.calls.map((c) => c[0]), ["ddi", "service", "installed?", "launch"]);
+  const older = await run({ app: { installed: true, profile: { expiresMs: Date.parse(expiresAt) - 86_400_000 } } });
+  assert.ok(older.calls.some((c) => c[0] === "install"));
+
+  let launches = 0;
+  const revoked = await run({ app: current, launch: async () => { if (launches++ === 0) throw new Error("refused"); return 9; } });
+  assert.deepEqual(revoked.calls.filter((c) => c[0] === "service").map((c) => c[2]), [false, true], "re-signed with force after a refused launch");
+  assert.ok(revoked.calls.some((c) => c[0] === "install"));
+
+  await assert.rejects(
+    run({ app: { installed: false }, sign: () => { throw new Error("apple_signin_required: sign in first"); } }),
+    /登录 Apple ID/,
+  );
+  await assert.rejects(run({ app: { installed: false }, launch: async () => { throw new Error("refused"); } }), /信任/);
+});
