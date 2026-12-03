@@ -34,6 +34,13 @@ Chrome Network 中 5 次空闲设置页面 `/preview` 请求为 494、501、470�
 
 随后在同一平板桌面发现系统 PNG 原图约 4.9 MB，采图约 2920 ms。改用 H.264 后，5 次真实 `/screen` 请求的 `timings.screenshotMs` 为 112、119、120、134、110 ms，中位数 119 ms，较这次 PNG 基线缩短约 96%。截图已验证为实际桌面，坐标点击能打开设置。该比较是单次 PNG 基线与 5 次视频采图样本，不能视为跨设备统计。`/screen` 总耗时仍约 1 秒，因为元素树查询达到 1 秒预算；这些数字均不含模型推理，`sourceBytes` 在视频模式下表示两次采图间接收的编码字节数。
 
+## HarmonyOS NEXT（浏览器 WebUSB HDC，纯 Rust 协议栈，实验性）
+
+连接面板选择 **HarmonyOS NEXT (鸿蒙)**（仅适用于纯血鸿蒙 HarmonyOS 5+ / OpenHarmony；HarmonyOS 2/3/4 请直接选择 **Android**）。手机开启「开发者选项 → USB 调试」，退出本地 `hdc` / DevEco Studio 释放 USB 接口，使用支持 WebUSB 的 Chrome 插线即可连接——**用户电脑零安装 DevEco Studio 或 `hdc`**。
+
+- **零安装架构**：浏览器（`web/harmony/bridge.mjs`）仅打开设备 HDC USB 接口（`class=0xff, subclass=0x50, protocol=0x01`）并经 `/device/ws`（Frame 18/19/20）透明转发 bulk 字节流；服务端 Rust 网关（`crates/ictl-gateway/src/hdc_proto.rs` & `harmony.rs`）原生实现 HDC USB 封包、RSA-3072（`RSA-PSS + SHA-512` / 旧版 `RSA_ENCRYPT`）握手认证与密钥持久化、Channel 复用、`snapshot_display` JPEG 截图、`uitest dumpLayout` JSON 元素树解析、`uitest uiInput` 原生中文输入与手势、`bm dump` Ability 解析与 `aa start` 应用管理。
+- **全功能复用**：接入后自动支持 `/mcp`、`/api/sessions/{id}/mcp`、`GET /api/sessions`、网页实时红点观战、`phone_request_human_takeover` 人工接管、手动触控以及网页聊天任务。遇到支付/密码等系统隐私保护画面导致截图被拒时，网关会返回明确提示引导外部 Agent 调用 `phone_request_human_takeover`。
+
 ## Rust/WASM 浏览器客户端
 
 任务最多执行 100 步，总时限为 30 分钟。任务输入框支持选择、粘贴和拖入 JPEG/PNG 图片，可预览和移除。每个会话最多 6 张，单张 5 MiB，总计 20 MiB。参考图片经过 PaddleOCR 后，以文字、置信度和参考图像素坐标提供给模型。图片内容和图片链接由服务器及页面管理，模型输入仅包含识别结果。发帖配图需要先通过手机系统界面保存到照片，再从目标 App 选图，导入结果以真机界面为准。

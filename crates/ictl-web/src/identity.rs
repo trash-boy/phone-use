@@ -21,6 +21,18 @@ pub fn android_uid(value: &str) -> Result<String, &'static str> {
     Ok(format!("android:{value}"))
 }
 
+pub fn harmony_uid(value: &str) -> Result<String, &'static str> {
+    let value = value.trim_end_matches('\0');
+    let value = value.strip_prefix("harmony:").unwrap_or(value);
+    if value.is_empty()
+        || value.len() > 128
+        || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+    {
+        return Err("Invalid HarmonyOS device serial");
+    }
+    Ok(format!("harmony:{value}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

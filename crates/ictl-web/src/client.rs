@@ -1,5 +1,5 @@
 use crate::{
-    identity::{android_uid, canonical_uid},
+    identity::{android_uid, canonical_uid, harmony_uid},
     js::*,
 };
 use js_sys::{Array, Promise};
@@ -28,6 +28,7 @@ struct Attempt {
 struct Inner {
     sdk: JsValue,
     android_sdk: JsValue,
+    harmony_sdk: JsValue,
     fetch: JsValue,
     uuid: JsValue,
     usb_events: JsValue,
@@ -55,6 +56,7 @@ impl BrowserClient {
             inner: Rc::new(RefCell::new(Inner {
                 sdk: get(&options, "sdk"),
                 android_sdk: get(&options, "androidSdk"),
+                harmony_sdk: get(&options, "harmonySdk"),
                 fetch: if fetch.is_undefined() { get(&global(), "fetch") } else { fetch },
                 uuid,
                 usb_events: if events.is_undefined() { get(&get(&global(), "navigator"), "usb") } else { events },
@@ -125,7 +127,7 @@ impl BrowserClient {
     pub fn connect(&self, options: JsValue) -> Promise {
         let result = (|| -> Result<(Rc<RefCell<Attempt>>, JsValue), JsValue> {
             let platform = get(&options, "platform").as_string().unwrap_or("ios".into());
-            if platform != "ios" && platform != "android" {
+            if platform != "ios" && platform != "android" && platform != "harmony" {
                 return Err(error("不支持的设备系统"));
             }
             {
@@ -155,7 +157,11 @@ impl BrowserClient {
             let attempt = {
                 let mut inner = self.inner.borrow_mut();
                 inner.next_id += 1;
-                let sdk = if platform == "android" { inner.android_sdk.clone() } else { inner.sdk.clone() };
+                let sdk = match platform.as_str() {
+                    "android" => inner.android_sdk.clone(),
+                    "harmony" => inner.harmony_sdk.clone(),
+                    _ => inner.sdk.clone(),
+                };
                 Rc::new(RefCell::new(Attempt {
                     id: inner.next_id,
                     base,
@@ -662,8 +668,11 @@ impl BrowserClient {
                     return JsValue::UNDEFINED;
                 }
                 let serial = text(&unplugged, "serialNumber");
-                let canonical =
-                    if a.borrow().platform == "android" { android_uid(&serial) } else { canonical_uid(&serial) };
+                let canonical = match a.borrow().platform.as_str() {
+                    "android" => android_uid(&serial),
+                    "harmony" => harmony_uid(&serial),
+                    _ => canonical_uid(&serial),
+                };
                 if unplugged == device || canonical.is_ok_and(|s| s == uid) {
                     this.connection_lost(
                         a,
@@ -723,7 +732,12 @@ impl BrowserClient {
         let hello = get(&target, "hello");
         let serial = text(&hello, "serialNumber");
         let platform = a.borrow().platform.clone();
-        let uid = if platform == "android" { android_uid(&serial) } else { canonical_uid(&serial) }.map_err(error)?;
+        let uid = match platform.as_str() {
+            "android" => android_uid(&serial),
+            "harmony" => harmony_uid(&serial),
+            _ => canonical_uid(&serial),
+        }
+        .map_err(error)?;
         self.watch_usb(&a, uid.clone());
         // Keep the actual device separate from the packet-reassembly proxy.
         // Instrumenting that proxy can replace its underlying transferIn with
@@ -745,8 +759,8 @@ impl BrowserClient {
             ("vendorId", get(&hello, "vendorId")),
             ("productId", get(&hello, "productId")),
         ]);
-        if platform == "android" {
-            set(&device, "platform", &"android".into());
+        if platform != "ios" {
+            set(&device, "platform", &platform.clone().into());
         }
         if truth(&get(&hello, "productName")) {
             set(&device, "productName", &get(&hello, "productName"));

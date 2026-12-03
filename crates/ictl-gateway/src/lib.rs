@@ -5,6 +5,8 @@ mod control;
 pub mod controller;
 pub mod error;
 pub mod gateway;
+pub mod harmony;
+pub mod hdc_proto;
 pub mod identity;
 pub mod mcp;
 pub mod mcp_activity;

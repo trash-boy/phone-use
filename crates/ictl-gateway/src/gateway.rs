@@ -3,6 +3,7 @@ use crate::{
     commands::command_request,
     controller::Controller,
     error::{ApiError, Result},
+    harmony::{FRAME_USB_IN, HarmonyController},
     identity::{Device, Platform, canonical_uid, device_uid, validate_device},
     model::Model,
     mux::{PairRecord, VirtualMux, read_pair_record},
@@ -280,13 +281,13 @@ impl Gateway {
         if registry.sessions.len() >= 32 {
             return Err(ApiError::new(429, "Session limit reached"));
         }
-        let mut namespace = if device.platform == Platform::Android {
-            format!("android-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes())))
-        } else {
-            id()
+        let mut namespace = match device.platform {
+            Platform::Android => format!("android-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes()))),
+            Platform::Harmony => format!("harmony-{}", hex::encode(Sha256::digest(device.serial_number.as_bytes()))),
+            Platform::Ios => id(),
         };
-        if device.platform == Platform::Android && pair.is_some() {
-            return Err(ApiError::new(400, "Android does not use Apple pairing records"));
+        if device.platform != Platform::Ios && pair.is_some() {
+            return Err(ApiError::new(400, "Only iOS uses Apple pairing records"));
         }
         if let Some(ref mut record) = pair {
             read_pair_record(record, &device.serial_number).map_err(|_| ApiError::new(400, "Invalid pair record"))?;
@@ -877,7 +878,8 @@ impl Session {
     }
     async fn hello(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
         anyhow::ensure!(frame.kind == 1 && frame.stream_id == 0, "DeviceHello required first");
-        let device = validate_device(&serde_json::from_slice(&frame.payload)?)?;
+        let hello_json: Value = serde_json::from_slice(&frame.payload)?;
+        let device = validate_device(&hello_json)?;
         anyhow::ensure!(
             device.serial_number == self.device.serial_number
                 && device.product_id == self.device.product_id
@@ -898,6 +900,36 @@ impl Session {
                 .send(Frame::json(17, 0, 0, &json!({"ready":true,"deviceId":self.device.serial_number})))
                 .await
                 .map_err(|_| anyhow::anyhow!("Android relay closed"))?;
+            return Ok(());
+        }
+        if self.device.platform == Platform::Harmony {
+            anyhow::ensure!(device.platform == Platform::Harmony, "Device platform mismatch");
+            let mps = hello_json["maxPacketSize"].as_u64().unwrap_or(512) as usize;
+            let controller = HarmonyController::new(
+                self.device.serial_number.clone(),
+                mps,
+                self.data_dir.clone(),
+                outbound.clone(),
+                self.cancel.clone(),
+            );
+            self.controller
+                .set(Controller::Harmony(controller.clone()))
+                .map_err(|_| anyhow::anyhow!("HarmonyOS controller already started"))?;
+            *self.state.lock().await = "connected".into();
+            let session = self.clone();
+            tokio::spawn(async move {
+                if let Err(err) = controller.start().await
+                    && !session.cancel.is_cancelled()
+                {
+                    eprintln!(
+                        "{} event=harmony_start_failed session={} err={}",
+                        chrono::Utc::now().to_rfc3339(),
+                        session.id,
+                        err
+                    );
+                    session.close_with_reason("harmony_start_failed").await;
+                }
+            });
             return Ok(());
         }
         anyhow::ensure!(device.platform == Platform::Ios, "Device platform mismatch");
@@ -1022,6 +1054,10 @@ impl Session {
                         15 => match self.controller.get() {
                             Some(Controller::Android(c)) => c.handle(frame).await,
                             _ => Err(anyhow::anyhow!("Android result on non-Android session")),
+                        },
+                        k if k == FRAME_USB_IN => match self.controller.get() {
+                            Some(Controller::Harmony(c)) => c.handle_usb_in(frame).await,
+                            _ => Err(anyhow::anyhow!("HarmonyOS USB frame on non-HarmonyOS session")),
                         },
                         8 => outbound
                             .send(Frame::json(9, frame.request_id, 0, &Value::Null))
@@ -1283,7 +1319,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             .unwrap_or_else(|| reqwest::Url::parse(&format!("http://{host}")))
             .map_err(|_| ApiError::new(400, "Invalid host"))?;
         let mut relay = base
-            .join(if device.platform == Platform::Android { "/device/ws" } else { "/ios/device/ws" })
+            .join(if device.platform == Platform::Ios { "/ios/device/ws" } else { "/device/ws" })
             .map_err(|_| ApiError::new(400, "Invalid host"))?;
         relay
             .set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })

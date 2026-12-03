@@ -67,6 +67,12 @@ impl Ui {
     pub fn android(self) -> bool {
         self.session.with(|s| s["platform"] == "android") || self.state.with(|s| s["device"]["platform"] == "android")
     }
+    pub fn harmony(self) -> bool {
+        self.session.with(|s| s["platform"] == "harmony") || self.state.with(|s| s["device"]["platform"] == "harmony")
+    }
+    pub fn ios(self) -> bool {
+        !self.android() && !self.harmony()
+    }
     pub fn can_control(self) -> bool {
         self.ready() && !self.running() && self.state.with(|s| s["phase"] == "connected")
     }
@@ -95,7 +101,14 @@ impl Ui {
             _ if connected.is_none() => "未连接设备".into(),
             _ if connected == Some(false) => "设备离线".into(),
             _ if !native_ready => "原生服务启动中".into(),
-            _ if !self.ready() => if self.android() { "Android 控制准备中" } else { "WDA 准备中" }.into(),
+            _ if !self.ready() => if self.android() {
+                "Android 控制准备中"
+            } else if self.harmony() {
+                "HarmonyOS HDC 握手与授权中"
+            } else {
+                "WDA 准备中"
+            }
+            .into(),
             _ => "可以控制".into(),
         }
     }
@@ -543,7 +556,7 @@ fn App(options: JsValue) -> impl IntoView {
                         <preview::PhonePreview ui />
                     </div>
                     <Show when=move || {
-                        !ui.session.with(Value::is_null) && !ui.android()
+                        !ui.session.with(Value::is_null) && ui.ios()
                             && (!ui.ready() || ui.session.with(|s| !string(&s["setup"], "transcript").is_empty()))
                     }>
                         <div class="setup-area"><setup::SetupPanel ui /></div>

@@ -108,7 +108,7 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                     <span class="section-label">"设备屏幕"</span>
                     <h2 id="preview-heading">{move || if live() { "实时画面" } else { "设备截图" }}</h2>
                 </div>
-                <Show when=move || !ui.android()>
+                <Show when=move || ui.ios()>
                     <button
                         class="button secondary small live-toggle"
                         aria-pressed=move || live().to_string()
@@ -153,7 +153,7 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                                     <strong>{move || ui.status()}</strong>
                                     <p>
                                         {move || if ui.ready() {
-                                            if ui.android() {
+                                            if !ui.ios() {
                                                 "点击刷新屏幕查看设备。"
                                             } else {
                                                 "点击刷新屏幕查看设备，或开启实时画面。"
@@ -332,7 +332,7 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                 </code>
             </div>
             <p class="screen-hint">
-                {move || if ui.android() {
+                {move || if !ui.ios() {
                     "点击刷新获取截图。任务运行时自动显示每一步的画面。点按、滑动可控制手机。"
                 } else {
                     "点击刷新获取截图，或打开实时画面。任务运行时自动显示每一步的画面。点按、滑动可控制手机。"
@@ -342,7 +342,7 @@ pub(super) fn PhonePreview(ui: Ui) -> impl IntoView {
                 <p class="field-hint">{move || live_error.get()}</p>
             </Show>
             <div class="hardware-buttons">
-                <Show when=move || ui.android()>
+                <Show when=move || ui.android() || ui.harmony()>
                     <button
                         aria-label="返回"
                         disabled=disabled
