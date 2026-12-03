@@ -127,6 +127,8 @@ h1 { font-size: 1rem; font-weight: 500; color: var(--muted); line-height: 1.5; }
 .connection-device strong { display: block; font-size: .95rem; font-weight: 500; line-height: 1.5; }
 .connection-device span { display: block; font-size: .85rem; line-height: 1.7; color: var(--muted); margin-top: 4px; }
 .device-id { display: block; color: var(--muted); font-size: .8rem; line-height: 1.7; margin: -4px 0 16px; }
+.mcp-box { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.mcp-url { display: block; margin: 6px 0 10px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--surface-2, rgba(0, 0, 0, .04)); font-size: .78rem; line-height: 1.5; word-break: break-all; color: var(--ink); }
 .connection-panel .button.full { min-height: 44px; margin-top: 4px; }
 .connection-note { display: flex; align-items: flex-start; gap: 8px; margin-top: 12px; color: var(--muted); font-size: .85rem; line-height: 1.7; overflow-wrap: anywhere; }
 .connection-note .tiny-dot { margin-top: 8px; }

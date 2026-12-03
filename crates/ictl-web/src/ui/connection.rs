@@ -196,6 +196,63 @@ pub(super) fn ConnectionPanel(ui: Ui) -> impl IntoView {
                         </p>
                     }
                 })}
+            <Show when=move || {
+                ui.state.with(|s| s["phase"] == "connected") && ui.mcp_endpoint().is_some()
+            }>
+                {move || {
+                    let copied = RwSignal::new(false);
+                    let copy_failed = RwSignal::new(false);
+                    let endpoint = ui.mcp_endpoint().unwrap_or_default();
+                    view! {
+                        <div class="mcp-box">
+                            <span class="field-label">"外部 AI / MCP 接入"</span>
+                            <code class="mcp-url">{endpoint}</code>
+                            <button
+                                class="button secondary full"
+                                type="button"
+                                on:click=move |_| {
+                                    copied.set(false);
+                                    copy_failed.set(false);
+                                    let Some(cmd) = ui.mcp_claude_command() else {
+                                        copy_failed.set(true);
+                                        return;
+                                    };
+                                    let clipboard = get(&get(&global(), "navigator"), "clipboard");
+                                    if clipboard.is_undefined() || clipboard.is_null() {
+                                        copy_failed.set(true);
+                                        return;
+                                    }
+                                    match call(&clipboard, "writeText", &[cmd.into()]) {
+                                        Ok(promise) => {
+                                            spawn_local(async move {
+                                                if resolved(promise).await.is_ok() {
+                                                    copied.set(true);
+                                                } else {
+                                                    copy_failed.set(true);
+                                                }
+                                            });
+                                        }
+                                        Err(_) => copy_failed.set(true),
+                                    }
+                                }
+                            >
+                                {move || {
+                                    if copied.get() {
+                                        "已复制 Claude Code 接入命令"
+                                    } else if copy_failed.get() {
+                                        "复制失败（请检查浏览器剪贴板权限）"
+                                    } else {
+                                        "复制 Claude Code 接入命令"
+                                    }
+                                }}
+                            </button>
+                            <p class="field-hint">
+                                "此命令仅授权当前设备，页面断开后立即失效；长期接入请用全局 /mcp 端点与服务器访问令牌。"
+                            </p>
+                        </div>
+                    }
+                }}
+            </Show>
             <div class="connection-note">
                 <span class="tiny-dot" />
                 " "

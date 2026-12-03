@@ -49,7 +49,18 @@ pub struct Gateway {
     pub config: Config,
     pub model: Model,
     registry: Mutex<Registry>,
+    mcp: Arc<crate::mcp::HttpMcpService>,
     pub cancel: CancellationToken,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct SessionSummary {
+    pub id: String,
+    #[serde(rename = "deviceId")]
+    pub device_id: String,
+    pub platform: Platform,
+    pub state: String,
+    pub ready: bool,
+    pub busy: bool,
 }
 #[derive(Default)]
 struct Registry {
@@ -123,6 +134,7 @@ pub struct Session {
     attachments: crate::attachments::Attachments,
     close_lock: Mutex<bool>,
     close_reason: crate::heartbeat::CloseReason,
+    mcp: Arc<crate::mcp::HttpMcpService>,
     pub tasks: TaskManager,
 }
 
@@ -163,12 +175,52 @@ impl Gateway {
         for p in [&config.runtime, &config.runtime.join("data"), &config.runtime.join("record-map")] {
             private_dir(p).await?;
         }
-        Ok(Arc::new(Self {
+        let cancel = CancellationToken::new();
+        Ok(Arc::new_cyclic(|weak| Self {
             config,
             model,
             registry: Mutex::new(Registry::default()),
-            cancel: CancellationToken::new(),
+            mcp: crate::mcp::pool_service(weak.clone(), cancel.clone()),
+            cancel,
         }))
+    }
+    pub(crate) async fn get_session(&self, id: &str) -> Option<Arc<Session>> {
+        self.registry.lock().await.sessions.get(id).cloned()
+    }
+    pub(crate) async fn active_sessions(&self) -> Vec<Arc<Session>> {
+        let mut sessions: Vec<_> =
+            self.registry.lock().await.sessions.values().filter(|s| !s.cancel.is_cancelled()).cloned().collect();
+        sessions.sort_by(|a, b| a.id.cmp(&b.id));
+        sessions
+    }
+    pub(crate) async fn list_sessions(&self) -> Vec<SessionSummary> {
+        let sessions = self.active_sessions().await;
+        let mut list = Vec::with_capacity(sessions.len());
+        for s in sessions {
+            list.push(s.summary().await);
+        }
+        list
+    }
+    #[cfg(test)]
+    pub(crate) async fn create_test_android_session(
+        self: &Arc<Self>,
+        serial: &str,
+    ) -> (Arc<Session>, String, mpsc::Receiver<Frame>) {
+        let device = Device {
+            serial_number: serial.to_owned(),
+            platform: Platform::Android,
+            vendor_id: 0x18d1,
+            product_id: 0x4ee7,
+            product_name: Some(format!("Test Android {serial}")),
+        };
+        let session = self.create_session(device, None).await.expect("test session");
+        session.hello.cancel();
+        let (outbound, rx) = mpsc::channel::<Frame>(64);
+        let controller = AndroidController::new(serial.to_owned(), outbound, session.cancel.clone());
+        session.controller.set(Controller::Android(controller)).ok().expect("set controller");
+        *session.state.lock().await = "connected".into();
+        let token = session.token.clone();
+        (session, token, rx)
     }
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new().fallback(handle).with_state(self.clone())
@@ -255,13 +307,14 @@ impl Gateway {
             .map_err(|_| ApiError::unavailable("Could not create control directory"))?;
         private_dir(&socket_dir).await.map_err(|_| ApiError::unavailable("Could not secure control directory"))?;
         let (jobs, receiver) = mpsc::channel(256);
-        let session = Arc::new(Session {
+        let session_cancel = self.cancel.child_token();
+        let session = Arc::new_cyclic(|weak| Session {
             id: sid.clone(),
             device,
             namespace: namespace.clone(),
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             gateway: Arc::downgrade(self),
-            cancel: self.cancel.child_token(),
+            cancel: session_cancel.clone(),
             hello: CancellationToken::new(),
             state: Mutex::new("waiting_for_relay".into()),
             attached: AtomicBool::new(false),
@@ -281,6 +334,7 @@ impl Gateway {
             preview_ticket: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             close_lock: Mutex::new(false),
             close_reason: crate::heartbeat::CloseReason::default(),
+            mcp: crate::mcp::session_service(weak.clone(), session_cancel),
             tasks: TaskManager::new(),
         });
         registry.owners.insert(namespace, sid.clone());
@@ -514,6 +568,72 @@ impl Session {
         };
         drop(commands);
         self.wait_result(receiver, cancel).await.map(|output| output.value)
+    }
+    pub(crate) async fn summary(&self) -> SessionSummary {
+        let ready = match self.controller.get() {
+            Some(c) => c.snapshot().await["ready"] == true,
+            None => false,
+        };
+        SessionSummary {
+            id: self.id.clone(),
+            device_id: self.device.serial_number.clone(),
+            platform: self.device.platform,
+            state: self.state.lock().await.clone(),
+            ready,
+            busy: self.control.task_owned(),
+        }
+    }
+    /// Execute a validated MCP request through the same admission, job queue, MJPEG pause,
+    /// and preview cache lifecycle as manual/browser control.
+    pub(crate) async fn execute_mcp_request(
+        &self,
+        req: &ictl_protocol::Request,
+        cancel: CancellationToken,
+    ) -> Result<ictl_protocol::Response> {
+        let entered = Instant::now();
+        let deadline = req
+            .requires_control()
+            .then(ictl_protocol::ActionDeadline::admit)
+            .transpose()
+            .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
+        let admission = if req.requires_control() { Some(self.manual_admission()?) } else { None };
+        let _pause = if matches!(req, ictl_protocol::Request::Screenshot { .. }) {
+            Some(self.mjpeg.pause().await)
+        } else {
+            None
+        };
+        let request_value = serde_json::to_value(req).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
+        let (sender, receiver) = watch::channel(None);
+        self.jobs
+            .try_send(Job {
+                request: JobRequest::Command(request_value),
+                result: sender,
+                cancel: cancel.clone(),
+                queued_at: entered,
+                deadline,
+                admission,
+            })
+            .map_err(|_| ApiError::new(429, "Command queue full"))?;
+        let output = self.wait_result(receiver, cancel).await?;
+        let resp: ictl_protocol::Response = serde_json::from_value(output.value.clone())
+            .map_err(|_| ApiError::unavailable("Invalid device response"))?;
+        if matches!(req, ictl_protocol::Request::Screenshot { region: None })
+            && let ictl_protocol::Response::Image { jpeg_base64, caption, .. } = &resp
+        {
+            let mut preview = json!({
+                "imageBase64": jpeg_base64,
+                "caption": caption,
+                "coordinateMapping": coordinate_mapping(&output.value),
+                "elementsText": "",
+                "deviceId": self.device.serial_number,
+                "capturedAt": chrono::Utc::now().to_rfc3339(),
+            });
+            let jpeg = crate::model::decode_image(&preview);
+            preview.as_object_mut().unwrap().remove("elementsError");
+            *self.latest_screen.lock().await =
+                Some(CapturedScreen { at: Instant::now(), fresh: true, image: preview, jpeg });
+        }
+        Ok(resp)
     }
     pub async fn screen(&self, cancel: CancellationToken) -> Result<Value> {
         let entered = Instant::now();
@@ -1056,6 +1176,7 @@ async fn handle(State(gateway): State<Arc<Gateway>>, request: Request<Body>) -> 
     };
     if let Some(origin) = origin {
         response.headers_mut().insert("access-control-allow-origin", origin.parse().unwrap());
+        response.headers_mut().insert("access-control-expose-headers", "Mcp-Session-Id".parse().unwrap());
         response.headers_mut().insert("vary", "Origin".parse().unwrap());
     }
     response
@@ -1105,7 +1226,12 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     }
     if method == Method::OPTIONS {
         let mut response = StatusCode::NO_CONTENT.into_response();
-        response.headers_mut().insert("access-control-allow-headers", "Authorization, Content-Type".parse().unwrap());
+        response.headers_mut().insert(
+            "access-control-allow-headers",
+            "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Phone-Session"
+                .parse()
+                .unwrap(),
+        );
         response.headers_mut().insert("access-control-allow-methods", "GET,POST,DELETE,OPTIONS".parse().unwrap());
         return Ok(response);
     }
@@ -1122,6 +1248,18 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_owned();
+    if path == "/mcp" && matches!(method, Method::GET | Method::POST | Method::DELETE) {
+        if !equal(&token, &g.config.token) {
+            return Err(ApiError::new(401, "Authentication required"));
+        }
+        return crate::mcp::serve_http(&g.mcp, request).await;
+    }
+    if method == Method::GET && path == "/api/sessions" {
+        if !equal(&token, &g.config.token) {
+            return Err(ApiError::new(401, "Authentication required"));
+        }
+        return Ok(reply(200, json!({"sessions": g.list_sessions().await})));
+    }
     if method == Method::POST && path == "/api/sessions" {
         if !equal(&token, &g.config.token) {
             return Err(ApiError::new(401, "Authentication required"));
@@ -1178,6 +1316,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
+        (Method::GET | Method::POST | Method::DELETE, ["mcp"]) => crate::mcp::serve_http(&s.mcp, request).await,
         (Method::POST, ["diagnostics"]) => {
             // Allow all 64 streams with the expanded, strictly numeric window metrics.
             let input = body_with_limit(request, 64 * 1024).await?;
