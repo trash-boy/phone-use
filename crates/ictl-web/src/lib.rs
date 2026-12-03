@@ -5,6 +5,8 @@ pub mod android;
 pub mod android_text;
 #[cfg(target_arch = "wasm32")]
 mod client;
+#[cfg(target_arch = "wasm32")]
+pub mod harmony;
 pub mod identity;
 pub mod interaction;
 #[cfg(target_arch = "wasm32")]

@@ -2491,8 +2491,10 @@ dependencies = [
 name = "ictl-web"
 version = "0.3.3"
 dependencies = [
+ "anyhow",
  "base64 0.23.1",
  "futures-util",
+ "ictl-hdc",
  "js-sys",
  "leptos",
  "serde",
