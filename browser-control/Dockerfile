@@ -6,7 +6,9 @@ ARG ASSETS_IMAGE=ghcr.io/derrors/iphone-control:0.1.4@sha256:eacd305229fc825872f
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 ARG NODE_IMAGE=node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64
 ARG PYTHON_IMAGE=python:3.11-slim-trixie@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
-# Reuse the published WDA assets. Both Rust executables are built from this source.
+# Reuse the published WDA assets (kept for the gateway's coming WDA signing service).
+# Only the gateway executable is built: device stacks run in the browser, so no
+# per-device iphone-control daemon is spawned any more.
 FROM ${ASSETS_IMAGE} AS assets
 FROM ${RUST_IMAGE} AS rust-build
 # Parallel rustc jobs. 2 keeps peak memory within a small VPS; CI passes $(nproc).
@@ -21,8 +23,8 @@ COPY packaging/env.example ./packaging/env.example
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -j "${CARGO_BUILD_JOBS}" -p iphone-control -p ictl-gateway \
-    && cp target/release/iphone-control target/release/iphone-control-gateway /usr/local/bin/
+    cargo build --release --locked -j "${CARGO_BUILD_JOBS}" -p ictl-gateway \
+    && cp target/release/iphone-control-gateway /usr/local/bin/
 
 FROM rust-build AS gateway-notices
 COPY docker/about.toml docker/about.hbs docker/web-about.toml /notices/
@@ -73,7 +75,7 @@ COPY browser-control/ocr/requirements.txt /app/ocr/requirements.txt
 RUN python3 -m venv /opt/ocr \
     && /opt/ocr/bin/python3 -m pip install --no-cache-dir -r /app/ocr/requirements.txt
 COPY browser-control/ocr/worker.py /app/ocr/worker.py
-COPY --from=rust-build /usr/local/bin/iphone-control /usr/local/bin/iphone-control-gateway /usr/local/bin/
+COPY --from=rust-build /usr/local/bin/iphone-control-gateway /usr/local/bin/
 COPY --from=assets /usr/share/iphone-control/ /usr/share/iphone-control/
 COPY --from=assets /usr/share/licenses/ /usr/share/licenses/
 COPY --from=assets /usr/share/doc/iphone-control/ /usr/share/doc/iphone-control/
@@ -89,6 +91,6 @@ USER control
 ENV PADDLE_PDX_CACHE_HOME=/home/control/.paddlex PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
 RUN /opt/ocr/bin/python3 /app/ocr/worker.py --prepare
 ENV OCR_PYTHON=/opt/ocr/bin/python3 OCR_WORKER=/app/ocr/worker.py
-ENV HOST=0.0.0.0 PORT=8787 RUNTIME_DIR=/app/.runtime WEB_DIST_DIR=/app/dist ICTL_BIN=/usr/local/bin/iphone-control MALLOC_ARENA_MAX=2
+ENV HOST=0.0.0.0 PORT=8787 RUNTIME_DIR=/app/.runtime WEB_DIST_DIR=/app/dist MALLOC_ARENA_MAX=2
 EXPOSE 8787
 CMD ["iphone-control-gateway"]
