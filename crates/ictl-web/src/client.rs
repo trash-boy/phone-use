@@ -423,6 +423,14 @@ impl BrowserClient {
             obj(&[("actionId", action_id.into()), ("approved", approved.into())]),
         )
     }
+    #[wasm_bindgen(js_name=resumeTakeover)]
+    pub fn resume_takeover(&self, takeover_id: String, approved: bool, note: String) -> Promise {
+        self.session_promise(
+            &format!("/takeover/{}/resume", js_sys::encode_uri_component(&takeover_id)),
+            "POST",
+            obj(&[("approved", approved.into()), ("note", note.into())]),
+        )
+    }
     #[wasm_bindgen(js_name=steerTask)]
     pub fn steer_task(&self, id: String, instruction: String) -> Promise {
         self.session_promise(

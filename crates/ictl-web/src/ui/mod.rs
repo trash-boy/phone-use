@@ -2,6 +2,7 @@ mod attachments;
 mod chat;
 mod connection;
 mod icons;
+mod mcp_activity;
 mod preview;
 mod progress;
 mod setup;
@@ -371,6 +372,41 @@ fn App(options: JsValue) -> impl IntoView {
             }
         });
     });
+    // Sync the preview image automatically whenever an external MCP tool finishes.
+    let mcp_done = Memo::new(move |_| {
+        ui.session.with(|s| {
+            let rev = s["mcpActivity"]["revision"].as_u64().unwrap_or(0);
+            let running =
+                s["mcpActivity"]["events"].as_array().and_then(|a| a.last()).is_some_and(|e| e["status"] == "running");
+            (session_id.get(), rev, running)
+        })
+    });
+    let last_mcp_rev = StoredValue::new_local((String::new(), 0u64));
+    Effect::new(move |_| {
+        let (session, rev, running) = mcp_done.get();
+        if session.is_empty() {
+            last_mcp_rev.set_value((String::new(), 0));
+            return;
+        }
+        let (prev_session, prev_rev) = last_mcp_rev.get_value();
+        if prev_session != session {
+            last_mcp_rev.set_value((session, rev));
+            return;
+        }
+        if rev == 0 || rev <= prev_rev || running {
+            return;
+        }
+        last_mcp_rev.set_value((session.clone(), rev));
+        if untrack(|| !ui.ready() || !ui.preview_url.get_untracked().is_empty() || ui.running()) {
+            return;
+        }
+        let pending = ui.client.get_value().screen(ui.lean_screen(&session));
+        spawn_local(async move {
+            if let Ok(image) = resolved(pending.into()).await {
+                ui.accept_screen(&session, image);
+            }
+        });
+    });
     let poll_stop = StoredValue::new_local(JsValue::NULL);
     Effect::new(move |_| {
         let id = session_id.get();
@@ -498,9 +534,11 @@ fn App(options: JsValue) -> impl IntoView {
                             </button>
                         </div>
                     </Show>
+                    <mcp_activity::TakeoverBanner ui />
                     <div class="console-grid">
                         <div class="workflow-column">
                             <chat::ChatPanel ui />
+                            <mcp_activity::McpActivityPanel ui />
                         </div>
                         <preview::PhonePreview ui />
                     </div>

@@ -166,6 +166,9 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
    - 权限严格限定到该会话的单一设备，浏览器断开或删除会话后立即失效。
 3. **设备发现 API `GET /api/sessions`**
    - 鉴权：`Authorization: Bearer <CONTROL_ACCESS_TOKEN>`，返回活跃设备元数据（`id`、`deviceId`、`platform`、`state`、`ready`、`busy`），不返回任何会话令牌。
+4. **实时观战与人工接管（`phone_request_human_takeover`）**
+   - 外部 MCP 的每次工具调用会实时写入 `GET /api/sessions/<id>` 的 `mcpActivity`，网页端同步展示最近调用流、并在手机截图上叠加点击/滑动红点。
+   - 当外部 Agent 遇到登录、短信/图形验证码、Face ID 或支付等步骤时，可调用 `phone_request_human_takeover(reason=...)` 挂起等待；网页端顶部弹出接管横幅并保持手动控屏可用，人操作完后点「已完成，交回给 AI」（或由外部回调 `POST /api/sessions/<id>/takeover/<takeover_id>/resume`），即可带着用户附言和最新截图恢复外部 Agent 执行。
 
 ## Linux 部署
 

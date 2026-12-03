@@ -440,3 +440,31 @@ h1 { font-size: 1rem; font-weight: 500; color: var(--muted); line-height: 1.5; }
 }
 .chat-composer textarea { max-height: min(180px, 12dvh); }
 .chat-settings { position: absolute; bottom: calc(100% + 8px); left: 0; z-index: 3; width: min(360px, 70vw); max-height: 45dvh; overflow: auto; padding: 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 4px 16px #0002; }
+
+/* External MCP takeover banner, live activity feed, and screen touch overlay */
+.takeover-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; padding: 14px 18px; border: 1px solid #d97706; border-radius: var(--radius, 12px); background: color-mix(in srgb, #f59e0b 12%, var(--surface)); }
+.takeover-head { flex: 1 1 280px; min-width: 0; }
+.takeover-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #d97706; color: #fff; font-size: .75rem; font-weight: 600; margin-bottom: 6px; }
+.takeover-head h2 { margin: 0 0 4px; font-size: 1rem; line-height: 1.4; }
+.takeover-hint { margin: 0; font-size: .85rem; color: var(--muted); line-height: 1.5; }
+.takeover-controls { display: flex; flex: 1 1 320px; flex-direction: column; gap: 8px; }
+.takeover-note { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm, 8px); background: var(--surface); color: var(--ink); font-size: .88rem; }
+.takeover-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.mcp-activity-card { margin-top: 16px; }
+.mcp-activity-count { font-size: .8rem; color: var(--muted); }
+.mcp-activity-list { list-style: none; margin: 10px 0 0; padding: 0; max-height: 260px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
+.mcp-activity-item { padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm, 8px); background: var(--surface); }
+.mcp-activity-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: .86rem; }
+.mcp-activity-summary { font-weight: 500; }
+.mcp-activity-meta { margin-left: auto; font-size: .78rem; color: var(--muted); }
+.mcp-activity-error { margin: 4px 0 0; font-size: .8rem; color: #dc2626; word-break: break-word; }
+.mcp-status { display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: .72rem; font-weight: 600; }
+.mcp-status.running { background: #2563eb22; color: #2563eb; }
+.mcp-status.waiting_human { background: #d9770626; color: #b45309; }
+.mcp-status.ok { background: #16a34a22; color: #15803d; }
+.mcp-status.error { background: #dc262622; color: #b91c1c; }
+.mcp-touch-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 2; }
+.mcp-touch-ring { fill: rgba(239, 68, 68, .22); stroke: #ef4444; stroke-width: 2.5; }
+.mcp-touch-dot { fill: #ef4444; stroke: #fff; stroke-width: 2; }
+.mcp-touch-line { stroke: #ef4444; stroke-width: 3; stroke-dasharray: 6 4; stroke-linecap: round; }
+.mcp-touch-end { fill: #ef4444; stroke: #fff; stroke-width: 2; }
