@@ -344,13 +344,24 @@ impl HidSession {
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
         for (usage, shift) in keys {
-            if shift {
-                self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
+            let pressed = async {
+                if shift {
+                    self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
+                }
+                self.indigo.send_keyboard(usage, ButtonState::Down).await?;
+                self.indigo.send_keyboard(usage, ButtonState::Up).await
             }
-            self.indigo.send_keyboard(usage, ButtonState::Down).await?;
-            self.indigo.send_keyboard(usage, ButtonState::Up).await?;
+            .await;
+            // a failed key leaves nothing held for whoever types next: the key and Shift go up regardless
+            if pressed.is_err() {
+                let _ = self.indigo.send_keyboard(usage, ButtonState::Up).await;
+            }
             if shift {
-                self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up).await?;
+                let up = self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up).await;
+                pressed?;
+                up?;
+            } else {
+                pressed?;
             }
             ictl_rt::time::sleep(Duration::from_millis(12)).await;
         }
