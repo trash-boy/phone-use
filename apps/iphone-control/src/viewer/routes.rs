@@ -178,6 +178,8 @@ async fn action_body(ctx: &Ctx, head: &Head, pass: &Pass, body: RequestBody) -> 
 pub(super) struct Caller {
     pub by: String,
     pub pid: Option<u32>,
+    /// From another machine (`--lan`), not this one
+    pub remote: bool,
 }
 
 impl Caller {
@@ -187,9 +189,10 @@ impl Caller {
         // reads every process's open files: not on the runtime's threads
         let pid = tokio::task::spawn_blocking(move || peer::local_client(peer, local)).await.ok().flatten();
         let mut by = who.map_or_else(|| "viewer".to_owned(), |w| format!("viewer:{}", w.name));
-        if !peer.ip().to_canonical().is_loopback() {
+        let remote = !peer.ip().to_canonical().is_loopback();
+        if remote {
             by = format!("{by} {}", peer.ip());
         }
-        Self { by, pid }
+        Self { by, pid, remote }
     }
 }

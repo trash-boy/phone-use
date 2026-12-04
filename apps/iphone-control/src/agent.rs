@@ -382,8 +382,17 @@ impl Agents {
         let mut ended = false;
         // by bytes: a line that isn't UTF-8 (an agent printing raw output) is skipped, not the end of reading
         let mut lines = BufReader::new(stdout).split(b'\n');
+        // the agent's exit: what it started may hold stdout open (an MCP server that outlives it), so reading stops
+        // a moment after the exit rather than waiting for the end of the pipe
+        let mut exited = None;
+        let mut drain = Box::pin(tokio::time::sleep(Duration::from_secs(3600 * 24 * 365)));
         loop {
             tokio::select! {
+                status = child.wait(), if exited.is_none() => {
+                    exited = Some(status?);
+                    drain.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(2));
+                }
+                () = &mut drain => break,
                 line = lines.next_segment() => {
                     let Some(line) = line? else { break };
                     let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
@@ -408,9 +417,20 @@ impl Agents {
                 }
             }
         }
-        let status = child.wait().await?;
+        let status = match exited {
+            Some(status) => status,
+            None => child.wait().await?,
+        };
         running.waited = true;
-        let tail = errs.await.unwrap_or_default();
+        // the agent is reaped, but its process group may not be empty: stop what's left, as `task run` does
+        let leftovers = pid
+            .filter(|&p| crate::procgroup::any_left(p))
+            .map(|p| tokio::spawn(async move { crate::procgroup::stop_and_wait(&[p]).await }));
+        let tail =
+            tokio::time::timeout(Duration::from_secs(5), errs).await.ok().and_then(Result::ok).unwrap_or_default();
+        if let Some(leftovers) = leftovers {
+            let _ = leftovers.await;
+        }
         if ended {
             return Ok(());
         }
