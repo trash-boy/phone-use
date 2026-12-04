@@ -2,12 +2,10 @@
 //! them, so the gateway's MCP and HTTP API drive them like any other session.
 //!
 //! One device is one session: `POST /api/sessions` (the gateway's access token) gives a relay URL and a session
-//! token; the WebSocket opened with them carries [`frame`]s. The node says hello (the device), then answers each
-//! request (an `ictl_protocol::Request`) with a result (an `ictl_protocol::Response`), one at a time; a cancel drops
-//! the request in progress, or a queued one. When the socket closes the gateway ends the session: staying
+//! token; the WebSocket opened with them carries the relay's frames ([`ictl_protocol::relay`]). The node says hello
+//! (the device), then answers each request (an `ictl_protocol::Request`) with a result (an `ictl_protocol::Response`),
+//! one at a time; a cancel drops the request in progress, or a queued one. When the socket closes the gateway ends the session: staying
 //! connected means a new session ([`Node::serve`] again).
-
-pub mod frame;
 
 use std::collections::VecDeque;
 use std::future::Future;
@@ -19,7 +17,7 @@ use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use frame::{CANCEL, DEVICE_EVENT, DEVICE_HELLO, ERROR, Frame, PING, PONG, REQUEST, RESULT};
+use ictl_protocol::relay::{CANCEL, ERROR, EVENT, Frame, HELLO, PING, PONG, REQUEST, RESULT};
 
 /// A device a node serves: who it is, and the answer to each request
 pub trait Device {
@@ -181,7 +179,7 @@ impl Node {
 
         let mut hello = identity.clone();
         hello["build"] = json!(env!("CARGO_PKG_VERSION"));
-        sink.send(send(Frame::new(DEVICE_HELLO, 0, hello))?).await?;
+        sink.send(send(Frame::json(HELLO, 0, &hello))?).await?;
 
         let device_id = created.device_id.clone();
         let mut queue: VecDeque<(u32, Value)> = VecDeque::new();
@@ -195,10 +193,10 @@ impl Node {
                         match incoming(message, &mut last_id)? {
                             Incoming::Request(id, payload) => queue.push_back((id, payload)),
                             Incoming::Cancel(id) => queue.retain(|(q, _)| *q != id),
-                            Incoming::Ping(id) => sink.send(send(Frame::new(PONG, id, Value::Null))?).await?,
+                            Incoming::Ping(id) => sink.send(send(Frame::json(PONG, id, &Value::Null))?).await?,
                             Incoming::Ready => {
                                 let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
-                                sink.send(send(Frame::new(DEVICE_EVENT, 0, event))?).await?;
+                                sink.send(send(Frame::json(EVENT, 0, &event))?).await?;
                             }
                             Incoming::Nothing => {}
                         }
@@ -208,7 +206,7 @@ impl Node {
             };
             if payload["deviceId"].as_str().is_some_and(|d| d != device_id) {
                 let refused = Response::error(format!("this relay serves {device_id}"));
-                let frame = Frame::new(RESULT, id, json!({"deviceId": device_id, "result": refused}));
+                let frame = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": refused}));
                 sink.send(send(frame)?).await?;
                 continue;
             }
@@ -233,7 +231,7 @@ impl Node {
                 }
             };
             for p in pongs {
-                sink.send(send(Frame::new(PONG, p, Value::Null))?).await?;
+                sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?;
             }
             let Some(response) = response else { continue };
             let mut response = serde_json::to_value(&response)?;
@@ -241,14 +239,14 @@ impl Node {
             if !timing.is_empty() {
                 response["timing"] = json!(timing);
             }
-            let result = Frame::new(RESULT, id, json!({"deviceId": device_id, "result": response}));
+            let result = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": response}));
             let message = match send(result) {
                 Ok(m) => m,
                 // a picture too large for the relay: say so instead of leaving the call to time out
-                Err(e) => send(Frame::new(
+                Err(e) => send(Frame::json(
                     RESULT,
                     id,
-                    json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
+                    &json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
                 ))?,
             };
             sink.send(message).await?;
@@ -283,19 +281,20 @@ fn incoming(
         _ => return Ok(Incoming::Nothing),
     };
     let f = Frame::decode(&bytes)?;
+    let payload = f.value()?;
     Ok(match f.kind {
         REQUEST => {
             if f.request_id <= *last_id {
                 bail!("request {} out of order (after {})", f.request_id, last_id);
             }
             *last_id = f.request_id;
-            Incoming::Request(f.request_id, f.payload)
+            Incoming::Request(f.request_id, payload)
         }
         CANCEL => Incoming::Cancel(f.request_id),
         PING => Incoming::Ping(f.request_id),
-        DEVICE_EVENT if f.payload["ready"] == true => Incoming::Ready,
-        ERROR => bail!("the gateway reported an error: {}", f.payload),
-        PONG | DEVICE_EVENT => Incoming::Nothing,
+        EVENT if payload["ready"] == true => Incoming::Ready,
+        ERROR => bail!("the gateway reported an error: {payload}"),
+        PONG | EVENT => Incoming::Nothing,
         other => bail!("unexpected relay frame {other}"),
     })
 }

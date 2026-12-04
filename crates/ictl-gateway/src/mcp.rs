@@ -958,7 +958,7 @@ mod tests {
     use crate::{
         gateway::{Config, Gateway},
         model::Model,
-        relay::Frame,
+        relay::{self, Frame},
     };
     use axum::http::Method;
     use base64::Engine;
@@ -991,7 +991,7 @@ mod tests {
         let device_id = session.device.serial_number.clone();
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
-                if frame.kind != 14 {
+                if frame.kind != relay::REQUEST {
                     continue;
                 }
                 let payload: Value = serde_json::from_slice(&frame.payload).unwrap();
@@ -1012,7 +1012,8 @@ mod tests {
                     }
                     _ => json!({"kind": "text", "text": format!("ok {op} on {device_id}")}),
                 };
-                let reply = Frame::json(15, frame.request_id, 0, &json!({"deviceId": device_id, "result": result}));
+                let reply =
+                    Frame::json(relay::RESULT, frame.request_id, &json!({"deviceId": device_id, "result": result}));
                 if let Some(c) = session.controller.get() {
                     let _ = c.handle_result(reply).await;
                 }

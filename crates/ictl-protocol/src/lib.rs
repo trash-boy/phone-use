@@ -7,6 +7,7 @@ mod client;
 pub mod env;
 #[cfg(not(target_arch = "wasm32"))]
 mod paths;
+pub mod relay;
 mod request;
 mod response;
 

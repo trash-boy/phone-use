@@ -2643,6 +2643,7 @@ dependencies = [
  "ictl-hdc",
  "ictl-ios",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-rt",
  "idevice",
  "js-sys",

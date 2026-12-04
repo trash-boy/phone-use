@@ -5,7 +5,7 @@
 //! USB stream or per-device process exists.
 use crate::{
     identity::Platform,
-    relay::{Frame, MAX_PAYLOAD},
+    relay::{self, Frame, MAX_PAYLOAD},
 };
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -20,10 +20,6 @@ use std::{
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-pub const FRAME_REQUEST: u8 = 14;
-pub const FRAME_RESULT: u8 = 15;
-pub const FRAME_CANCEL: u8 = 16;
-pub const FRAME_EVENT: u8 = 17;
 /// Largest accepted event payload; setup transcripts are kept to their tail.
 const MAX_EVENT: usize = 64 * 1024;
 const MAX_TRANSCRIPT: usize = 16 * 1024;
@@ -206,7 +202,7 @@ impl BrowserController {
         let operation = async {
             self.0
                 .outbound
-                .send(Frame::json(FRAME_REQUEST, id, 0, &payload))
+                .send(Frame::json(relay::REQUEST, id, &payload))
                 .await
                 .map_err(|_| anyhow!("{platform} relay closed"))?;
             receiver.await.map_err(|_| anyhow!("Device response interrupted; sent action is not retried"))
@@ -218,7 +214,7 @@ impl BrowserController {
         };
         self.0.pending.lock().await.remove(&id);
         if result.is_err() {
-            let _ = self.0.outbound.try_send(Frame::json(FRAME_CANCEL, id, 0, &Value::Null));
+            let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
         }
         // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the
         // kind and the image size; an error's text, which is the executor's own, shortened)
@@ -270,8 +266,7 @@ impl BrowserController {
     /// as a native response; late results for retired calls are dropped.
     pub async fn handle_result(&self, frame: Frame) -> Result<()> {
         let platform = label(self.0.platform);
-        if frame.kind != FRAME_RESULT
-            || frame.stream_id != 0
+        if frame.kind != relay::RESULT
             || frame.request_id == 0
             || frame.request_id >= self.0.next.load(Ordering::SeqCst)
             || frame.payload.len() > MAX_PAYLOAD
@@ -293,7 +288,7 @@ impl BrowserController {
     /// A frame 17 device event: `{"deviceId", "event": {"type": ...}}`. Unknown event types
     /// are ignored so newer browsers keep working; malformed known events are protocol errors.
     pub fn handle_event(&self, frame: &Frame) -> Result<()> {
-        if frame.kind != FRAME_EVENT || frame.stream_id != 0 || frame.payload.len() > MAX_EVENT {
+        if frame.kind != relay::EVENT || frame.payload.len() > MAX_EVENT {
             bail!("Invalid device event");
         }
         let value: Value = serde_json::from_slice(&frame.payload)?;
@@ -395,7 +390,7 @@ mod tests {
         (BrowserController::new(platform, "android:ABC".into(), tx, CancellationToken::new()), rx)
     }
     fn event(value: Value) -> Frame {
-        Frame::json(FRAME_EVENT, 0, 0, &json!({"deviceId":"android:ABC","event":value}))
+        Frame::json(relay::EVENT, 0, &json!({"deviceId":"android:ABC","event":value}))
     }
     #[tokio::test]
     async fn responses_bind_to_identity_and_id_and_use_native_response_types() {
@@ -406,13 +401,13 @@ mod tests {
                 .await
         });
         let frame = rx.recv().await.unwrap();
-        assert_eq!(frame.kind, FRAME_REQUEST);
+        assert_eq!(frame.kind, relay::REQUEST);
         let sent: Value = serde_json::from_slice(&frame.payload).unwrap();
         assert_eq!(sent["request"]["op"], "press_button");
         assert!(sent["timeoutMs"].as_u64().unwrap() <= 1000);
         assert_eq!(sent["lang"], "en");
         let bad = |device: &str, result: Value| {
-            Frame::json(FRAME_RESULT, frame.request_id, 0, &json!({"deviceId":device,"result":result}))
+            Frame::json(relay::RESULT, frame.request_id, &json!({"deviceId":device,"result":result}))
         };
         assert!(c.handle_result(bad("android:OTHER", json!({"kind":"text","text":"ok"}))).await.is_err());
         assert!(c.handle_result(bad("android:ABC", json!({"kind":"image"}))).await.is_err());
@@ -423,9 +418,8 @@ mod tests {
         assert!(c.0.pending.lock().await.is_empty());
         // Results for IDs never issued are protocol errors.
         let unissued = Frame::json(
-            FRAME_RESULT,
+            relay::RESULT,
             frame.request_id + 5,
-            0,
             &json!({"deviceId":"android:ABC","result":{"kind":"text","text":"x"}}),
         );
         assert!(c.handle_result(unissued).await.is_err());
@@ -442,15 +436,15 @@ mod tests {
         cancel.cancel();
         assert!(task.await.unwrap().is_err());
         let retired = rx.recv().await.unwrap();
-        assert_eq!(retired.kind, FRAME_CANCEL);
+        assert_eq!(retired.kind, relay::CANCEL);
         assert_eq!(retired.request_id, sent.request_id);
         let copy = c.clone();
         let timed = tokio::spawn(async move {
             copy.request(json!({"op":"screenshot"}), Duration::from_millis(10), CancellationToken::new()).await
         });
-        assert_eq!(rx.recv().await.unwrap().kind, FRAME_REQUEST);
+        assert_eq!(rx.recv().await.unwrap().kind, relay::REQUEST);
         assert!(timed.await.unwrap().unwrap_err().to_string().contains("timeout"));
-        assert_eq!(rx.recv().await.unwrap().kind, FRAME_CANCEL);
+        assert_eq!(rx.recv().await.unwrap().kind, relay::CANCEL);
         assert!(c.0.pending.lock().await.is_empty());
         assert!(rx.try_recv().is_err());
         c.close().await;
@@ -522,7 +516,7 @@ mod tests {
         ] {
             assert!(c.handle_event(&event(bad.clone())).is_err(), "{bad}");
         }
-        let foreign = Frame::json(FRAME_EVENT, 0, 0, &json!({"deviceId":"other","event":{"type":"ready"}}));
+        let foreign = Frame::json(relay::EVENT, 0, &json!({"deviceId":"other","event":{"type":"ready"}}));
         assert!(c.handle_event(&foreign).is_err());
     }
 }

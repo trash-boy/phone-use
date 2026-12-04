@@ -30,7 +30,7 @@ high-level calls and compressed results. Android here already works that way (Ta
 
 ### Executor protocol (all platforms)
 
-Same frames Android used in v1 (`crates/ictl-gateway/src/relay.rs` `Frame`):
+Same frames Android used in v1 (`crates/ictl-protocol/src/relay.rs` `Frame`):
 
 | kind | direction | payload |
 |---|---|---|
@@ -47,7 +47,7 @@ The gateway keeps one `BrowserController` per session for every platform (replac
 #### As implemented in the gateway (phase 4)
 
 Every frame has the 16-byte header (`1, kind, 0, 0, requestId u32 BE, streamId u32 BE = 0, length u32 BE`) and a JSON
-payload of at most 1 MiB (`crates/ictl-gateway/src/relay.rs`). Code: `browser.rs` (executor + events),
+payload of at most 1 MiB (`crates/ictl-protocol/src/relay.rs`). Code: `browser.rs` (executor + events),
 `services.rs` (service calls), `gateway.rs` (session wiring).
 
 - **1** browser → gateway, first frame: DeviceHello `{"platform"?, "serialNumber", "vendorId", "productId", "productName"?}`.

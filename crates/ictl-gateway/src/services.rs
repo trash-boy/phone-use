@@ -9,8 +9,6 @@ use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 
-pub const FRAME_SERVICE_REPLY: u8 = 18;
-pub const FRAME_SERVICE_CALL: u8 = 19;
 /// Fetch replies travel in one frame; base64 plus JSON must stay under the 1 MiB frame cap.
 pub const MAX_FETCH_RESPONSE: usize = 640 * 1024;
 const MAX_FETCH_REQUEST: usize = 512 * 1024;

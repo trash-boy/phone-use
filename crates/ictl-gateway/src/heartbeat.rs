@@ -51,7 +51,11 @@ pub(crate) async fn write_frames<S: Sink<Message> + Unpin>(
                 Message::Ping(Vec::new().into())
             },
             frame = frames.recv() => match frame {
-                Some(frame) => Message::Binary(frame.encode().into()),
+                Some(frame) => match frame.encode() {
+                    Ok(bytes) => Message::Binary(bytes.into()),
+                    // what the gateway sends is bounded below the cap; a frame the peer would refuse ends the session
+                    Err(_) => { close_reason.record("invalid_frame"); cancel.cancel(); break; }
+                },
                 None => { close_reason.record("writer_channel_closed"); break; },
             },
         };
@@ -143,7 +147,7 @@ mod tests {
         (frames, peer, alive, cancel, task)
     }
     fn frame() -> Frame {
-        Frame { kind: 4, request_id: 0, stream_id: 1, payload: vec![1] }
+        Frame { kind: crate::relay::PING, request_id: 0, payload: b"null".to_vec() }
     }
 
     #[tokio::test(start_paused = true)]

@@ -1,9 +1,9 @@
 use crate::js::*;
+use ictl_protocol::relay::{self, Frame};
 use js_sys::{Array, Promise, Uint8Array};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
-const MAX: usize = 1024 * 1024;
 #[wasm_bindgen(js_name=encodeFrame)]
 pub fn encode_frame(kind: f64, id: Option<f64>, value: JsValue) -> Result<Uint8Array, JsValue> {
     let id = id.unwrap_or(0.0);
@@ -17,7 +17,7 @@ pub fn encode_frame(kind: f64, id: Option<f64>, value: JsValue) -> Result<Uint8A
     let value = if value.is_undefined() { JsValue::NULL } else { value };
     // The device hello says which page build drives the device (the gateway logs it: a tab left open keeps its
     // old device code after a deploy)
-    let value = if kind == 1.0 && value.is_object() {
+    let value = if kind == f64::from(relay::HELLO) && value.is_object() {
         let copy = crate::js::copy(&value);
         crate::js::set(&copy, "build", &crate::BUILD.into());
         copy
@@ -25,37 +25,17 @@ pub fn encode_frame(kind: f64, id: Option<f64>, value: JsValue) -> Result<Uint8A
         value
     };
     let payload = js_sys::JSON::stringify(&value)?.as_string().unwrap_or_default().into_bytes();
-    if payload.len() > MAX {
-        return Err(error("Android relay payload too large"));
-    }
-    let mut bytes = vec![0; 16];
-    bytes[0] = 1;
-    bytes[1] = kind as u8;
-    bytes[4..8].copy_from_slice(&(id as u32).to_be_bytes());
-    bytes[12..16].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-    bytes.extend(payload);
+    let bytes =
+        Frame { kind: kind as u8, request_id: id as u32, payload }.encode().map_err(|e| error(e.to_string()))?;
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 #[wasm_bindgen(js_name=decodeFrame)]
 pub fn decode_frame(data: JsValue) -> Result<JsValue, JsValue> {
-    let bytes = Uint8Array::new(&data).to_vec();
-    if bytes.len() < 16 {
-        return Err(error("Short relay frame"));
-    }
-    let length = u32::from_be_bytes(bytes[12..16].try_into().unwrap()) as usize;
-    if bytes[0] != 1
-        || bytes[2] != 0
-        || bytes[3] != 0
-        || bytes[8..12] != [0, 0, 0, 0]
-        || length > MAX
-        || bytes.len() != 16 + length
-    {
-        return Err(error("Invalid Android relay frame"));
-    }
-    let payload = std::str::from_utf8(&bytes[16..]).map_err(|_| error("Invalid Android relay UTF-8"))?;
+    let frame = Frame::decode(&Uint8Array::new(&data).to_vec()).map_err(|e| error(e.to_string()))?;
+    let payload = std::str::from_utf8(&frame.payload).map_err(|_| error("Invalid relay UTF-8"))?;
     Ok(obj(&[
-        ("type", (bytes[1] as u32).into()),
-        ("requestId", u32::from_be_bytes(bytes[4..8].try_into().unwrap()).into()),
+        ("type", (frame.kind as u32).into()),
+        ("requestId", frame.request_id.into()),
         ("value", js_sys::JSON::parse(payload)?),
     ]))
 }
@@ -177,7 +157,7 @@ impl AndroidRelay {
         let id = number(&frame, "requestId") as u32;
         let value = get(&frame, "value");
         let device_id = self.inner.borrow().device_id.clone();
-        if kind == 17
+        if kind == relay::EVENT as u32
             && id == 0
             && get(&value, "ready").as_bool() == Some(true)
             && text(&value, "deviceId") == device_id
@@ -190,10 +170,10 @@ impl AndroidRelay {
             let _ = apply(&resolve, &JsValue::UNDEFINED, &[]);
             return Ok(());
         }
-        if kind == 7 {
+        if kind == relay::ERROR as u32 {
             return Err(error("Android relay rejected the connection"));
         }
-        if kind == 18 {
+        if kind == relay::SERVICE_REPLY as u32 {
             let waiting = self.inner.borrow_mut().services.remove(&id);
             if let Some((resolve, reject)) = waiting {
                 if get(&value, "ok").as_bool() == Some(true) {
@@ -209,7 +189,7 @@ impl AndroidRelay {
             }
             return Ok(());
         }
-        if kind == 16 {
+        if kind == relay::CANCEL as u32 {
             let abort = self.inner.borrow().pending.get(&id).cloned();
             if let Some(abort) = abort {
                 let _ = call(&abort, "abort", &[]);
@@ -218,7 +198,7 @@ impl AndroidRelay {
         }
         {
             let i = self.inner.borrow();
-            if kind != 14
+            if kind != relay::REQUEST as u32
                 || id <= i.last_id
                 || text(&value, "deviceId") != device_id
                 || !truth(&get(&value, "request"))
@@ -266,7 +246,7 @@ impl AndroidRelay {
         };
         let inner = self.inner.clone();
         Promise::new(&mut |resolve, reject| {
-            let sent = encode_frame(19.0, Some(id as f64), request.clone())
+            let sent = encode_frame(relay::SERVICE_CALL.into(), Some(id as f64), request.clone())
                 .and_then(|frame| call(&socket, "send", &[frame.into()]));
             match sent {
                 Ok(_) => {
@@ -371,7 +351,11 @@ impl AndroidRelay {
             let i = self.inner.borrow();
             (i.device_id.clone(), i.socket.clone())
         };
-        let frame = encode_frame(15.0, Some(id as f64), obj(&[("deviceId", device_id.into()), ("result", result)]));
+        let frame = encode_frame(
+            relay::RESULT.into(),
+            Some(id as f64),
+            obj(&[("deviceId", device_id.into()), ("result", result)]),
+        );
         match frame {
             Ok(frame) => {
                 if let Err(e) = call(&socket, "send", &[frame.into()]) {

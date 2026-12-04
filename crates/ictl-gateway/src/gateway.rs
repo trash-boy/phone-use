@@ -1,11 +1,11 @@
 use crate::{
-    browser::{BrowserController, FRAME_EVENT, FRAME_RESULT},
+    browser::BrowserController,
     commands::command_request,
     error::{ApiError, Result},
     identity::{Device, Platform, device_uid, validate_device},
     model::Model,
-    relay::{Frame, MAX_PAYLOAD},
-    services::{Caller, FRAME_SERVICE_CALL, FRAME_SERVICE_REPLY, Services},
+    relay::{self, Frame, MAX_PAYLOAD},
+    services::{Caller, Services},
     tasks::TaskManager,
 };
 use axum::{
@@ -863,7 +863,7 @@ impl Session {
         })
     }
     async fn hello(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
-        anyhow::ensure!(frame.kind == 1 && frame.stream_id == 0, "DeviceHello required first");
+        anyhow::ensure!(frame.kind == relay::HELLO, "DeviceHello required first");
         let hello_json: Value = serde_json::from_slice(&frame.payload)?;
         let device = validate_device(&hello_json)?;
         anyhow::ensure!(
@@ -900,14 +900,14 @@ impl Session {
         // Hello accepted. Device readiness then follows the browser's frame 17 events
         // (Android is ready at once: its executor predates events).
         outbound
-            .send(Frame::json(FRAME_EVENT, 0, 0, &json!({"ready":true,"deviceId":self.device.serial_number})))
+            .send(Frame::json(relay::EVENT, 0, &json!({"ready":true,"deviceId":self.device.serial_number})))
             .await
             .map_err(|_| anyhow::anyhow!("Relay closed"))?;
         Ok(())
     }
     /// A frame 19 service call runs beside the executor traffic; its frame 18 reply carries the call's ID.
     fn service_call(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
-        anyhow::ensure!(frame.stream_id == 0 && frame.request_id != 0, "Invalid service call");
+        anyhow::ensure!(frame.request_id != 0, "Invalid service call");
         let id = frame.request_id;
         let input: Value = serde_json::from_slice(&frame.payload)?;
         let signing = input["service"] == "wdaSign";
@@ -918,7 +918,7 @@ impl Session {
             } else {
                 "Too many service calls in flight"
             }});
-            let _ = outbound.try_send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &busy));
+            let _ = outbound.try_send(Frame::json(relay::SERVICE_REPLY, id, &busy));
             return Ok(());
         };
         let session = self.clone();
@@ -953,7 +953,7 @@ impl Session {
                 started.elapsed().as_millis(),
                 if error.is_empty() { String::new() } else { format!(" error={error:?}") }
             );
-            let _ = outbound.send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &reply)).await;
+            let _ = outbound.send(Frame::json(relay::SERVICE_REPLY, id, &reply)).await;
         });
         Ok(())
     }
@@ -1001,23 +1001,23 @@ impl Session {
                         self.hello(frame, outbound.clone()).await
                     }
                     Ok(frame) => match frame.kind {
-                        FRAME_RESULT => match self.controller.get() {
+                        relay::RESULT => match self.controller.get() {
                             Some(c) => c.handle_result(frame).await,
                             None => Err(anyhow::anyhow!("Result before DeviceHello")),
                         },
-                        FRAME_EVENT => match self.controller.get() {
+                        relay::EVENT => match self.controller.get() {
                             Some(c) => c.handle_event(&frame),
                             None => Err(anyhow::anyhow!("Event before DeviceHello")),
                         },
-                        FRAME_SERVICE_CALL => self.service_call(frame, outbound.clone()),
-                        8 => outbound
-                            .send(Frame::json(9, frame.request_id, 0, &Value::Null))
+                        relay::SERVICE_CALL => self.service_call(frame, outbound.clone()),
+                        relay::PING => outbound
+                            .send(Frame::json(relay::PONG, frame.request_id, &Value::Null))
                             .await
                             .map_err(|_| anyhow::anyhow!("Relay closed")),
-                        9 => Ok(()),
+                        relay::PONG => Ok(()),
                         _ => Err(anyhow::anyhow!("Invalid relay message")),
                     },
-                    Err(e) => Err(e),
+                    Err(e) => Err(e.into()),
                 },
                 Some(Ok(Message::Pong(_))) => {
                     alive.store(true, Ordering::SeqCst);
@@ -1161,8 +1161,8 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         let ws = if subprotocol { ws.protocols([RELAY_PROTOCOL]) } else { ws };
         return Ok(ws
-            .max_message_size(MAX_PAYLOAD + 16)
-            .max_frame_size(MAX_PAYLOAD + 16)
+            .max_message_size(MAX_PAYLOAD + relay::HEADER)
+            .max_frame_size(MAX_PAYLOAD + relay::HEADER)
             .on_upgrade(move |socket| session.websocket(socket))
             .into_response());
     }
@@ -1504,7 +1504,7 @@ mod boundary_tests {
         let counter = sent.clone();
         tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
-                if frame.kind == 14 {
+                if frame.kind == relay::REQUEST {
                     counter.fetch_add(1, Ordering::SeqCst);
                     let request: Value = serde_json::from_slice(&frame.payload).unwrap();
                     // Screenshots answer slowly so identical reads can pile up behind them.
@@ -1518,9 +1518,8 @@ mod boundary_tests {
                     };
                     controller
                         .handle_result(crate::relay::Frame::json(
-                            15,
+                            crate::relay::RESULT,
                             frame.request_id,
-                            0,
                             &json!({"deviceId":"android:fixture","result":result}),
                         ))
                         .await

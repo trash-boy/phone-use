@@ -11,7 +11,7 @@ pub mod mcp;
 pub mod mcp_activity;
 pub mod model;
 mod ocr;
-pub mod relay;
+pub use ictl_protocol::relay;
 pub mod server;
 mod services;
 pub mod static_files;
