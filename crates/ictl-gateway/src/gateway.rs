@@ -910,12 +910,16 @@ impl Session {
             // Only known names reach the log; the call itself may carry caller content.
             const KNOWN: [&str; 5] = ["fetch", "pairRecord.get", "pairRecord.put", "pairRecord.delete", "wdaSign"];
             let service = input["service"].as_str().filter(|name| KNOWN.contains(name)).unwrap_or("unknown");
+            // The error text is the gateway's own (no caller content); the fetch status says what upstream answered
+            let error: String = reply["error"].as_str().unwrap_or("").chars().take(200).collect();
+            let status = reply["result"]["status"].as_u64().map(|s| format!(" status={s}")).unwrap_or_default();
             eprintln!(
-                "{} event=service_call session={} service={service} ok={} duration_ms={}",
+                "{} event=service_call session={} service={service} ok={}{status} duration_ms={}{}",
                 chrono::Utc::now().to_rfc3339(),
                 session.id,
                 reply["ok"] == true,
-                started.elapsed().as_millis()
+                started.elapsed().as_millis(),
+                if error.is_empty() { String::new() } else { format!(" error={error:?}") }
             );
             let _ = outbound.send(Frame::json(FRAME_SERVICE_REPLY, id, 0, &reply)).await;
         });

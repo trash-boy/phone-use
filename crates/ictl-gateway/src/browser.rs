@@ -188,6 +188,8 @@ impl BrowserController {
         // `lang` asks for English reply text, which the task loop and agents expect.
         let payload =
             json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en"});
+        let started = std::time::Instant::now();
+        let op: String = request["op"].as_str().unwrap_or("?").chars().take(32).collect();
         let operation = async {
             self.0
                 .outbound
@@ -205,6 +207,31 @@ impl BrowserController {
         if result.is_err() {
             let _ = self.0.outbound.try_send(Frame::json(FRAME_CANCEL, id, 0, &Value::Null));
         }
+        // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the
+        // kind and the image size; an error's text, which is the executor's own, shortened)
+        let (outcome, detail) = match &result {
+            Ok(v) => {
+                let kind = v["kind"].as_str().unwrap_or("?").to_owned();
+                let detail = match kind.as_str() {
+                    "image" => format!(" image_b64={}", v["jpeg_base64"].as_str().map_or(0, str::len)),
+                    "error" => format!(
+                        " error={:?}",
+                        v["message"].as_str().unwrap_or("").chars().take(160).collect::<String>()
+                    ),
+                    _ => format!(" text_len={}", v["text"].as_str().map_or(0, str::len)),
+                };
+                (kind, detail)
+            }
+            Err(e) => {
+                ("failed".to_owned(), format!(" error={:?}", e.to_string().chars().take(160).collect::<String>()))
+            }
+        };
+        eprintln!(
+            "{} event=device_request device={} op={op} id={id} result={outcome} duration_ms={}{detail}",
+            chrono::Utc::now().to_rfc3339(),
+            platform,
+            started.elapsed().as_millis()
+        );
         result
     }
     /// A frame 15 result. Results must name this device, answer an issued call and parse
