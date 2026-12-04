@@ -123,6 +123,9 @@ pub const MCP_URL: &str = "IPHONE_CONTROL_MCP_URL";
 pub const RECORDING: &str = "ICTL_RECORDING";
 pub const QPS: &str = "ICTL_QPS";
 
+/// A directory where the browser gateway keeps a copy of its stderr in daily files
+pub const EVENT_LOG_DIR: &str = "ICTL_EVENT_LOG_DIR";
+
 const fn var(name: &'static str, kind: Kind, in_settings_file: bool) -> Var {
     Var { name, kind, in_settings_file }
 }
@@ -182,6 +185,7 @@ pub const ALL: &[Var] = &[
     var("ICTL_UPDATE_TAP", Kind::Build, false),
     var(RECORDING, Kind::Dev, false),
     var(QPS, Kind::Dev, false),
+    var(EVENT_LOG_DIR, Kind::Dev, false),
     var(FIXTURE_WDA_SIGN, Kind::Dev, false),
 ];
 

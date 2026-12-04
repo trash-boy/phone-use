@@ -191,6 +191,115 @@ pub fn reports_error(output: &str) -> bool {
     lower.contains("error:") || lower.contains("exception")
 }
 
+/// `value` as one single-quoted `sh` word
+pub fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Width and height of a PNG (from its header) or a JPEG (from its first start-of-frame marker)
+pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut i = 2;
+    while i + 9 < bytes.len() {
+        if bytes[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        let marker = bytes[i + 1];
+        if matches!(marker, 0xd8 | 0x01 | 0xd0..=0xd7 | 0xff) {
+            i += if marker == 0xff { 1 } else { 2 };
+            continue;
+        }
+        let len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+            let h = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 7], bytes[i + 8]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// One element of a `uiautomator dump`, in the display's pixels
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiNode {
+    pub text: String,
+    pub desc: String,
+    /// `resource-id` (`com.app:id/name`)
+    pub id: String,
+    /// The class's last part (`Button` for `android.widget.Button`)
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub right: f64,
+    pub bottom: f64,
+    pub enabled: bool,
+    pub clickable: bool,
+}
+
+impl UiNode {
+    /// What an agent calls it: its text, else its description, else its id's name
+    pub fn label(&self) -> &str {
+        if !self.text.trim().is_empty() {
+            &self.text
+        } else if !self.desc.trim().is_empty() {
+            &self.desc
+        } else {
+            self.id.rsplit_once(":id/").map_or(self.id.as_str(), |(_, name)| name)
+        }
+    }
+}
+
+/// A dump's visible nodes and the screen size it was taken at
+pub type UiDump = (Vec<UiNode>, Option<(f64, f64)>);
+
+/// The visible nodes of a `uiautomator dump` (at most 5000), and the hierarchy's screen size (the first node's
+/// bounds: the root covers the display as turned now). `None` when it isn't a hierarchy
+pub fn ui_nodes(xml: &str) -> Option<UiDump> {
+    if !xml.contains("<hierarchy") || !xml.contains("</hierarchy>") {
+        return None;
+    }
+    let mut nodes = Vec::new();
+    let mut screen = None;
+    for body in node_bodies(xml) {
+        let attrs = attributes(body);
+        let get = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| decode_xml(v)).unwrap_or_default();
+        let Some([x, y, right, bottom]) = bounds(&get("bounds")) else { continue };
+        if screen.is_none() {
+            screen = Some((right, bottom));
+        }
+        if get("visible-to-user") == "false" || right <= x || bottom <= y {
+            continue;
+        }
+        let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
+        let class = get("class");
+        nodes.push(UiNode {
+            text: short(get("text"), 1024),
+            desc: short(get("content-desc"), 1024),
+            id: short(get("resource-id"), 512),
+            kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
+            x,
+            y,
+            right,
+            bottom,
+            enabled: get("enabled") != "false",
+            clickable: get("clickable") == "true",
+        });
+        if nodes.len() >= 5000 {
+            break;
+        }
+    }
+    Some((nodes, screen))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

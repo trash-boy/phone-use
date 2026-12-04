@@ -22,7 +22,7 @@ fn start() -> anyhow::Result<()> {
         anyhow::bail!("Invalid .env configuration");
     }
     // A copy of stderr in daily files, started before any other thread writes to it
-    if let Some(dir) = std::env::var_os("ICTL_EVENT_LOG_DIR").filter(|d| !d.is_empty()) {
+    if let Some(dir) = std::env::var_os(ictl_protocol::env::EVENT_LOG_DIR).filter(|d| !d.is_empty()) {
         ictl_gateway::event_log::tee_stderr(PathBuf::from(dir))?;
     }
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run())

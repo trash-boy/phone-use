@@ -2371,6 +2371,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-adb"
+version = "0.3.3"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "ictl-l10n",
+ "ictl-protocol",
+ "ictl-rt",
+ "image",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ictl-ax"
 version = "0.3.3"
 dependencies = [
@@ -2623,6 +2637,7 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "futures-util",
+ "ictl-adb",
  "ictl-device",
  "ictl-hdc",
  "ictl-ios",

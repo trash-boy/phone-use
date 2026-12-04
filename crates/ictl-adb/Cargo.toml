@@ -1,0 +1,30 @@
+[package]
+name = "ictl-adb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Android executor: answers ictl_protocol requests over an ADB shell (transport-agnostic; native and wasm32), with a native adb-server client"
+
+[features]
+default = []
+# The client of a local adb server (TCP 5037) and an image codec on the `image` crate: for native hosts. The
+# browser brings its own shell (WebUSB ADB) and images (OffscreenCanvas)
+native = ["dep:tokio", "dep:image"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+serde_json.workspace = true
+ictl-protocol.workspace = true
+ictl-l10n.workspace = true
+ictl-rt.workspace = true
+tokio = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+
+[dev-dependencies]
+image.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "time", "test-util", "net", "io-util"] }

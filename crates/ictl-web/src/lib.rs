@@ -2,7 +2,7 @@
 mod actions;
 #[cfg(target_arch = "wasm32")]
 pub mod android;
-pub mod android_text;
+pub use ictl_adb::text as android_text;
 #[cfg(target_arch = "wasm32")]
 mod client;
 #[cfg(target_arch = "wasm32")]
