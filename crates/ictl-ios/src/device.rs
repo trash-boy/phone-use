@@ -17,7 +17,6 @@ use crate::error::{Error, Result};
 pub const AX_WAIT: Duration = Duration::from_secs(5);
 /// axauditd is restarted at most this often when the accessibility service stops answering
 const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
-/// The lock state and the interface's rotation, each a lockdown session, are asked at most this often
 /// How long an "unlocked" read is trusted before an action asks again (each ask is a lockdown session with its TLS
 /// handshake, seconds over WebUSB). iOS auto-locks after 30 s without a touch at the earliest, and the agent touches
 /// it far more often; a phone locked by hand in between only costs the action that lands on the lock screen

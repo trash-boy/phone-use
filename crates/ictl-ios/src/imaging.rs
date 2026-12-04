@@ -48,6 +48,17 @@ pub struct ShotPlan {
 }
 
 /// The whole screen scaled to points: image pixels are point coordinates
+/// Whether a picture of `w`×`h` pixels shows the screen as last read (in points, as turned then): the same aspect
+/// within 5 %. Unknown screen: yes
+pub fn fits_screen(w: u32, h: u32, screen: Option<ScreenSize>) -> bool {
+    w > 0
+        && h > 0
+        && screen.is_none_or(|s| {
+            let (picture, screen) = (f64::from(w) / f64::from(h), s.width / s.height);
+            screen.is_finite() && (picture - screen).abs() < 0.05 * screen
+        })
+}
+
 pub fn plan_full(img_w: u32, img_h: u32, screen: ScreenSize, via: &str) -> ShotPlan {
     let (w, h) = oriented(img_w, img_h, screen);
     ShotPlan {
@@ -262,5 +273,16 @@ mod tests {
         assert_eq!(thumb_motion(&t, &t), Motion { mean: 0.0, max_tile: 0.0 });
         assert_eq!(thumb_diff(&t, &[]), 255.0);
         assert!(thumbnail(&Bitmap { width: 0, height: 0, rgba: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn a_picture_fits_a_screen_of_its_shape_only() {
+        let portrait = Some(ScreenSize { width: 393.0, height: 852.0 });
+        let landscape = Some(ScreenSize { width: 852.0, height: 393.0 });
+        assert!(fits_screen(1179, 2556, portrait));
+        assert!(!fits_screen(1179, 2556, landscape));
+        assert!(!fits_screen(1179, 2000, portrait));
+        assert!(fits_screen(1179, 2556, None));
+        assert!(!fits_screen(0, 2556, portrait));
     }
 }

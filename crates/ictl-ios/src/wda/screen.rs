@@ -212,12 +212,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
 
     /// A frame turned as the screen last read: same orientation and about the same shape
     fn frame_fits(&self, b: &Bitmap) -> bool {
-        b.width > 0
-            && b.height > 0
-            && self.screen.is_none_or(|s| {
-                let (fa, sa) = (f64::from(b.width) / f64::from(b.height), s.width / s.height);
-                (fa - sa).abs() < 0.05 * sa
-            })
+        imaging::fits_screen(b.width, b.height, self.screen)
     }
 
     /// The picture's fingerprint now (for screens without a tree); the frame is kept for a screenshot right after

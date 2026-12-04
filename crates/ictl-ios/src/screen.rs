@@ -128,9 +128,10 @@ impl IosExecutor {
         self.png_bitmap().await
     }
 
-    /// A video frame turned as the screen last read (the PNG decides otherwise)
+    /// A video frame of the screen's shape as last read: same orientation and about the same aspect (a stream
+    /// that stays portrait in landscape, or is padded, leaves the screenshot to the PNG)
     fn frame_fits(&self, b: &Bitmap) -> bool {
-        b.width > 0 && b.height > 0 && self.screen.is_none_or(|s| (s.width > s.height) == (b.width > b.height))
+        imaging::fits_screen(b.width, b.height, self.screen)
     }
 
     /// The picture's fingerprint now (for screens without a tree); the frame is kept for a screenshot right after
