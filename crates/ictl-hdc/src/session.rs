@@ -34,13 +34,7 @@ pub trait Transport {
 }
 
 /// A source rectangle in native screen pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
+pub use ictl_protocol::screen::Rect;
 
 /// What the executor needs from its environment besides USB.
 pub trait Host {
@@ -146,7 +140,7 @@ pub(crate) struct State {
     channels: HashMap<u32, PendingChannel>,
     next_channel: u32,
     pub(crate) abilities: HashMap<String, (String, Option<String>)>,
-    pub(crate) view: Option<crate::executor::View>,
+    pub(crate) view: Option<ictl_protocol::screen::View>,
     /// The screen turned since the view's screenshot (seen in a layout dump): coordinates from it are refused
     pub(crate) turned: bool,
 }

@@ -2,7 +2,6 @@ use crate::{
     Abort, HdcDevice, HdcKeypair, Host, Rect, Transport, View,
     parse::{collect_layout_elements, jpeg_dimensions, parse_bounds, parse_foreground_bundle, parse_launch_ability},
     proto::*,
-    wire,
 };
 use anyhow::Result;
 use base64::Engine;
@@ -256,6 +255,14 @@ fn elements_input_and_apps_produce_protocol_responses() {
         let unsupported = dev.execute(json!({"op":"screen_stream"}), &abort).await;
         assert_eq!(unsupported["kind"], "error");
         assert!(unsupported["message"].as_str().unwrap().contains("screen_stream"));
+        // a request HarmonyOS has no way to do, and one outside the bounds every executor holds requests to
+        let touch = dev.execute(json!({"op":"touch","phase":"down","x":1.0,"y":1.0}), &abort).await;
+        assert_eq!(touch["message"], "HarmonyOS 不支持操作 touch", "{touch}");
+        let link = dev.execute(json!({"op":"open_url","url":"weixin://"}), &abort).await;
+        assert_eq!(link["kind"], "error", "{link}");
+        assert_eq!(link["failure"]["delivery"], "not_sent", "{link}");
+        let taps = dev.execute(json!({"op":"tap","x":1.0,"y":1.0,"count":11}), &abort).await;
+        assert_eq!(taps["failure"]["stage"], "preflight", "{taps}");
 
         let cmds = seen.borrow().clone();
         assert!(cmds.iter().any(|c| c == "uitest uiInput text '你好鸿蒙'"), "{cmds:?}");
@@ -343,18 +350,6 @@ fn parsers_handle_bounds_layout_foreground_bm_dump_and_jpeg_headers() {
 }
 
 #[test]
-fn view_maps_screenshot_points_to_native_pixels() {
-    let v = View::for_native(1260.0, 2720.0);
-    assert_eq!((v.width, v.height), (593.0, 1280.0));
-    assert_eq!(v.to_native(0.0, 0.0).unwrap(), (0, 0));
-    assert_eq!(v.to_native(592.9, 1279.9).unwrap(), (1259, 2719));
-    assert!(v.to_native(-1.0, 0.0).is_err());
-    assert!(v.to_native(f64::NAN, 0.0).is_err());
-    let small = View::for_native(720.0, 1280.0);
-    assert_eq!((small.width, small.height), (720.0, 1280.0));
-}
-
-#[test]
 fn keypair_pkcs8_roundtrip() {
     let kp = HdcKeypair::generate(1024).unwrap();
     let pem = kp.to_pkcs8_pem().unwrap();
@@ -363,76 +358,4 @@ fn keypair_pkcs8_roundtrip() {
     let der_b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let der = base64::engine::general_purpose::STANDARD.decode(der_b64).unwrap();
     assert_eq!(HdcKeypair::from_pkcs8_der(&der).unwrap().public_key_pem().unwrap(), kp.public_key_pem().unwrap());
-}
-
-/// The mirrored wire types accept what `ictl_protocol::Request` serialises and produce what
-/// `ictl_protocol::Response` parses.
-#[test]
-fn protocol_contract() {
-    use ictl_protocol::{ElementSelector, MatchMode, Request as R, ScrollSearch};
-    let requests = vec![
-        R::Status,
-        R::Screenshot { region: None },
-        R::Screenshot { region: Some((1.0, 2.0, 3.0, 4.0)) },
-        R::Observe { limit: 80, snapshot_timeout_ms: 1500 },
-        R::ListElements { filter: "a".into(), limit: 5, max_age_ms: 0, keep_locked: true },
-        R::Tap { x: 1.0, y: 2.0, count: 1 },
-        R::Tap { x: 1.0, y: 2.0, count: 2 },
-        R::TapSequence { points: vec![(1.0, 2.0)] },
-        R::TapElement {
-            text: "OK".into(),
-            index: 1,
-            max_age_ms: 0,
-            scroll: Some(ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
-        },
-        R::LongPress { x: 1.0, y: 2.0, seconds: 1.0 },
-        R::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.5 },
-        R::TypeText { text: "x".into(), submit: true },
-        R::ReplaceText { text: "x".into(), submit: false },
-        R::PressButton { button: "home".into() },
-        R::ListApps { include_system: false },
-        R::LaunchApp { app: "a.b".into() },
-        R::TerminateApp { app: "a.b".into() },
-        R::OpenUrl { url: "https://x".into() },
-        R::Settle { max_ms: 100 },
-        R::AlertCheck,
-        R::WaitFor { text: "x".into(), timeout_ms: 10, selector: Default::default() },
-        R::WaitForDisappearance { text: "x".into(), timeout_ms: 10, selector: Default::default() },
-        R::ListDevices,
-        R::Daemon,
-    ];
-    for r in requests {
-        let v = serde_json::to_value(&r).unwrap();
-        serde_json::from_value::<wire::Request>(v.clone()).unwrap_or_else(|e| panic!("{v}: {e}"));
-    }
-    let tapped = wire::Request::TapElement {
-        text: "OK".into(),
-        index: 1,
-        scroll: Some(wire::ScrollSearch { down: true, max: 3 }),
-        selector: wire::ElementSelector { kind: Some("Button".into()), id: None, mode: wire::MatchMode::Exact },
-    };
-    let parsed: wire::Request = serde_json::from_value(
-        serde_json::to_value(R::TapElement {
-            text: "OK".into(),
-            index: 1,
-            max_age_ms: 0,
-            scroll: Some(ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector { kind: Some("Button".into()), id: None, mode: MatchMode::Exact },
-        })
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(parsed, tapped);
-    for resp in [
-        wire::Response::text("x"),
-        wire::Response::error("e"),
-        wire::Response::Text {
-            text: "t".into(),
-            outcome: Some(wire::Outcome { tapped_nothing: true }),
-            data: Some(wire::Data::Elements { elements: vec![], matched_count: Some(0), truncated: Some(false) }),
-        },
-    ] {
-        as_protocol(&resp.to_value());
-    }
 }

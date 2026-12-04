@@ -1,8 +1,8 @@
 //! `ictl_protocol::Request` JSON → HDC shell commands → `ictl_protocol::Response` JSON.
 //!
-//! Coordinates follow the Android browser executor: screenshots are downscaled so the long edge is at most
-//! [`MAX_SCREENSHOT_EDGE`] pixels, and every coordinate in a request or response (taps, swipes, element boxes) is in
-//! that screenshot's pixels. The executor maps them to native pixels for `uitest`.
+//! Coordinates follow the Android executor ([`ictl_protocol::screen`]): screenshots are downscaled so the long edge is
+//! at most [`MAX_SCREENSHOT_EDGE`](crate::MAX_SCREENSHOT_EDGE) pixels, and every coordinate in a request or response
+//! (taps, swipes, element boxes) is in that screenshot's pixels. The executor maps them to native pixels for `uitest`.
 
 use crate::{
     parse::{
@@ -10,17 +10,15 @@ use crate::{
         shell_quote,
     },
     session::{Abort, HdcDevice, Host, Rect, Transport},
-    wire::{
-        Data, ElementData, ElementSelector, ImageGeometry, ImageRegion, MatchMode, Outcome, Request, Response,
-        ScrollSearch,
-    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
+use ictl_protocol::{
+    ArgPolicy, Data, Delivery, ElementData, ElementSelector, FailureStage, MAX_TAP_COUNT, MatchMode, Outcome, Request,
+    Response, ScrollSearch, screen::View,
+};
 use serde_json::{Value, json};
 
-/// Longest screenshot edge sent to the gateway (same as the Android executor).
-pub const MAX_SCREENSHOT_EDGE: f64 = 1280.0;
 const SHELL_MS: u64 = 15_000;
 const CAPTURE_MS: u64 = 20_000;
 const LAYOUT_MS: u64 = 10_000;
@@ -30,57 +28,17 @@ const SWIPE_SPEED_MAX: f64 = 40_000.0;
 const SCREENSHOT_CMD: &str = "f=/data/local/tmp/ictl_s_$$.jpeg; (snapshot_display -f $f >/dev/null 2>&1 || screenshot $f >/dev/null 2>&1) && cat $f; rm -f $f";
 const LAYOUT_CMD: &str =
     "f=/data/local/tmp/ictl_l_$$.json; uitest dumpLayout -p $f >/dev/null 2>&1 && cat $f; rm -f $f";
-/// Longest edge of a zoomed region
-const MAX_ZOOM_EDGE: f64 = 1600.0;
-/// As `ictl_protocol::MAX_TAP_COUNT`
-const MAX_TAP_COUNT: u32 = 10;
 
-/// The coordinate space of the latest screenshot.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct View {
-    pub width: f64,
-    pub height: f64,
-    pub native_width: f64,
-    pub native_height: f64,
+/// A screenshot point → native pixel for `uitest`.
+fn to_native(view: &View, x: f64, y: f64) -> Result<(i64, i64)> {
+    view.to_native(x, y).ok_or_else(|| {
+        anyhow!("坐标 ({x}, {y}) 超出最近一次鸿蒙截图 {}x{} 的范围，请重新截图", view.width, view.height)
+    })
 }
 
-impl View {
-    pub fn for_native(native_width: f64, native_height: f64) -> Self {
-        let scale = (MAX_SCREENSHOT_EDGE / native_width.max(native_height)).min(1.0);
-        Self {
-            width: (native_width * scale).round().max(1.0),
-            height: (native_height * scale).round().max(1.0),
-            native_width,
-            native_height,
-        }
-    }
-    fn sx(&self) -> f64 {
-        self.native_width / self.width
-    }
-    fn sy(&self) -> f64 {
-        self.native_height / self.height
-    }
-    /// A screenshot point → native pixel for `uitest`.
-    pub fn to_native(&self, x: f64, y: f64) -> Result<(i64, i64)> {
-        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= self.width || y >= self.height {
-            bail!("坐标 ({x}, {y}) 超出最近一次鸿蒙截图 {}x{} 的范围，请重新截图", self.width, self.height);
-        }
-        Ok((
-            (x * self.sx()).round().min(self.native_width - 1.0) as i64,
-            (y * self.sy()).round().min(self.native_height - 1.0) as i64,
-        ))
-    }
-    /// A native element box → screenshot coordinates.
-    pub fn element_to_view(&self, e: &ElementData) -> ElementData {
-        ElementData {
-            kind: e.kind.clone(),
-            label: e.label.clone(),
-            x: (e.x / self.sx()).round(),
-            y: (e.y / self.sy()).round(),
-            width: (e.width / self.sx()).round(),
-            height: (e.height / self.sy()).round(),
-        }
-    }
+/// A native element box → screenshot coordinates.
+fn to_view(view: &View, e: &ElementData) -> ElementData {
+    view.element(&e.kind, &e.label, Rect { x: e.x, y: e.y, width: e.width, height: e.height })
 }
 
 fn element_matches(e: &ElementData, text: &str, selector: &ElementSelector) -> bool {
@@ -99,8 +57,8 @@ fn element_matches(e: &ElementData, text: &str, selector: &ElementSelector) -> b
     }
 }
 
-fn center(e: &ElementData) -> (f64, f64) {
-    (e.x + e.width / 2.0, e.y + e.height / 2.0)
+fn to_value(response: &Response) -> Value {
+    serde_json::to_value(response).unwrap_or_else(|e| json!({"kind": "error", "message": e.to_string()}))
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -121,13 +79,17 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         let parsed = match serde_json::from_value::<Request>(request) {
             Ok(r) => r,
             Err(e) if e.to_string().contains("unknown variant") => {
-                return Response::error(format!("HarmonyOS 不支持操作 {op}")).to_value();
+                return to_value(&Response::error(format!("HarmonyOS 不支持操作 {op}")));
             }
-            Err(e) => return Response::error(format!("Invalid HarmonyOS request {op}: {e}")).to_value(),
+            Err(e) => return to_value(&Response::error(format!("Invalid HarmonyOS request {op}: {e}"))),
         };
+        // the bounds every executor holds requests to; strict, as they come from the gateway (as on Android)
+        if let Err(e) = parsed.validate(ArgPolicy::Strict) {
+            return to_value(&Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight));
+        }
         match self.handle(parsed, abort).await {
-            Ok(r) => r.to_value(),
-            Err(e) => Response::error(format!("{e:#}")).to_value(),
+            Ok(r) => to_value(&r),
+            Err(e) => to_value(&Response::error(format!("{e:#}"))),
         }
     }
 
@@ -158,23 +120,23 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             }
             Request::Screenshot { region } => self.op_screenshot(region, abort).await,
             Request::Observe { limit, snapshot_timeout_ms } => self.op_observe(limit, snapshot_timeout_ms, abort).await,
-            Request::ListElements { filter, limit } => self.op_list_elements(&filter, limit, abort).await,
+            Request::ListElements { filter, limit, .. } => self.op_list_elements(&filter, limit, abort).await,
             Request::Tap { x, y, count } => self.op_tap(x, y, count, abort).await,
             Request::TapSequence { points } => {
                 let view = self.ensure_view(abort).await?;
-                let native = points.iter().map(|&(x, y)| view.to_native(x, y)).collect::<Result<Vec<_>>>()?;
+                let native = points.iter().map(|&(x, y)| to_native(&view, x, y)).collect::<Result<Vec<_>>>()?;
                 for (x, y) in native {
                     self.ui_input(&format!("click {x} {y}"), abort).await?;
                 }
                 Ok(Response::text("已完成连续点击"))
             }
             Request::LongPress { x, y, .. } => {
-                let (nx, ny) = self.ensure_view(abort).await?.to_native(x, y)?;
+                let (nx, ny) = to_native(&self.ensure_view(abort).await?, x, y)?;
                 self.ui_input(&format!("longClick {nx} {ny}"), abort).await?;
                 Ok(Response::text(format!("已长按 ({x:.0}, {y:.0})")))
             }
             Request::Swipe { from, to, seconds, hold } => self.op_swipe(from, to, seconds, hold > 0.0, abort).await,
-            Request::TapElement { text, index, scroll, selector } => {
+            Request::TapElement { text, index, scroll, selector, .. } => {
                 self.op_tap_element(&text, index, scroll, &selector, abort).await
             }
             Request::TypeText { text, submit } => self.op_type_text(&text, false, submit, abort).await,
@@ -194,6 +156,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             }
             Request::WaitForDisappearance { text, timeout_ms, selector } => {
                 self.op_wait(&text, false, timeout_ms, &selector, abort).await
+            }
+            other => {
+                let op = serde_json::to_value(&other)
+                    .ok()
+                    .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_default();
+                bail!("HarmonyOS 不支持操作 {op}")
             }
         }
     }
@@ -301,51 +270,28 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             return Ok(Response::Image {
                 jpeg_base64: b64(&shot.jpeg),
                 caption: Self::caption(&v),
-                geometry: Some(ImageGeometry {
-                    width: v.width as u32,
-                    height: v.height as u32,
-                    point_width: v.width,
-                    point_height: v.height,
-                    region: ImageRegion { x: 0.0, y: 0.0, width: v.width, height: v.height },
-                    coordinate_scale: 1.0,
-                }),
+                geometry: Some(v.geometry()),
             });
         };
         let previous = self.view().ok_or_else(|| anyhow!("请先截取全屏，再按区域放大"))?;
-        if ![x, y, w, h].iter().all(|v| v.is_finite())
-            || x < 0.0
-            || y < 0.0
-            || w <= 0.0
-            || h <= 0.0
-            || x + w > previous.width
-            || y + h > previous.height
-        {
+        if !previous.holds_region((x, y, w, h)) {
             bail!("截图区域超出鸿蒙屏幕范围 ({}x{})", previous.width, previous.height);
         }
         let (raw, view) = self.capture(abort).await?;
-        if view.native_width != previous.native_width || view.native_height != previous.native_height {
+        if !previous.shows(&view.display()) {
             self.set_view(view);
             bail!("鸿蒙屏幕方向或尺寸已变化，请先重新截取全屏");
         }
         // the region at the phone's own density (up to a 1600 px edge): zooming in shows more than the screenshot
-        let scale = view.sx().max(1.0).min(MAX_ZOOM_EDGE / w.max(h));
-        let (out_w, out_h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
-        let source = Rect { x: x * view.sx(), y: y * view.sy(), width: w * view.sx(), height: h * view.sy() };
-        let jpeg = self.0.host.render_jpeg(raw, source, out_w as u32, out_h as u32).await?;
+        let zoom = view.zoom((x, y, w, h), view.native_width, view.native_height);
+        let jpeg = self.0.host.render_jpeg(raw, zoom.source, zoom.width as u32, zoom.height as u32).await?;
         Ok(Response::Image {
             jpeg_base64: b64(&jpeg),
             caption: format!(
                 "区域 x={x}, y={y}, 宽 {w}, 高 {h}（全屏截图 {}x{} 内的坐标），区域内像素坐标加上原点即为点击坐标 (HarmonyOS NEXT)",
                 view.width, view.height
             ),
-            geometry: Some(ImageGeometry {
-                width: out_w as u32,
-                height: out_h as u32,
-                point_width: view.width,
-                point_height: view.height,
-                region: ImageRegion { x, y, width: w, height: h },
-                coordinate_scale: out_w / w,
-            }),
+            geometry: Some(zoom.geometry),
         })
     }
 
@@ -437,14 +383,14 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .filter(|e| {
                 needle.is_empty() || e.label.to_lowercase().contains(&needle) || e.kind.to_lowercase().contains(&needle)
             })
-            .map(|e| view.element_to_view(e))
+            .map(|e| to_view(&view, e))
             .collect();
         let count = matched.len();
         let capped: Vec<ElementData> = matched.into_iter().take(limit.max(1)).collect();
         let text = capped
             .iter()
             .map(|e| {
-                let (cx, cy) = center(e);
+                let (cx, cy) = e.center();
                 format!("{} \"{}\" @({cx:.0},{cy:.0}) {:.0}x{:.0}", e.kind, e.label, e.width, e.height)
             })
             .collect::<Vec<_>>()
@@ -458,12 +404,18 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         Ok(Response::Text {
             text: if text.is_empty() { "当前界面没有匹配的元素".into() } else { text },
             outcome: None,
-            data: Some(Data::Elements { elements, matched_count: Some(count), truncated: Some(truncated) }),
+            data: Some(Data::Elements {
+                elements,
+                matched_count: Some(count),
+                truncated: Some(truncated),
+                incomplete: None,
+                incomplete_reason: None,
+            }),
         })
     }
 
     async fn op_tap(&self, x: f64, y: f64, count: u32, abort: &Abort) -> Result<Response> {
-        let (nx, ny) = self.ensure_view(abort).await?.to_native(x, y)?;
+        let (nx, ny) = to_native(&self.ensure_view(abort).await?, x, y)?;
         if count == 2 {
             self.ui_input(&format!("doubleClick {nx} {ny}"), abort).await?;
         } else {
@@ -498,8 +450,8 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         abort: &Abort,
     ) -> Result<Response> {
         let view = self.ensure_view(abort).await?;
-        let a = view.to_native(from.0, from.1)?;
-        let b = view.to_native(to.0, to.1)?;
+        let a = to_native(&view, from.0, from.1)?;
+        let b = to_native(&view, to.0, to.1)?;
         self.swipe_native(a, b, seconds, drag, abort).await?;
         Ok(Response::text(format!("已滑动 ({:.0},{:.0}) → ({:.0},{:.0})", from.0, from.1, to.0, to.1)))
     }
@@ -518,10 +470,9 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             let (elements, view) = self.native_elements(LAYOUT_MS, abort).await?;
             let matches: Vec<&ElementData> = elements.iter().filter(|e| element_matches(e, text, selector)).collect();
             if let Some(target) = matches.get(index) {
-                let (cx, cy) = center(target);
+                let (cx, cy) = target.center();
                 self.ui_input(&format!("click {} {}", cx.round() as i64, cy.round() as i64), abort).await?;
-                let shown = view.element_to_view(target);
-                let (vx, vy) = center(&shown);
+                let (vx, vy) = to_view(&view, target).center();
                 return Ok(Response::text(format!("已点击 {} \"{}\" @({vx:.0},{vy:.0})", target.kind, target.label)));
             }
             if attempt < max_scrolls {
@@ -535,7 +486,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         }
         Ok(Response::Text {
             text: format!("没找到包含 \"{text}\" 的元素，先用 iphone_list_elements 或截图看看屏幕"),
-            outcome: Some(Outcome { tapped_nothing: true }),
+            outcome: Some(Outcome { tapped_nothing: true, ..Outcome::default() }),
             data: None,
         })
     }
@@ -640,7 +591,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             let (elements, view) = self.native_elements(LAYOUT_MS, abort).await?;
             let found = elements.iter().find(|e| element_matches(e, text, selector));
             if want_present && let Some(el) = found {
-                let (cx, cy) = center(&view.element_to_view(el));
+                let (cx, cy) = to_view(&view, el).center();
                 return Ok(Response::text(format!("已出现 {} \"{}\" @({cx:.0},{cy:.0})", el.kind, el.label)));
             }
             if !want_present && found.is_none() {

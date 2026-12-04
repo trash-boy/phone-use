@@ -116,8 +116,8 @@ fn the_view_scales_the_long_edge_to_1280() {
     assert_eq!((v.width, v.height), (576.0, 1280.0));
     assert_eq!(v.to_native(288.0, 640.0).unwrap(), (540, 1200));
     assert_eq!(v.to_native(575.9, 1279.9).unwrap(), (1079, 2399));
-    assert!(v.to_native(576.0, 10.0).is_err());
-    assert!(v.to_native(f64::NAN, 10.0).is_err());
+    assert!(v.to_native(576.0, 10.0).is_none());
+    assert!(v.to_native(f64::NAN, 10.0).is_none());
     let small = View::for_native(720.0, 1280.0);
     assert_eq!((small.width, small.height), (720.0, 1280.0));
 }

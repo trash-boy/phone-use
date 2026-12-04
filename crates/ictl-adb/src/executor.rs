@@ -6,20 +6,16 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use ictl_protocol::{
-    Data, Delivery, ElementData, ElementSelector, FailureStage, ImageGeometry, ImageRegion, MatchMode, Outcome,
-    Request, Response, ScrollSearch,
+    Data, Delivery, ElementData, ElementSelector, FailureStage, MatchMode, Outcome, Request, Response, ScrollSearch,
+    screen::View,
 };
 use serde_json::{Value, json};
 
 use crate::text::{self, UiNode, quote};
 use crate::{Display, Images, Rect, Shell};
 
-/// Longest screenshot edge (as on HarmonyOS)
-pub const MAX_SCREENSHOT_EDGE: f64 = 1280.0;
 /// Largest JPEG a host should render: base64 of it fits the relay's 1 MiB frames with room to spare
 pub const MAX_JPEG_BYTES: usize = 480 * 1024;
-/// Longest edge of a zoomed region
-const MAX_ZOOM_EDGE: f64 = 1600.0;
 const SHELL: Duration = Duration::from_secs(15);
 const CAPTURE: Duration = Duration::from_secs(20);
 const DISPLAY: Duration = Duration::from_secs(3);
@@ -34,77 +30,24 @@ const ADB_KEYBOARD: &str = "com.android.adbkeyboard/.AdbIME";
 const KEY_ENTER: u32 = 66;
 const KEY_DEL: u32 = 67;
 
-/// The coordinate space of the latest screenshot and the display's pixels it maps to
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct View {
-    pub width: f64,
-    pub height: f64,
-    pub native_width: f64,
-    pub native_height: f64,
-    /// The display's rotation when the screenshot was taken, when known: a phone turned upside down keeps its size
-    pub orientation: Option<u32>,
+/// A screenshot point → a display pixel for `input`
+fn to_native(view: &View, x: f64, y: f64) -> Result<(i64, i64)> {
+    view.to_native(x, y).ok_or_else(|| {
+        anyhow!(
+            "{}",
+            ictl_l10n::trf!(
+                "坐标 ({x}, {y}) 超出最近一次安卓截图 {}x{} 的范围，请重新截图",
+                "({x}, {y}) is outside the latest Android screenshot ({}x{}); take a screenshot again",
+                view.width,
+                view.height
+            )
+        )
+    })
 }
 
-impl View {
-    pub fn for_native(native_width: f64, native_height: f64) -> Self {
-        Self::for_display(Display { width: native_width, height: native_height, orientation: None })
-    }
-
-    pub fn for_display(d: Display) -> Self {
-        let scale = (MAX_SCREENSHOT_EDGE / d.width.max(d.height)).min(1.0);
-        Self {
-            width: (d.width * scale).round().max(1.0),
-            height: (d.height * scale).round().max(1.0),
-            native_width: d.width,
-            native_height: d.height,
-            orientation: d.orientation,
-        }
-    }
-
-    /// The display is still as it was: same size, and the same rotation when both are known
-    fn shows(&self, d: &Display) -> bool {
-        (self.native_width, self.native_height) == (d.width, d.height)
-            && (self.orientation.is_none() || d.orientation.is_none() || self.orientation == d.orientation)
-    }
-
-    fn sx(&self) -> f64 {
-        self.native_width / self.width
-    }
-
-    fn sy(&self) -> f64 {
-        self.native_height / self.height
-    }
-
-    /// A screenshot point → a display pixel for `input`
-    pub fn to_native(&self, x: f64, y: f64) -> Result<(i64, i64)> {
-        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= self.width || y >= self.height {
-            bail!(
-                "{}",
-                ictl_l10n::trf!(
-                    "坐标 ({x}, {y}) 超出最近一次安卓截图 {}x{} 的范围，请重新截图",
-                    "({x}, {y}) is outside the latest Android screenshot ({}x{}); take a screenshot again",
-                    self.width,
-                    self.height
-                )
-            );
-        }
-        Ok((
-            (x * self.sx()).round().min(self.native_width - 1.0) as i64,
-            (y * self.sy()).round().min(self.native_height - 1.0) as i64,
-        ))
-    }
-
-    /// A node in display pixels → an element in screenshot coordinates
-    fn element(&self, n: &UiNode) -> ElementData {
-        ElementData {
-            kind: n.kind.clone(),
-            label: n.label().to_owned(),
-            x: (n.x / self.sx()).round(),
-            y: (n.y / self.sy()).round(),
-            width: ((n.right - n.x) / self.sx()).round(),
-            height: ((n.bottom - n.y) / self.sy()).round(),
-        }
-    }
+/// A node in display pixels → an element in screenshot coordinates
+fn element(view: &View, n: &UiNode) -> ElementData {
+    view.element(&n.kind, n.label(), Rect { x: n.x, y: n.y, width: n.right - n.x, height: n.bottom - n.y })
 }
 
 fn center(n: &UiNode) -> (i64, i64) {
@@ -300,7 +243,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             Request::Observe { limit, snapshot_timeout_ms } => self.observe(limit, snapshot_timeout_ms).await?,
             Request::ListElements { filter, limit, .. } => self.list_elements(&filter, limit).await?,
             Request::Tap { x, y, count } => {
-                let (nx, ny) = self.coordinate_view().await?.to_native(x, y)?;
+                let (nx, ny) = to_native(&self.coordinate_view().await?, x, y)?;
                 let one = format!("input tap {nx} {ny}");
                 self.run(&vec![one; count as usize].join(" && ")).await?;
                 text(ictl_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})"))
@@ -309,21 +252,21 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 let view = self.coordinate_view().await?;
                 let taps = points
                     .iter()
-                    .map(|&(x, y)| view.to_native(x, y).map(|(nx, ny)| format!("input tap {nx} {ny}")))
+                    .map(|&(x, y)| to_native(&view, x, y).map(|(nx, ny)| format!("input tap {nx} {ny}")))
                     .collect::<Result<Vec<_>>>()?;
                 self.run(&taps.join(" && ")).await?;
                 text(ictl_l10n::trf!("已依次点击 {} 个点", "Tapped {} points in turn", taps.len()))
             }
             Request::LongPress { x, y, seconds } => {
-                let (nx, ny) = self.coordinate_view().await?.to_native(x, y)?;
+                let (nx, ny) = to_native(&self.coordinate_view().await?, x, y)?;
                 let ms = (seconds.clamp(0.3, 10.0) * 1000.0).round() as u64;
                 self.run(&format!("input swipe {nx} {ny} {nx} {ny} {ms}")).await?;
                 text(ictl_l10n::trf!("已长按 ({x:.0}, {y:.0})", "Long-pressed ({x:.0}, {y:.0})"))
             }
             Request::Swipe { from, to, seconds, hold } => {
                 let view = self.coordinate_view().await?;
-                let a = view.to_native(from.0, from.1)?;
-                let b = view.to_native(to.0, to.1)?;
+                let a = to_native(&view, from.0, from.1)?;
+                let b = to_native(&view, to.0, to.1)?;
                 self.swipe(a, b, seconds, hold).await?;
                 text(ictl_l10n::trf!(
                     "已滑动 ({:.0},{:.0}) → ({:.0},{:.0})",
@@ -556,27 +499,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             return Ok(Response::Image {
                 jpeg_base64: b64(&shot.jpeg),
                 caption: Self::caption(&v),
-                geometry: Some(ImageGeometry {
-                    width: v.width as u32,
-                    height: v.height as u32,
-                    point_width: v.width,
-                    point_height: v.height,
-                    region: ImageRegion { x: 0.0, y: 0.0, width: v.width, height: v.height },
-                    coordinate_scale: 1.0,
-                }),
+                geometry: Some(v.geometry()),
             });
         };
         let previous = self.view.ok_or_else(|| {
             anyhow!("{}", ictl_l10n::tr!("请先截取全屏，再按区域放大", "Take a full screenshot before zooming in"))
         })?;
-        if ![x, y, w, h].iter().all(|v| v.is_finite())
-            || x < 0.0
-            || y < 0.0
-            || w < 1.0
-            || h < 1.0
-            || x + w > previous.width
-            || y + h > previous.height
-        {
+        if !previous.holds_region((x, y, w, h)) {
             bail!(
                 "{}",
                 ictl_l10n::trf!(
@@ -588,9 +517,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             );
         }
         let c = self.capture().await?;
-        let display =
-            Display { width: c.view.native_width, height: c.view.native_height, orientation: c.view.orientation };
-        if !previous.shows(&display) {
+        if !previous.shows(&c.view.display()) {
             self.view = Some(c.view);
             bail!(
                 "{}",
@@ -602,13 +529,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
         // the bitmap's own density: a full-resolution capture shows more detail when zoomed, a video frame doesn't
         let (bw, bh) = self.images.size(&c.bitmap);
-        let (bx, by) = (f64::from(bw) / previous.width, f64::from(bh) / previous.height);
-        // (a region is at most the 1280-pixel screenshot, so the cap leaves the scale at 1 or more)
-        let scale = bx.max(1.0).min(MAX_ZOOM_EDGE / w.max(h));
-        let (out_w, out_h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
-        let source = Rect { x: x * bx, y: y * by, width: w * bx, height: h * by };
+        let zoom = previous.zoom((x, y, w, h), f64::from(bw), f64::from(bh));
         let t1 = ictl_rt::Instant::now();
-        let jpeg = self.images.render_jpeg(&c.bitmap, source, out_w as u32, out_h as u32).await?;
+        let jpeg = self.images.render_jpeg(&c.bitmap, zoom.source, zoom.width as u32, zoom.height as u32).await?;
         self.time("jpeg", t1);
         Ok(Response::Image {
             jpeg_base64: b64(&jpeg),
@@ -617,16 +540,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 "Region x={x}, y={y}, {w}x{h} (in the {}x{} full screenshot), zoomed {:.2}x: a pixel here ÷ zoom + origin is the tap coordinate (Android)",
                 previous.width,
                 previous.height,
-                out_w / w
+                zoom.width / w
             ),
-            geometry: Some(ImageGeometry {
-                width: out_w as u32,
-                height: out_h as u32,
-                point_width: previous.width,
-                point_height: previous.height,
-                region: ImageRegion { x, y, width: w, height: h },
-                coordinate_scale: out_w / w,
-            }),
+            geometry: Some(zoom.geometry),
         })
     }
 
@@ -721,14 +637,14 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                         .iter()
                         .any(|f| f.to_lowercase().contains(&needle))
             })
-            .map(|n| view.element(n))
+            .map(|n| element(&view, n))
             .collect();
         let count = matched.len();
         let shown: Vec<ElementData> = matched.into_iter().take(limit.max(1)).collect();
         let lines = shown
             .iter()
             .map(|e| {
-                let (cx, cy) = (e.x + e.width / 2.0, e.y + e.height / 2.0);
+                let (cx, cy) = e.center();
                 format!("{} \"{}\" @({cx:.0},{cy:.0}) {:.0}x{:.0}", e.kind, e.label, e.width, e.height)
             })
             .collect::<Vec<_>>()
@@ -795,8 +711,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             if let Some(target) = found.get(index) {
                 let (cx, cy) = center(target);
                 self.run(&format!("input tap {cx} {cy}")).await?;
-                let e = view.element(target);
-                let (vx, vy) = (e.x + e.width / 2.0, e.y + e.height / 2.0);
+                let e = element(&view, target);
+                let (vx, vy) = e.center();
                 return Ok(text(ictl_l10n::trf!(
                     "已点击 {} \"{}\" @({vx:.0},{vy:.0})",
                     "Tapped {} \"{}\" @({vx:.0},{vy:.0})",
@@ -936,8 +852,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             let (nodes, view) = self.nodes(LAYOUT).await?;
             match nodes.iter().find(|n| matches(n, wanted, selector)) {
                 Some(n) if present => {
-                    let e = view.element(n);
-                    let (cx, cy) = (e.x + e.width / 2.0, e.y + e.height / 2.0);
+                    let e = element(&view, n);
+                    let (cx, cy) = e.center();
                     return Ok(text(ictl_l10n::trf!(
                         "已出现 {} \"{}\" @({cx:.0},{cy:.0})",
                         "Appeared: {} \"{}\" @({cx:.0},{cy:.0})",

@@ -10,6 +10,7 @@ mod paths;
 pub mod relay;
 mod request;
 mod response;
+pub mod screen;
 mod validate;
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! Text parsers for HarmonyOS shell output: `uitest dumpLayout` JSON, `aa dump -l`, `bm dump -n`, JPEG headers.
 
-use crate::wire::ElementData;
 use anyhow::{Context, Result, anyhow, bail};
+use ictl_protocol::ElementData;
 use serde_json::Value;
 
 /// Single-quote `s` for the device's `sh`.

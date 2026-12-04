@@ -12,9 +12,8 @@ mod executor;
 pub mod parse;
 pub mod proto;
 mod session;
-pub mod wire;
 
-pub use executor::{MAX_SCREENSHOT_EDGE, View};
+pub use ictl_protocol::screen::{MAX_SCREENSHOT_EDGE, View};
 pub use proto::HdcKeypair;
 pub use session::{Abort, AbortWait, HdcDevice, Host, Rect, Transport};
 

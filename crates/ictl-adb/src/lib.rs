@@ -20,7 +20,8 @@ mod native_images;
 pub mod server;
 pub mod text;
 
-pub use executor::{AndroidExecutor, MAX_JPEG_BYTES, MAX_SCREENSHOT_EDGE, View};
+pub use executor::{AndroidExecutor, MAX_JPEG_BYTES};
+pub use ictl_protocol::screen::{Display, MAX_SCREENSHOT_EDGE, Rect, View};
 #[cfg(feature = "native")]
 pub use native_images::NativeImages;
 
@@ -44,23 +45,6 @@ pub trait Shell {
     fn key(&self, _code: u32) -> impl Future<Output = anyhow::Result<bool>> {
         async { Ok(false) }
     }
-}
-
-/// A region of an image in its own pixels
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Rect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// The display as it is turned now: its size in pixels and its rotation (0–3, quarter turns) when known
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Display {
-    pub width: f64,
-    pub height: f64,
-    pub orientation: Option<u32>,
 }
 
 /// A picture of the display from a live source (a video stream), possibly smaller than the display
