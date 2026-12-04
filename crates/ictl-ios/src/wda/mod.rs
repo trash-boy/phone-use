@@ -465,7 +465,20 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.acted_at = Some(Instant::now());
             self.swiped = None;
         }
+        // another app in front can be turned otherwise (a landscape game): an iPhone's MJPEG frame stays portrait
+        // whatever the interface does, so only WDA's answer tells, and the next look at the screen asks it. Gestures
+        // keep the remembered orientation (a round trip each over WebUSB)
+        let switches_app = matches!(
+            req,
+            Request::LaunchApp { .. }
+                | Request::OpenUrl { .. }
+                | Request::TerminateApp { .. }
+                | Request::PressButton { .. }
+        );
         let r = Box::pin(self.dispatch(req, meta)).await;
+        if switches_app {
+            self.client.forget_orientation();
+        }
         if acted {
             self.seen = Seen::default();
             if !keeps_cache {

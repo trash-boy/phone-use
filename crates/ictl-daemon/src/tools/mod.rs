@@ -440,6 +440,23 @@ impl Daemon {
             }
         };
         let screen = self.screen(g).await?;
+        // WDA's MJPEG frame isn't turned with the interface (an iPhone's stays portrait in landscape): a frame
+        // shaped otherwise than the screen is sideways, so the PNG (turned upright) is taken instead
+        let png = if via == "WDA" && region.is_none() && !imaging::shaped_like(&png, screen) {
+            if bounded {
+                return Err(ictl_l10n::tr!(
+                    "屏幕横着时只能取整幅 PNG 截图，受限远程模式不允许；请把手机转回竖屏",
+                    "A turned screen needs WDA's full PNG, which the bounded remote policy forbids; turn the phone upright"
+                )
+                .into());
+            }
+            match self.wda(g) {
+                Some(w) => w.screenshot_full_resolution().await.map_err(|e| e.to_string())?,
+                None => png,
+            }
+        } else {
+            png
+        };
         // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
         // 说明文字在阻塞线程里生成：带上这个请求的语言
         let lang = ictl_l10n::lang();
@@ -524,6 +541,12 @@ fn needs_wda() -> &'static str {
 /// (`crate::screen` opens the session again when that changes)
 pub(crate) fn video_bitrate(g: &Inner) -> u32 {
     if g.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
+}
+
+/// Whether a screenshot is held to the gateway's bounded-remote policy (WDA's MJPEG frame only, no fallback). A phone
+/// driven natively (iOS 27+) has no WDA: CoreDevice is its only picture, so the policy can't apply to it
+pub(crate) fn capture_bounded(policy: crate::config::CapturePolicy, native: bool) -> bool {
+    policy == crate::config::CapturePolicy::BoundedRemote && !native
 }
 
 #[cfg(test)]
@@ -762,10 +785,4 @@ mod tests {
         assert_eq!(missing_suffix("138 00", "138 0013 8", "13800138", "138000"), Some("000"));
         assert_eq!(missing_suffix("", "138 00", "138001", "13800138"), None);
     }
-}
-
-/// Whether a screenshot is held to the gateway's bounded-remote policy (WDA's MJPEG frame only, no fallback). A phone
-/// driven natively (iOS 27+) has no WDA: CoreDevice is its only picture, so the policy can't apply to it
-pub(crate) fn capture_bounded(policy: crate::config::CapturePolicy, native: bool) -> bool {
-    policy == crate::config::CapturePolicy::BoundedRemote && !native
 }

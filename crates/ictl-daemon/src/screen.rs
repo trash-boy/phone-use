@@ -21,6 +21,9 @@
 //! the connection stays and waits for the next media stream ([`Daemon::reopen_feed`]): the page sees the picture
 //! pause instead of losing it and reconnecting each time.
 
+/// A frame the viewer hasn't taken in this long ends its stream
+const STALLED_WRITE: std::time::Duration = std::time::Duration::from_secs(5);
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -212,7 +215,8 @@ impl Daemon {
                     ScreenMsg::Info.frame(serde_json::json!({ "rotation": r }).to_string().as_bytes())
                 }
             };
-            if w.write_all(&out).await.is_err() {
+            // a page that stops reading can't hold the stream (and its pass, and the HID session) for ever
+            if !matches!(tokio::time::timeout(STALLED_WRITE, w.write_all(&out)).await, Ok(Ok(()))) {
                 return;
             }
         }

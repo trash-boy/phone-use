@@ -30,6 +30,16 @@ pub fn oriented(img_w: u32, img_h: u32, screen: ScreenSize) -> (u32, u32) {
     if img_w != img_h && w != h && (img_w > img_h) != (w > h) { (h, w) } else { (w, h) }
 }
 
+/// The picture (PNG or JPEG, read from its header) is portrait when the screen is, landscape when it is; square or
+/// unreadable counts as fitting
+pub fn shaped_like(image: &[u8], screen: ScreenSize) -> bool {
+    let Ok(Ok((w, h))) = image::ImageReader::new(Cursor::new(image)).with_guessed_format().map(|r| r.into_dimensions())
+    else {
+        return true;
+    };
+    w == h || screen.width == screen.height || (w > h) == (screen.width > screen.height)
+}
+
 /// 解码后马上转成 8 位 RGB：设备截图是 16 位 RGBA（1290×2796 解出来约 29MB），后面缩放、编码都按 RGB8 做，
 /// 内存峰值和计算量都小得多；JPEG 本来也不要 alpha
 fn decode(png: &[u8]) -> Result<DynamicImage, String> {

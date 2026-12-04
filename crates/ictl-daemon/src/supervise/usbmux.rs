@@ -58,7 +58,10 @@ impl Daemon {
                 true
             }
             Err(e) => {
-                self.log.log(&format!("启动 usbmuxd 失败：{e}"));
+                // backed off like a quick exit: not a torn-down session and a log line every tick
+                g.usbmuxd_delay = (g.usbmuxd_delay * 2).clamp(Duration::from_secs(10), USBMUXD_MAX_DELAY);
+                g.usbmuxd_retry_at = Some(Instant::now() + g.usbmuxd_delay);
+                self.log.log(&format!("启动 usbmuxd 失败：{e}，{} 秒后再试", g.usbmuxd_delay.as_secs()));
                 false
             }
         }

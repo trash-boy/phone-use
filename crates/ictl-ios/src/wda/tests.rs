@@ -207,6 +207,10 @@ async fn gestures_keep_wda_quick_and_the_orientation() {
     assert_eq!(w.count("POST", "/appium/settings"), settings, "set once");
     assert_eq!(w.count("GET", "/appium/settings"), 0, "no baseline to go back to");
     assert_eq!(w.count("GET", "/orientation"), orientations);
+    // another app in front may be turned: the next screenshot asks again
+    run(&mut e, Request::PressButton { button: "home".into() }).await;
+    run(&mut e, Request::Screenshot { region: None }).await;
+    assert!(w.count("GET", "/orientation") > orientations);
 }
 
 /// Typing: a keyboard first, the keys, then the field read back

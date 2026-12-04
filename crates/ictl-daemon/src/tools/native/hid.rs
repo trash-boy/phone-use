@@ -151,8 +151,9 @@ impl Daemon {
             }
             return Ok((ictl_l10n::tr!("已按 home", "Pressed home").into(), false));
         }
-        let s = self.screen(g).await?;
+        // the rotation first: it refreshes the one `screen` turns the size by
         let rot = self.hid_touch_rotation(g).await?;
+        let s = self.screen(g).await?;
         let (from, to) = ((s.width / 2.0, s.height - 2.0), (s.width / 2.0, s.height * 0.55));
         self.hid_do(g, move |h| {
             Box::pin(async move {
