@@ -246,7 +246,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                     "back" => 4,
                     "volume_up" => 24,
                     "volume_down" => 25,
-                    "lock" | "power" => 26,
+                    // SLEEP turns the screen off whatever its state; POWER toggles it
+                    "lock" => 223,
+                    "power" => 26,
                     "enter" => 66,
                     "app_switch" => 187,
                     other => bail!("{}", ictl_l10n::trf!("安卓没有按键 {other}", "Android has no button {other}")),

@@ -1,0 +1,258 @@
+//! An executor node: the phones on this computer, connected to a phone-use gateway the way the browser connects
+//! them, so the gateway's MCP and HTTP API drive them like any other session.
+//!
+//! One device is one session: `POST /api/sessions` (the gateway's access token) gives a relay URL and a session
+//! token; the WebSocket opened with them carries [`frame`]s. The node says hello (the device), then answers each
+//! request (an `ictl_protocol::Request`) with a result (an `ictl_protocol::Response`), one at a time; a cancel drops
+//! the request in progress, or a queued one. When the socket closes the gateway ends the session: staying
+//! connected means a new session ([`Node::serve`] again).
+
+pub mod frame;
+
+use std::collections::VecDeque;
+use std::future::Future;
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{SinkExt, StreamExt};
+use ictl_protocol::Response;
+use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+use frame::{CANCEL, DEVICE_EVENT, DEVICE_HELLO, ERROR, Frame, PING, PONG, REQUEST, RESULT};
+
+/// A device a node serves: who it is, and the answer to each request
+pub trait Device {
+    /// The identity in `POST /api/sessions` and in the hello: `platform`, `serialNumber`, `vendorId`,
+    /// `productId`, `productName`
+    fn identity(&self) -> Value;
+    /// The answer to one request (a request frame's `request`: JSON tagged by `op`)
+    fn handle(&mut self, request: Value) -> impl Future<Output = Response>;
+}
+
+/// adb doesn't say which USB device a serial is, and the gateway only checks these aren't zero: Google's vendor id
+/// and the product id of its ADB interface
+const ADB_VENDOR: u16 = 0x18d1;
+const ADB_PRODUCT: u16 = 0x4ee7;
+
+/// An Android phone: [`ictl_adb::AndroidExecutor`] over a shell (the local adb server's, natively)
+pub struct AndroidDevice<S = ictl_adb::server::AdbShell, I = ictl_adb::NativeImages> {
+    executor: ictl_adb::AndroidExecutor<S, I>,
+    model: String,
+}
+
+impl AndroidDevice {
+    pub fn adb(server: &ictl_adb::server::AdbServer, entry: &ictl_adb::server::DeviceEntry) -> Self {
+        Self::new(&entry.serial, &entry.model, server.shell(entry.serial.clone()), ictl_adb::NativeImages)
+    }
+}
+
+impl<S: ictl_adb::Shell, I: ictl_adb::Images> AndroidDevice<S, I> {
+    pub fn new(serial: &str, model: &str, shell: S, images: I) -> Self {
+        Self { executor: ictl_adb::AndroidExecutor::new(serial, shell, images), model: model.to_owned() }
+    }
+}
+
+impl<S: ictl_adb::Shell, I: ictl_adb::Images> Device for AndroidDevice<S, I> {
+    fn identity(&self) -> Value {
+        let mut identity = json!({
+            "platform": "android",
+            "serialNumber": format!("android:{}", self.executor.serial()),
+            "vendorId": ADB_VENDOR,
+            "productId": ADB_PRODUCT,
+        });
+        if !self.model.is_empty() {
+            identity["productName"] = json!(self.model);
+        }
+        identity
+    }
+
+    async fn handle(&mut self, request: Value) -> Response {
+        self.executor.handle_json(request).await
+    }
+}
+
+/// Where the gateway is and the access token that may create sessions on it
+#[derive(Clone)]
+pub struct Node {
+    base: reqwest::Url,
+    token: String,
+    origin: String,
+    http: reqwest::Client,
+}
+
+/// A session the gateway created for a device
+#[derive(Debug)]
+struct Created {
+    id: String,
+    device_id: String,
+    token: String,
+    relay_url: String,
+}
+
+impl Node {
+    /// `gateway`: its base URL (`https://host`); `origin`: one of its `ALLOWED_ORIGINS`, by default the
+    /// gateway's own
+    pub fn new(gateway: &str, token: &str, origin: Option<&str>) -> Result<Self> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut base = reqwest::Url::parse(gateway).with_context(|| format!("invalid gateway URL {gateway}"))?;
+        if !["http", "https"].contains(&base.scheme()) {
+            bail!("the gateway URL must be http(s): {gateway}");
+        }
+        if !base.path().ends_with('/') {
+            base.set_path(&format!("{}/", base.path()));
+        }
+        let origin = origin.map_or_else(|| base.origin().ascii_serialization(), str::to_owned);
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
+        Ok(Self { base, token: token.to_owned(), origin, http })
+    }
+
+    async fn create(&self, identity: &Value) -> Result<Created> {
+        let url = self.base.join("api/sessions")?;
+        let reply = self
+            .http
+            .post(url.clone())
+            .bearer_auth(&self.token)
+            .header("origin", &self.origin)
+            .json(&json!({"device": identity}))
+            .send()
+            .await
+            .with_context(|| format!("can't reach the gateway at {url}"))?;
+        let status = reply.status();
+        let body: Value = reply.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            let message = body["error"].as_str().or(body["message"].as_str()).unwrap_or("").to_owned();
+            bail!("the gateway refused the session ({status}): {message}");
+        }
+        let field = |k: &str| {
+            body[k].as_str().map(str::to_owned).ok_or_else(|| anyhow!("the gateway's session has no {k}: {body}"))
+        };
+        Ok(Created {
+            id: field("id")?,
+            device_id: field("deviceId")?,
+            token: field("token")?,
+            relay_url: field("relayUrl")?,
+        })
+    }
+
+    /// One session for `device`, until the gateway or the device ends it (an error) or `stop` resolves (`Ok`)
+    pub async fn serve<D: Device>(&self, device: &mut D, stop: impl Future<Output = ()>) -> Result<()> {
+        let identity = device.identity();
+        let created = self.create(&identity).await?;
+        eprintln!("phone-use-node: {} → session {}", created.device_id, created.id);
+        let mut request = created.relay_url.as_str().into_client_request()?;
+        request.headers_mut().insert("authorization", format!("Bearer {}", created.token).parse()?);
+        request.headers_mut().insert("origin", self.origin.parse()?);
+        let (ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .with_context(|| format!("can't open the relay {}", created.relay_url.split('?').next().unwrap_or("")))?;
+        let (mut sink, mut stream) = ws.split();
+        let send = |f: Frame| -> Result<Message> { Ok(Message::Binary(f.encode()?.into())) };
+
+        let mut hello = identity.clone();
+        hello["build"] = json!(env!("CARGO_PKG_VERSION"));
+        sink.send(send(Frame::new(DEVICE_HELLO, 0, hello))?).await?;
+
+        let device_id = created.device_id;
+        let mut queue: VecDeque<(u32, Value)> = VecDeque::new();
+        let mut last_id = 0u32;
+        tokio::pin!(stop);
+        loop {
+            let Some((id, payload)) = queue.pop_front() else {
+                tokio::select! {
+                    _ = &mut stop => return Ok(()),
+                    message = stream.next() => {
+                        match incoming(message, &mut last_id)? {
+                            Incoming::Request(id, payload) => queue.push_back((id, payload)),
+                            Incoming::Cancel(id) => queue.retain(|(q, _)| *q != id),
+                            Incoming::Ping(id) => sink.send(send(Frame::new(PONG, id, Value::Null))?).await?,
+                            Incoming::Ready => {
+                                let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
+                                sink.send(send(Frame::new(DEVICE_EVENT, 0, event))?).await?;
+                            }
+                            Incoming::Nothing => {}
+                        }
+                    }
+                }
+                continue;
+            };
+            let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
+            let request = payload["request"].clone();
+            let work = ictl_l10n::scope(lang, device.handle(request));
+            tokio::pin!(work);
+            let mut pongs = Vec::new();
+            let response = loop {
+                tokio::select! {
+                    _ = &mut stop => return Ok(()),
+                    response = &mut work => break Some(response),
+                    message = stream.next() => match incoming(message, &mut last_id)? {
+                        Incoming::Request(id, payload) => queue.push_back((id, payload)),
+                        Incoming::Cancel(c) if c == id => break None,
+                        Incoming::Cancel(c) => queue.retain(|(q, _)| *q != c),
+                        Incoming::Ping(p) => pongs.push(p),
+                        Incoming::Ready | Incoming::Nothing => {}
+                    },
+                }
+            };
+            for p in pongs {
+                sink.send(send(Frame::new(PONG, p, Value::Null))?).await?;
+            }
+            let Some(response) = response else { continue };
+            let result = Frame::new(RESULT, id, json!({"deviceId": device_id, "result": response}));
+            let message = match send(result) {
+                Ok(m) => m,
+                // a picture too large for the relay: say so instead of leaving the call to time out
+                Err(e) => send(Frame::new(
+                    RESULT,
+                    id,
+                    json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
+                ))?,
+            };
+            sink.send(message).await?;
+        }
+    }
+}
+
+enum Incoming {
+    Request(u32, Value),
+    Cancel(u32),
+    Ping(u32),
+    Ready,
+    Nothing,
+}
+
+/// What a message from the gateway asks; the end of the socket and a broken frame are errors
+fn incoming(
+    message: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    last_id: &mut u32,
+) -> Result<Incoming> {
+    let message = match message {
+        None => bail!("the gateway closed the relay"),
+        Some(m) => m.context("relay")?,
+    };
+    let bytes = match message {
+        Message::Binary(b) => b,
+        Message::Close(c) => {
+            let why = c.map(|c| format!("{} {}", u16::from(c.code), c.reason)).unwrap_or_default();
+            bail!("the gateway closed the relay {why}")
+        }
+        // tungstenite answers the gateway's heartbeat pings by itself
+        _ => return Ok(Incoming::Nothing),
+    };
+    let f = Frame::decode(&bytes)?;
+    Ok(match f.kind {
+        REQUEST => {
+            if f.request_id <= *last_id {
+                bail!("request {} out of order (after {})", f.request_id, last_id);
+            }
+            *last_id = f.request_id;
+            Incoming::Request(f.request_id, f.payload)
+        }
+        CANCEL => Incoming::Cancel(f.request_id),
+        PING => Incoming::Ping(f.request_id),
+        DEVICE_EVENT if f.payload["ready"] == true => Incoming::Ready,
+        ERROR => bail!("the gateway reported an error: {}", f.payload),
+        PONG | DEVICE_EVENT => Incoming::Nothing,
+        other => bail!("unexpected relay frame {other}"),
+    })
+}
