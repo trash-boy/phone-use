@@ -487,14 +487,10 @@ impl Session {
         })
     }
     /// Control for a task. Commands already admitted — the page's live preview polls screenshots one after another,
-    /// an MCP client may be mid-call — are waited for (up to [`TASK_ADMISSION_WAIT`]) rather than refused: the task
-    /// takes the first gap between them. Another task owning the session is refused at once
+    /// an MCP client may be mid-call — are waited for (up to [`TASK_ADMISSION_WAIT`]) rather than refused; new ones
+    /// are refused meanwhile, and previews show the cached frame. Another task owning the session is refused at once
     pub(crate) async fn claim_task(&self) -> Result<crate::control::TaskLease> {
-        let deadline = Instant::now() + TASK_ADMISSION_WAIT;
-        while self.control.manual_pending() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        self.control.task().inspect_err(|_| {
+        self.control.task_after(TASK_ADMISSION_WAIT).await.inspect_err(|_| {
             eprintln!(
                 "{} event=control_rejected session={} namespace={} category=control_busy stage=task_admission",
                 chrono::Utc::now().to_rfc3339(),

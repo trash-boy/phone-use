@@ -382,7 +382,8 @@ impl TaskManager {
         auto_confirm: bool,
     ) -> Result<Value> {
         let instruction = valid_instruction(instruction)?;
-        if self.active().await {
+        // a task still waiting for control (see `claim_task`) is active too: a second message must not start another
+        if self.active().await || session.control.task_owned() {
             return Err(ApiError::new(409, "Session already has an active task"));
         }
         if session.cancel.is_cancelled() {

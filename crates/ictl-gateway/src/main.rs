@@ -73,5 +73,22 @@ async fn run() -> anyhow::Result<()> {
     let gateway = Gateway::new(config, model).await?;
     let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
     println!("Gateway listening http://{}", listener.local_addr()?);
-    ictl_gateway::server::serve(listener, gateway).await
+    // `docker stop` sends SIGTERM: return, so `main` copies the last lines to the log file before exiting
+    tokio::select! {
+        served = ictl_gateway::server::serve(listener, gateway) => served,
+        () = terminated() => Ok(()),
+    }
+}
+#[cfg(unix)]
+async fn terminated() {
+    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => {
+            term.recv().await;
+        }
+        Err(_) => std::future::pending().await,
+    }
+}
+#[cfg(not(unix))]
+async fn terminated() {
+    std::future::pending().await
 }

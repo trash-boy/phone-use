@@ -11,6 +11,10 @@ struct State {
     owner: Option<u64>,
     next: u64,
     closed: bool,
+    /// Tasks waiting for running commands to finish: no new command is admitted meanwhile
+    waiting: usize,
+    /// Signalled whenever a command finishes
+    released: Arc<tokio::sync::Notify>,
 }
 
 pub(crate) struct ManualPermit(Control);
@@ -31,17 +35,37 @@ impl Control {
         if state.closed {
             return Err(ApiError::new(410, "Session closed"));
         }
-        if state.owner.is_some() {
+        if state.owner.is_some() || state.waiting > 0 {
             return Err(ApiError::new(409, "Task owns session control; stop the task first"));
         }
         state.manual =
             state.manual.checked_add(1).ok_or_else(|| ApiError::new(429, "Control admission limit reached"))?;
         Ok(Admission::Manual(ManualPermit(self.clone())))
     }
-    /// Commands are running and no task owns control: a task may wait for them to finish
-    pub(crate) fn manual_pending(&self) -> bool {
-        let state = self.0.lock().unwrap();
-        !state.closed && state.owner.is_none() && state.manual > 0
+    /// Control for a task once the commands already running finish (within `wait`); commands arriving meanwhile
+    /// are refused, as they are once the task owns control, so a stream of them can't starve it
+    pub(crate) async fn task_after(&self, wait: std::time::Duration) -> Result<TaskLease> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let released = {
+            let mut state = self.0.lock().unwrap();
+            if state.closed || state.owner.is_some() || state.manual == 0 {
+                drop(state);
+                return self.task();
+            }
+            state.waiting += 1;
+            state.released.clone()
+        };
+        let _waiting = Waiting(self.clone());
+        loop {
+            let notified = released.notified();
+            if self.0.lock().unwrap().manual == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+        self.task()
     }
     pub(crate) fn task(&self) -> Result<TaskLease> {
         let mut state = self.0.lock().unwrap();
@@ -62,8 +86,10 @@ impl Control {
         }
         Ok(Admission::Task(lease.clone()))
     }
+    /// A task owns control or is about to (waiting for commands to finish)
     pub(crate) fn task_owned(&self) -> bool {
-        self.0.lock().unwrap().owner.is_some()
+        let state = self.0.lock().unwrap();
+        state.owner.is_some() || state.waiting > 0
     }
     pub(crate) fn close(&self) {
         self.0.lock().unwrap().closed = true;
@@ -73,6 +99,13 @@ impl Drop for ManualPermit {
     fn drop(&mut self) {
         let mut state = self.0.0.lock().unwrap();
         state.manual -= 1;
+        state.released.notify_waiters();
+    }
+}
+struct Waiting(Control);
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().waiting -= 1;
     }
 }
 impl Drop for TaskOwner {
@@ -117,6 +150,31 @@ mod tests {
         assert!(control.manual().is_err(), "task owns the entire model/confirmation interval");
         assert!(control.task_job(&task).unwrap().valid(&control));
         drop(task);
+        assert!(control.manual().is_ok());
+    }
+    #[tokio::test]
+    async fn a_waiting_task_gets_control_when_running_commands_finish_and_new_ones_wait_behind_it() {
+        let control = Control::default();
+        let running = control.manual().unwrap();
+        let c = control.clone();
+        let waiting = tokio::spawn(async move { c.task_after(std::time::Duration::from_secs(5)).await });
+        while !control.task_owned() {
+            tokio::task::yield_now().await;
+        }
+        assert!(control.manual().is_err(), "a command arriving while a task waits can't starve it");
+        drop(running);
+        let lease = waiting.await.unwrap().unwrap();
+        assert!(control.task_job(&lease).unwrap().valid(&control));
+        drop(lease);
+        assert!(!control.task_owned());
+        assert!(control.manual().is_ok());
+    }
+    #[tokio::test]
+    async fn a_task_gives_up_on_commands_that_never_finish_and_stops_blocking_them() {
+        let control = Control::default();
+        let _running = control.manual().unwrap();
+        assert!(control.task_after(std::time::Duration::from_millis(30)).await.is_err());
+        assert!(!control.task_owned());
         assert!(control.manual().is_ok());
     }
     #[test]
