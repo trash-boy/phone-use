@@ -144,7 +144,19 @@ pub struct LockdownInfo {
     pub product_version: String,
 }
 
-pub async fn read_info(provider: &MuxProvider) -> Result<LockdownInfo, IdeviceError> {
+/// An idevice error with its cause: `IdeviceError::Socket` alone says only "device socket io failed"
+pub fn describe(e: &IdeviceError) -> String {
+    match e {
+        IdeviceError::Socket(io) => format!("{e}: {io} ({:?})", io.kind()),
+        _ => e.to_string(),
+    }
+}
+
+pub async fn read_info(provider: &MuxProvider) -> Result<LockdownInfo, String> {
+    read_info_inner(provider).await.map_err(|e| describe(&e))
+}
+
+async fn read_info_inner(provider: &MuxProvider) -> Result<LockdownInfo, IdeviceError> {
     let mut lockdown = LockdownClient::connect(provider).await?;
     let mut get = async |k: &str| -> Result<String, IdeviceError> {
         Ok(lockdown.get_value(Some(k), None).await?.as_string().unwrap_or_default().to_owned())
@@ -174,7 +186,7 @@ pub async fn ensure_paired(
                 }
                 // The phone forgot this host (Settings → Reset Location & Privacy, or another pairing).
                 Err(IdeviceError::InvalidHostID) => delete_record(udid),
-                Err(e) => return Err(format!("lockdown session failed: {e}")),
+                Err(e) => return Err(format!("lockdown session failed: {}", describe(&e))),
             },
             Err(_) => delete_record(udid),
         }
@@ -197,12 +209,14 @@ async fn pair(provider: &MuxProvider, host_name: &str, status: &dyn Fn(&str)) ->
     let buid = system_buid();
     let host_id = uuid_v4();
     let started = wasmtimer::std::Instant::now();
-    let mut lockdown = LockdownClient::connect(provider).await.map_err(|e| e.to_string())?;
+    let mut lockdown = LockdownClient::connect(provider).await.map_err(|e| describe(&e))?;
     status("pairing: tap \u{201c}Trust\u{201d} on the iPhone and enter its passcode");
     loop {
         match lockdown.pair_once(host_id.clone(), buid.clone(), Some(host_name)).await {
             Ok(record) => {
-                validate(provider, &record).await.map_err(|e| format!("the new pair record was rejected: {e}"))?;
+                validate(provider, &record)
+                    .await
+                    .map_err(|e| format!("the new pair record was rejected: {}", describe(&e)))?;
                 status("paired");
                 return Ok(record);
             }
@@ -211,7 +225,7 @@ async fn pair(provider: &MuxProvider, host_name: &str, status: &dyn Fn(&str)) ->
             Err(IdeviceError::UserDeniedPairing) => {
                 return Err("Pairing was declined on the iPhone (tapped \u{201c}Don't Trust\u{201d})".into());
             }
-            Err(e) => return Err(format!("pairing failed: {e}")),
+            Err(e) => return Err(format!("pairing failed: {}", describe(&e))),
         }
         if started.elapsed() > PAIRING_TIMEOUT {
             return Err("Timed out waiting for \u{201c}Trust This Computer\u{201d} on the iPhone".into());
