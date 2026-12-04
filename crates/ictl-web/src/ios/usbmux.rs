@@ -269,9 +269,15 @@ struct Inner {
     out_waker: Option<Waker>,
     ready_wakers: Vec<Waker>,
     closed: Option<String>,
+    /// The last text the phone sent on the control channel (its usbmux errors), for error messages
+    phone_said: Option<String>,
 }
 
 impl Inner {
+    fn said(&self) -> String {
+        self.phone_said.as_ref().map(|t| format!(" (phone: {t})")).unwrap_or_default()
+    }
+
     fn wake_out(&mut self) {
         wake(&mut self.out_waker);
     }
@@ -298,9 +304,10 @@ impl Inner {
         if self.closed.is_some() {
             return;
         }
+        let said = self.said();
         self.closed = Some(reason.to_owned());
         for st in self.streams.values_mut() {
-            st.fail(io::ErrorKind::BrokenPipe, format!("usbmux closed: {reason}"));
+            st.fail(io::ErrorKind::BrokenPipe, format!("usbmux closed: {reason}{said}"));
         }
         for w in self.ready_wakers.drain(..) {
             w.wake();
@@ -409,7 +416,15 @@ impl Inner {
             if version >= 2 {
                 self.rx_seq = packet.rx_seq;
             }
-            // PROTO_CONTROL carries the phone's log/error text; nothing to act on.
+            // PROTO_CONTROL carries the phone's log/error text (type 3 error, 5 / 7 info): kept for error messages
+            if packet.protocol == PROTO_CONTROL && packet.payload.len() > 1 {
+                let text = String::from_utf8_lossy(&packet.payload[1..]).trim_end_matches('\0').trim().to_owned();
+                if !text.is_empty() {
+                    web_log(&format!("usbmux control {}: {text}", packet.payload[0]));
+                    self.phone_said =
+                        Some(format!("{}: {}", packet.payload[0], text.chars().take(200).collect::<String>()));
+                }
+            }
             if packet.protocol == PROTO_TCP {
                 self.tcp_input(Segment::parse(&packet.payload)?);
             }
@@ -437,12 +452,13 @@ impl Inner {
             }
             return;
         }
+        let said = self.said();
         let st = self.streams.get_mut(&seg.dport).unwrap();
         if seg.flags & TH_RST != 0 {
             if st.phase == Phase::SynSent {
-                st.fail(io::ErrorKind::ConnectionRefused, format!("the phone refused port {}", st.dport));
+                st.fail(io::ErrorKind::ConnectionRefused, format!("the phone refused port {}{said}", st.dport));
             } else {
-                st.fail(io::ErrorKind::ConnectionReset, format!("the phone reset port {}", st.dport));
+                st.fail(io::ErrorKind::ConnectionReset, format!("the phone reset port {}{said}", st.dport));
             }
             if st.local_closed {
                 self.streams.remove(&seg.dport);
@@ -515,6 +531,37 @@ impl Inner {
     }
 }
 
+/// Where this session's source ports start: random in the browser (a new page must not reuse the ports of one
+/// the phone still has connections for), fixed natively for the tests
+fn first_sport() -> u16 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        FIRST_SPORT + (js_sys::Math::random() * 12_000.0) as u16
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        FIRST_SPORT
+    }
+}
+
+/// The browser console (and stderr natively): usbmux events worth seeing when a connection fails
+fn web_log(text: &str) {
+    #[cfg(target_arch = "wasm32")]
+    web_sys_log(text);
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!("{text}");
+}
+
+#[cfg(target_arch = "wasm32")]
+fn web_sys_log(text: &str) {
+    let console = js_sys::Reflect::get(&js_sys::global(), &"console".into()).unwrap_or_default();
+    if let Ok(log) = js_sys::Reflect::get(&console, &"warn".into())
+        && let Some(f) = wasm_bindgen::JsCast::dyn_ref::<js_sys::Function>(&log)
+    {
+        let _ = f.call1(&console, &text.into());
+    }
+}
+
 fn wake(waker: &mut Option<Waker>) {
     if let Some(w) = waker.take() {
         w.wake();
@@ -536,7 +583,7 @@ impl Default for Mux {
 impl Mux {
     /// A new session; the version request is the first packet [`Mux::poll_frame`] returns.
     pub fn new() -> Self {
-        let mut inner = Inner { next_sport: FIRST_SPORT, ..Default::default() };
+        let mut inner = Inner { next_sport: first_sport(), ..Default::default() };
         // major 2, minor 0, padding
         let mut request = Vec::with_capacity(12);
         request.extend_from_slice(&2u32.to_be_bytes());
@@ -613,10 +660,21 @@ impl Mux {
     }
 
     /// Open a connection to `port` on the phone. Dropping the future before it resolves resets the attempt.
+    /// Opens a connection to `port`. A refused SYN is tried again on a new source port (twice): the phone keeps
+    /// connections of a host that went away without resetting them (a closed tab), and refuses the same port pair
     pub async fn connect(&self, port: u16) -> io::Result<MuxStream> {
-        let stream = self.open(port)?;
-        poll_fn(|cx| stream.poll_open(cx)).await?;
-        Ok(stream)
+        let mut attempt = 0;
+        loop {
+            let stream = self.open(port)?;
+            match poll_fn(|cx| stream.poll_open(cx)).await {
+                Ok(()) => return Ok(stream),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused && attempt < 2 => {
+                    web_log(&format!("usbmux: {e}; trying again from another source port"));
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Register a connection and queue its SYN; [`MuxStream::poll_open`] reports the outcome.
