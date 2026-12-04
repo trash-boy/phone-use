@@ -21,6 +21,24 @@ impl<T: Transport> WdaClient<T> {
             snapshot_applied: None,
             snapshot_read: 0,
             detection_point_set: false,
+            timings: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The WDA requests' times since the last call, by kind (`get_screenshot`, `post_actions`, …): (kind, count,
+    /// total ms). For the host's per-request timing log
+    pub fn take_timings(&self) -> Vec<(String, u32, u64)> {
+        std::mem::take(&mut *self.timings.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    }
+
+    pub(super) fn time(&self, kind: String, since: Instant) {
+        let ms = since.elapsed().as_millis() as u64;
+        let mut t = self.timings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = t.iter_mut().find(|s| s.0 == kind) {
+            s.1 += 1;
+            s.2 += ms;
+        } else if t.len() < 32 {
+            t.push((kind, 1, ms));
         }
     }
 
@@ -55,7 +73,9 @@ impl<T: Transport> WdaClient<T> {
                 "WDA is considered stuck: {why}; waiting for the daemon to restart it"
             )));
         }
+        let started = Instant::now();
         let r = self.send(method, path, body, timeout).await;
+        self.time(request_kind(method, path), started);
         match &r {
             Err(e) if e.no_answer() => {
                 if let Some(sid) = abandon {
@@ -271,4 +291,15 @@ impl<T: Transport> WdaClient<T> {
         self.idle_current = Some(s);
         Ok(())
     }
+}
+
+/// A request's kind for the timing log: the method and the path's first two parts, without the session and element
+/// ids (`post_actions`, `get_wda_locked`, `post_element_click`)
+fn request_kind(method: &str, path: &str) -> String {
+    let parts = path
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != "session" && !(p.len() >= 16 && p.contains('-')))
+        .filter(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .take(2);
+    std::iter::once(method.to_ascii_lowercase()).chain(parts.map(str::to_owned)).collect::<Vec<_>>().join("_")
 }

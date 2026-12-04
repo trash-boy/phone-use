@@ -335,6 +335,8 @@ pub struct WdaClient<T> {
     snapshot_read: usize,
     /// WDA 判断前台 App 的点已经挪过（[`detection_point`]）。这个值在 WDA 进程里一直有效，换会话也不重置
     detection_point_set: bool,
+    /// Every WDA request's time since [`Self::take_timings`]: (method and path kind, count, total ms)
+    timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
 }
 
 // WdaClient's methods, by what they do: session (transport, XCTest session, stalls), screen (what is on it),

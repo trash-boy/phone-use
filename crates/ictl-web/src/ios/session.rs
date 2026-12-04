@@ -29,7 +29,9 @@ fn canvas(w: u32, h: u32) -> Result<(JsValue, JsValue), String> {
 impl ImageCodec for BrowserCodec {
     fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>> {
         Box::pin(async move {
-            let bitmap = crate::image::Bitmap::decode(png, "image/png").await.map_err(|e| js::message(&e))?;
+            // WDA's MJPEG frames come here too
+            let mime = if png.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" };
+            let bitmap = crate::image::Bitmap::decode(png, mime).await.map_err(|e| js::message(&e))?;
             let (w, h) = (bitmap.width() as u32, bitmap.height() as u32);
             let (_canvas, ctx) = canvas(w, h)?;
             js::call(&ctx, "drawImage", &[bitmap.js().clone(), 0.into(), 0.into()]).map_err(|e| js::message(&e))?;
@@ -175,7 +177,14 @@ impl Executor {
                 }
                 response
             }
-            Self::Wda(e) => js::to_value(&e.handle_json(value).await),
+            Self::Wda(e) => {
+                let response = js::to_value(&e.handle_json(value).await);
+                let timing = e.take_timing();
+                if !timing.is_empty() {
+                    js::set(&response, "timing", &timing.into());
+                }
+                response
+            }
         }
     }
 

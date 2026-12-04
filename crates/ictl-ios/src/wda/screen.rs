@@ -13,6 +13,7 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::Transport;
 
 use super::{State, Swiped, WdaExecutor};
+use crate::codec::Bitmap;
 use crate::error::{Error, Result};
 use crate::imaging::{self, fmt_g};
 use crate::observe::{self, LOCAL_MOTION, STILL_TOLERANCE, VISUAL_SETTLE_BELOW, VISUAL_STILL, Waited, alert_note};
@@ -26,6 +27,10 @@ pub(super) const SCROLL_SETTLE: Duration = Duration::from_millis(2500);
 /// The lock state is asked at most this often before actions (iOS auto-locks after 30 s without a touch at the
 /// earliest; every ask is an HTTP round trip to WDA)
 const FRESH: Duration = Duration::from_secs(10);
+/// A frame the settling looked at stands for a screenshot asked this soon after
+const SETTLED_FRAME_FRESH: Duration = Duration::from_millis(800);
+/// After WDA's MJPEG stream failed or didn't fit, screenshots take the PNG this long
+const MJPEG_RETRY: Duration = Duration::from_secs(60);
 /// What the screenshots say they came through
 const VIA: &str = "WDA";
 
@@ -156,7 +161,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             .unwrap_or_default()
     }
 
-    /// WDA's PNG of the screen
+    /// WDA's PNG of the screen (about 11 MB of base64: seconds over WebUSB)
     async fn png(&mut self) -> Result<Vec<u8>> {
         self.client
             .screenshot_full_resolution()
@@ -164,30 +169,87 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             .map_err(|e| ictl_l10n::trf!("截图失败:{e}", "Screenshot failed: {e}").into())
     }
 
-    /// The picture's fingerprint now (for screens without a tree)
-    async fn thumb(&mut self) -> Result<Vec<u8>> {
+    /// WDA's PNG, decoded
+    async fn png_bitmap(&mut self) -> Result<Bitmap> {
         let png = self.png().await?;
-        let b = self.images.decode_png(&png).await?;
-        Ok(imaging::thumbnail(&b))
+        let t0 = Instant::now();
+        let b = self.images.decode_png(&png).await;
+        self.timings.add("decode_png", t0);
+        Ok(b?)
+    }
+
+    /// The screen now as pixels: one frame of WDA's MJPEG stream (a JPEG of ~100 KB, a fraction of a second), else
+    /// the PNG. A stream that fails, or whose frame is turned otherwise than the screen (it isn't turned upright
+    /// in landscape), is left alone for a while
+    async fn frame(&mut self) -> Result<Bitmap> {
+        if self.mjpeg_off_until.is_none_or(|t| Instant::now() >= t) {
+            match self.client.mjpeg_frame().await {
+                Ok(Some(jpeg)) => {
+                    let t0 = Instant::now();
+                    let b = self.images.decode_png(&jpeg).await;
+                    self.timings.add("decode_jpeg", t0);
+                    match b {
+                        Ok(b) if self.frame_fits(&b) => return Ok(b),
+                        Ok(b) => {
+                            tracing::debug!("MJPEG frame {}x{} doesn't fit {:?}", b.width, b.height, self.screen);
+                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                        }
+                        Err(e) => {
+                            tracing::debug!("MJPEG frame: {e}");
+                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                        }
+                    }
+                }
+                Ok(None) => self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY * 60),
+                Err(e) => {
+                    tracing::debug!("{e}");
+                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                }
+            }
+        }
+        self.png_bitmap().await
+    }
+
+    /// A frame turned as the screen last read: same orientation and about the same shape
+    fn frame_fits(&self, b: &Bitmap) -> bool {
+        b.width > 0
+            && b.height > 0
+            && self.screen.is_none_or(|s| {
+                let (fa, sa) = (f64::from(b.width) / f64::from(b.height), s.width / s.height);
+                (fa - sa).abs() < 0.05 * sa
+            })
+    }
+
+    /// The picture's fingerprint now (for screens without a tree); the frame is kept for a screenshot right after
+    async fn thumb(&mut self) -> Result<Vec<u8>> {
+        let b = self.frame().await?;
+        let thumb = imaging::thumbnail(&b);
+        self.settled_frame = Some((Instant::now(), b));
+        Ok(thumb)
     }
 
     pub(super) async fn screenshot(&mut self, region: Option<(f64, f64, f64, f64)>) -> Result<Response> {
         self.ensure_unlocked().await?;
-        let png = self.png().await?;
+        // the frame the settling just looked at (no action since) is the screen now; a region wants the PNG's
+        // full quality
+        let reused = self.settled_frame.take().filter(|(at, _)| at.elapsed() < SETTLED_FRAME_FRESH && region.is_none());
+        let bitmap = match reused {
+            Some((_, b)) => {
+                self.timings.add("reused_frame", Instant::now());
+                b
+            }
+            None if region.is_some() => self.png_bitmap().await?,
+            None => self.frame().await?,
+        };
         let screen = self.screen_now().await?;
         let t0 = Instant::now();
-        let bitmap = self.images.decode_png(&png).await?;
         let plan = match region {
             None => imaging::plan_full(bitmap.width, bitmap.height, screen, VIA),
             Some(r) => imaging::plan_region(bitmap.width, bitmap.height, screen, r, VIA)?,
         };
-        let jpeg = self.images.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await?;
-        tracing::debug!(
-            "screenshot: {} bytes of PNG, {} of JPEG, {} ms in the codec",
-            png.len(),
-            jpeg.len(),
-            t0.elapsed().as_millis()
-        );
+        let jpeg = self.images.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await;
+        self.timings.add("encode", t0);
+        let jpeg = jpeg?;
         self.seen.saw_thumb(imaging::thumbnail(&bitmap));
         Ok(Response::Image {
             jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),

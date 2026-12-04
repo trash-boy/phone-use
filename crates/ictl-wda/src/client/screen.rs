@@ -210,6 +210,15 @@ impl<T: Transport> WdaClient<T> {
             .to_owned())
     }
 
+    /// One frame of WDA's MJPEG stream (the screen now as a JPEG, about 100 KB instead of the screenshot's ~11 MB of
+    /// base64): `Ok(None)` when this transport has no MJPEG socket
+    pub async fn mjpeg_frame(&self) -> Result<Option<Vec<u8>>> {
+        let started = Instant::now();
+        let r = self.transport.screenshot_jpeg().await;
+        self.time("mjpeg".into(), started);
+        r.map_err(|e| WdaError::Unavailable(format!("MJPEG capture failed: {e}").into()))
+    }
+
     pub async fn screenshot_png(&self) -> Result<Vec<u8>> {
         if self.bounded_capture || self.low_latency {
             match self.transport.screenshot_jpeg().await {

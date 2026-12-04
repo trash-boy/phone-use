@@ -39,7 +39,8 @@ impl Crop {
 
 /// The host's image codec. Errors are texts for the caller (an agent): say what failed
 pub trait ImageCodec {
-    /// A PNG (the phone's screenshot, about 1290×2796) decoded to RGBA
+    /// A PNG (the phone's screenshot, about 1290×2796) decoded to RGBA. A JPEG (WDA's MJPEG frames) must decode
+    /// too: tell them apart by their first bytes
     fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>>;
 
     /// `crop` of `image` scaled to `out` (width, height) and encoded as JPEG at `quality` (1–100). Scaling down
@@ -77,7 +78,7 @@ pub struct NativeCodec;
 impl ImageCodec for NativeCodec {
     fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>> {
         Box::pin(async move {
-            let img = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+            let img = image::load_from_memory(png)
                 .map_err(|e| ictl_l10n::trf!("截图解码失败：{e}", "Decoding the screenshot failed: {e}"))?
                 .into_rgba8();
             Ok(Bitmap { width: img.width(), height: img.height(), rgba: img.into_raw() })

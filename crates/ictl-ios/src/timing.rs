@@ -5,7 +5,7 @@ use ictl_rt::Instant;
 #[derive(Debug, Default)]
 pub struct Timings {
     /// (stage, how many times, total ms), in the order first seen
-    stages: Vec<(&'static str, u32, u64)>,
+    stages: Vec<(String, u32, u64)>,
 }
 
 impl Timings {
@@ -14,14 +14,18 @@ impl Timings {
     }
 
     /// Counts the time since `since` for `stage`
-    pub fn add(&mut self, stage: &'static str, since: Instant) {
-        let ms = since.elapsed().as_millis() as u64;
+    pub fn add(&mut self, stage: &str, since: Instant) {
+        self.merge(stage, 1, since.elapsed().as_millis() as u64);
+    }
+
+    /// Adds `count` times of `stage` taking `ms` in all
+    pub fn merge(&mut self, stage: &str, count: u32, ms: u64) {
         match self.stages.iter_mut().find(|s| s.0 == stage) {
             Some(s) => {
-                s.1 += 1;
+                s.1 += count;
                 s.2 += ms;
             }
-            None => self.stages.push((stage, 1, ms)),
+            None => self.stages.push((stage.to_owned(), count, ms)),
         }
     }
 

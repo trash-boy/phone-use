@@ -114,6 +114,20 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     /// Reads the phone's log for the passcode prompt while WDA isn't ready
     log_watch: Option<ictl_rt::JoinHandle<()>>,
     viewers: usize,
+    /// Where the current request's time went besides WDA's own requests ([`Self::take_timing`])
+    timings: crate::timing::Timings,
+    /// The frame the settling last looked at: a screenshot right after (no action between) is that frame
+    settled_frame: Option<(Instant, crate::codec::Bitmap)>,
+    /// Screenshots take WDA's PNG until then (its MJPEG stream failed or didn't fit)
+    mjpeg_off_until: Option<Instant>,
+}
+
+/// A client whose sessions set WDA's MJPEG stream to full size (WDA passes the phone's hardware JPEG on instead of
+/// re-encoding): screenshots take one frame of it
+fn fast_client<T: Transport>(transport: T) -> WdaClient<T> {
+    let mut c = WdaClient::new(transport);
+    c.fast_stream();
+    c
 }
 
 fn lock<S>(m: &Mutex<S>) -> std::sync::MutexGuard<'_, S> {
@@ -168,7 +182,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         options: WdaOptions,
     ) -> Self {
         Self {
-            client: WdaClient::new(transport.clone()),
+            client: fast_client(transport.clone()),
             transport,
             device,
             info,
@@ -190,6 +204,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             automation: Arc::new(Mutex::new(AutomationState::default())),
             log_watch: None,
             viewers: 0,
+            timings: crate::timing::Timings::default(),
+            settled_frame: None,
+            mjpeg_off_until: None,
         }
     }
 
@@ -198,7 +215,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         self.state = State::Preparing;
         if self.client.stalled() {
             // launched again since (or still stuck: then it stalls again)
-            self.client = WdaClient::new(self.transport.clone());
+            self.client = fast_client(self.transport.clone());
         }
         let r = self.probe().await;
         self.checked_at = Some(Instant::now());
@@ -400,7 +417,20 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         self.handle_with(req, Meta::default()).await
     }
 
+    /// Where the last request's time went: WDA's requests by kind and the executor's stages (`mjpeg=1x180
+    /// get_source=2x900 decode=1x40`; empty when nothing was timed)
+    pub fn take_timing(&mut self) -> String {
+        for (kind, n, ms) in self.client.take_timings() {
+            self.timings.merge(&kind, n, ms);
+        }
+        let s = self.timings.summary();
+        self.timings.clear();
+        s
+    }
+
     pub async fn handle_with(&mut self, req: Request, meta: Meta) -> Response {
+        self.timings.clear();
+        let _ = self.client.take_timings();
         if let Err(e) = check_request(&req) {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -423,6 +453,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
+            self.settled_frame = None;
             self.before_action = self.seen.take_fresh();
             self.repeats.start(&req);
             self.acted_at = Some(Instant::now());
