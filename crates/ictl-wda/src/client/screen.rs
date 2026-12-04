@@ -101,15 +101,34 @@ impl<T: Transport> WdaClient<T> {
         (size.ok().map(ScreenSize::portrait), rotation)
     }
 
+    /// Remembers a read orientation for `fresh` ([`Self::orientation`] asks WDA again after): every element-tree read and
+    /// screenshot needs it, and over the browser's WebUSB each ask is 0.2 to 0.8 s. A turn within `fresh` is seen late:
+    /// for a caller whose screens rarely turn (a game), or that calls [`Self::forget_orientation`] when it sees one
+    pub fn cache_orientation(&mut self, fresh: Duration) {
+        self.orientation_fresh = fresh;
+    }
+
+    /// The next [`Self::orientation`] asks WDA
+    pub fn forget_orientation(&mut self) {
+        self.orientation = None;
+    }
+
     /// 前台界面的方向
     pub async fn orientation(&mut self) -> Result<ictl_device::Rotation> {
+        if let Some((at, r)) = self.orientation
+            && at.elapsed() < self.orientation_fresh
+        {
+            return Ok(r);
+        }
         let v = self.in_session("GET", "/orientation", None, Duration::from_secs(10)).await?;
-        v.as_str().and_then(ictl_device::Rotation::from_wda_orientation).ok_or_else(|| {
+        let r = v.as_str().and_then(ictl_device::Rotation::from_wda_orientation).ok_or_else(|| {
             WdaError::Unavailable(ictl_l10n::textf!(
                 "看不懂 WDA 给的方向：{v}",
                 "Can't make sense of the orientation WDA reported: {v}"
             ))
-        })
+        })?;
+        self.orientation = Some((Instant::now(), r));
+        Ok(r)
     }
 
     /// 是否锁屏。WDA 的 `/wda/locked` 只靠 `com.apple.springboard.lockstate` 的变化通知维护

@@ -188,6 +188,27 @@ async fn taps_and_swipes_are_gestures() {
     assert!(matches!(r, Response::Error { retry_as_gesture: true, .. }), "{r:?}");
 }
 
+/// WDA's idle waits are made short once and stay so: no settings round trips around every gesture and settle; the
+/// orientation is asked once while it is fresh
+#[tokio::test(start_paused = true)]
+async fn gestures_keep_wda_quick_and_the_orientation() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let round = async |e: &mut WdaExecutor<ScriptedWda>| {
+        run(e, Request::Tap { x: 20.0, y: 40.0, count: 1 }).await;
+        run(e, Request::Swipe { from: (65.0, 200.0), to: (65.0, 60.0), seconds: 0.3, hold: 0.0 }).await;
+        run(e, Request::Screenshot { region: None }).await;
+    };
+    round(&mut e).await;
+    let (settings, orientations) = (w.count("POST", "/appium/settings"), w.count("GET", "/orientation"));
+    round(&mut e).await;
+    round(&mut e).await;
+    assert_eq!(w.count("POST", "/actions"), 6);
+    assert_eq!(w.count("POST", "/appium/settings"), settings, "set once");
+    assert_eq!(w.count("GET", "/appium/settings"), 0, "no baseline to go back to");
+    assert_eq!(w.count("GET", "/orientation"), orientations);
+}
+
 /// Typing: a keyboard first, the keys, then the field read back
 #[tokio::test(start_paused = true)]
 async fn type_text_reads_the_field_back() {

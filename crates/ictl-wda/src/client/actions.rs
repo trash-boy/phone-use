@@ -53,11 +53,27 @@ impl<T: Transport> WdaClient<T> {
         self.fast_stream = true;
     }
 
+    /// Keeps WDA's idle waits short ([`IdleSettings::NO_COOL_OFF`]) for good instead of only around each gesture and
+    /// poll: for a caller that judges itself when the screen has settled (it reads the screen again until it stops
+    /// changing). Switching to and back cost two round trips of 0.3 to 1 s each per gesture and per settle over the
+    /// browser's WebUSB. WDA's other reads then don't wait for the app to go idle either (at most 1 s)
+    pub fn stay_quick(&mut self) {
+        self.stay_quick = true;
+    }
+
+    /// What the idle settings go back to after a gesture or a poll
+    async fn idle_after(&mut self) -> Result<IdleSettings> {
+        if self.stay_quick {
+            return Ok(IdleSettings::NO_COOL_OFF);
+        }
+        self.baseline().await
+    }
+
     /// Swipes and stays in polling mode for the caller, who ends it with [`Self::end_polling`]: restoring the settings
     /// only to change them again right after would cost two round trips
     /// `hold_ms` > 0 holds the finger still at `from` first ([`drag_steps`])
     pub async fn swipe_into_polling(&mut self, from: (f64, f64), to: (f64, f64), hold_ms: u64, ms: u64) -> Result<()> {
-        self.baseline().await.map_err(WdaError::before_input)?;
+        self.idle_after().await.map_err(WdaError::before_input)?;
         self.set_idle_settings(IdleSettings::NO_COOL_OFF).await.map_err(WdaError::before_input)?;
         let r = self.actions(&drag_steps(from, to, hold_ms, ms)).await;
         if r.is_err() {
@@ -69,12 +85,16 @@ impl<T: Transport> WdaClient<T> {
     /// 开始轮询界面：读元素树时不等界面空闲、动画冷却（约 0.2 秒一次），由调用方比较前后两次判断稳定。
     /// 用完调 [`Self::end_polling`] 恢复
     pub async fn begin_polling(&mut self) -> Result<()> {
-        self.baseline().await?;
+        self.idle_after().await?;
         self.set_idle_settings(IdleSettings::NO_COOL_OFF).await
     }
 
     pub async fn end_polling(&mut self) {
-        let b = self.idle_baseline.unwrap_or(IdleSettings::DEFAULT);
+        let b = if self.stay_quick {
+            IdleSettings::NO_COOL_OFF
+        } else {
+            self.idle_baseline.unwrap_or(IdleSettings::DEFAULT)
+        };
         if let Err(e) = self.set_idle_settings(b).await {
             tracing::warn!(
                 "{}",
@@ -106,10 +126,14 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn quick_actions(&mut self, body: Value, during: IdleSettings) -> Result<()> {
-        let baseline = self.baseline().await.map_err(WdaError::before_input)?;
+        let after = if self.stay_quick && during == IdleSettings::NO_COOL_OFF {
+            during
+        } else {
+            self.baseline().await.map_err(WdaError::before_input)?
+        };
         self.set_idle_settings(during).await.map_err(WdaError::before_input)?;
         let r = self.post("/actions", body).await.map(drop);
-        if let Err(e) = self.set_idle_settings(baseline).await {
+        if let Err(e) = self.set_idle_settings(after).await {
             tracing::warn!(
                 "{}",
                 ictl_l10n::log_trf!(

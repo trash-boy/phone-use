@@ -3,10 +3,16 @@ use std::io::{Error, ErrorKind, Result};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_HEADER: usize = 16 * 1024;
-const MAX_FRAME: usize = 2 * 1024 * 1024;
+/// A full-size frame at quality 100 (what [`crate::WdaClient::fast_stream`] asks for) of a busy, colourful screen
+/// (a game) is over 2 MB on a 1179x2556 iPhone
+const MAX_FRAME: usize = 12 * 1024 * 1024;
+
+fn invalid_because(why: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, format!("Invalid MJPEG response: {why}"))
+}
 
 fn invalid() -> Error {
-    Error::new(ErrorKind::InvalidData, "Invalid MJPEG response")
+    invalid_because("malformed")
 }
 
 async fn line<R: AsyncBufRead + Unpin>(input: &mut R, remaining: &mut usize) -> Result<String> {
@@ -24,8 +30,9 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
     socket.flush().await?;
     let mut input = BufReader::new(socket);
     let mut budget = MAX_HEADER;
-    if line(&mut input, &mut budget).await?.split_whitespace().nth(1) != Some("200") {
-        return Err(invalid());
+    let status = line(&mut input, &mut budget).await?;
+    if status.split_whitespace().nth(1) != Some("200") {
+        return Err(invalid_because(&format!("status {}", status.chars().take(40).collect::<String>())));
     }
     let mut multipart = false;
     loop {
@@ -35,7 +42,7 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
         }
         if let Some((key, value)) = header.split_once(':') {
             if key.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(invalid());
+                return Err(invalid_because("chunked"));
             }
             if key.eq_ignore_ascii_case("content-type") {
                 multipart = value.trim().to_ascii_lowercase().starts_with("multipart/x-mixed-replace");
@@ -43,7 +50,7 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
         }
     }
     if !multipart {
-        return Err(invalid());
+        return Err(invalid_because("not multipart"));
     }
     budget = MAX_HEADER;
     let mut length = None;
@@ -56,8 +63,11 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
             && key.eq_ignore_ascii_case("content-length")
         {
             let size = value.trim().parse::<usize>().map_err(|_| invalid())?;
-            if length.is_some() || !(4..=MAX_FRAME).contains(&size) {
-                return Err(invalid());
+            if length.is_some() {
+                return Err(invalid_because("two lengths"));
+            }
+            if !(4..=MAX_FRAME).contains(&size) {
+                return Err(invalid_because(&format!("frame of {size} bytes")));
             }
             length = Some(size);
         }
@@ -65,7 +75,7 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
     let mut jpeg = vec![0; length.ok_or_else(invalid)?];
     input.read_exact(&mut jpeg).await?;
     if !jpeg.starts_with(b"\xff\xd8") || !jpeg.ends_with(b"\xff\xd9") {
-        return Err(invalid());
+        return Err(invalid_because("not a JPEG"));
     }
     Ok(jpeg)
 }
@@ -91,6 +101,30 @@ mod tests {
         let jpeg =
             tokio::time::timeout(std::time::Duration::from_secs(1), capture(&mut client)).await.unwrap().unwrap();
         assert_eq!(jpeg, b"\xff\xd8\xff\xd9");
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn takes_a_frame_over_two_megabytes() {
+        let size = 3 * 1024 * 1024;
+        let (mut server, mut client) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut request = BufReader::new(&mut server);
+            let mut budget = MAX_HEADER;
+            while !line(&mut request, &mut budget).await.unwrap().is_empty() {}
+            let head = format!(
+                "HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--BoundaryString\r\n\r\n--BoundaryString\r\nContent-type: image/jpg\r\nContent-Length: {size}\r\n\r\n"
+            );
+            server.write_all(head.as_bytes()).await.unwrap();
+            let mut jpeg = vec![0u8; size];
+            jpeg[..2].copy_from_slice(b"\xff\xd8");
+            jpeg[size - 2..].copy_from_slice(b"\xff\xd9");
+            server.write_all(&jpeg).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let jpeg =
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture(&mut client)).await.unwrap().unwrap();
+        assert_eq!(jpeg.len(), size);
         peer.abort();
     }
 

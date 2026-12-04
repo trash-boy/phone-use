@@ -34,6 +34,17 @@ const MJPEG_RETRY: Duration = Duration::from_secs(60);
 /// What the screenshots say they came through
 const VIA: &str = "WDA";
 
+/// An error as one word for a timing stage: letters and digits, the rest `_`, the part after the last `: ` (the
+/// cause) kept, at most 60 characters
+fn stage_word(e: &str) -> String {
+    let cause = e.rsplit(": ").next().unwrap_or(e);
+    let mut w: String = cause.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).take(60).collect();
+    while w.contains("__") {
+        w = w.replace("__", "_");
+    }
+    w.trim_matches('_').to_owned()
+}
+
 /// The status's lock line (no auto-unlock in the browser)
 fn lock_text(locked: bool, uncertain: bool) -> String {
     if uncertain {
@@ -116,7 +127,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         }
     }
 
-    /// The screen in points as turned now (one `/orientation` request once the size is known)
+    /// The screen in points as turned now (one `/orientation` request once the size is known, at most every
+    /// [`super::ORIENTATION_FRESH`])
     pub(super) async fn screen_now(&mut self) -> Result<ScreenSize> {
         let s = self.client.screen_size().await?;
         self.screen = Some(s);
@@ -183,6 +195,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// in landscape), is left alone for a while
     async fn frame(&mut self) -> Result<Bitmap> {
         if self.mjpeg_off_until.is_none_or(|t| Instant::now() >= t) {
+            // why the frame wasn't taken goes into the request's timing (the host's log): `mjpeg_unfit_…`,
+            // `mjpeg_undecodable`, `mjpeg_failed_…`
+            let t0 = Instant::now();
             match self.client.mjpeg_frame().await {
                 Ok(Some(jpeg)) => {
                     let t0 = Instant::now();
@@ -191,18 +206,29 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                     match b {
                         Ok(b) if self.frame_fits(&b) => return Ok(b),
                         Ok(b) => {
-                            tracing::debug!("MJPEG frame {}x{} doesn't fit {:?}", b.width, b.height, self.screen);
+                            let s = self.screen.unwrap_or(ScreenSize { width: 0.0, height: 0.0 });
+                            let why = format!(
+                                "mjpeg_unfit_{}x{}_screen_{}x{}",
+                                b.width, b.height, s.width as u32, s.height as u32
+                            );
+                            tracing::debug!("{why}");
+                            self.timings.add(&why, t0);
                             self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
                         }
                         Err(e) => {
                             tracing::debug!("MJPEG frame: {e}");
+                            self.timings.add("mjpeg_undecodable", t0);
                             self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
                         }
                     }
                 }
-                Ok(None) => self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY * 60),
+                Ok(None) => {
+                    self.timings.add("mjpeg_none", t0);
+                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY * 60);
+                }
                 Err(e) => {
                     tracing::debug!("{e}");
+                    self.timings.add(&format!("mjpeg_failed_{}", stage_word(&e.to_string())), t0);
                     self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
                 }
             }
@@ -236,7 +262,12 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             None if region.is_some() => self.png_bitmap().await?,
             None => self.frame().await?,
         };
-        let screen = self.screen_now().await?;
+        let mut screen = self.screen_now().await?;
+        if !imaging::fits_screen(bitmap.width, bitmap.height, Some(screen)) {
+            // the orientation is remembered a while (`fast_client`): a picture turned otherwise says it changed
+            self.client.forget_orientation();
+            screen = self.screen_now().await?;
+        }
         let t0 = Instant::now();
         let plan = match region {
             None => imaging::plan_full(bitmap.width, bitmap.height, screen, VIA),

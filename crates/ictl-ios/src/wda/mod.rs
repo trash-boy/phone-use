@@ -122,11 +122,17 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     mjpeg_off_until: Option<Instant>,
 }
 
+/// How long a read orientation holds: a turn shows sooner in a screenshot that doesn't fit it
+pub(crate) const ORIENTATION_FRESH: Duration = Duration::from_secs(10);
+
 /// A client whose sessions set WDA's MJPEG stream to full size (WDA passes the phone's hardware JPEG on instead of
-/// re-encoding): screenshots take one frame of it
+/// re-encoding): screenshots take one frame of it. WDA's idle waits stay short (the executor waits for the screen to
+/// settle itself) and the orientation is remembered [`ORIENTATION_FRESH`]: each is a round trip over WebUSB
 fn fast_client<T: Transport>(transport: T) -> WdaClient<T> {
     let mut c = WdaClient::new(transport);
     c.fast_stream();
+    c.stay_quick();
+    c.cache_orientation(ORIENTATION_FRESH);
     c
 }
 

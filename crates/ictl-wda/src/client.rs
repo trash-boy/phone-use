@@ -322,6 +322,11 @@ pub struct WdaClient<T> {
     idle_current: Option<IdleSettings>,
     /// See [`Self::fast_stream`]
     fast_stream: bool,
+    /// See [`Self::stay_quick`]
+    stay_quick: bool,
+    /// See [`Self::cache_orientation`]: how long a read orientation holds (zero: asked every time), and the last one
+    orientation_fresh: Duration,
+    orientation: Option<(Instant, ictl_device::Rotation)>,
     /// 低位为连续无应答数；高位记录长请求后的短探测也未应答，详见 [`Self::stall_reason`]。
     /// 工具调用和守护进程的探测都算；获得正常回答或远端错误才清零。
     unanswered: AtomicU32,
