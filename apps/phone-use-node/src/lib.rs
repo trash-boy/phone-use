@@ -28,6 +28,11 @@ pub trait Device {
     fn identity(&self) -> Value;
     /// The answer to one request (a request frame's `request`: JSON tagged by `op`)
     fn handle(&mut self, request: Value) -> impl Future<Output = Response>;
+
+    /// Where the last request's time went (`screencap=1x1800 jpeg=1x60`), for the gateway's log
+    fn take_timing(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// adb doesn't say which USB device a serial is, and the gateway only checks these aren't zero: Google's vendor id
@@ -69,6 +74,10 @@ impl<S: ictl_adb::Shell, I: ictl_adb::Images> Device for AndroidDevice<S, I> {
 
     async fn handle(&mut self, request: Value) -> Response {
         self.executor.handle_json(request).await
+    }
+
+    fn take_timing(&mut self) -> String {
+        self.executor.take_timing()
     }
 }
 
@@ -178,26 +187,33 @@ impl Node {
             };
             let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
             let request = payload["request"].clone();
-            let work = ictl_l10n::scope(lang, device.handle(request));
-            tokio::pin!(work);
             let mut pongs = Vec::new();
-            let response = loop {
-                tokio::select! {
-                    _ = &mut stop => return Ok(()),
-                    response = &mut work => break Some(response),
-                    message = stream.next() => match incoming(message, &mut last_id)? {
-                        Incoming::Request(id, payload) => queue.push_back((id, payload)),
-                        Incoming::Cancel(c) if c == id => break None,
-                        Incoming::Cancel(c) => queue.retain(|(q, _)| *q != c),
-                        Incoming::Ping(p) => pongs.push(p),
-                        Incoming::Ready | Incoming::Nothing => {}
-                    },
+            let response = {
+                let work = ictl_l10n::scope(lang, device.handle(request));
+                tokio::pin!(work);
+                loop {
+                    tokio::select! {
+                        _ = &mut stop => return Ok(()),
+                        response = &mut work => break Some(response),
+                        message = stream.next() => match incoming(message, &mut last_id)? {
+                            Incoming::Request(id, payload) => queue.push_back((id, payload)),
+                            Incoming::Cancel(c) if c == id => break None,
+                            Incoming::Cancel(c) => queue.retain(|(q, _)| *q != c),
+                            Incoming::Ping(p) => pongs.push(p),
+                            Incoming::Ready | Incoming::Nothing => {}
+                        },
+                    }
                 }
             };
             for p in pongs {
                 sink.send(send(Frame::new(PONG, p, Value::Null))?).await?;
             }
             let Some(response) = response else { continue };
+            let mut response = serde_json::to_value(&response)?;
+            let timing = device.take_timing();
+            if !timing.is_empty() {
+                response["timing"] = json!(timing);
+            }
             let result = Frame::new(RESULT, id, json!({"deviceId": device_id, "result": response}));
             let message = match send(result) {
                 Ok(m) => m,

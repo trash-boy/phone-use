@@ -367,3 +367,18 @@ fn launch_failures_in_the_status_line_are_errors() {
         assert!(matches!(r, Response::Error { .. }), "{r:?}");
     });
 }
+
+#[test]
+fn each_request_says_where_its_time_went() {
+    run(async {
+        let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
+        ex.handle(Request::Screenshot { region: None }).await;
+        let timing = ex.take_timing();
+        for stage in ["video_none=1x", "screencap=1x", "dumpsys=1x", "decode=1x", "jpeg=1x"] {
+            assert!(timing.contains(stage), "{stage} in {timing}");
+        }
+        assert_eq!(ex.take_timing(), "", "taken once");
+        ex.handle_json(json!({"op": "list_elements", "filter": "", "limit": 5})).await;
+        assert!(ex.take_timing().starts_with("uiautomator=1x"));
+    });
+}

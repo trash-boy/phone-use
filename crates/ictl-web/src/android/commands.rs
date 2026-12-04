@@ -243,9 +243,15 @@ impl AndroidCommands {
             abort_check(&signal)?;
             *this.host.0.signal.borrow_mut() = signal.clone();
             let response = executor.handle_json(request).await;
+            let timing = executor.take_timing();
             drop(executor);
             abort_check(&signal)?;
-            Ok(json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?))
+            let response = json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?);
+            // where the time went, for the gateway's log (stage names and milliseconds only)
+            if !timing.is_empty() {
+                set(&response, "timing", &timing.into());
+            }
+            Ok(response)
         }))
     }
 }

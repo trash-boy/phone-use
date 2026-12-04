@@ -1207,7 +1207,7 @@ mod tests {
         );
 
         // While a web task owns the session, MCP control actions are rejected cleanly.
-        let lease = session.claim_task().unwrap();
+        let lease = session.claim_task().await.unwrap();
         let (_, busy) = mcp_post(
             &g,
             &path,

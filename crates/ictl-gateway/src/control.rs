@@ -38,6 +38,11 @@ impl Control {
             state.manual.checked_add(1).ok_or_else(|| ApiError::new(429, "Control admission limit reached"))?;
         Ok(Admission::Manual(ManualPermit(self.clone())))
     }
+    /// Commands are running and no task owns control: a task may wait for them to finish
+    pub(crate) fn manual_pending(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        !state.closed && state.owner.is_none() && state.manual > 0
+    }
     pub(crate) fn task(&self) -> Result<TaskLease> {
         let mut state = self.0.lock().unwrap();
         if state.closed {

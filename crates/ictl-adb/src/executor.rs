@@ -181,6 +181,8 @@ pub struct AndroidExecutor<S, I> {
     images: I,
     serial: String,
     pub(crate) view: Option<View>,
+    /// Where the current request's time went: (stage, times, ms)
+    timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
 }
 
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
@@ -188,7 +190,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub fn new(serial: impl Into<String>, shell: S, images: I) -> Self {
         let serial: String = serial.into();
         let serial = serial.strip_prefix("android:").map(str::to_owned).unwrap_or(serial);
-        Self { shell, images, serial, view: None }
+        Self { shell, images, serial, view: None, timings: Default::default() }
     }
 
     pub fn serial(&self) -> &str {
@@ -212,6 +214,35 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         &self.images
     }
 
+    /// Where the last requests' time went, stage by stage (`screencap=1x1800 jpeg=1x60`), and starts over: the host
+    /// attaches it to the answer for the gateway's log. Stage names and milliseconds only
+    pub fn take_timing(&self) -> String {
+        let stages = std::mem::take(&mut *self.timings.lock().unwrap());
+        stages.iter().map(|(s, n, ms)| format!("{s}={n}x{ms}")).collect::<Vec<_>>().join(" ")
+    }
+
+    fn time(&self, stage: &str, since: ictl_rt::Instant) {
+        let ms = millis(since);
+        let mut stages = self.timings.lock().unwrap();
+        match stages.iter_mut().find(|s| s.0 == stage) {
+            Some(s) => {
+                s.1 += 1;
+                s.2 += ms;
+            }
+            None => stages.push((stage.to_owned(), 1, ms)),
+        }
+    }
+
+    /// A shell command, timed under its program's name (`screencap`, `uiautomator`, `input`…)
+    async fn sh(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let t0 = ictl_rt::Instant::now();
+        let out = self.shell.exec(command, timeout).await;
+        let program = command.split_whitespace().next().unwrap_or("sh");
+        let stage: String = program.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
+        self.time(&stage, t0);
+        out
+    }
+
     /// Answers a request given as JSON (the gateway's frame): an unknown operation is an error answer
     pub async fn handle_json(&mut self, value: Value) -> Response {
         let op = value.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -222,6 +253,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     pub async fn handle(&mut self, req: Request) -> Response {
+        self.timings.lock().unwrap().clear();
         match self.handle_inner(req).await {
             Ok(r) => r,
             Err(e) => Response::error(format!("{e:#}")),
@@ -364,7 +396,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     // ---------------------------------------------------------------------------------------------------- shell
 
     async fn exec_text(&self, command: &str, timeout: Duration) -> Result<String> {
-        let out = self.shell.exec(command, timeout).await?;
+        let out = self.sh(command, timeout).await?;
         Ok(String::from_utf8_lossy(&out).into_owned())
     }
 
@@ -378,7 +410,12 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn press(&self, code: u32) -> Result<()> {
-        if !self.shell.key(code).await? {
+        let t0 = ictl_rt::Instant::now();
+        let injected = self.shell.key(code).await?;
+        if injected {
+            self.time("key", t0);
+        }
+        if !injected {
             self.run(&format!("input keyevent {code}")).await?;
         }
         Ok(())
@@ -399,7 +436,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// The display now: a live frame when the host has one, else `screencap` (with the rotation read beside it)
     async fn capture(&self) -> Result<Capture<I::Bitmap>> {
-        if let Some(frame) = self.images.frame().await? {
+        let t0 = ictl_rt::Instant::now();
+        let frame = self.images.frame().await?;
+        self.time(if frame.is_some() { "video" } else { "video_none" }, t0);
+        if let Some(frame) = frame {
             let (w, h) = self.images.size(&frame.bitmap);
             let display =
                 frame.display.unwrap_or(Display { width: f64::from(w), height: f64::from(h), orientation: None });
@@ -410,14 +450,16 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 source_format: frame.source_format,
             });
         }
-        let (png, display) = futures_util::future::join(self.shell.exec("screencap -p", CAPTURE), self.display()).await;
+        let (png, display) = futures_util::future::join(self.sh("screencap -p", CAPTURE), self.display()).await;
         let png = png?;
         if text::image_size(&png).is_none() {
             let preview = String::from_utf8_lossy(&png[..png.len().min(160)]).trim().to_owned();
             bail!("{}", ictl_l10n::trf!("安卓截图失败：{preview}", "The Android screenshot failed: {preview}"));
         }
         let source_bytes = png.len();
+        let t0 = ictl_rt::Instant::now();
         let bitmap = self.images.decode(png).await?;
+        self.time("decode", t0);
         let (w, h) = self.images.size(&bitmap);
         let (w, h) = (f64::from(w), f64::from(h));
         let orientation = display.filter(|d| (d.width, d.height) == (w, h)).and_then(|d| d.orientation);
@@ -435,7 +477,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let c = self.capture().await?;
         let (bw, bh) = self.images.size(&c.bitmap);
         let source = Rect { x: 0.0, y: 0.0, width: f64::from(bw), height: f64::from(bh) };
+        let t1 = ictl_rt::Instant::now();
         let jpeg = self.images.render_jpeg(&c.bitmap, source, c.view.width as u32, c.view.height as u32).await?;
+        self.time("jpeg", t1);
         Ok(Shot { jpeg, view: c.view, source_bytes: c.source_bytes, source_format: c.source_format, ms: millis(t0) })
     }
 
@@ -549,7 +593,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let scale = bx.max(1.0).min(MAX_ZOOM_EDGE / w.max(h));
         let (out_w, out_h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
         let source = Rect { x: x * bx, y: y * by, width: w * bx, height: h * by };
+        let t1 = ictl_rt::Instant::now();
         let jpeg = self.images.render_jpeg(&c.bitmap, source, out_w as u32, out_h as u32).await?;
+        self.time("jpeg", t1);
         Ok(Response::Image {
             jpeg_base64: b64(&jpeg),
             caption: ictl_l10n::trf!(
@@ -774,7 +820,12 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 self.press(KEY_DEL).await?;
             }
         }
-        if !t.is_empty() && !self.shell.paste(t).await? {
+        let t0 = ictl_rt::Instant::now();
+        let pasted = !t.is_empty() && self.shell.paste(t).await?;
+        if pasted {
+            self.time("paste", t0);
+        }
+        if !t.is_empty() && !pasted {
             if plain(&t.replace('\n', "")) {
                 let lines: Vec<&str> = t.split('\n').collect();
                 let mut commands = Vec::new();

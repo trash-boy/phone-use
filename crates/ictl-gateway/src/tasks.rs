@@ -388,7 +388,7 @@ impl TaskManager {
         if session.cancel.is_cancelled() {
             return Err(ApiError::new(410, "Session closed"));
         }
-        let lease = session.claim_task()?;
+        let lease = session.claim_task().await?;
         let id = uuid::Uuid::new_v4().to_string();
         let cancel = session.cancel.child_token();
         let state = TaskState::new(

@@ -42,6 +42,9 @@ pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
     None => "dev",
 };
 
+/// How long a new task waits for commands already running on its session before it is refused
+const TASK_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+
 pub struct Config {
     pub token: String,
     pub origins: HashSet<String>,
@@ -483,7 +486,14 @@ impl Session {
             );
         })
     }
-    pub(crate) fn claim_task(&self) -> Result<crate::control::TaskLease> {
+    /// Control for a task. Commands already admitted — the page's live preview polls screenshots one after another,
+    /// an MCP client may be mid-call — are waited for (up to [`TASK_ADMISSION_WAIT`]) rather than refused: the task
+    /// takes the first gap between them. Another task owning the session is refused at once
+    pub(crate) async fn claim_task(&self) -> Result<crate::control::TaskLease> {
+        let deadline = Instant::now() + TASK_ADMISSION_WAIT;
+        while self.control.manual_pending() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         self.control.task().inspect_err(|_| {
             eprintln!(
                 "{} event=control_rejected session={} namespace={} category=control_busy stage=task_admission",
@@ -1580,6 +1590,28 @@ mod boundary_tests {
         let fresh = session.run_command(tap("fresh"), session.cancel.clone()).await.unwrap();
         assert_eq!(session.run_command(tap("fresh"), session.cancel.clone()).await.unwrap(), fresh);
         assert_eq!(sent.load(Ordering::SeqCst), 1);
+        session.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_task_waits_for_a_running_command_instead_of_failing() {
+        let (_gateway, session, _sent, _dir) = fixture().await;
+        // a preview screenshot in flight
+        let permit = session.manual_admission().unwrap();
+        let claiming = {
+            let session = session.clone();
+            tokio::spawn(async move { session.claim_task().await.map(|_| ()) })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!claiming.is_finished(), "the task waits while the command runs");
+        drop(permit);
+        claiming.await.unwrap().expect("the task takes control once the command is done");
+        // a task owning the session refuses another at once
+        let lease = session.claim_task().await.unwrap();
+        let started = Instant::now();
+        assert!(session.claim_task().await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(lease);
         session.cancel.cancel();
     }
 

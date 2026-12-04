@@ -446,13 +446,15 @@ contract('control boundaries prevent task claim from overtaking admitted manual 
   await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/stop`, fixture.session.token, {});
   release();
   await pause(30);
-  const screen = fixture.app.api(fixture.route + '/screen', fixture.session.token);
+  let screenDone = false;
+  const screen = fixture.app.api(fixture.route + '/screen', fixture.session.token).then(response => { screenDone = true; return response; });
   await pause(80);
-  const blocked = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect queued control fairly' });
-  assert.equal(blocked.status, 409, await blocked.clone().text());
+  // the task waits for the admitted observation (the live preview polls these back to back) instead of failing,
+  // and takes control only after it
+  const queued = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect queued control fairly' });
+  assert.equal(queued.status, 201, await queued.clone().text());
+  assert.ok(screenDone, 'the task must not overtake the admitted manual observation');
   assert.equal((await screen).status, 200);
-  const fresh = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect after manual completion' });
-  assert.equal(fresh.status, 201, await fresh.clone().text());
 });
 
 contract('control boundaries anchor action age before reading the HTTP body', async t => {
