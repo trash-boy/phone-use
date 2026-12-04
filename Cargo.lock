@@ -2376,6 +2376,7 @@ version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "futures-util",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-rt",
@@ -2641,6 +2642,7 @@ dependencies = [
  "ictl-device",
  "ictl-hdc",
  "ictl-ios",
+ "ictl-l10n",
  "ictl-rt",
  "idevice",
  "js-sys",

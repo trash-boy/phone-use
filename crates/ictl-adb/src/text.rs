@@ -243,6 +243,8 @@ pub struct UiNode {
     pub bottom: f64,
     pub enabled: bool,
     pub clickable: bool,
+    /// Takes focus (a text field, empty ones included)
+    pub focusable: bool,
 }
 
 impl UiNode {
@@ -292,6 +294,7 @@ pub fn ui_nodes(xml: &str) -> Option<UiDump> {
             bottom,
             enabled: get("enabled") != "false",
             clickable: get("clickable") == "true",
+            focusable: get("focusable") == "true",
         });
         if nodes.len() >= 5000 {
             break;

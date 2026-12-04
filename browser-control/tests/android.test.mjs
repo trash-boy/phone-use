@@ -1,107 +1,99 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AndroidCommands, androidUID, mapPoint, parseHierarchy, quote } from "../web/android/core.mjs";
+import { AndroidCommands, androidUID, inputViewport, quote } from "../web/android/core.mjs";
 import { AndroidRelay, encodeFrame, decodeFrame } from "../web/android/relay.mjs";
 import { encodeFrame as nodeEncode, decodeFrame as nodeDecode } from "./support/relay-protocol.mjs";
 import { BrowserClient } from "../web/client.mjs";
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const signal = () => new AbortController().signal;
-const xml = '<hierarchy rotation="0"><node text="搜索 &amp; 设置" content-desc="中文" resource-id="com.android.settings:id/search" class="android.widget.TextView" enabled="true" bounds="[10,20][210,120]"/><node text="hidden" visible-to-user="false" bounds="[0,0][1,1]"/></hierarchy>';
+const xml = '<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node text="搜索 &amp; 设置" content-desc="中文" resource-id="com.android.settings:id/search" class="android.widget.TextView" enabled="true" bounds="[10,20][210,120]"/><node text="hidden" visible-to-user="false" bounds="[0,0][1,1]"/></node></hierarchy>';
+const viewport = (orientation = 0, w = 1080, h = 2400) => `  Viewport INTERNAL: displayId=0, valid=true, orientation=${orientation}, logicalFrame=[0, 0, ${w}, ${h}]`;
+// Node has no canvas: a stand-in that records the crops drawn and answers a 3-byte "JPEG"
+const draws = [];
+globalThis.OffscreenCanvas = class {
+  constructor(width, height) { this.size = [width, height]; }
+  getContext() { return { drawImage: (...args) => draws.push(args) }; }
+  async convertToBlob() { return { size: 3, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer }; }
+};
+const video = (frames = { n: 0 }) => ({ mailbox: {}, snapshot: async () => {
+  frames.n++;
+  return { bitmap: { width: 576, height: 1280, close() { frames.closed = (frames.closed || 0) + 1; } },
+    viewport: { width: 1080, height: 2400, orientation: 0 }, sourceBytes: 999, sourceFormat: "h264-stream" };
+} });
+/// The shared executor on a scripted phone: `screen` is what `dumpsys input` reports (change it to turn the phone)
 function fixture(overrides = {}) {
-  const calls = [];
-  const adapter = new AndroidCommands({ deviceId: "android:ABC", delay: async () => {},
-    controller: { setClipboard: async (value) => calls.push(["clipboard", value]) },
-    shell: async (command) => { calls.push(["shell", command]); return command === "dumpsys input" ? 'Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 1080, 2400]' : xml; },
-    capture: async () => ({ imageBase64: "anBlZw==", caption: "Android", view: { width: 576, height: 1280, nativeWidth: 1080, nativeHeight: 2400, orientation: 0 }, sourceBytes: 1000000, uploadedBytes: 90000 }), ...overrides });
-  return { adapter, calls };
+  const calls = [], state = { screen: viewport(), tree: () => xml };
+  const adapter = new AndroidCommands({ deviceId: "android:ABC", video: video(),
+    controller: { setClipboard: async (value) => calls.push(["clipboard", value]), injectKeyCode: async (key) => calls.push(["key", key.keyCode, key.action]) },
+    shell: async (command) => {
+      calls.push(["shell", command]);
+      if (command.startsWith("dumpsys input")) return state.screen;
+      if (command.startsWith("uiautomator")) return state.tree();
+      return "";
+    }, ...overrides });
+  const shell = () => calls.filter((c) => c[0] === "shell").map((c) => c[1]);
+  return { adapter, calls, state, shell };
 }
 test("Android serial namespaces preserve case and cannot alias an Apple UID or path", () => {
   assert.equal(androidUID("ABC_1\0"), "android:ABC_1");
   assert.equal(androidUID("android:ABC_1"), "android:ABC_1");
   for (const value of ["", "../bad", "bad serial", "abc\0def", "x".repeat(129)]) assert.throws(() => androidUID(value));
-});
-test("Android hierarchy preserves Chinese labels, decodes entities, filters invisible nodes and maps scaled points", () => {
-  const nodes = parseHierarchy(xml); assert.equal(nodes.length, 1); assert.equal(nodes[0].text, "搜索 & 设置");
-  assert.deepEqual(mapPoint({ width: 576, height: 1280, nativeWidth: 1080, nativeHeight: 2400 }, 288, 640), [540, 1200]);
-  assert.throws(() => mapPoint(null, 0, 0)); assert.throws(() => mapPoint({ width: 10, height: 10 }, 10, 0));
-  assert.throws(() => parseHierarchy('ERROR: null root node'));
   assert.equal(quote("https://test/?q=';$(touch /bad)"), "'https://test/?q='\\'';$(touch /bad)'");
+  assert.deepEqual(inputViewport(viewport(1, 2400, 1080)), { width: 2400, height: 1080, orientation: 1 });
 });
-test("Android observation sends compressed screenshot and scaled elements; unavailable tree still yields usable image", async () => {
+test("Android observation runs the shared executor: video frame, Chinese elements in screenshot pixels, usable image without a tree", async () => {
   const { adapter } = fixture();
-  const result = JSON.parse((await adapter.execute({ op: "observe", limit: 80 }, signal())).text);
-  assert.equal(result.deviceId, "android:ABC"); assert.equal(result.imageBase64, "anBlZw==");
-  assert.deepEqual(JSON.parse(result.elementsText).bounds, [5, 11, 107, 53]);
+  const result = JSON.parse((await adapter.execute({ op: "observe", limit: 80, snapshot_timeout_ms: 0 }, signal())).text);
+  assert.equal(result.deviceId, "android:ABC"); assert.equal(result.imageBase64, "AQID");
+  assert.match(result.elementsText, /搜索 & 设置/);
+  assert.equal(result.timings.sourceFormat, "h264-stream");
+  assert.deepEqual(adapter.view, { width: 576, height: 1280, nativeWidth: 1080, nativeHeight: 2400, orientation: 0 });
   const { adapter: fallback } = fixture({ shell: async () => { throw new Error("UI busy"); } });
-  const partial = JSON.parse((await fallback.execute({ op: "observe" }, signal())).text);
+  const partial = JSON.parse((await fallback.execute({ op: "observe", limit: 80, snapshot_timeout_ms: 0 }, signal())).text);
   assert.equal(partial.imageBase64, result.imageBase64); assert.match(partial.elementsError, /unavailable/);
 });
-test("Android screenshot metadata reaches observations while zero element limits skip hierarchy reads", async () => {
-  const coordinateMapping = {offsetX: 1.25, offsetY: 2.5, scaleX: 10.6 / 11, scaleY: 20.4 / 20};
-  const {adapter, calls} = fixture({capture: async () => ({
-    imageBase64: "anBlZw==", caption: "Android crop", coordinateMapping,
-    view: {width: 576, height: 1280, nativeWidth: 1080, nativeHeight: 2400, orientation: 0},
-  })});
-  const image = await adapter.execute({op: "screenshot"}, signal());
-  assert.deepEqual(image.coordinateMapping, coordinateMapping);
-  const observation = JSON.parse((await adapter.execute({op: "observe", limit: 0, snapshot_timeout_ms: 0}, signal())).text);
-  assert.deepEqual(observation.coordinateMapping, coordinateMapping);
-  assert.equal(observation.elementsText, "");
-  assert.equal(observation.timings.elementsMs, 0);
-  assert.equal(observation.elementsError, undefined);
-  assert.equal(calls.length, 0, "OCR-only observations must skip uiautomator");
-  const manual = JSON.parse((await adapter.execute({op: "observe", limit: 80}, signal())).text);
-  assert.notEqual(manual.elementsText, "");
-  assert.equal(calls.filter(call => call[1].startsWith("uiautomator dump")).length, 1);
+test("zero element limits skip the hierarchy; a region crops the frame with an exact coordinate mapping", async () => {
+  const { adapter, shell } = fixture();
+  const observation = JSON.parse((await adapter.execute({ op: "observe", limit: 0, snapshot_timeout_ms: 0 }, signal())).text);
+  assert.equal(observation.elementsText, ""); assert.equal(observation.elementsError, undefined);
+  assert.equal(shell().filter((c) => c.startsWith("uiautomator")).length, 0, "OCR-only observations must skip uiautomator");
+  const full = await adapter.execute({ op: "screenshot", region: null }, signal());
+  assert.equal(full.kind, "image"); assert.equal(full.geometry.coordinate_scale, 1);
+  const crop = await adapter.execute({ op: "screenshot", region: [1.25, 2.5, 10.6, 20.4] }, signal());
+  assert.deepEqual(crop.geometry.region, { x: 1.25, y: 2.5, width: 10.6, height: 20.4 });
+  assert.equal(crop.geometry.width, 11); assert.equal(crop.geometry.height, 20);
+  assert.deepEqual(draws.at(-1).slice(1), [1.25, 2.5, 10.6, 20.4, 0, 0, 11, 20]);
 });
-
-test("Android capture returns exact crop mapping after independently rounding output dimensions", async (t) => {
-  const wasm = (await import('../web/wasm.mjs')).default;
-  const previous = Object.getOwnPropertyDescriptor(globalThis, 'OffscreenCanvas');
-  const draws = [];
-  Object.defineProperty(globalThis, 'OffscreenCanvas', {configurable: true, value: class {
-    getContext() { return {drawImage(...args) { draws.push(args); }}; }
-    async convertToBlob() { return {size: 3, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer}; }
-  }});
-  t.after(() => {
-    if (previous) Object.defineProperty(globalThis, 'OffscreenCanvas', previous);
-    else delete globalThis.OffscreenCanvas;
-  });
-  let closed = 0;
-  const video = {snapshot: async () => ({
-    bitmap: {width: 1080, height: 2400, close() { closed++; }},
-    viewport: {width: 1080, height: 2400, orientation: 0}, sourceFormat: "video", sourceBytes: 999,
-  })};
-  const full = await wasm.captureAndroid({}, signal(), undefined, undefined, video);
-  assert.deepEqual(full.coordinateMapping, {offsetX: 0, offsetY: 0, scaleX: 1, scaleY: 1});
-  const crop = await wasm.captureAndroid({}, signal(), [1.25, 2.5, 10.6, 20.4], full.view, video);
-  assert.deepEqual(crop.coordinateMapping, {offsetX: 1.25, offsetY: 2.5, scaleX: 10.6 / 11, scaleY: 20.4 / 20});
-  assert.deepEqual(draws[1].slice(-4), [0, 0, 11, 20]);
-  assert.deepEqual(draws[1].slice(1, 5), [1.25 * 1080 / 576, 2.5 * 2400 / 1280, 10.6 * 1080 / 576, 20.4 * 2400 / 1280]);
-  assert.equal(closed, 2);
+test("Android coordinate actions map to display pixels and stop when the phone turned since the screenshot", async () => {
+  const { adapter, state, shell } = fixture();
+  await adapter.execute({ op: "screenshot", region: null }, signal());
+  await adapter.execute({ op: "tap", x: 288, y: 640, count: 1 }, signal());
+  assert.ok(shell().some((c) => c.startsWith("input tap 540 1200")), shell().join("\n"));
+  state.screen = viewport(2);
+  const turned = await adapter.execute({ op: "tap", x: 288, y: 640, count: 1 }, signal());
+  assert.equal(turned.kind, "error"); assert.match(turned.message, /turned|方向/);
+  state.screen = viewport(0, 2400, 1080);
+  const length = shell().length;
+  const swiped = await adapter.execute({ op: "swipe", from: [1, 1], to: [2, 2], seconds: 0.3, hold: 0 }, signal());
+  assert.equal(swiped.kind, "error");
+  assert.ok(!shell().slice(length).some((c) => c.startsWith("input")), "no input after the phone turned");
 });
-
-test("Android coordinate actions require a current screenshot and reject rotation before sending any input", async () => {
-  const { adapter, calls } = fixture();
-  await assert.rejects(adapter.execute({ op: "tap", x: 10, y: 10 }, signal()), /screenshot/);
-  await adapter.execute({ op: "screenshot" }, signal());
-  await adapter.execute({ op: "tap", x: 288, y: 640 }, signal());
-  assert.ok(calls.some((c) => c[1] === "input tap 540 1200"));
-  adapter.shell = async () => 'Viewport INTERNAL: displayId=0, valid=true, orientation=2, logicalFrame=[0, 0, 1080, 2400]';
-  await assert.rejects(adapter.execute({ op: "tap", x: 288, y: 640 }, signal()), /changed/);
-  adapter.shell = async () => 'Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 2400, 1080]';
-  const length = calls.length;
-  await assert.rejects(adapter.execute({ op: "swipe", from: [1, 1], to: [2, 2] }, signal()), /changed/);
-  assert.equal(calls.length, length);
-});
-test("Android Unicode paste uses clipboard ack, submit is separate, and a missing semantic target reports tapped_nothing", async () => {
+test("Android text goes through scrcpy's clipboard paste, Enter through key injection; a missing target taps nothing", async () => {
   const { adapter, calls } = fixture();
   await adapter.execute({ op: "type_text", text: "你好，Android 👋", submit: true }, signal());
   assert.deepEqual(calls[0], ["clipboard", { content: "你好，Android 👋", paste: true, sequence: 1n }]);
-  assert.deepEqual(calls[1], ["shell", "input keyevent 66"]);
-  const result = await adapter.execute({ op: "tap_element", text: "not present" }, signal());
-  assert.deepEqual(result.outcome, { tapped_nothing: true });
-  await assert.rejects(adapter.execute({ op: "launch_app", app: "x; touch /bad" }, signal()));
+  assert.deepEqual(calls.slice(1, 3), [["key", 66, 0], ["key", 66, 1]]);
+  const result = await adapter.execute({ op: "tap_element", text: "not present", index: 0 }, signal());
+  assert.equal(result.outcome.tapped_nothing, true);
+  const bad = await adapter.execute({ op: "launch_app", app: "x; touch /bad" }, signal());
+  assert.equal(bad.kind, "error");
+  assert.ok(!calls.some((c) => String(c[1]).includes("touch")));
+});
+test("a cancelled Android request rejects and sends no input", async () => {
+  const { adapter, shell } = fixture();
+  const abort = new AbortController(); abort.abort();
+  await assert.rejects(adapter.execute({ op: "tap", x: 1, y: 1, count: 1 }, abort.signal));
+  assert.equal(shell().length, 0);
 });
 class Socket extends EventTarget {
   sent = []; send(bytes) { this.sent.push(decodeFrame(bytes)); } close() { this.closed = true; }
@@ -194,31 +186,31 @@ test("Unicode adapter produces a real published scrcpy clipboard packet with the
     bytes=Array.isArray(result)?result[0]:result;
   }}});
   const content='你好，Android 👋';
-  await adapter.execute({op:'type_text',text:content},signal());
+  await adapter.execute({op:'type_text',text:content,submit:false},signal());
   const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
   assert.equal(view.getBigUint64(1),1n);assert.equal(bytes[9],1,'paste must be enabled');
   assert.equal(view.getUint32(10),new TextEncoder().encode(content).length);
   assert.equal(new TextDecoder().decode(bytes.subarray(14)),content);
 });
 
-test("parallel Android observation reports tree time independently of slower image capture", async () => {
-  let ticks = 0, release;
-  const imageReady = new Promise(resolve => { release = resolve; });
-  const original = fixture().adapter.capture;
-  const { adapter } = fixture({ now: () => ticks, shell: async () => { ticks = 5; return xml; }, capture: async (...args) => { await imageReady; ticks = 80; return original(...args); } });
-  const observed = adapter.execute({ op: "observe" }, signal());
-  await turn(); release();
+test("Android observation reads the tree while the screenshot is still being taken", async () => {
+  let release; const gate = new Promise((resolve) => { release = resolve; });
+  const slow = { mailbox: {}, snapshot: async () => { await gate; return video().snapshot(); } };
+  const { adapter } = fixture({ video: slow });
+  const observed = adapter.execute({ op: "observe", limit: 80, snapshot_timeout_ms: 0 }, signal());
+  await new Promise((resolve) => setTimeout(resolve, 60)); release();
   const result = JSON.parse((await observed).text);
-  assert.equal(result.timings.elementsMs, 5);
-  assert.equal(result.timings.screenshotMs, 80);
+  assert.ok(result.timings.elementsMs < result.timings.screenshotMs, JSON.stringify(result.timings));
+  assert.ok(result.timings.screenshotMs >= 50, JSON.stringify(result.timings));
 });
 
-test("Android element context omits empty wrappers without losing unlabeled focusable controls", () => {
-  const { adapter } = fixture();
-  const nodes = parseHierarchy('<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][200,400]"/><node class="android.widget.EditText" focusable="true" bounds="[10,20][100,40]"/><node text="设置" bounds="[10,60][100,100]"/></hierarchy>');
-  const result = adapter.formatNodes(nodes).split('\n').map(JSON.parse);
-  assert.equal(result.length,2); assert.equal(result[0].type,'android.widget.EditText'); assert.equal(result[1].text,'设置');
-  assert.ok(result.every(n => !('index' in n)), 'global tree row must not be confused with a text-match index');
+test("Android elements keep unlabeled text fields and drop empty wrappers", async () => {
+  const { adapter, state } = fixture();
+  state.tree = () => '<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node class="android.widget.EditText" focusable="true" bounds="[10,20][100,40]"/><node text="设置" bounds="[10,60][100,100]"/></node></hierarchy>';
+  const listed = await adapter.execute({ op: "list_elements", filter: "", limit: 80 }, signal());
+  const lines = listed.text.split("\n");
+  assert.equal(lines.length, 2, listed.text); assert.match(lines[0], /EditText/); assert.match(lines[1], /设置/);
+  assert.equal(listed.data.matched_count, 2);
 });
 
 test("production control-only options support Unicode paste ACK without subscribing to phone clipboard changes", async () => {
@@ -303,14 +295,15 @@ test("video capture options limit device-side size and rate while keeping audio 
 });
 
 test("Android hardware buttons use the persistent control channel and release a key if cancelled after DOWN", async () => {
-  const keys=[];const { adapter,calls }=fixture({controller:{async injectKeyCode(key){keys.push(key);}}});
-  await adapter.execute({op:'press_button',button:'home'},signal());
-  assert.deepEqual(keys.map(key=>[key.action,key.keyCode]),[[0,3],[1,3]]);
-  assert.equal(calls.length,0,'no Java shell process for a scrcpy-backed hardware key');
-  const cancel=new AbortController();keys.length=0;
-  adapter.controller.injectKeyCode=async key=>{keys.push(key);if(key.action===0)cancel.abort();};
-  await assert.rejects(adapter.execute({op:'press_button',button:'back'},cancel.signal));
-  assert.deepEqual(keys.map(key=>[key.action,key.keyCode]),[[0,4],[1,4]]);
+  const keys = []; const controller = { async injectKeyCode(key) { keys.push(key); } };
+  const { adapter, calls } = fixture({ controller });
+  await adapter.execute({ op: 'press_button', button: 'home' }, signal());
+  assert.deepEqual(keys.map(key => [key.action, key.keyCode]), [[0, 3], [1, 3]]);
+  assert.equal(calls.length, 0, 'no Java shell process for a scrcpy-backed hardware key');
+  const cancel = new AbortController(); keys.length = 0;
+  controller.injectKeyCode = async key => { keys.push(key); if (key.action === 0) cancel.abort(); };
+  await assert.rejects(adapter.execute({ op: 'press_button', button: 'back' }, cancel.signal));
+  assert.deepEqual(keys.map(key => [key.action, key.keyCode]), [[0, 4], [1, 4]]);
 });
 
 test('failed video canvas draws never become fresh device observations', async (t) => {
@@ -351,9 +344,12 @@ test('Android URL schemes are case insensitive while preserving the original she
   const commands = [];
   const {adapter} = fixture({shell: async command => { commands.push(command); return 'Status: ok'; }});
   await adapter.execute({op: 'open_url', url: 'HTTPS://Example.com/CaseSensitive?Key=Value'}, signal());
-  assert.equal(commands[0], "am start -W -a android.intent.action.VIEW -d 'HTTPS://Example.com/CaseSensitive?Key=Value'");
+  assert.equal(commands[0], "am start -W -a android.intent.action.VIEW -d 'HTTPS://Example.com/CaseSensitive?Key=Value' 2>&1");
   await adapter.execute({op: 'open_url', url: 'MAILTO:Test@Example.com'}, signal());
-  assert.equal(commands[1], "am start -W -a android.intent.action.VIEW -d 'MAILTO:Test@Example.com'");
-  await assert.rejects(adapter.execute({op: 'open_url', url: 'JAVASCRIPT:alert(1)'}, signal()), /Unsupported URL scheme/);
+  assert.equal(commands[1], "am start -W -a android.intent.action.VIEW -d 'MAILTO:Test@Example.com' 2>&1");
+  for (const url of ['JAVASCRIPT:alert(1)', 'intent://scan/#Intent;scheme=zxing;end', 'snssdk1128://feed']) {
+    const refused = await adapter.execute({op: 'open_url', url}, signal());
+    assert.equal(refused.kind, 'error'); assert.match(refused.message, /Unsupported URL scheme/);
+  }
   assert.equal(commands.length, 2);
 });

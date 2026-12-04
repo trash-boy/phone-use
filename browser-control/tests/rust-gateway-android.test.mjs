@@ -6,7 +6,21 @@ import WebSocket from 'ws';
 import { encodeFrame, jsonPayload } from './support/relay-protocol.mjs';
 import { contract, origin, token, until, harness, ready } from './helpers/rust-gateway.mjs';
 
-// Android sessions driven through the browser ADB relay.
+// Android sessions driven through the browser ADB relay, answered by the shared executor (ictl-adb via WASM).
+
+// The page's pixels in Node: a video that always has a frame, and a canvas whose JPEG is `base64`
+const video = counter => ({ mailbox: {}, snapshot: async () => {
+  if (counter) counter.n++;
+  return { bitmap: { width: 576, height: 1280, close() {} }, viewport: { width: 1080, height: 2400, orientation: 0 }, sourceBytes: 1000, sourceFormat: 'h264-stream' };
+} });
+function canvas(t, base64) {
+  const previous = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = class {
+    getContext() { return { drawImage() {} }; }
+    async convertToBlob() { const bytes = Uint8Array.from(Buffer.from(base64, 'base64')); return { size: bytes.length, arrayBuffer: async () => bytes.buffer }; }
+  };
+  t.after(() => { globalThis.OffscreenCanvas = previous; });
+}
 
 contract('Android uses browser ADB RPC with session isolation, compressed observations, deduplication and disconnect cleanup', async t => {
   const { AndroidRelay } = await import('../web/android/relay.mjs');
@@ -16,10 +30,9 @@ contract('Android uses browser ADB RPC with session isolation, compressed observ
   const s = await app.session({ device: android });
   assert.equal(s.deviceId,'android:R5C_ABC-123'); assert.match(s.relayUrl,/\/device\/ws\?/);
   const duplicate = await app.api('/api/sessions',token,{device:android}); assert.equal(duplicate.status,409);
-  const calls=[];
-  const commands = new AndroidCommands({deviceId:s.deviceId,delay:async()=>{},
+  const calls=[];canvas(t,'anBlZw==');
+  const commands = new AndroidCommands({deviceId:s.deviceId,video:video(),
     shell:async command=>{calls.push(command);if(command.startsWith('uiautomator'))return '<hierarchy><node text="设置" enabled="true" bounds="[0,0][100,100]"/></hierarchy>';return '';},
-    capture:async()=>({imageBase64:'anBlZw==',caption:'Android full screen 576x1280',view:{width:576,height:1280,nativeWidth:1080,nativeHeight:2400},sourceBytes:1000000,uploadedBytes:90000}),
     controller:{setClipboard:async value=>calls.push(value.content)},
   });
   const ws = new WebSocket(s.relayUrl,{origin});
@@ -56,11 +69,10 @@ contract('Android AI tasks observe the Android device and require confirmation b
   const app=await harness(t,{LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture-only'});
   const selected={platform:'android',serialNumber:'AI_TEST',vendorId:1256,productId:1234};
   const s=await app.session({device:selected});
-  const typed=[],keys=[];let captures=0;
-  const commands=new AndroidCommands({deviceId:s.deviceId,delay:async()=>{},
+  const typed=[],keys=[],captures={n:0};canvas(t,fixtureImageBase64);
+  const commands=new AndroidCommands({deviceId:s.deviceId,video:video(captures),
     controller:{setClipboard:async message=>typed.push(message.content)},
     shell:async command=>{if(command.startsWith('input keyevent')) keys.push(command);return '<hierarchy><node text="结果" bounds="[0,0][100,100]"/></hierarchy>';},
-    capture:async()=>{captures++;return {imageBase64:fixtureImageBase64,caption:'Android full screen 576x1280',view:{width:576,height:1280,nativeWidth:1080,nativeHeight:2400},sourceBytes:1000000,uploadedBytes:90000};},
   });
   const ws=new WebSocket(s.relayUrl,{origin});
   const relay=new AndroidRelay(ws,s.deviceId,(request,signal)=>commands.execute(request,signal));
@@ -75,7 +87,7 @@ contract('Android AI tasks observe the Android device and require confirmation b
   assert.equal((await app.api(route+`/tasks/${task.id}/confirm`,s.token,{actionId:task.confirmation.actionId,approved:true})).status,200);
   await until(async()=>{state=await(await app.api(route,s.token)).json();return ['completed','failed'].includes(state.task?.state);});
   assert.equal(state.task.state,'completed',JSON.stringify(state.task));
-  assert.deepEqual(typed,['你好，安卓 👋']);assert.deepEqual(keys,['input keyevent 66']);assert.equal(captures,2);
+  assert.deepEqual(typed,['你好，安卓 👋']);assert.deepEqual(keys,['input keyevent 66 2>&1'],'no scrcpy key injection here: Enter goes through the shell');assert.equal(captures.n,2);
   assert.equal(bodies.length,2);assert.match(JSON.parse(bodies[0].messages[1].content[0].text).observation.caption,/Android/);
   assert.equal(state.deviceId,'android:AI_TEST');assert.equal(state.setup.state,'complete');
 });

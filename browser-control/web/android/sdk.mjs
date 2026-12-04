@@ -9,10 +9,9 @@ import { AndroidRelay, encodeFrame } from "./relay.mjs";
 
 const SERVER_HASH = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
 const SERVER_PATH = "/data/local/tmp/ictl-scrcpy-3.3.3.jar";
-// Browser SDK construction remains here; shell/capture behavior is Rust/WASM.
+// Browser SDK construction remains here; the device's behaviour is the Rust executor's (ictl-adb, via WASM).
 import wasm from "../wasm.mjs";
 export const { readBytes, runShell } = wasm;
-const capture = wasm.captureAndroid;
 function ensureOpen(target) { if (target.closed) throw new Error("Android connection cancelled"); }
 export async function pairDevice({ registryApiUrl, token, target, log = () => {} }) {
   try {
@@ -62,13 +61,14 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
         log("Android video fallback");
       }
     }
-    const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, shell: (command, abort, timeout) => runShell(target.adb, command, abort, timeout), capture: (abort, region, previous) => capture(target.adb, abort, region, previous, target.video), controller: target.scrcpy.controller });
+    // The shared Android executor (ictl-adb, as a native node runs it) on this page's ADB, video and control
+    const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller });
     const url = new URL("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL, so it
     // cannot end up in proxy or access logs. The gateway selects `ictl.relay`.
     const socket = new WebSocket(url, ["ictl.relay", `ictl.token.${token}`]);
-    const relay = new AndroidRelay(socket, target.hello.serialNumber, (request, abort) => commands.execute(request, abort), { log, onClose: () => void closeDeviceRelayTarget(target) });
+    const relay = new AndroidRelay(socket, target.hello.serialNumber, (request, abort, lang) => commands.execute(request, abort, lang), { log, onClose: () => void closeDeviceRelayTarget(target) });
     target.relay = relay;
     socket.addEventListener("open", () => {
       if (target.closed) { relay.close(); return; }

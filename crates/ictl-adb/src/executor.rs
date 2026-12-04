@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use ictl_protocol::{
     Data, ElementData, ElementSelector, ImageGeometry, ImageRegion, MatchMode, Outcome, Request, Response, ScrollSearch,
@@ -11,20 +11,27 @@ use ictl_protocol::{
 use serde_json::{Value, json};
 
 use crate::text::{self, UiNode, quote};
-use crate::{Images, Rect, Shell};
+use crate::{Display, Images, Rect, Shell};
 
-/// Longest screenshot edge (as on HarmonyOS and in the browser's Android executor)
+/// Longest screenshot edge (as on HarmonyOS)
 pub const MAX_SCREENSHOT_EDGE: f64 = 1280.0;
+/// Largest JPEG a host should render: base64 of it fits the relay's 1 MiB frames with room to spare
+pub const MAX_JPEG_BYTES: usize = 480 * 1024;
+/// Longest edge of a zoomed region
+const MAX_ZOOM_EDGE: f64 = 1600.0;
 const SHELL: Duration = Duration::from_secs(15);
 const CAPTURE: Duration = Duration::from_secs(20);
+const DISPLAY: Duration = Duration::from_secs(3);
 const LAYOUT: Duration = Duration::from_secs(10);
 const LAUNCH: Duration = Duration::from_secs(20);
 /// `iphone_wait_for` waits at most this long
 const MAX_WAIT: Duration = Duration::from_secs(30);
 const UI_DUMP: &str = "/data/local/tmp/ictl-ui.xml";
-/// The ADBKeyBoard input method (github.com/senzhk/ADBKeyBoard): when it is the current keyboard, text that
-/// `input text` can't type (Chinese, emoji) goes through it
+/// The ADBKeyBoard input method (github.com/senzhk/ADBKeyBoard): when it is the current keyboard and the host
+/// can't paste, text that `input text` can't type (Chinese, emoji) goes through it
 const ADB_KEYBOARD: &str = "com.android.adbkeyboard/.AdbIME";
+const KEY_ENTER: u32 = 66;
+const KEY_DEL: u32 = 67;
 
 /// The coordinate space of the latest screenshot and the display's pixels it maps to
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -33,24 +40,40 @@ pub struct View {
     pub height: f64,
     pub native_width: f64,
     pub native_height: f64,
+    /// The display's rotation when the screenshot was taken, when known: a phone turned upside down keeps its size
+    pub orientation: Option<u32>,
 }
 
 impl View {
     pub fn for_native(native_width: f64, native_height: f64) -> Self {
-        let scale = (MAX_SCREENSHOT_EDGE / native_width.max(native_height)).min(1.0);
+        Self::for_display(Display { width: native_width, height: native_height, orientation: None })
+    }
+
+    pub fn for_display(d: Display) -> Self {
+        let scale = (MAX_SCREENSHOT_EDGE / d.width.max(d.height)).min(1.0);
         Self {
-            width: (native_width * scale).round().max(1.0),
-            height: (native_height * scale).round().max(1.0),
-            native_width,
-            native_height,
+            width: (d.width * scale).round().max(1.0),
+            height: (d.height * scale).round().max(1.0),
+            native_width: d.width,
+            native_height: d.height,
+            orientation: d.orientation,
         }
     }
+
+    /// The display is still as it was: same size, and the same rotation when both are known
+    fn shows(&self, d: &Display) -> bool {
+        (self.native_width, self.native_height) == (d.width, d.height)
+            && (self.orientation.is_none() || d.orientation.is_none() || self.orientation == d.orientation)
+    }
+
     fn sx(&self) -> f64 {
         self.native_width / self.width
     }
+
     fn sy(&self) -> f64 {
         self.native_height / self.height
     }
+
     /// A screenshot point → a display pixel for `input`
     pub fn to_native(&self, x: f64, y: f64) -> Result<(i64, i64)> {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x >= self.width || y >= self.height {
@@ -69,6 +92,7 @@ impl View {
             (y * self.sy()).round().min(self.native_height - 1.0) as i64,
         ))
     }
+
     /// A node in display pixels → an element in screenshot coordinates
     fn element(&self, n: &UiNode) -> ElementData {
         ElementData {
@@ -89,6 +113,7 @@ fn center(n: &UiNode) -> (i64, i64) {
 fn matches(n: &UiNode, wanted: &str, selector: &ElementSelector) -> bool {
     if let Some(kind) = selector.kind.as_deref().filter(|k| !k.is_empty())
         && !n.kind.eq_ignore_ascii_case(kind)
+        && !n.kind.rsplit('.').next().is_some_and(|short| short.eq_ignore_ascii_case(kind))
     {
         return false;
     }
@@ -111,9 +136,9 @@ fn matches(n: &UiNode, wanted: &str, selector: &ElementSelector) -> bool {
     }
 }
 
-/// Worth listing: it says something, or it can be tapped
+/// Worth listing: it says something, or it can be tapped or typed into (an empty text field)
 fn listed(n: &UiNode) -> bool {
-    !n.label().trim().is_empty() || n.clickable
+    !n.label().trim().is_empty() || n.clickable || n.focusable
 }
 
 fn b64(bytes: &[u8]) -> String {
@@ -130,10 +155,24 @@ fn input_text_arg(text: &str) -> String {
     quote(&text.replace('%', "\\%").replace(' ', "%s"))
 }
 
+fn millis(since: ictl_rt::Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+/// The display now, decoded, and the view a screenshot of it has
+struct Capture<B> {
+    bitmap: B,
+    view: View,
+    source_bytes: usize,
+    source_format: String,
+}
+
 struct Shot {
     jpeg: Vec<u8>,
     view: View,
     source_bytes: usize,
+    source_format: String,
+    ms: u64,
 }
 
 /// One Android device: answers requests one at a time (`&mut self`); a request is cancelled by dropping its future
@@ -141,29 +180,35 @@ pub struct AndroidExecutor<S, I> {
     shell: S,
     images: I,
     serial: String,
-    view: Option<View>,
+    pub(crate) view: Option<View>,
 }
 
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
+    /// `serial`: adb's (`android:` in front is dropped)
     pub fn new(serial: impl Into<String>, shell: S, images: I) -> Self {
-        Self { shell, images, serial: serial.into(), view: None }
+        let serial: String = serial.into();
+        let serial = serial.strip_prefix("android:").map(str::to_owned).unwrap_or(serial);
+        Self { shell, images, serial, view: None }
     }
 
     pub fn serial(&self) -> &str {
         &self.serial
     }
 
+    /// The gateway's name for the device (`android:<serial>`)
+    pub fn device_id(&self) -> String {
+        format!("android:{}", self.serial)
+    }
+
     pub fn view(&self) -> Option<View> {
         self.view
     }
 
-    #[cfg(test)]
-    pub(crate) fn shell_ref(&self) -> &S {
+    pub fn shell(&self) -> &S {
         &self.shell
     }
 
-    #[cfg(test)]
-    pub(crate) fn images_ref(&self) -> &I {
+    pub fn images(&self) -> &I {
         &self.images
     }
 
@@ -196,18 +241,20 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 )
             }
             Request::Status => self.status().await?,
-            Request::ListDevices => text(format!("Android {} ({})", self.serial, self.prop("ro.product.model").await)),
+            Request::ListDevices => {
+                text(format!("Android {} ({})", self.device_id(), self.prop("ro.product.model").await))
+            }
             Request::Screenshot { region } => self.screenshot(region).await?,
             Request::Observe { limit, snapshot_timeout_ms } => self.observe(limit, snapshot_timeout_ms).await?,
             Request::ListElements { filter, limit, .. } => self.list_elements(&filter, limit).await?,
             Request::Tap { x, y, count } => {
-                let (nx, ny) = self.ensure_view().await?.to_native(x, y)?;
+                let (nx, ny) = self.coordinate_view().await?.to_native(x, y)?;
                 let one = format!("input tap {nx} {ny}");
                 self.run(&vec![one; count.clamp(1, ictl_protocol::MAX_TAP_COUNT) as usize].join(" && ")).await?;
                 text(ictl_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})"))
             }
             Request::TapSequence { points } => {
-                let view = self.ensure_view().await?;
+                let view = self.coordinate_view().await?;
                 let taps = points
                     .iter()
                     .map(|&(x, y)| view.to_native(x, y).map(|(nx, ny)| format!("input tap {nx} {ny}")))
@@ -216,13 +263,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 text(ictl_l10n::trf!("已依次点击 {} 个点", "Tapped {} points in turn", taps.len()))
             }
             Request::LongPress { x, y, seconds } => {
-                let (nx, ny) = self.ensure_view().await?.to_native(x, y)?;
+                let (nx, ny) = self.coordinate_view().await?.to_native(x, y)?;
                 let ms = (seconds.clamp(0.3, 10.0) * 1000.0).round() as u64;
                 self.run(&format!("input swipe {nx} {ny} {nx} {ny} {ms}")).await?;
                 text(ictl_l10n::trf!("已长按 ({x:.0}, {y:.0})", "Long-pressed ({x:.0}, {y:.0})"))
             }
             Request::Swipe { from, to, seconds, hold } => {
-                let view = self.ensure_view().await?;
+                let view = self.coordinate_view().await?;
                 let a = view.to_native(from.0, from.1)?;
                 let b = view.to_native(to.0, to.1)?;
                 self.swipe(a, b, seconds, hold).await?;
@@ -249,11 +296,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                     // SLEEP turns the screen off whatever its state; POWER toggles it
                     "lock" => 223,
                     "power" => 26,
-                    "enter" => 66,
+                    "enter" => KEY_ENTER,
                     "app_switch" => 187,
                     other => bail!("{}", ictl_l10n::trf!("安卓没有按键 {other}", "Android has no button {other}")),
                 };
-                self.run(&format!("input keyevent {code}")).await?;
+                self.press(code).await?;
                 text(ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
             }
             Request::ListApps { include_system } => {
@@ -272,9 +319,18 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 text(ictl_l10n::trf!("已结束 {app}", "Stopped {app}"))
             }
             Request::OpenUrl { url } => {
+                // web, phone, message and mail links only, as the gateway allows: an app's own scheme or an
+                // `intent:` could start anything
                 let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
-                if scheme.is_empty() || !scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) {
-                    bail!("{}", ictl_l10n::trf!("无效的链接 {url}", "Invalid URL {url}"));
+                if !ictl_protocol::tools::REMOTE_URL_SCHEMES.contains(&scheme.as_str()) {
+                    bail!(
+                        "{}",
+                        ictl_l10n::trf!(
+                            "Unsupported URL scheme：安卓只能打开 {} 链接",
+                            "Unsupported URL scheme: Android opens {} links only",
+                            ictl_protocol::tools::REMOTE_URL_SCHEMES.join(" / ")
+                        )
+                    );
                 }
                 let out = self
                     .exec_text(&format!("am start -W -a android.intent.action.VIEW -d {} 2>&1", quote(&url)), LAUNCH)
@@ -321,44 +377,91 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         Ok(out)
     }
 
+    async fn press(&self, code: u32) -> Result<()> {
+        if !self.shell.key(code).await? {
+            self.run(&format!("input keyevent {code}")).await?;
+        }
+        Ok(())
+    }
+
     async fn prop(&self, name: &str) -> String {
         self.exec_text(&format!("getprop {name}"), SHELL).await.map(|s| s.trim().to_owned()).unwrap_or_default()
     }
 
+    /// The display as the input system sees it now (`None` when its report can't be read)
+    async fn display(&self) -> Option<Display> {
+        let out = self.exec_text("dumpsys input | grep Viewport", DISPLAY).await.ok()?;
+        let (w, h, orientation) = text::input_viewport(&out)?;
+        Some(Display { width: f64::from(w), height: f64::from(h), orientation: Some(orientation) })
+    }
+
     // ---------------------------------------------------------------------------------------------- the screen
 
-    /// The display now as a PNG, and the view taps map through
-    async fn capture(&mut self) -> Result<(Vec<u8>, View)> {
-        let bytes = self.shell.exec("screencap -p", CAPTURE).await?;
-        let Some((w, h)) = text::image_size(&bytes) else {
-            let preview = String::from_utf8_lossy(&bytes[..bytes.len().min(160)]).trim().to_owned();
-            bail!("{}", ictl_l10n::trf!("安卓截图失败：{preview}", "The Android screenshot failed: {preview}"));
-        };
-        Ok((bytes, View::for_native(f64::from(w), f64::from(h))))
-    }
-
-    async fn full_shot(&mut self) -> Result<Shot> {
-        let (raw, view) = self.capture().await?;
-        let source_bytes = raw.len();
-        let source = Rect { x: 0.0, y: 0.0, width: view.native_width, height: view.native_height };
-        let jpeg = self.images.render_jpeg(raw, source, view.width as u32, view.height as u32).await?;
-        self.view = Some(view);
-        Ok(Shot { jpeg, view, source_bytes })
-    }
-
-    /// The view taps map through; a screenshot first if there was none
-    async fn ensure_view(&mut self) -> Result<View> {
-        if let Some(v) = self.view {
-            return Ok(v);
+    /// The display now: a live frame when the host has one, else `screencap` (with the rotation read beside it)
+    async fn capture(&self) -> Result<Capture<I::Bitmap>> {
+        if let Some(frame) = self.images.frame().await? {
+            let (w, h) = self.images.size(&frame.bitmap);
+            let display =
+                frame.display.unwrap_or(Display { width: f64::from(w), height: f64::from(h), orientation: None });
+            return Ok(Capture {
+                bitmap: frame.bitmap,
+                view: View::for_display(display),
+                source_bytes: frame.source_bytes,
+                source_format: frame.source_format,
+            });
         }
-        let (_, view) = self.capture().await?;
+        let (png, display) = futures_util::future::join(self.shell.exec("screencap -p", CAPTURE), self.display()).await;
+        let png = png?;
+        if text::image_size(&png).is_none() {
+            let preview = String::from_utf8_lossy(&png[..png.len().min(160)]).trim().to_owned();
+            bail!("{}", ictl_l10n::trf!("安卓截图失败：{preview}", "The Android screenshot failed: {preview}"));
+        }
+        let source_bytes = png.len();
+        let bitmap = self.images.decode(png).await?;
+        let (w, h) = self.images.size(&bitmap);
+        let (w, h) = (f64::from(w), f64::from(h));
+        let orientation = display.filter(|d| (d.width, d.height) == (w, h)).and_then(|d| d.orientation);
+        Ok(Capture {
+            bitmap,
+            view: View::for_display(Display { width: w, height: h, orientation }),
+            source_bytes,
+            source_format: "png".into(),
+        })
+    }
+
+    /// A full screenshot, rendered; the view is the caller's to keep
+    async fn render_full(&self) -> Result<Shot> {
+        let t0 = ictl_rt::Instant::now();
+        let c = self.capture().await?;
+        let (bw, bh) = self.images.size(&c.bitmap);
+        let source = Rect { x: 0.0, y: 0.0, width: f64::from(bw), height: f64::from(bh) };
+        let jpeg = self.images.render_jpeg(&c.bitmap, source, c.view.width as u32, c.view.height as u32).await?;
+        Ok(Shot { jpeg, view: c.view, source_bytes: c.source_bytes, source_format: c.source_format, ms: millis(t0) })
+    }
+
+    /// The view taps map through, checked against the display first: a phone turned since the screenshot would
+    /// put the tap somewhere else
+    async fn coordinate_view(&mut self) -> Result<View> {
+        let display = self.display().await;
+        let view = match (self.view, display) {
+            (Some(v), Some(d)) if !v.shows(&d) => bail!(
+                "{}",
+                ictl_l10n::tr!(
+                    "安卓屏幕方向或尺寸已变化，请先重新截图再操作",
+                    "The Android screen turned or changed size; take a screenshot again before acting"
+                )
+            ),
+            (Some(v), _) => v,
+            (None, Some(d)) => View::for_display(d),
+            (None, None) => self.capture().await?.view,
+        };
         self.view = Some(view);
         Ok(view)
     }
 
     fn caption(view: &View) -> String {
         ictl_l10n::trf!(
-            "安卓全屏 {}x{} 像素，坐标使用截图像素（原生 {}x{}）",
+            "Android 全屏 {}x{} 像素，坐标使用截图像素（原生 {}x{}）",
             "Android full screen {}x{} pixels; coordinates are screenshot pixels (native {}x{})",
             view.width,
             view.height,
@@ -383,14 +486,15 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         Ok(text(ictl_l10n::trf!(
             "系统: Android {release}（adb）\n设备: {model} ({})\n前台 App: {foreground}\n屏幕: {screen}",
             "System: Android {release} (adb)\nDevice: {model} ({})\nForeground app: {foreground}\nScreen: {screen}",
-            self.serial
+            self.device_id()
         )))
     }
 
     async fn screenshot(&mut self, region: Option<(f64, f64, f64, f64)>) -> Result<Response> {
         let Some((x, y, w, h)) = region else {
-            let shot = self.full_shot().await?;
+            let shot = self.render_full().await?;
             let v = shot.view;
+            self.view = Some(v);
             return Ok(Response::Image {
                 jpeg_base64: b64(&shot.jpeg),
                 caption: Self::caption(&v),
@@ -410,8 +514,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         if ![x, y, w, h].iter().all(|v| v.is_finite())
             || x < 0.0
             || y < 0.0
-            || w <= 0.0
-            || h <= 0.0
+            || w < 1.0
+            || h < 1.0
             || x + w > previous.width
             || y + h > previous.height
         {
@@ -425,9 +529,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 )
             );
         }
-        let (raw, view) = self.capture().await?;
-        if (view.native_width, view.native_height) != (previous.native_width, previous.native_height) {
-            self.view = Some(view);
+        let c = self.capture().await?;
+        let display =
+            Display { width: c.view.native_width, height: c.view.native_height, orientation: c.view.orientation };
+        if !previous.shows(&display) {
+            self.view = Some(c.view);
             bail!(
                 "{}",
                 ictl_l10n::tr!(
@@ -436,56 +542,65 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 )
             );
         }
-        // at least the screen's own resolution: zooming in shows more detail
-        let scale = (view.sx()).max(1.0);
+        // the bitmap's own density: a full-resolution capture shows more detail when zoomed, a video frame doesn't
+        let (bw, bh) = self.images.size(&c.bitmap);
+        let (bx, by) = (f64::from(bw) / previous.width, f64::from(bh) / previous.height);
+        // (a region is at most the 1280-pixel screenshot, so the cap leaves the scale at 1 or more)
+        let scale = bx.max(1.0).min(MAX_ZOOM_EDGE / w.max(h));
         let (out_w, out_h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
-        let source = Rect { x: x * view.sx(), y: y * view.sy(), width: w * view.sx(), height: h * view.sy() };
-        let jpeg = self.images.render_jpeg(raw, source, out_w as u32, out_h as u32).await?;
+        let source = Rect { x: x * bx, y: y * by, width: w * bx, height: h * by };
+        let jpeg = self.images.render_jpeg(&c.bitmap, source, out_w as u32, out_h as u32).await?;
         Ok(Response::Image {
             jpeg_base64: b64(&jpeg),
             caption: ictl_l10n::trf!(
                 "区域 x={x}, y={y}, 宽 {w}, 高 {h}（全屏截图 {}x{} 内的坐标），放大 {:.2} 倍：区域内像素 ÷ 倍数 + 原点即为点击坐标 (Android)",
                 "Region x={x}, y={y}, {w}x{h} (in the {}x{} full screenshot), zoomed {:.2}x: a pixel here ÷ zoom + origin is the tap coordinate (Android)",
-                view.width,
-                view.height,
+                previous.width,
+                previous.height,
                 out_w / w
             ),
             geometry: Some(ImageGeometry {
                 width: out_w as u32,
                 height: out_h as u32,
-                point_width: view.width,
-                point_height: view.height,
+                point_width: previous.width,
+                point_height: previous.height,
                 region: ImageRegion { x, y, width: w, height: h },
                 coordinate_scale: out_w / w,
             }),
         })
     }
 
+    /// The screenshot and the hierarchy at once (each takes a while over USB)
     async fn observe(&mut self, limit: usize, budget_ms: u64) -> Result<Response> {
-        let t0 = ictl_rt::Instant::now();
-        let shot = self.full_shot().await?;
-        let shot_ms = t0.elapsed().as_millis() as u64;
-        let t1 = ictl_rt::Instant::now();
-        let (elements_text, elements_error) = if limit > 0 {
-            let budget = if budget_ms > 0 { Duration::from_millis(budget_ms).min(LAYOUT) } else { LAYOUT };
-            match self.elements("", limit, budget).await {
+        let budget = if budget_ms > 0 { Duration::from_millis(budget_ms).min(LAYOUT) } else { LAYOUT };
+        let read_tree = async {
+            let t0 = ictl_rt::Instant::now();
+            let xml = if limit > 0 { Some(self.dump(budget).await) } else { None };
+            (xml, millis(t0))
+        };
+        let (shot, (xml, elements_ms)) = futures_util::future::join(self.render_full(), read_tree).await;
+        let shot = shot?;
+        self.view = Some(shot.view);
+        let (elements_text, elements_error) = match xml {
+            None => (String::new(), Value::Null),
+            Some(xml) => match xml.and_then(|xml| self.elements_from(&xml, "", limit)) {
                 Ok((t, _, _)) => (t, Value::Null),
-                Err(e) => (String::new(), json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e})"))),
-            }
-        } else {
-            (String::new(), Value::Null)
+                Err(e) => {
+                    (String::new(), json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e:#})")))
+                }
+            },
         };
         let mut obs = json!({
-            "deviceId": self.serial,
+            "deviceId": self.device_id(),
             "imageBase64": b64(&shot.jpeg),
             "caption": Self::caption(&shot.view),
             "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": 1.0, "scaleY": 1.0},
             "elementsText": elements_text,
             "timings": {
-                "screenshotMs": shot_ms,
-                "elementsMs": t1.elapsed().as_millis() as u64,
+                "screenshotMs": shot.ms,
+                "elementsMs": elements_ms,
                 "sourceBytes": shot.source_bytes,
-                "sourceFormat": "png",
+                "sourceFormat": shot.source_format,
                 "uploadedBytes": shot.jpeg.len(),
             }
         });
@@ -497,17 +612,20 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     // -------------------------------------------------------------------------------------------- the elements
 
-    /// The visible nodes in display pixels, and the view they map through (kept in step with rotation: the
-    /// hierarchy's root is the display as turned now)
-    async fn nodes(&mut self, timeout: Duration) -> Result<(Vec<UiNode>, View)> {
+    /// `uiautomator dump`'s XML
+    async fn dump(&self, timeout: Duration) -> Result<String> {
         let path = quote(UI_DUMP);
-        let xml = self
-            .exec_text(
-                &format!("uiautomator dump --compressed {path} >/dev/null 2>&1; cat {path}; rm -f {path}"),
-                timeout,
-            )
-            .await?;
-        let (nodes, screen) = text::ui_nodes(&xml).ok_or_else(|| {
+        self.exec_text(
+            &format!("uiautomator dump --compressed {path} >/dev/null 2>&1; cat {path}; rm -f {path}"),
+            timeout,
+        )
+        .await
+    }
+
+    /// The visible nodes in display pixels, and the view they map through: the screenshot's (the hierarchy's root
+    /// is only the display's size when no dialog or popup is in front), the root's before any screenshot
+    fn nodes_from(&mut self, xml: &str) -> Result<(Vec<UiNode>, View)> {
+        let (nodes, screen) = text::ui_nodes(xml).ok_or_else(|| {
             anyhow!(
                 "{}",
                 ictl_l10n::tr!(
@@ -517,23 +635,22 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             )
         })?;
         let view = match (self.view, screen) {
-            (Some(v), Some((w, h))) if (v.native_width, v.native_height) == (w, h) => v,
-            (_, Some((w, h))) if w > 0.0 && h > 0.0 => View::for_native(w, h),
             (Some(v), _) => v,
-            (None, _) => self.ensure_view().await?,
+            (None, Some((w, h))) if w > 0.0 && h > 0.0 => View::for_native(w, h),
+            (None, _) => bail!("{}", ictl_l10n::tr!("请先截图", "Take a screenshot first")),
         };
         self.view = Some(view);
         Ok((nodes, view))
     }
 
+    async fn nodes(&mut self, timeout: Duration) -> Result<(Vec<UiNode>, View)> {
+        let xml = self.dump(timeout).await?;
+        self.nodes_from(&xml)
+    }
+
     /// (text, elements in screenshot coordinates up to `limit`, how many matched)
-    async fn elements(
-        &mut self,
-        filter: &str,
-        limit: usize,
-        timeout: Duration,
-    ) -> Result<(String, Vec<ElementData>, usize)> {
-        let (nodes, view) = self.nodes(timeout).await?;
+    fn elements_from(&mut self, xml: &str, filter: &str, limit: usize) -> Result<(String, Vec<ElementData>, usize)> {
+        let (nodes, view) = self.nodes_from(xml)?;
         let needle = filter.trim().to_lowercase();
         let matched: Vec<ElementData> = nodes
             .iter()
@@ -560,7 +677,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn list_elements(&mut self, filter: &str, limit: usize) -> Result<Response> {
-        let (lines, elements, count) = self.elements(filter, limit, LAYOUT).await?;
+        let xml = self.dump(LAYOUT).await?;
+        let (lines, elements, count) = self.elements_from(&xml, filter, limit)?;
         let truncated = elements.len() < count;
         Ok(Response::Text {
             text: if lines.is_empty() {
@@ -606,6 +724,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         scroll: Option<ScrollSearch>,
         selector: &ElementSelector,
     ) -> Result<Response> {
+        if wanted.trim().is_empty() && selector.id.as_deref().unwrap_or("").is_empty() {
+            bail!("{}", ictl_l10n::tr!("要点击的元素文字不能为空", "The element's text must not be empty"));
+        }
         let scrolls = scroll.map_or(0, |s| s.max.min(15));
         let down = scroll.is_none_or(|s| s.down);
         for attempt in 0..=scrolls {
@@ -650,10 +771,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 let backspaces = vec!["67"; 200].join(" ");
                 self.run(&format!("input keyevent 123 && input keyevent {backspaces}")).await?;
             } else {
-                self.run("input keyevent 67").await?;
+                self.press(KEY_DEL).await?;
             }
         }
-        if !t.is_empty() {
+        if !t.is_empty() && !self.shell.paste(t).await? {
             if plain(&t.replace('\n', "")) {
                 let lines: Vec<&str> = t.split('\n').collect();
                 let mut commands = Vec::new();
@@ -662,7 +783,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                         commands.push(format!("input text {}", input_text_arg(line)));
                     }
                     if i + 1 < lines.len() {
-                        commands.push("input keyevent 66".into());
+                        commands.push(format!("input keyevent {KEY_ENTER}"));
                     }
                 }
                 self.run(&commands.join(" && ")).await?;
@@ -671,7 +792,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             }
         }
         if submit {
-            self.run("input keyevent 66").await?;
+            self.press(KEY_ENTER).await?;
         }
         let verb = if replace {
             ictl_l10n::tr!("已替换输入", "Replaced the text with")
@@ -726,7 +847,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             self.exec_text(&format!("monkey -p {} -c android.intent.category.LAUNCHER 1 2>&1", quote(app)), LAUNCH)
                 .await?
         };
-        if text::reports_error(&out) || out.contains("No activities found") {
+        let status_failed = out.lines().filter_map(|l| l.trim().strip_prefix("Status:")).any(|s| s.trim() != "ok");
+        if text::reports_error(&out) || status_failed || out.contains("No activities found") {
             bail!("{}", ictl_l10n::trf!("启动 {app} 失败：{}", "Launching {app} failed: {}", out.trim()));
         }
         Ok(text(ictl_l10n::trf!("已启动 {app}", "Launched {app}")))
@@ -742,9 +864,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let t0 = ictl_rt::Instant::now();
         let timeout = Duration::from_millis(timeout_ms).min(MAX_WAIT);
         loop {
-            let (nodes, view) = self.nodes(LAYOUT).await.context("waiting")?;
-            let found = nodes.iter().find(|n| matches(n, wanted, selector));
-            match found {
+            let (nodes, view) = self.nodes(LAYOUT).await?;
+            match nodes.iter().find(|n| matches(n, wanted, selector)) {
                 Some(n) if present => {
                     let e = view.element(n);
                     let (cx, cy) = (e.x + e.width / 2.0, e.y + e.height / 2.0);

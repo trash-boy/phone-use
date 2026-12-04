@@ -10,11 +10,12 @@ use crate::text::{UiNode, image_size, quote, ui_nodes};
 use crate::{AndroidExecutor, Images, Rect, Shell, View};
 
 /// A phone whose shell answers by the first matching rule (a substring of the command → output) and keeps every
-/// command it ran
+/// command it ran; `scrcpy` makes it a host that pastes and presses keys itself (as the browser's does)
 #[derive(Default)]
 struct FakeShell {
     rules: Vec<(&'static str, Vec<u8>)>,
     ran: RefCell<Vec<String>>,
+    scrcpy: bool,
 }
 
 impl FakeShell {
@@ -29,16 +30,53 @@ impl Shell for FakeShell {
         self.ran.borrow_mut().push(command.to_owned());
         Ok(self.rules.iter().find(|(n, _)| command.contains(n)).map(|(_, o)| o.clone()).unwrap_or_default())
     }
+
+    async fn paste(&self, text: &str) -> Result<bool> {
+        if self.scrcpy {
+            self.ran.borrow_mut().push(format!("paste {text}"));
+        }
+        Ok(self.scrcpy)
+    }
+
+    async fn key(&self, code: u32) -> Result<bool> {
+        if self.scrcpy {
+            self.ran.borrow_mut().push(format!("key {code}"));
+        }
+        Ok(self.scrcpy)
+    }
 }
 
-/// Records what it was asked to render and answers a tiny JPEG
+/// Bitmaps are their sizes; records what it was asked to render and answers a tiny JPEG. `video` makes it a host
+/// with live frames of that size showing a display of `display`
 #[derive(Default)]
-struct FakeImages(RefCell<Vec<(Rect, u32, u32)>>);
+struct FakeImages {
+    rendered: RefCell<Vec<(Rect, u32, u32)>>,
+    video: Option<((u32, u32), crate::Display)>,
+}
 
 impl Images for FakeImages {
-    async fn render_jpeg(&self, _image: Vec<u8>, crop: Rect, width: u32, height: u32) -> Result<Vec<u8>> {
-        self.0.borrow_mut().push((crop, width, height));
+    type Bitmap = (u32, u32);
+
+    async fn decode(&self, image: Vec<u8>) -> Result<(u32, u32)> {
+        image_size(&image).ok_or_else(|| anyhow::anyhow!("not an image"))
+    }
+
+    fn size(&self, bitmap: &(u32, u32)) -> (u32, u32) {
+        *bitmap
+    }
+
+    async fn render_jpeg(&self, _bitmap: &(u32, u32), crop: Rect, width: u32, height: u32) -> Result<Vec<u8>> {
+        self.rendered.borrow_mut().push((crop, width, height));
         Ok(vec![0xff, 0xd8, 0xff, 0xd9])
+    }
+
+    async fn frame(&self) -> Result<Option<crate::Frame<(u32, u32)>>> {
+        Ok(self.video.map(|(bitmap, display)| crate::Frame {
+            bitmap,
+            display: Some(display),
+            source_bytes: 1234,
+            source_format: "h264-stream".into(),
+        }))
     }
 }
 
@@ -51,8 +89,10 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 
 const XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0"><node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.android.settings" content-desc="" clickable="false" enabled="true" bounds="[0,0][1080,2400]"><node index="0" text="Network &amp; internet" resource-id="android:id/title" class="android.widget.TextView" content-desc="" clickable="true" enabled="true" bounds="[100,400][980,520]" /><node index="1" text="" resource-id="com.android.settings:id/search" class="android.widget.ImageButton" content-desc="Search settings" clickable="true" enabled="true" bounds="[900,100][1060,260]" /><node index="2" text="Hidden" resource-id="" class="android.widget.TextView" content-desc="" clickable="false" enabled="true" visible-to-user="false" bounds="[0,0][100,100]" /><node index="3" text="Empty" resource-id="" class="android.widget.TextView" content-desc="" clickable="false" enabled="true" bounds="[5,5][5,5]" /></node></hierarchy>"#;
 
+const PORTRAIT: &str = "  Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 1080, 2400]";
+
 fn phone() -> FakeShell {
-    FakeShell::default().on("screencap -p", png(1080, 2400)).on("uiautomator dump", XML)
+    FakeShell::default().on("screencap -p", png(1080, 2400)).on("uiautomator dump", XML).on("dumpsys input", PORTRAIT)
 }
 
 fn run<F: std::future::Future>(f: F) -> F::Output {
@@ -60,19 +100,13 @@ fn run<F: std::future::Future>(f: F) -> F::Output {
 }
 
 fn ran(ex: &AndroidExecutor<FakeShell, FakeImages>) -> Vec<String> {
-    ex.shell_for_tests().ran.borrow().clone()
+    ex.shell().ran.borrow().clone()
 }
 
 fn text_of(r: &Response) -> &str {
     match r {
         Response::Text { text, .. } => text,
         other => panic!("not text: {other:?}"),
-    }
-}
-
-impl AndroidExecutor<FakeShell, FakeImages> {
-    fn shell_for_tests(&self) -> &FakeShell {
-        self.shell_ref()
     }
 }
 
@@ -132,7 +166,7 @@ fn a_region_zooms_into_display_pixels() {
         let Response::Image { geometry: Some(g), .. } = r else { panic!("{r:?}") };
         assert_eq!(g.region.x, 100.0);
         assert!(g.coordinate_scale > 1.8, "{}", g.coordinate_scale);
-        let last = *ex.images_ref().0.borrow().last().unwrap();
+        let last = *ex.images().rendered.borrow().last().unwrap();
         assert_eq!((last.0.x, last.0.y), (187.5, 375.0));
     });
 }
@@ -261,9 +295,75 @@ fn observe_has_the_shape_the_gateway_reads() {
         let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
         let r = ex.handle_json(json!({"op": "observe", "limit": 5, "snapshot_timeout_ms": 0})).await;
         let v: Value = serde_json::from_str(text_of(&r)).unwrap();
-        assert_eq!(v["deviceId"], "R5CT1");
+        assert_eq!(v["deviceId"], "android:R5CT1", "the gateway checks the observation is its device's");
         assert!(v["imageBase64"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(v["elementsText"].as_str().unwrap().contains("Search settings"));
         assert_eq!(v["timings"]["sourceFormat"], "png");
+    });
+}
+
+#[test]
+fn a_turned_phone_stops_coordinate_actions_until_a_new_screenshot() {
+    run(async {
+        let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
+        ex.handle(Request::Screenshot { region: None }).await;
+        assert_eq!(ex.view().unwrap().orientation, Some(0));
+        // upside down: the same size, the other way round
+        let turned = "Viewport INTERNAL: displayId=0, valid=true, orientation=2, logicalFrame=[0, 0, 1080, 2400]";
+        let mut shell = phone();
+        shell.rules.insert(0, ("dumpsys input", turned.into()));
+        let mut ex2 = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        ex2.view = ex.view();
+        let r = ex2.handle_json(json!({"op": "tap", "x": 10.0, "y": 10.0})).await;
+        let Response::Error { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains("turned") || message.contains("方向"), "{message}");
+        assert!(!ran(&ex2).iter().any(|c| c.starts_with("input tap")), "no tap after the phone turned");
+        // with no screenshot yet, the display says how taps map
+        let mut fresh = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
+        fresh.handle_json(json!({"op": "tap", "x": 288.0, "y": 640.0})).await;
+        assert!(ran(&fresh).iter().any(|c| c.starts_with("input tap 540 1200")), "{:?}", ran(&fresh));
+        assert!(!ran(&fresh).iter().any(|c| c.contains("screencap")));
+    });
+}
+
+#[test]
+fn a_host_with_video_and_scrcpy_skips_screencap_and_the_shell_for_text_and_keys() {
+    run(async {
+        let display = crate::Display { width: 1080.0, height: 2400.0, orientation: Some(0) };
+        let images = FakeImages { video: Some(((576, 1280), display)), ..FakeImages::default() };
+        let shell = FakeShell { scrcpy: true, ..phone() };
+        let mut ex = AndroidExecutor::new("android:R5CT1", shell, images);
+        assert_eq!(ex.serial(), "R5CT1");
+        let r = ex.handle(Request::Screenshot { region: None }).await;
+        let Response::Image { geometry: Some(g), .. } = r else { panic!("{r:?}") };
+        assert_eq!((g.width, g.height), (576, 1280));
+        assert!(!ran(&ex).iter().any(|c| c.contains("screencap")));
+        // a region of a video frame: crop in the frame's pixels, no upscaling past them
+        ex.handle(Request::Screenshot { region: Some((100.0, 200.0, 50.0, 40.0)) }).await;
+        let (crop, w, h) = *ex.images().rendered.borrow().last().unwrap();
+        assert_eq!((crop.x, crop.y, w, h), (100.0, 200.0, 50, 40));
+        ex.handle_json(json!({"op": "type_text", "text": "你好 👋", "submit": true})).await;
+        ex.handle_json(json!({"op": "press_button", "button": "home"})).await;
+        let cmds = ran(&ex);
+        assert!(cmds.contains(&"paste 你好 👋".to_owned()) && cmds.contains(&"key 66".to_owned()), "{cmds:?}");
+        assert!(cmds.contains(&"key 3".to_owned()));
+        assert!(!cmds.iter().any(|c| c.starts_with("input text") || c.starts_with("input keyevent")), "{cmds:?}");
+        let v: Value = serde_json::from_str(text_of(
+            &ex.handle_json(json!({"op": "observe", "limit": 5, "snapshot_timeout_ms": 0})).await,
+        ))
+        .unwrap();
+        assert_eq!(v["timings"]["sourceFormat"], "h264-stream");
+    });
+}
+
+#[test]
+fn launch_failures_in_the_status_line_are_errors() {
+    run(async {
+        let shell = phone()
+            .on("resolve-activity", "com.example/.Main\n")
+            .on("am start -W -n", "Status: timeout\nActivity: com.example/.Main\n");
+        let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        let r = ex.handle_json(json!({"op": "launch_app", "app": "com.example"})).await;
+        assert!(matches!(r, Response::Error { .. }), "{r:?}");
     });
 }

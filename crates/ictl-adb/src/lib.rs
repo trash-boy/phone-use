@@ -20,18 +20,30 @@ mod native_images;
 pub mod server;
 pub mod text;
 
-pub use executor::{AndroidExecutor, MAX_SCREENSHOT_EDGE, View};
+pub use executor::{AndroidExecutor, MAX_JPEG_BYTES, MAX_SCREENSHOT_EDGE, View};
 #[cfg(feature = "native")]
 pub use native_images::NativeImages;
 
 use std::future::Future;
 use std::time::Duration;
 
-/// A device's shell: runs a command and gives its standard output as bytes (binary-safe: `screencap -p`). The
-/// command is one `sh -c` line; quote arguments with [`text::quote`]. A command that doesn't finish within
-/// `timeout` is an error
+/// A device's shell: runs a command and gives its standard output as bytes (binary-safe: `screencap -p`), whatever
+/// its exit status. The command is one `sh -c` line; quote arguments with [`text::quote`]. A command that doesn't
+/// finish within `timeout` is an error. A host with a faster or richer channel than the shell (scrcpy's control
+/// socket in the browser) also types and presses keys through it
 pub trait Shell {
     fn exec(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>>;
+
+    /// Types any text into the focused field (scrcpy's clipboard paste: Chinese, emoji). `Ok(false)`: this host
+    /// can't, and the shell's `input text` (ASCII) or the ADBKeyBoard input method is used instead
+    fn paste(&self, _text: &str) -> impl Future<Output = anyhow::Result<bool>> {
+        async { Ok(false) }
+    }
+
+    /// Presses and releases an Android key code. `Ok(false)`: `input keyevent` is used instead
+    fn key(&self, _code: u32) -> impl Future<Output = anyhow::Result<bool>> {
+        async { Ok(false) }
+    }
 }
 
 /// A region of an image in its own pixels
@@ -43,16 +55,48 @@ pub struct Rect {
     pub height: f64,
 }
 
+/// The display as it is turned now: its size in pixels and its rotation (0–3, quarter turns) when known
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Display {
+    pub width: f64,
+    pub height: f64,
+    pub orientation: Option<u32>,
+}
+
+/// A picture of the display from a live source (a video stream), possibly smaller than the display
+pub struct Frame<B> {
+    pub bitmap: B,
+    /// The display it shows, when known: the bitmap may be scaled down from it
+    pub display: Option<Display>,
+    /// The bytes the source spent on it, and what the source is: for the timings
+    pub source_bytes: usize,
+    pub source_format: String,
+}
+
 /// Pixels, the host's: the browser uses `createImageBitmap` and `OffscreenCanvas`, a native host the `image` crate
 pub trait Images {
-    /// `image` (PNG or JPEG) cropped to `crop` and scaled to `width` x `height`, as a JPEG
+    /// A decoded picture
+    type Bitmap;
+
+    /// A PNG or JPEG decoded
+    fn decode(&self, image: Vec<u8>) -> impl Future<Output = anyhow::Result<Self::Bitmap>>;
+
+    /// Its width and height in pixels
+    fn size(&self, bitmap: &Self::Bitmap) -> (u32, u32);
+
+    /// `crop` of it (in its own pixels) scaled to `width` x `height`, as a JPEG small enough for the relay
     fn render_jpeg(
         &self,
-        image: Vec<u8>,
+        bitmap: &Self::Bitmap,
         crop: Rect,
         width: u32,
         height: u32,
     ) -> impl Future<Output = anyhow::Result<Vec<u8>>>;
+
+    /// The display now from a live source faster than `screencap` (scrcpy's video). `None`: `screencap -p` is used
+    fn frame(&self) -> impl Future<Output = anyhow::Result<Option<Frame<Self::Bitmap>>>> {
+        async { Ok(None) }
+    }
 }
 
 #[cfg(test)]

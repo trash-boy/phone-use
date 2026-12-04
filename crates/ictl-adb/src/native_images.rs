@@ -1,22 +1,37 @@
-//! [`Images`] on the `image` crate, for native hosts
+//! [`Images`] on the `image` crate, for native hosts: decoding and encoding run on tokio's blocking pool (a
+//! full-resolution PNG takes a while)
 
-use crate::{Images, Rect};
+use std::sync::Arc;
 
-/// JPEG quality of screenshots (as the browser's `OffscreenCanvas`)
-const QUALITY: u8 = 80;
+use anyhow::bail;
+use image::DynamicImage;
+
+use crate::{Images, MAX_JPEG_BYTES, Rect};
+
+/// JPEG qualities tried in turn until the picture fits [`MAX_JPEG_BYTES`] (as the browser does)
+const QUALITIES: [u8; 4] = [80, 65, 50, 35];
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NativeImages;
 
 impl Images for NativeImages {
-    /// On tokio's blocking pool: decoding a full-resolution PNG takes a while
-    async fn render_jpeg(&self, image: Vec<u8>, crop: Rect, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
-        tokio::task::spawn_blocking(move || render(&image, crop, width, height)).await?
+    type Bitmap = Arc<DynamicImage>;
+
+    async fn decode(&self, image: Vec<u8>) -> anyhow::Result<Self::Bitmap> {
+        tokio::task::spawn_blocking(move || Ok(Arc::new(image::load_from_memory(&image)?))).await?
+    }
+
+    fn size(&self, bitmap: &Self::Bitmap) -> (u32, u32) {
+        (bitmap.width(), bitmap.height())
+    }
+
+    async fn render_jpeg(&self, bitmap: &Self::Bitmap, crop: Rect, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
+        let bitmap = bitmap.clone();
+        tokio::task::spawn_blocking(move || render(&bitmap, crop, width, height)).await?
     }
 }
 
-fn render(image: &[u8], crop: Rect, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
-    let decoded = image::load_from_memory(image)?;
+fn render(decoded: &DynamicImage, crop: Rect, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
     let (w, h) = (decoded.width(), decoded.height());
     let x = (crop.x.max(0.0).round() as u32).min(w.saturating_sub(1));
     let y = (crop.y.max(0.0).round() as u32).min(h.saturating_sub(1));
@@ -28,7 +43,13 @@ fn render(image: &[u8], crop: Rect, width: u32, height: u32) -> anyhow::Result<V
     } else {
         cropped.resize_exact(width.max(1), height.max(1), image::imageops::FilterType::Triangle)
     };
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, QUALITY).encode_image(&scaled.to_rgb8())?;
-    Ok(out)
+    let rgb = scaled.to_rgb8();
+    for quality in QUALITIES {
+        let mut out = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb)?;
+        if out.len() <= MAX_JPEG_BYTES {
+            return Ok(out);
+        }
+    }
+    bail!("the Android screenshot is over {} KB even at the lowest quality", MAX_JPEG_BYTES / 1024)
 }
