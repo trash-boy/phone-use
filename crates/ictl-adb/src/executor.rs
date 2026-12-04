@@ -26,7 +26,9 @@ const LAYOUT: Duration = Duration::from_secs(10);
 const LAUNCH: Duration = Duration::from_secs(20);
 /// `iphone_wait_for` waits at most this long
 const MAX_WAIT: Duration = Duration::from_secs(30);
-const UI_DUMP: &str = "/data/local/tmp/ictl-ui.xml";
+/// Where `uiautomator dump` writes, one file per shell (`$$`): a dump left running by a cancelled request can't
+/// delete or half-write the next one's
+const UI_DUMP: &str = "/data/local/tmp/ictl-ui-$$.xml";
 /// The ADBKeyBoard input method (github.com/senzhk/ADBKeyBoard): when it is the current keyboard and the host
 /// can't paste, text that `input text` can't type (Chinese, emoji) goes through it
 const ADB_KEYBOARD: &str = "com.android.adbkeyboard/.AdbIME";
@@ -150,9 +152,23 @@ fn plain(text: &str) -> bool {
     text.chars().all(|c| c.is_ascii() && !c.is_ascii_control())
 }
 
-/// `input text`'s argument: spaces as `%s` (its own escape), the rest quoted for `sh`
-fn input_text_arg(text: &str) -> String {
-    quote(&text.replace('%', "\\%").replace(' ', "%s"))
+/// `input text` commands typing `text`: spaces as `%s` (its only escape: there is none for `%` itself), and a new
+/// command after a `%` that `s` follows, so that pair stays literal
+pub(crate) fn input_text_commands(text: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let part = parts.last_mut().expect("one part");
+        match c {
+            ' ' => part.push_str("%s"),
+            '%' if chars.peek() == Some(&'s') => {
+                part.push('%');
+                parts.push(String::new());
+            }
+            c => part.push(c),
+        }
+    }
+    parts.into_iter().filter(|p| !p.is_empty()).map(|p| format!("input text {}", quote(&p))).collect()
 }
 
 fn millis(since: ictl_rt::Instant) -> u64 {
@@ -336,7 +352,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 text(ictl_l10n::trf!("已按 {button}", "Pressed {button}"))
             }
             Request::ListApps { include_system } => {
-                let out = self.run(&format!("pm list packages{}", if include_system { "" } else { " -3" })).await?;
+                // package names can say "exception": only `package:` lines count, no error sniffing
+                let out = self
+                    .exec_text(&format!("pm list packages{} 2>&1", if include_system { "" } else { " -3" }), SHELL)
+                    .await?;
+                if !out.lines().any(|l| l.trim().starts_with("package:")) && !out.trim().is_empty() {
+                    bail!("{}", ictl_l10n::trf!("安卓命令失败：{}", "Android command failed: {}", out.trim()));
+                }
                 let mut apps: Vec<&str> = out.lines().filter_map(|l| l.trim().strip_prefix("package:")).collect();
                 apps.sort_unstable();
                 text(apps.join("\n"))
@@ -660,9 +682,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// `uiautomator dump`'s XML
     async fn dump(&self, timeout: Duration) -> Result<String> {
-        let path = quote(UI_DUMP);
+        let path = UI_DUMP;
         self.exec_text(
-            &format!("uiautomator dump --compressed {path} >/dev/null 2>&1; cat {path}; rm -f {path}"),
+            &format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}"),
             timeout,
         )
         .await
@@ -830,9 +852,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 let lines: Vec<&str> = t.split('\n').collect();
                 let mut commands = Vec::new();
                 for (i, line) in lines.iter().enumerate() {
-                    if !line.is_empty() {
-                        commands.push(format!("input text {}", input_text_arg(line)));
-                    }
+                    commands.extend(input_text_commands(line));
                     if i + 1 < lines.len() {
                         commands.push(format!("input keyevent {KEY_ENTER}"));
                     }
@@ -912,6 +932,12 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         timeout_ms: u64,
         selector: &ElementSelector,
     ) -> Result<Response> {
+        if wanted.trim().is_empty()
+            && selector.id.as_deref().is_none_or(str::is_empty)
+            && selector.kind.as_deref().is_none_or(str::is_empty)
+        {
+            bail!("{}", ictl_l10n::tr!("请给出要等待的文字或元素", "Give the text or element to wait for"));
+        }
         let t0 = ictl_rt::Instant::now();
         let timeout = Duration::from_millis(timeout_ms).min(MAX_WAIT);
         loop {

@@ -149,6 +149,27 @@ impl Node {
         let identity = device.identity();
         let created = self.create(&identity).await?;
         eprintln!("phone-use-node: {} → session {}", created.device_id, created.id);
+        let served = self.relay(device, identity, &created, stop).await;
+        if served.is_err() {
+            // the gateway keeps a session without its device for minutes, refusing the next one: end it now
+            self.close(&created).await;
+        }
+        served
+    }
+
+    async fn close(&self, created: &Created) {
+        if let Ok(url) = self.base.join(&format!("api/sessions/{}", created.id)) {
+            let _ = self.http.delete(url).bearer_auth(&created.token).header("origin", &self.origin).send().await;
+        }
+    }
+
+    async fn relay<D: Device>(
+        &self,
+        device: &mut D,
+        identity: Value,
+        created: &Created,
+        stop: impl Future<Output = ()>,
+    ) -> Result<()> {
         let mut request = created.relay_url.as_str().into_client_request()?;
         request.headers_mut().insert("authorization", format!("Bearer {}", created.token).parse()?);
         request.headers_mut().insert("origin", self.origin.parse()?);
@@ -162,7 +183,7 @@ impl Node {
         hello["build"] = json!(env!("CARGO_PKG_VERSION"));
         sink.send(send(Frame::new(DEVICE_HELLO, 0, hello))?).await?;
 
-        let device_id = created.device_id;
+        let device_id = created.device_id.clone();
         let mut queue: VecDeque<(u32, Value)> = VecDeque::new();
         let mut last_id = 0u32;
         tokio::pin!(stop);
@@ -185,6 +206,12 @@ impl Node {
                 }
                 continue;
             };
+            if payload["deviceId"].as_str().is_some_and(|d| d != device_id) {
+                let refused = Response::error(format!("this relay serves {device_id}"));
+                let frame = Frame::new(RESULT, id, json!({"deviceId": device_id, "result": refused}));
+                sink.send(send(frame)?).await?;
+                continue;
+            }
             let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
             let request = payload["request"].clone();
             let mut pongs = Vec::new();

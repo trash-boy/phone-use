@@ -39,10 +39,23 @@ async fn main() -> Result<()> {
     let mut running: HashMap<String, JoinHandle<()>> = HashMap::new();
     let mut said = String::new();
     eprintln!("phone-use-node: serving the adb devices on {}", args.gateway);
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
     loop {
         running.retain(|_, task| !task.is_finished());
-        match adb.devices().await {
+        let listed = tokio::time::timeout(Duration::from_secs(10), adb.devices())
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the adb server doesn't answer")));
+        match listed {
             Ok(devices) => {
+                // an unplugged (or no longer authorized) phone's session ends with it
+                running.retain(|serial, task| {
+                    let here = devices.iter().any(|d| &d.serial == serial && d.ready());
+                    if !here {
+                        task.abort();
+                    }
+                    here
+                });
                 let mut note = String::new();
                 for d in &devices {
                     if !args.serials.is_empty() && !args.serials.contains(&d.serial) {
@@ -86,7 +99,7 @@ async fn main() -> Result<()> {
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-            _ = tokio::signal::ctrl_c() => break,
+            _ = &mut stop => break,
         }
     }
     for (_, task) in running {

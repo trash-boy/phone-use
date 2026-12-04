@@ -382,3 +382,12 @@ fn each_request_says_where_its_time_went() {
         assert!(ex.take_timing().starts_with("uiautomator=1x"));
     });
 }
+
+#[test]
+fn input_text_keeps_percent_literal() {
+    use super::executor::input_text_commands;
+    assert_eq!(input_text_commands("50%"), vec!["input text '50%'"]);
+    assert_eq!(input_text_commands("100%sure"), vec!["input text '100%'", "input text 'sure'"]);
+    assert_eq!(input_text_commands("a b%"), vec!["input text 'a%sb%'"]);
+    assert_eq!(input_text_commands("% s"), vec!["input text '%%ss'"]);
+}
