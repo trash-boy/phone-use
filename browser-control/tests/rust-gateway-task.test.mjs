@@ -446,14 +446,15 @@ contract('control boundaries prevent task claim from overtaking admitted manual 
   await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/stop`, fixture.session.token, {});
   release();
   await pause(30);
-  let screenDone = false;
-  const screen = fixture.app.api(fixture.route + '/screen', fixture.session.token).then(response => { screenDone = true; return response; });
+  const screen = fixture.app.api(fixture.route + '/screen', fixture.session.token);
   await pause(80);
   // the task waits for the admitted observation (the live preview polls these back to back) instead of failing,
-  // and takes control only after it
+  // and takes control only once it is done (the observation's 700 ms element read): its reply may still be on the
+  // way when the task's arrives, so the wait is what's measured
+  const started = Date.now();
   const queued = await fixture.app.api(fixture.route + '/tasks', fixture.session.token, { instruction: 'Inspect queued control fairly' });
   assert.equal(queued.status, 201, await queued.clone().text());
-  assert.ok(screenDone, 'the task must not overtake the admitted manual observation');
+  assert.ok(Date.now() - started >= 300, 'the task must not overtake the admitted manual observation');
   assert.equal((await screen).status, 200);
 });
 
