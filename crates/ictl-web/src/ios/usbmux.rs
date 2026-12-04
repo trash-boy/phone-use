@@ -42,8 +42,9 @@ const TCP_HEADER: usize = 20;
 /// Payload of one outgoing TCP segment: packet limit minus the v2 mux header and the TCP header.
 pub const MAX_SEGMENT: usize = MAX_OUTGOING_PACKET - 16 - TCP_HEADER;
 /// Bytes the phone may send on one connection before the page reads them. ACKs are local, so this only
-/// has to cover USB latency (usbmuxd uses 128 KiB); it is advertised in 256-byte units.
-pub const RECEIVE_WINDOW: usize = 512 * 1024;
+/// has to cover USB latency; usbmuxd's (and v1's) 128 KiB, which the phone is known to take. Advertised in
+/// 256-byte units.
+pub const RECEIVE_WINDOW: usize = 128 * 1024;
 /// Bytes a writer may queue per connection before `poll_write` waits for the phone's window.
 pub const WRITE_BUFFER: usize = 512 * 1024;
 /// Connections per USB session.
@@ -357,7 +358,8 @@ impl Inner {
                 if !st.tx.is_empty() && space > 0 {
                     let n = st.tx.len().min(space).min(MAX_SEGMENT);
                     let payload: Vec<u8> = st.tx.drain(..n).collect();
-                    let frame = self.segment(sport, TH_ACK | TH_PSH, payload);
+                    // ACK only, as usbmuxd and v1 send data: the phone resets a connection whose segments carry PSH
+                    let frame = self.segment(sport, TH_ACK, payload);
                     let st = self.streams.get_mut(&sport).unwrap();
                     st.seq = st.seq.wrapping_add(n as u32);
                     if let Some(w) = st.write_waker.take() {
