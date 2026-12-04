@@ -51,6 +51,21 @@ pub trait ImageCodec {
         out: (u32, u32),
         quality: u8,
     ) -> LocalFuture<'a, Result<Vec<u8>, String>>;
+
+    /// Whether [`Self::video_frame`] can decode the phone's live screen video (HEVC). Default: no
+    fn decodes_video(&self) -> bool {
+        false
+    }
+
+    /// The screen now from the HID session's live video: a keyframe asked for after this call, decoded. Much faster
+    /// than a PNG through the screenshot service (a fraction of a second instead of seconds over WebUSB).
+    /// `Ok(None)`: none came in time (the caller takes a PNG then)
+    fn video_frame<'a>(
+        &'a self,
+        _feed: &'a ictl_device::ScreenFeed,
+    ) -> LocalFuture<'a, Result<Option<Bitmap>, String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// [`ImageCodec`] on the `image` crate

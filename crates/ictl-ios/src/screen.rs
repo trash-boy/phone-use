@@ -7,6 +7,7 @@ use ictl_protocol::{Data, ElementSelector, Response, StatusData};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 
+use crate::codec::Bitmap;
 use crate::device::{AX_WAIT, lock_text};
 use crate::error::Result;
 use crate::imaging::{self, fmt_g};
@@ -18,6 +19,10 @@ use crate::{IosExecutor, State};
 /// After an action, the screen is first read this long after it started (an app reacts within about 0.1 s, a page
 /// slides in within about 0.35 s)
 const REACT: Duration = Duration::from_millis(300);
+/// A frame the settling looked at stands for a screenshot asked this soon after
+const SETTLED_FRAME_FRESH: Duration = Duration::from_millis(800);
+/// After the live video failed or didn't fit, screenshots take the PNG this long
+const VIDEO_RETRY: Duration = Duration::from_secs(60);
 /// How often a wait for text to disappear asks lockdown whether the phone is locked
 const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 /// A swipe's read of the stopped list is a starting point this long
@@ -70,8 +75,11 @@ impl IosExecutor {
 
     /// The phone's PNG, through the tunnel (dropped when it fails)
     async fn png(&mut self) -> Result<Vec<u8>> {
+        let t0 = Instant::now();
         let t = self.tunnel().await?;
-        match Box::pin(t.screenshot_png()).await {
+        let r = Box::pin(t.screenshot_png()).await;
+        self.timings.add("png", t0);
+        match r {
             Ok(p) => Ok(p),
             Err(e) => {
                 self.drop_tunnel().await;
@@ -80,30 +88,81 @@ impl IosExecutor {
         }
     }
 
-    /// The picture's fingerprint now (for screens without a tree)
-    async fn thumb(&mut self) -> Result<Vec<u8>> {
+    /// The phone's PNG, decoded
+    async fn png_bitmap(&mut self) -> Result<Bitmap> {
         let png = self.png().await?;
-        let b = self.images.decode_png(&png).await?;
-        Ok(imaging::thumbnail(&b))
+        let t0 = Instant::now();
+        let b = self.images.decode_png(&png).await;
+        self.timings.add("decode", t0);
+        Ok(b?)
+    }
+
+    /// The screen now as pixels: a keyframe of the HID session's live video when the host decodes it (a fraction
+    /// of a second), else the screenshot service's PNG (seconds over WebUSB). A video that fails, or whose picture
+    /// is turned otherwise than the screen, is left alone for a while
+    pub(crate) async fn frame(&mut self) -> Result<Bitmap> {
+        let video_ok = self.video_off_until.is_none_or(|t| Instant::now() >= t);
+        if self.images.decodes_video() && video_ok {
+            let t0 = Instant::now();
+            let r = match self.screen_feed().await {
+                Ok(feed) => self.images.video_frame(&feed).await,
+                Err(e) => Err(e),
+            };
+            self.timings.add("frame", t0);
+            match r {
+                Ok(Some(b)) if self.frame_fits(&b) => {
+                    self.hid_used = Some(Instant::now());
+                    return Ok(b);
+                }
+                Ok(Some(b)) => {
+                    tracing::debug!("video frame {}x{} doesn't fit the screen {:?}", b.width, b.height, self.screen);
+                    self.video_off_until = Some(Instant::now() + VIDEO_RETRY);
+                }
+                Ok(None) => tracing::debug!("no video keyframe in time"),
+                Err(e) => {
+                    tracing::debug!("video frame: {e}");
+                    self.video_off_until = Some(Instant::now() + VIDEO_RETRY);
+                }
+            }
+        }
+        self.png_bitmap().await
+    }
+
+    /// A video frame turned as the screen last read (the PNG decides otherwise)
+    fn frame_fits(&self, b: &Bitmap) -> bool {
+        b.width > 0 && b.height > 0 && self.screen.is_none_or(|s| (s.width > s.height) == (b.width > b.height))
+    }
+
+    /// The picture's fingerprint now (for screens without a tree); the frame is kept for a screenshot right after
+    async fn thumb(&mut self) -> Result<Vec<u8>> {
+        let b = self.frame().await?;
+        let thumb = imaging::thumbnail(&b);
+        self.settled_frame = Some((Instant::now(), b));
+        Ok(thumb)
     }
 
     pub(crate) async fn screenshot(&mut self, region: Option<(f64, f64, f64, f64)>) -> Result<Response> {
         self.ensure_unlocked().await?;
-        let png = self.png().await?;
+        // the frame the settling just looked at (no action since) is the screen now; a region wants the PNG's
+        // full resolution
+        let reused = self.settled_frame.take().filter(|(at, _)| at.elapsed() < SETTLED_FRAME_FRESH && region.is_none());
+        let bitmap = match reused {
+            Some((_, b)) => {
+                self.timings.add("reused_frame", Instant::now());
+                b
+            }
+            None if region.is_some() => self.png_bitmap().await?,
+            None => self.frame().await?,
+        };
         let screen = self.screen_now().await?;
         let t0 = Instant::now();
-        let bitmap = self.images.decode_png(&png).await?;
         let plan = match region {
             None => imaging::plan_full(bitmap.width, bitmap.height, screen, VIA),
             Some(r) => imaging::plan_region(bitmap.width, bitmap.height, screen, r, VIA)?,
         };
-        let jpeg = self.images.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await?;
-        tracing::debug!(
-            "screenshot: {} bytes of PNG, {} of JPEG, {} ms in the codec",
-            png.len(),
-            jpeg.len(),
-            t0.elapsed().as_millis()
-        );
+        let jpeg = self.images.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await;
+        self.timings.add("encode", t0);
+        let jpeg = jpeg?;
         // a region is remembered as the whole screen: the next action compares the whole picture
         self.seen.saw_thumb(imaging::thumbnail(&bitmap));
         Ok(Response::Image {

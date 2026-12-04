@@ -66,6 +66,92 @@ impl ImageCodec for BrowserCodec {
             Ok(Uint8Array::new(&js::invoke(&blob, "arrayBuffer", &[]).await.map_err(err)?).to_vec())
         })
     }
+
+    fn decodes_video(&self) -> bool {
+        js::truth(&js::get(&js::global(), "VideoDecoder"))
+    }
+
+    fn video_frame<'a>(&'a self, feed: &'a ictl_device::ScreenFeed) -> LocalFuture<'a, Result<Option<Bitmap>, String>> {
+        Box::pin(async move {
+            let Some(mut frames) = feed.subscribe() else { return Err("screen video stopped".into()) };
+            feed.request_keyframe();
+            // the phone answers a keyframe request within a few hundred ms (it spaces them 300 ms apart)
+            let deadline = ictl_rt::Instant::now() + KEYFRAME_WAIT;
+            let (data, codec) = loop {
+                let left = deadline.saturating_duration_since(ictl_rt::Instant::now());
+                match ictl_rt::time::timeout(left, frames.recv()).await {
+                    Err(_) => return Ok(None),
+                    Ok(Ok(f)) if f.key => {
+                        if let Some(codec) = ictl_device::hevc_codec(&f.data) {
+                            break (f.data, codec);
+                        }
+                    }
+                    Ok(Ok(_)) => {}
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => feed.request_keyframe(),
+                    Ok(Err(_)) => return Err("screen video stopped".into()),
+                }
+            };
+            decode_keyframe(&data, &codec).await.map(Some)
+        })
+    }
+}
+
+/// How long a screenshot waits for the video's keyframe before taking the PNG
+const KEYFRAME_WAIT: Duration = Duration::from_millis(1500);
+
+/// One HEVC keyframe decoded by WebCodecs to RGBA
+async fn decode_keyframe(data: &[u8], codec: &str) -> Result<Bitmap, String> {
+    let err = |e: JsValue| js::message(&e);
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Bitmap, String>>();
+    let tx = Rc::new(std::cell::RefCell::new(Some(tx)));
+    let output = {
+        let tx = tx.clone();
+        js::callback(move |frame: JsValue| {
+            let result = (|| {
+                let (w, h) = (js::number(&frame, "displayWidth") as u32, js::number(&frame, "displayHeight") as u32);
+                let (_canvas, ctx) = canvas(w.max(1), h.max(1))?;
+                js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]).map_err(err)?;
+                let data = js::call(&ctx, "getImageData", &[0.into(), 0.into(), w.into(), h.into()]).map_err(err)?;
+                Ok(Bitmap { width: w, height: h, rgba: Uint8ClampedArray::from(js::get(&data, "data")).to_vec() })
+            })();
+            let _ = js::call(&frame, "close", &[]);
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(result);
+            }
+            JsValue::UNDEFINED
+        })
+    };
+    let error = {
+        let tx = tx.clone();
+        js::callback(move |e: JsValue| {
+            if let Some(tx) = tx.borrow_mut().take() {
+                let _ = tx.send(Err(format!("video decoder: {}", js::message(&e))));
+            }
+            JsValue::UNDEFINED
+        })
+    };
+    let decoder = js::ctor("VideoDecoder", &[js::obj(&[("output", output), ("error", error)])]).map_err(err)?;
+    let run = async {
+        js::call(&decoder, "configure", &[js::obj(&[("codec", codec.into()), ("optimizeForLatency", true.into())])])
+            .map_err(err)?;
+        let chunk = js::ctor(
+            "EncodedVideoChunk",
+            &[js::obj(&[("type", "key".into()), ("timestamp", 0.into()), ("data", Uint8Array::from(data).into())])],
+        )
+        .map_err(err)?;
+        js::call(&decoder, "decode", &[chunk]).map_err(err)?;
+        // flush makes the decoder give the frame out now instead of waiting for the next
+        let _ = js::invoke(&decoder, "flush", &[]).await;
+        match ictl_rt::time::timeout(Duration::from_secs(2), rx).await {
+            Ok(Ok(r)) => r,
+            _ => Err("the video decoder gave no frame".into()),
+        }
+    }
+    .await;
+    if js::get(&decoder, "state").as_string().as_deref() != Some("closed") {
+        let _ = js::call(&decoder, "close", &[]);
+    }
+    run
 }
 
 /// What drives the phone: its own services (iOS 27+) or a WebDriverAgent it runs (before). One per session, never
@@ -80,7 +166,15 @@ impl Executor {
     /// The request's `Response`, as a JS value
     async fn handle_json(&mut self, value: serde_json::Value) -> JsValue {
         match self {
-            Self::Native(e) => js::to_value(&e.handle_json(value).await),
+            Self::Native(e) => {
+                let response = js::to_value(&e.handle_json(value).await);
+                // where the time went, for the gateway's log (stage names and milliseconds only)
+                let timing = e.take_timing();
+                if !timing.is_empty() {
+                    js::set(&response, "timing", &timing.into());
+                }
+                response
+            }
             Self::Wda(e) => js::to_value(&e.handle_json(value).await),
         }
     }

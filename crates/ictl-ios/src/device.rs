@@ -18,11 +18,18 @@ pub const AX_WAIT: Duration = Duration::from_secs(5);
 /// axauditd is restarted at most this often when the accessibility service stops answering
 const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
 /// The lock state and the interface's rotation, each a lockdown session, are asked at most this often
-pub const FRESH: Duration = Duration::from_secs(1);
+/// How long an "unlocked" read is trusted before an action asks again (each ask is a lockdown session with its TLS
+/// handshake, seconds over WebUSB). iOS auto-locks after 30 s without a touch at the earliest, and the agent touches
+/// it far more often; a phone locked by hand in between only costs the action that lands on the lock screen
+pub const LOCK_FRESH: Duration = Duration::from_secs(20);
+/// How long the interface rotation read is trusted (also a lockdown session). A screen read since that disagrees
+/// with it (landscape vs portrait) asks again at once
+pub const ROTATION_FRESH: Duration = Duration::from_secs(10);
 
 impl IosExecutor {
     pub(crate) async fn tunnel(&mut self) -> Result<&mut Tunnel> {
         if self.tunnel.is_none() {
+            let t0 = Instant::now();
             let t = self.device.open_tunnel().await.map_err(|e| match e {
                 DeviceError::PasswordProtected => Error::from(ictl_l10n::tr!(
                     "手机锁着,隧道建不起来:请解锁手机",
@@ -30,6 +37,7 @@ impl IosExecutor {
                 )),
                 e => Error::from(ictl_l10n::trf!("建隧道失败:{e}", "Opening the tunnel failed: {e}")),
             })?;
+            self.timings.add("tunnel", t0);
             self.tunnel = Some(t);
         }
         Ok(self.tunnel.as_mut().expect("just opened"))
@@ -41,6 +49,9 @@ impl IosExecutor {
             t.close().await;
         }
         self.touch_rotation = None;
+        // a phone that went away may come back locked or turned
+        self.unlocked_at = None;
+        self.rotation = None;
     }
 
     // ---------------------------------------------------------------------------------------- reading the screen
@@ -58,6 +69,13 @@ impl IosExecutor {
         overlays: bool,
         restart_stuck: bool,
     ) -> Result<AxScreen> {
+        let t0 = Instant::now();
+        let r = self.ax_snapshot_inner(wait, overlays, restart_stuck).await;
+        self.timings.add("ax", t0);
+        r
+    }
+
+    async fn ax_snapshot_inner(&mut self, wait: Duration, overlays: bool, restart_stuck: bool) -> Result<AxScreen> {
         let (mut restarted, mut rebuilt) = (false, false);
         loop {
             let t = self
@@ -301,7 +319,10 @@ impl IosExecutor {
 
     /// Whether the phone is locked (lockdown's `PasswordProtected`: a phone without a passcode never is)
     pub(crate) async fn locked(&mut self) -> Result<bool> {
-        let locked = self.device.passcode_locked().await?;
+        let t0 = Instant::now();
+        let locked = self.device.passcode_locked().await;
+        self.timings.add("lock", t0);
+        let locked = locked?;
         self.unlocked_at = (!locked).then(Instant::now);
         Ok(locked)
     }
@@ -309,7 +330,7 @@ impl IosExecutor {
     /// Before an action: the browser executor doesn't type the passcode, so a locked phone is an error the agent
     /// can tell the user about. A failed check doesn't stop the action (the action then says what went wrong)
     pub(crate) async fn ensure_unlocked(&mut self) -> Result<()> {
-        if self.unlocked_at.is_some_and(|t| t.elapsed() < FRESH) {
+        if self.unlocked_at.is_some_and(|t| t.elapsed() < LOCK_FRESH) {
             return Ok(());
         }
         match self.locked().await {
@@ -329,11 +350,15 @@ impl IosExecutor {
     /// on a landscape screen is an error (a touch would land elsewhere); on a portrait one it is portrait
     pub(crate) async fn touch_rotation(&mut self) -> Result<Rotation> {
         if let Some((at, r)) = self.rotation
-            && at.elapsed() < FRESH
+            && at.elapsed() < ROTATION_FRESH
+            && self.screen.is_none_or(|s| (s.width > s.height) == r.is_landscape())
         {
             return Ok(r);
         }
-        match self.device.interface_rotation().await {
+        let t0 = Instant::now();
+        let read = self.device.interface_rotation().await;
+        self.timings.add("rotation", t0);
+        match read {
             Ok(Some(r)) => {
                 self.rotation = Some((Instant::now(), r));
                 Ok(r)
@@ -377,9 +402,15 @@ impl IosExecutor {
         )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + 'h>>,
     {
+        let t0 = Instant::now();
+        let opened = self.hid().await.map(|_| ());
+        self.timings.add("hid_open", t0);
+        opened.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
         let h = self.hid().await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
         h.rotation = rotation;
+        let t0 = Instant::now();
         let r = f(h).await;
+        self.timings.add("hid", t0);
         self.hid_used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),

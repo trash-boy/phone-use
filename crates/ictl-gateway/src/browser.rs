@@ -220,6 +220,15 @@ impl BrowserController {
                     ),
                     _ => format!(" text_len={}", v["text"].as_str().map_or(0, str::len)),
                 };
+                // the executor's stage timings (`png=1x3412 ax=2x380`): names and milliseconds only
+                let timing: String = v["timing"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '=' | ' '))
+                    .take(300)
+                    .collect();
+                let detail = if timing.is_empty() { detail } else { format!("{detail} timing=\"{timing}\"") };
                 (kind, detail)
             }
             Err(e) => {

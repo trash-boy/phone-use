@@ -25,6 +25,7 @@ mod screen;
 mod scroll;
 mod search;
 mod text;
+mod timing;
 mod wda;
 
 use std::collections::HashMap;
@@ -112,9 +113,16 @@ pub struct IosExecutor {
     viewers: usize,
     ax_restarted: Option<Instant>,
     /// When the phone last read as unlocked, and the interface's rotation last read: asked at most every
-    /// [`device::FRESH`] (each is a lockdown session)
+    /// [`device::LOCK_FRESH`] / [`device::ROTATION_FRESH`] (each is a lockdown session)
     unlocked_at: Option<Instant>,
     rotation: Option<(Instant, Rotation)>,
+    /// Where the current request's time went ([`Self::take_timing`])
+    timings: timing::Timings,
+    /// The last frame looked at while waiting for the screen to settle, and when: a screenshot right after (no
+    /// action in between) is that frame instead of a new capture
+    settled_frame: Option<(Instant, codec::Bitmap)>,
+    /// Screenshots take the PNG until then (the live video failed or didn't fit)
+    video_off_until: Option<Instant>,
 }
 
 impl IosExecutor {
@@ -163,6 +171,9 @@ impl IosExecutor {
             ax_restarted: None,
             unlocked_at: None,
             rotation: None,
+            timings: timing::Timings::default(),
+            settled_frame: None,
+            video_off_until: None,
         };
         me.prepare().await;
         Ok(me)
@@ -314,7 +325,15 @@ impl IosExecutor {
         self.handle_with(req, Meta::default()).await
     }
 
+    /// Where the last request's time went, stage by stage (`png=1x3412 ax=2x380`; empty when nothing was timed)
+    pub fn take_timing(&mut self) -> String {
+        let s = self.timings.summary();
+        self.timings.clear();
+        s
+    }
+
     pub async fn handle_with(&mut self, req: Request, meta: Meta) -> Response {
+        self.timings.clear();
         if let Err(e) = check_request(&req) {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -334,6 +353,7 @@ impl IosExecutor {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
+            self.settled_frame = None;
             self.before_action = self.seen.take_fresh();
             self.repeats.start(&req);
             self.acted_at = Some(Instant::now());

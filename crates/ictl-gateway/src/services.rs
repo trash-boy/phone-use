@@ -15,6 +15,21 @@ pub const FRAME_SERVICE_CALL: u8 = 19;
 pub const MAX_FETCH_RESPONSE: usize = 640 * 1024;
 const MAX_FETCH_REQUEST: usize = 512 * 1024;
 const MAX_PAIR_RECORD: usize = 64 * 1024;
+/// How far into a response that ignored a Range header the gateway reads to cut the range out (the DDI files are
+/// at most a few tens of MB)
+const MAX_RANGE_SKIP: u64 = 64 * 1024 * 1024;
+
+/// `bytes=a-b` (one closed range) as (a, b)
+fn request_range(value: &str) -> Option<(u64, u64)> {
+    let (a, b) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let (a, b) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+    (a <= b).then_some((a, b))
+}
+
+/// The first byte a `Content-Range: bytes a-b/total` answer starts at
+fn content_range_start(value: &str) -> Option<u64> {
+    value.trim().strip_prefix("bytes")?.trim().split('-').next()?.trim().parse().ok()
+}
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Concurrent service calls per session; extra calls are refused, not queued.
 pub const SESSION_CALLS: usize = 4;
@@ -166,6 +181,7 @@ impl Services {
             _ => return Err("Unsupported fetch method".into()),
         };
         let mut request = self.client.request(method, url);
+        let mut range = None;
         if let Some(headers) = call.get("headers").filter(|h| !h.is_null()) {
             let headers = headers.as_object().ok_or("Invalid fetch headers")?;
             for (name, value) in headers {
@@ -175,6 +191,9 @@ impl Services {
                     return Err(format!("Fetch header {lower} is not allowed"));
                 }
                 let value = value.as_str().filter(|v| v.len() <= 512).ok_or("Invalid fetch headers")?;
+                if lower == "range" {
+                    range = request_range(value);
+                }
                 request = request.header(lower, value);
             }
         }
@@ -197,16 +216,50 @@ impl Services {
                 headers.insert(name.into(), json!(value));
             }
         }
+        // A ranged request gets exactly its range: some upstreams (GitHub's raw host on some paths) answer 206 with
+        // the right Content-Range but send the whole file after it, or 200 with the whole file
+        let total = headers.get("content-length").and_then(Value::as_str).and_then(|v| v.parse::<u64>().ok());
+        let wanted = range.and_then(|(start, end)| {
+            let served_from = match status {
+                206 => headers.get("content-range").and_then(Value::as_str).and_then(content_range_start),
+                // the whole file: cut the range out of it (its total size makes the Content-Range)
+                200 if total.is_some() => Some(0),
+                _ => None,
+            };
+            served_from.filter(|from| *from <= start).map(|from| (start - from, end.saturating_sub(start) + 1))
+        });
+        let (skip, keep) = wanted.unwrap_or((0, MAX_FETCH_RESPONSE as u64 + 1));
+        if skip > MAX_RANGE_SKIP {
+            return Err("Fetch range starts too far into a response that ignored it".into());
+        }
         let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| "Fetch interrupted")? {
-            if body.len() + chunk.len() > MAX_FETCH_RESPONSE {
+        let mut skipped = 0u64;
+        while (body.len() as u64) < keep
+            && let Some(chunk) = response.chunk().await.map_err(|_| "Fetch interrupted")?
+        {
+            let mut chunk = &chunk[..];
+            if skipped < skip {
+                let n = (skip - skipped).min(chunk.len() as u64) as usize;
+                skipped += n as u64;
+                chunk = &chunk[n..];
+            }
+            let room = (keep - body.len() as u64).min(chunk.len() as u64) as usize;
+            body.extend_from_slice(&chunk[..room]);
+            if body.len() > MAX_FETCH_RESPONSE {
                 return Err(format!(
                     "Fetch response exceeds {} KiB; request it in parts with a Range header",
                     MAX_FETCH_RESPONSE / 1024
                 ));
             }
-            body.extend_from_slice(&chunk);
         }
+        let status = match (status, range, total) {
+            (200, Some((start, _)), Some(total)) if wanted.is_some() => {
+                let end = start + (body.len() as u64).max(1) - 1;
+                headers.insert("content-range".into(), json!(format!("bytes {start}-{end}/{total}")));
+                206
+            }
+            _ => status,
+        };
         Ok(
             json!({"status":status,"headers":headers,"bodyBase64":base64::engine::general_purpose::STANDARD.encode(body)}),
         )
@@ -364,5 +417,30 @@ mod tests {
         );
         assert_eq!(s.call(ios(), &json!({"service":"pairRecord.delete"})).await["result"]["deleted"], true);
         assert!(s.call(ios(), &get).await["result"]["record"].is_null());
+    }
+
+    #[test]
+    fn ranges_parse() {
+        assert_eq!(request_range("bytes=0-655359"), Some((0, 655359)));
+        assert_eq!(request_range("bytes=10-"), None);
+        assert_eq!(request_range("bytes=5-1"), None);
+        assert_eq!(content_range_start("bytes 655360-1310719/804097"), Some(655360));
+        assert_eq!(content_range_start("bytes */804097"), None);
+    }
+
+    /// GitHub's raw host answers some ranged requests with the whole file: the caller still gets its range
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn ranged_fetch_from_github_is_cut_to_the_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = services(dir.path(), None);
+        let url = "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/BuildManifest.plist";
+        for (range, len) in [("bytes=0-655359", 655360), ("bytes=655360-1310719", 804097 - 655360)] {
+            let call = json!({"service":"fetch","url":url,"headers":{"range":range}});
+            let v = s.fetch(call.as_object().unwrap()).await.unwrap();
+            assert_eq!(v["status"], 206, "{range}");
+            let body = base64::engine::general_purpose::STANDARD.decode(v["bodyBase64"].as_str().unwrap()).unwrap();
+            assert_eq!(body.len(), len, "{range}");
+        }
     }
 }

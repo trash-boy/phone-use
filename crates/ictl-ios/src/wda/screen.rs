@@ -23,8 +23,9 @@ const REACT: Duration = Duration::from_millis(300);
 pub(super) const SWIPED_TREE_FRESH: Duration = Duration::from_secs(1);
 /// After a swipe, at most this long for the list to stop (a fling scrolls about 2 s)
 pub(super) const SCROLL_SETTLE: Duration = Duration::from_millis(2500);
-/// The lock state is asked at most this often before actions
-const FRESH: Duration = Duration::from_secs(1);
+/// The lock state is asked at most this often before actions (iOS auto-locks after 30 s without a touch at the
+/// earliest; every ask is an HTTP round trip to WDA)
+const FRESH: Duration = Duration::from_secs(10);
 /// What the screenshots say they came through
 const VIA: &str = "WDA";
 
