@@ -61,9 +61,6 @@ const BLOCKED_TOOLS: [&str; 6] = [
     "iphone_web_eval",
 ];
 
-const REMOTE_URL_SCHEMES: [&str; 5] = ["http", "https", "tel", "sms", "mailto"];
-const MAX_URL_LEN: usize = 4096;
-
 /// Human-in-the-loop takeover tool for external MCP agents.
 pub const TAKEOVER_TOOL: &str = "phone_request_human_takeover";
 const DEFAULT_TAKEOVER_TIMEOUT_SECS: f64 = 300.0;
@@ -327,47 +324,15 @@ fn first_text(result: &CallToolResult) -> Option<String> {
     })
 }
 
-/// The bounds the strict parser (`ArgPolicy::Strict`, the command API's) holds remote input to, for requests the
-/// MCP parser built: no text past `MAX_TEXT` or with NUL, no fractional number (coordinates, seconds) past
-/// `MAX_COORDINATE` (integers are counts and times the parser bounds itself)
-fn within_bounds(value: &Value) -> Result<(), String> {
-    use ictl_protocol::tools::{MAX_COORDINATE, MAX_TEXT};
-    match value {
-        Value::String(s) if s.len() > MAX_TEXT => Err(format!("Text over {MAX_TEXT} bytes")),
-        Value::String(s) if s.contains('\0') => Err("Text with a NUL character".into()),
-        Value::Number(n) if n.is_f64() && n.as_f64().is_some_and(|f| !f.is_finite() || f.abs() > MAX_COORDINATE) => {
-            Err(format!("Number out of range: {n}"))
-        }
-        Value::Array(items) => items.iter().try_for_each(within_bounds),
-        Value::Object(fields) => fields.values().try_for_each(within_bounds),
-        _ => Ok(()),
-    }
-}
-
+/// Remote MCP input is held to the strict parser's bounds ([`Request::validate`] under `ArgPolicy::Strict`: text,
+/// numbers, link schemes), and to what the session's platform has
 fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), String> {
-    within_bounds(&serde_json::to_value(req).map_err(|e| e.to_string())?)?;
-    match req {
-        Request::OpenUrl { url } => {
-            if url.is_empty() || url.len() > MAX_URL_LEN || url.chars().any(char::is_control) {
-                return Err("Invalid URL".into());
-            }
-            let Some((scheme, _)) = url.split_once(':') else {
-                return Err("Invalid URL: missing scheme".into());
-            };
-            let scheme = scheme.to_ascii_lowercase();
-            if !REMOTE_URL_SCHEMES.contains(&scheme.as_str()) {
-                return Err(format!("Unsupported URL scheme '{scheme}'; allowed: {}", REMOTE_URL_SCHEMES.join(", ")));
-            }
-            if ["http", "https"].contains(&scheme.as_str())
-                && reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::is_empty)) != Some(false)
-            {
-                return Err("Invalid URL: no host".into());
-            }
-        }
-        Request::PressButton { button } if platform == Platform::Ios && button == "back" => {
-            return Err("Back is supported on Android only".into());
-        }
-        _ => {}
+    req.validate(ictl_protocol::ArgPolicy::Strict)?;
+    if let Request::PressButton { button } = req
+        && platform == Platform::Ios
+        && button == "back"
+    {
+        return Err("Back is supported on Android only".into());
     }
     Ok(())
 }
@@ -384,6 +349,10 @@ fn remote_requests_are_held_to_the_strict_bounds() {
     let url = |url: &str| Request::OpenUrl { url: url.into() };
     assert!(validate_remote_request(&url("https://example.com/a"), Platform::Android).is_ok());
     assert!(validate_remote_request(&url("https:"), Platform::Android).is_err());
+    assert!(validate_remote_request(&url("weixin://"), Platform::Android).is_err());
+    let back = Request::PressButton { button: "back".into() };
+    assert!(validate_remote_request(&back, Platform::Android).is_ok());
+    assert!(validate_remote_request(&back, Platform::Ios).is_err());
 }
 
 fn platform_label(platform: Platform) -> &'static str {

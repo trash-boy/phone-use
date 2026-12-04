@@ -10,6 +10,7 @@ mod paths;
 pub mod relay;
 mod request;
 mod response;
+mod validate;
 
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ pub use client::*;
 pub use paths::*;
 pub use request::*;
 pub use response::*;
+pub use validate::{MAX_LOG_LINES, MAX_LOG_SECONDS, MAX_WAIT_MS, MAX_WEB_EVAL_MS, ValidationError, url_scheme};
 
 pub mod tools;
 pub use tools::{ArgPolicy, ToolArgError, tool_to_request};

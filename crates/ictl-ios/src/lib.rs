@@ -36,7 +36,7 @@ use ictl_protocol::{Data, Delivery, FailureStage, Outcome, Request, Response};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 
-pub use check::{MAX_GESTURE_SECONDS, MAX_WAIT_MS, Plan, URL_SCHEMES, check_request, check_url, plan};
+pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]
 pub use codec::NativeCodec;
 pub use codec::{Bitmap, Crop, ImageCodec, LocalFuture};

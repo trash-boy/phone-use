@@ -391,3 +391,20 @@ fn input_text_keeps_percent_literal() {
     assert_eq!(input_text_commands("a b%"), vec!["input text 'a%sb%'"]);
     assert_eq!(input_text_commands("% s"), vec!["input text '%%ss'"]);
 }
+
+#[test]
+fn requests_out_of_bounds_are_refused_before_the_shell_runs() {
+    run(async {
+        let mut ex = AndroidExecutor::new("android:R5CT1", phone(), FakeImages::default());
+        for bad in [
+            json!({"op": "tap", "x": 1, "y": 2, "count": 11}),
+            json!({"op": "long_press", "x": 1, "y": 2, "seconds": 30}),
+            json!({"op": "open_url", "url": "intent://scan/#Intent;end"}),
+            json!({"op": "wait_for", "text": "", "timeout_ms": 1000}),
+        ] {
+            let r = ex.handle_json(bad.clone()).await;
+            assert!(matches!(r, Response::Error { .. }), "{bad}: {r:?}");
+        }
+        assert!(ran(&ex).is_empty(), "{:?}", ran(&ex));
+    });
+}

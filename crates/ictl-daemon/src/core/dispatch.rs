@@ -939,115 +939,13 @@ pub(super) fn admit(
     Ok(())
 }
 
-/// 参数检查（与设备无关，不必拿锁）
+/// 参数检查（与设备无关，不必拿锁）：[`Request::validate`] 的通用检查，加上这台 iPhone 有哪些键。
+/// Checked before the device lock is taken and the element cache dropped: a request that can't run doesn't cost
+/// the next one its cached tree
 pub(super) fn check_request(req: &Request) -> Result<(), String> {
-    req.check_required_text()?;
-    match req {
-        Request::ScrollCollect(scan)
-            if !(1..=crate::protocol::MAX_SEARCH_SCROLLS).contains(&scan.max_scrolls)
-                || !(1..=crate::protocol::MAX_SCROLL_ROWS).contains(&scan.limit) =>
-        {
-            return Err(ictl_l10n::tr!("超出滚动或行数上限", "scroll or row limit is out of range").into());
-        }
-        Request::TapElement { scroll: Some(s), .. } if !(1..=crate::protocol::MAX_SEARCH_SCROLLS).contains(&s.max) => {
-            return Err(ictl_l10n::trf!(
-                "scroll 最多滑 1 到 {} 次",
-                "scroll can swipe 1 to {} times",
-                crate::protocol::MAX_SEARCH_SCROLLS
-            ));
-        }
-        Request::ScrollCollect(scan) if scan.x.is_some_and(|x| !x.is_finite() || x < 0.0) => {
-            return Err(ictl_l10n::tr!("x 不能是负数", "x can't be negative").into());
-        }
-        Request::WebEval { expression, timeout_ms, .. }
-            if expression.trim().is_empty() || *timeout_ms > MAX_WEB_EVAL_MS =>
-        {
-            return Err(ictl_l10n::trf!(
-                "expression 不能为空,timeout 最多 {} 秒",
-                "expression can't be empty, and timeout can be at most {} seconds",
-                MAX_WEB_EVAL_MS / 1000
-            ));
-        }
-        Request::Settle { max_ms } if *max_ms > MAX_WAIT_MS => {
-            return Err(ictl_l10n::trf!("max_ms 不能超过 {MAX_WAIT_MS}", "max_ms can't exceed {MAX_WAIT_MS}"));
-        }
-        Request::WaitFor { timeout_ms, .. } | Request::WaitForDisappearance { timeout_ms, .. }
-            if *timeout_ms > MAX_WAIT_MS =>
-        {
-            return Err(ictl_l10n::trf!(
-                "timeout 不能超过 {} 秒",
-                "timeout can't exceed {} seconds",
-                MAX_WAIT_MS / 1000
-            ));
-        }
-        Request::Touch { x, y, .. } | Request::Tap { x, y, .. } | Request::LongPress { x, y, .. }
-            if !x.is_finite() || !y.is_finite() =>
-        {
-            return Err(ictl_l10n::tr!("x、y 要是有效的数", "x and y must be valid numbers").into());
-        }
-        Request::Swipe { from, to, .. } if ![from.0, from.1, to.0, to.1].iter().all(|v| v.is_finite()) => {
-            return Err(
-                ictl_l10n::tr!("起点、终点要是有效的数", "the start and end points must be valid numbers").into()
-            );
-        }
-        // checked before the device lock is taken and the element cache dropped: a request that can't run doesn't
-        // cost the next one its cached tree
-        Request::Tap { count, .. } if !(1..=crate::protocol::MAX_TAP_COUNT).contains(count) => {
-            return Err(ictl_l10n::trf!(
-                "count 要是 1 到 {} 的整数",
-                "count must be a whole number from 1 to {}",
-                crate::protocol::MAX_TAP_COUNT
-            ));
-        }
-        Request::TapSequence { points }
-            if points.is_empty()
-                || points.len() > crate::protocol::MAX_SEQUENCE_POINTS
-                || !points.iter().all(|(x, y)| x.is_finite() && y.is_finite()) =>
-        {
-            return Err(ictl_l10n::trf!(
-                "一个手势要点 1 到 {} 个点，坐标要是有效的数",
-                "a gesture takes 1 to {} points, with valid numbers",
-                crate::protocol::MAX_SEQUENCE_POINTS
-            ));
-        }
-        Request::PressButton { button } if ictl_device::hid::Button::parse(button).is_none() => {
-            return Err(ictl_l10n::tr!(
-                "button 只能是 home / volume_up / volume_down / lock",
-                "button must be home / volume_up / volume_down / lock"
-            )
-            .into());
-        }
-        Request::AppLogs { since_secs, limit, .. } if *since_secs > 3600 || *limit == 0 || *limit > 1000 => {
-            return Err(ictl_l10n::tr!(
-                "since 最多 3600 秒,limit 要在 1 到 1000 之间",
-                "since can be at most 3600 seconds, and limit must be between 1 and 1000"
-            )
-            .into());
-        }
-        _ => {}
-    }
-    let seconds = match req {
-        Request::LongPress { seconds, .. } => *seconds,
-        Request::Swipe { seconds, hold, .. } => {
-            if !hold.is_finite() || *hold < 0.0 {
-                return Err(ictl_l10n::trf!("hold 要是不小于 0 的秒数", "hold must be a number of seconds, 0 or more"));
-            }
-            // 按住加移动一共多久：HID 两段都要逐个发采样。seconds 自己的范围下面照常查，负数不能靠 hold 凑过去
-            if seconds.is_finite() && *seconds >= 0.0 && seconds + hold > MAX_GESTURE_SECONDS {
-                return Err(ictl_l10n::trf!(
-                    "seconds 加 hold 不能超过 {MAX_GESTURE_SECONDS} 秒",
-                    "seconds plus hold must be at most {MAX_GESTURE_SECONDS} s"
-                ));
-            }
-            *seconds
-        }
-        _ => return Ok(()),
-    };
-    if !seconds.is_finite() || !(0.0..=MAX_GESTURE_SECONDS).contains(&seconds) {
-        return Err(ictl_l10n::trf!(
-            "seconds 要在 0 到 {MAX_GESTURE_SECONDS} 之间",
-            "seconds must be between 0 and {MAX_GESTURE_SECONDS}"
-        ));
+    req.validate(crate::protocol::ArgPolicy::Compatible)?;
+    if let Request::PressButton { button } = req {
+        ictl_device::hid::Button::check(button)?;
     }
     Ok(())
 }

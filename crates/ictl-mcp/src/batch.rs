@@ -63,7 +63,8 @@ pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
                 }
                 other => other,
             };
-            req.check_required_text()
+            // the daemon's own checks, so a step it would refuse stops the batch before the steps ahead of it run
+            req.validate(ictl_protocol::ArgPolicy::Compatible)
                 .map_err(|e| ictl_l10n::trf!("第 {n} 步({tool}):{e}", "step {n} ({tool}): {e}"))?;
             Ok(Step::Request { tool: tool.to_owned(), req })
         })

@@ -6,7 +6,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 use ictl_protocol::{
-    Data, ElementData, ElementSelector, ImageGeometry, ImageRegion, MatchMode, Outcome, Request, Response, ScrollSearch,
+    Data, Delivery, ElementData, ElementSelector, FailureStage, ImageGeometry, ImageRegion, MatchMode, Outcome,
+    Request, Response, ScrollSearch,
 };
 use serde_json::{Value, json};
 
@@ -24,8 +25,6 @@ const CAPTURE: Duration = Duration::from_secs(20);
 const DISPLAY: Duration = Duration::from_secs(3);
 const LAYOUT: Duration = Duration::from_secs(10);
 const LAUNCH: Duration = Duration::from_secs(20);
-/// `iphone_wait_for` waits at most this long
-const MAX_WAIT: Duration = Duration::from_secs(30);
 /// Where `uiautomator dump` writes, one file per shell (`$$`): a dump left running by a cancelled request can't
 /// delete or half-write the next one's
 const UI_DUMP: &str = "/data/local/tmp/ictl-ui-$$.xml";
@@ -270,6 +269,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     pub async fn handle(&mut self, req: Request) -> Response {
         self.timings.lock().unwrap().clear();
+        // the bounds every executor holds requests to; strict, as they come from the gateway: links only to web
+        // pages, calls, messages and mail (an app's own scheme or an `intent:` could start anything)
+        if let Err(e) = req.validate(ictl_protocol::ArgPolicy::Strict) {
+            return Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
         match self.handle_inner(req).await {
             Ok(r) => r,
             Err(e) => Response::error(format!("{e:#}")),
@@ -298,7 +302,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             Request::Tap { x, y, count } => {
                 let (nx, ny) = self.coordinate_view().await?.to_native(x, y)?;
                 let one = format!("input tap {nx} {ny}");
-                self.run(&vec![one; count.clamp(1, ictl_protocol::MAX_TAP_COUNT) as usize].join(" && ")).await?;
+                self.run(&vec![one; count as usize].join(" && ")).await?;
                 text(ictl_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})"))
             }
             Request::TapSequence { points } => {
@@ -373,19 +377,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 text(ictl_l10n::trf!("已结束 {app}", "Stopped {app}"))
             }
             Request::OpenUrl { url } => {
-                // web, phone, message and mail links only, as the gateway allows: an app's own scheme or an
-                // `intent:` could start anything
-                let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
-                if !ictl_protocol::tools::REMOTE_URL_SCHEMES.contains(&scheme.as_str()) {
-                    bail!(
-                        "{}",
-                        ictl_l10n::trf!(
-                            "Unsupported URL scheme：安卓只能打开 {} 链接",
-                            "Unsupported URL scheme: Android opens {} links only",
-                            ictl_protocol::tools::REMOTE_URL_SCHEMES.join(" / ")
-                        )
-                    );
-                }
+                // the scheme was checked in `handle`
                 let out = self
                     .exec_text(&format!("am start -W -a android.intent.action.VIEW -d {} 2>&1", quote(&url)), LAUNCH)
                     .await?;
@@ -795,7 +787,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         if wanted.trim().is_empty() && selector.id.as_deref().unwrap_or("").is_empty() {
             bail!("{}", ictl_l10n::tr!("要点击的元素文字不能为空", "The element's text must not be empty"));
         }
-        let scrolls = scroll.map_or(0, |s| s.max.min(15));
+        let scrolls = scroll.map_or(0, |s| s.max);
         let down = scroll.is_none_or(|s| s.down);
         for attempt in 0..=scrolls {
             let (nodes, view) = self.nodes(LAYOUT).await?;
@@ -939,7 +931,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             bail!("{}", ictl_l10n::tr!("请给出要等待的文字或元素", "Give the text or element to wait for"));
         }
         let t0 = ictl_rt::Instant::now();
-        let timeout = Duration::from_millis(timeout_ms).min(MAX_WAIT);
+        let timeout = Duration::from_millis(timeout_ms);
         loop {
             let (nodes, view) = self.nodes(LAYOUT).await?;
             match nodes.iter().find(|n| matches(n, wanted, selector)) {

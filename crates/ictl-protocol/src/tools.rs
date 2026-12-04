@@ -11,7 +11,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::Request;
+use crate::{Request, url_scheme};
 
 /// 坐标、区域的上限（点）。真机屏幕最大一千多点，留足余量；挡住 1e300 之类的值
 pub const MAX_COORDINATE: f64 = 100_000.0;
@@ -25,7 +25,7 @@ pub const MAX_TEXT: usize = 10_000;
 pub const MAX_APP: usize = 512;
 pub const MAX_URL: usize = 4096;
 /// `iphone_wait_for` 的 timeout 上限（秒）
-pub const MAX_WAIT_SECONDS: f64 = 30.0;
+pub const MAX_WAIT_SECONDS: f64 = (crate::MAX_WAIT_MS / 1000) as f64;
 /// `iphone_press_button` 能按的键。`back` 只有安卓有，网关自己转过去；守护进程收到会报错
 pub const BUTTONS: [&str; 5] = ["home", "back", "volume_up", "volume_down", "lock"];
 /// [`ArgPolicy::Strict`] 下能打开的网址
@@ -78,6 +78,9 @@ pub enum ToolArgError {
     InvalidButton(String),
     InvalidUrl,
     UnsupportedUrlScheme(String),
+    /// What [`Request::validate`] refuses in the request the arguments made, past the parser's own checks (a swipe
+    /// whose hold makes it too long, a tap by text with no text)
+    Invalid(crate::ValidationError),
 }
 
 impl ToolArgError {
@@ -95,6 +98,7 @@ impl ToolArgError {
             Self::InvalidButton(_) => "Invalid button".into(),
             Self::InvalidUrl => "Invalid URL".into(),
             Self::UnsupportedUrlScheme(_) => "Unsupported URL scheme".into(),
+            Self::Invalid(_) => "Invalid command args".into(),
         }
     }
 }
@@ -149,6 +153,7 @@ impl std::fmt::Display for ToolArgError {
                 "can't open {s}: only {} addresses are allowed",
                 REMOTE_URL_SCHEMES.join(" / ")
             ),
+            Self::Invalid(e) => e.to_string(),
         };
         f.write_str(&text)
     }
@@ -244,26 +249,6 @@ impl Args<'_> {
             Some(_) => Err(ToolArgError::WrongType { key, kind: ArgKind::Bool }),
         }
     }
-}
-
-/// 网址或 URL Scheme 的 scheme（小写）。没有 scheme、含控制字符、http(s) 没有主机名的返回 None
-fn url_scheme(url: &str) -> Option<String> {
-    if url.chars().any(char::is_control) {
-        return None;
-    }
-    let (scheme, rest) = url.split_once(':')?;
-    let mut chars = scheme.chars();
-    if !chars.next()?.is_ascii_alphabetic() || !chars.all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) {
-        return None;
-    }
-    let scheme = scheme.to_ascii_lowercase();
-    if matches!(scheme.as_str(), "http" | "https") {
-        let host = rest.strip_prefix("//")?;
-        if host.is_empty() || host.starts_with(['/', '?', '#']) {
-            return None;
-        }
-    }
-    Some(scheme)
 }
 
 /// 工具调用 → 守护进程请求。工具名是 MCP 的（`iphone_tap` 等）；批量、`then` 这些 MCP 自己处理的不在这里
@@ -362,6 +347,9 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
     {
         return Err(ToolArgError::UnknownArgument(k.clone()));
     }
+    // the parser's own checks above name the argument; what is left (bounds across arguments, empty text) is the
+    // same as for every request
+    req.validate(policy).map_err(ToolArgError::Invalid)?;
     Ok(req)
 }
 
@@ -400,6 +388,15 @@ mod tests {
             assert!(call("iphone_open_url", json!({"url": "not a url"}), policy).is_err());
             assert!(call("iphone_open_url", json!({"url": "https://"}), policy).is_err());
             assert!(call("iphone_nope", json!({}), policy).is_err());
+            // what no single argument shows is left to Request::validate
+            let held = call(
+                "iphone_swipe",
+                json!({"from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2, "seconds": 6, "hold": 5}),
+                policy,
+            );
+            assert!(matches!(held, Err(ToolArgError::Invalid(_))), "{held:?}");
+            assert_eq!(held.unwrap_err().code_message(), "Invalid command args");
+            assert!(matches!(call("iphone_tap_element", json!({"text": ""}), policy), Err(ToolArgError::Invalid(_))));
         }
     }
 

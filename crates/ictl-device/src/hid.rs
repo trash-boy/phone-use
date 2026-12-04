@@ -39,6 +39,17 @@ impl Button {
         })
     }
 
+    /// [`Button::parse`], with the refusal the daemon and the browser executor answer for a button the phone lacks
+    pub fn check(name: &str) -> std::result::Result<Self, String> {
+        Self::parse(name).ok_or_else(|| {
+            ictl_l10n::tr!(
+                "button 只能是 home / volume_up / volume_down / lock",
+                "button must be home / volume_up / volume_down / lock"
+            )
+            .into()
+        })
+    }
+
     /// (usage page, usage code, 按住毫秒)
     fn usage(self) -> (u64, u64, u64) {
         match self {

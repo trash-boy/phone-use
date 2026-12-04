@@ -542,6 +542,13 @@ fn batch_steps_are_checked_before_anything_runs() {
         batch_steps(&args(json!({"steps": [{"tool": "iphone_tap", "x": 1, "y": 2}, {"tool": "iphone_tap", "x": 1}]})))
             .unwrap_err();
     assert!(e.contains("第 2 步"), "{e}");
+    // what the daemon would refuse (here a drag held past the gesture limit) stops the batch before step 1 runs
+    let e = batch_steps(&args(json!({"steps": [
+        {"tool": "iphone_tap", "x": 1, "y": 2},
+        {"tool": "iphone_swipe", "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2, "seconds": 6, "hold": 5}
+    ]})))
+    .unwrap_err();
+    assert!(e.contains("第 2 步") && e.contains("hold"), "{e}");
     // 看界面的工具、未知工具、批量套批量都不行
     for bad in ["iphone_screenshot", "iphone_batch", "rm"] {
         assert!(batch_steps(&args(json!({"steps": [{"tool": bad}]}))).is_err(), "{bad}");
