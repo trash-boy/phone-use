@@ -3,6 +3,8 @@ use js_sys::Promise;
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
+/// How long a snapshot of a still screen waits for a frame already on its way
+const STILL_WAIT_MS: u32 = 250;
 struct Mailbox {
     sequence: u32,
     epoch: u32,
@@ -220,6 +222,35 @@ struct Video {
     previous_bytes: u64,
     closed: bool,
     pump: JsValue,
+    /// The page's live view: every decoded frame is also drawn there (see [`AndroidVideoCapture::start_live`])
+    live: Option<Live>,
+}
+struct Live {
+    canvas: JsValue,
+    context: JsValue,
+    on_size: JsValue,
+    size: (f64, f64),
+}
+impl Live {
+    /// Copies `source` (the capture canvas) onto the shown canvas, resizing it first. Returns the call that tells
+    /// `on_size` of a new size, made once nothing is borrowed
+    fn show(&mut self, source: &JsValue) -> Option<impl FnOnce() + use<>> {
+        let size = (number(source, "width"), number(source, "height"));
+        if size.0 <= 1.0 || size.1 <= 1.0 {
+            return None;
+        }
+        let resized = self.size != size;
+        if resized {
+            self.size = size;
+            set(&self.canvas, "width", &size.0.into());
+            set(&self.canvas, "height", &size.1.into());
+        }
+        let _ = call(&self.context, "drawImage", &[source.clone(), 0.into(), 0.into()]);
+        let on_size = self.on_size.clone();
+        (resized && on_size.is_function()).then_some(move || {
+            let _ = apply(&on_size, &JsValue::NULL, &[size.0.into(), size.1.into()]);
+        })
+    }
 }
 #[wasm_bindgen]
 #[derive(Clone)]
@@ -247,6 +278,7 @@ impl AndroidVideoCapture {
                 previous_bytes: 0,
                 closed: false,
                 pump: JsValue::UNDEFINED,
+                live: None,
             })),
         };
         let weak = Rc::downgrade(&capture.inner);
@@ -284,7 +316,13 @@ impl AndroidVideoCapture {
             if let Some(inner) = weak.upgrade() {
                 let mailbox = inner.borrow().mailbox.clone();
                 match result {
-                    Ok(_) => mailbox.publish(draw_canvas.clone()),
+                    Ok(_) => {
+                        let resized = inner.borrow_mut().live.as_mut().and_then(|live| live.show(&draw_canvas));
+                        if let Some(tell) = resized {
+                            tell();
+                        }
+                        mailbox.publish(draw_canvas.clone())
+                    }
                     Err(error) => mailbox.fail(error),
                 }
             }
@@ -381,6 +419,31 @@ impl AndroidVideoCapture {
         let this = self.clone();
         future_to_promise(async move { this.snapshot_inner(signal).await })
     }
+    /// Shows the phone's screen on `canvas` (a page `<canvas>`) as scrcpy's video decodes it, in this page:
+    /// nothing crosses the gateway. `on_size(width, height)` is called when the picture size changes. The
+    /// latest frame is drawn at once, so a still screen shows too.
+    #[wasm_bindgen(js_name=startLive)]
+    pub fn start_live(&self, canvas: JsValue, on_size: JsValue) -> Result<(), JsValue> {
+        if self.closed() {
+            return Err(error("Android video closed"));
+        }
+        let context = call(&canvas, "getContext", &["2d".into(), json(serde_json::json!({"alpha":false}))])?;
+        if !truth(&context) {
+            return Err(error("Android live canvas unavailable"));
+        }
+        let mut live = Live { canvas, context, on_size, size: (0.0, 0.0) };
+        let latest = self.mailbox().latest();
+        let resized = truth(&latest).then(|| live.show(&get(&latest, "canvas"))).flatten();
+        self.inner.borrow_mut().live = Some(live);
+        if let Some(tell) = resized {
+            tell();
+        }
+        Ok(())
+    }
+    #[wasm_bindgen(js_name=stopLive)]
+    pub fn stop_live(&self) {
+        self.inner.borrow_mut().live = None;
+    }
     pub fn close(&self) {
         let (abort, options, on_abort, mailbox, decoder) = {
             let mut i = self.inner.borrow_mut();
@@ -388,6 +451,7 @@ impl AndroidVideoCapture {
                 return;
             }
             i.closed = true;
+            i.live = None;
             (i.abort.clone(), i.options.clone(), i.on_abort.clone(), i.mailbox.clone(), i.decoder.clone())
         };
         let _ = call(&abort, "abort", &[]);
@@ -412,18 +476,32 @@ impl AndroidVideoCapture {
             epoch += 1;
             invoke(&get(&options, "controller"), "resetVideo", &[]).await?;
         }
-        let frame = resolved(
+        // scrcpy sends frames only while the picture changes: a still screen's latest frame is current, so it
+        // waits briefly for one in flight rather than for a change that won't come
+        let latest = mailbox.latest();
+        let still = !changed && truth(&latest) && number(&latest, "epoch") >= epoch as f64;
+        let waited = resolved(
             mailbox
                 .wait(obj(&[
                     ("after", sequence.into()),
                     ("epoch", epoch.into()),
                     ("minFrames", if changed { 2 } else { 1 }.into()),
                     ("signal", signal.clone()),
-                    ("timeoutMs", 1800.into()),
+                    ("timeoutMs", if still { STILL_WAIT_MS } else { 1800 }.into()),
                 ]))
                 .into(),
         )
-        .await?;
+        .await;
+        let frame = match waited {
+            Ok(frame) => frame,
+            Err(e) => {
+                abort_check(&signal)?;
+                if !still || truth(&mailbox.error()) {
+                    return Err(e);
+                }
+                latest
+            }
+        };
         if (number(&frame, "width") / number(&frame, "height") - number(&before, "width") / number(&before, "height"))
             .abs()
             > 0.03

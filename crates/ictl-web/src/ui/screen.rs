@@ -1,7 +1,7 @@
 //! Live device screen: shows the session's current [`Frame`], maps pointer
 //! gestures to phone points and draws the external-MCP touch overlay.
 
-use super::session::{DeviceSession, Frame, LOCAL_LIVE};
+use super::session::{DeviceSession, Frame, LOCAL_LIVE, Platform};
 use super::*;
 use crate::interaction::{Pointer, Rect, to_phone_point};
 use web_sys::{Element, HtmlCanvasElement, HtmlImageElement, PointerEvent};
@@ -63,6 +63,15 @@ fn LocalLive(
         let on_size = crate::js::callback2(move |w, h| {
             let (w, h) = (w.as_f64().unwrap_or(0.0), h.as_f64().unwrap_or(0.0));
             if w > 0.0 && h > 0.0 {
+                // Android acts in the coordinates of its latest screenshot: after a turn, take one
+                if loaded.get_untracked()
+                    && d.platform.get_untracked() == Some(Platform::Android)
+                    && landscape.get_untracked() != (w > h)
+                {
+                    spawn_local(async move {
+                        let _ = d.screenshot().await;
+                    });
+                }
                 loaded.set(true);
                 landscape.set(w > h);
                 if let Some(size) = d.screen_points(w > h) {
@@ -84,7 +93,9 @@ fn LocalLive(
     let at = move |e: &PointerEvent| {
         let canvas = e.current_target()?.dyn_into::<HtmlCanvasElement>().ok()?;
         let landscape = canvas.width() > canvas.height();
-        pointer_on(e, canvas.unchecked_ref(), d.screen_points(landscape)?)
+        // before Android's first screenshot, its coordinates are the video's (both fit the same 1280 px edge)
+        let size = d.screen_points(landscape).unwrap_or((canvas.width() as f64, canvas.height() as f64));
+        pointer_on(e, canvas.unchecked_ref(), size)
     };
     view! {
         <canvas

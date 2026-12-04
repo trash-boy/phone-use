@@ -289,7 +289,7 @@ test("missing live frames and cancelled captures retire their waiters rather tha
 test("video capture options limit device-side size and rate while keeping audio and clipboard autosync disabled", async () => {
   const { createAndroidScrcpyOptions } = await import('../web/android/options.mjs');
   const options=createAndroidScrcpyOptions({video:true});
-  assert.equal(options.value.video,true);assert.equal(options.value.maxSize,1280);assert.equal(options.value.maxFps,10);
+  assert.equal(options.value.video,true);assert.equal(options.value.maxSize,1280);assert.equal(options.value.maxFps,30);
   assert.equal(options.value.audio,false);assert.equal(options.value.clipboardAutosync,false);assert.equal(options.value.sendDeviceMeta,false);
   assert.ok(options.serialize().includes('max_size=1280'));
 });
@@ -352,4 +352,56 @@ test('Android URL schemes are case insensitive while preserving the original she
     assert.equal(refused.kind, 'error'); assert.match(refused.message, /Unsupported URL scheme/);
   }
   assert.equal(commands.length, 2);
+});
+
+test('a still screen snapshots its latest video frame at once, and the live view draws every frame', async (t) => {
+  const wasm = (await import('../web/wasm.mjs')).default;
+  const saved = ['OffscreenCanvas', 'createImageBitmap'].map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.defineProperty(globalThis, 'OffscreenCanvas', {
+    configurable: true,
+    value: class {
+      constructor(width, height) { this.width = width; this.height = height; }
+      getContext() { return {drawImage() {}}; }
+    },
+  });
+  Object.defineProperty(globalThis, 'createImageBitmap', {
+    configurable: true,
+    value: async canvas => ({width: canvas.width, height: canvas.height, close() {}}),
+  });
+  t.after(() => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor); else delete globalThis[name];
+    }
+  });
+  let renderer;
+  const frame = () => { renderer.setSize(100, 200); renderer.draw({}); };
+  const capture = new wasm.AndroidVideoCapture({
+    signal: signal(),
+    controller: {resetVideo: async () => { capture.mailbox.configure(); setTimeout(() => { frame(); frame(); }, 0); }},
+    readViewport: async () => ({width: 1000, height: 2000, orientation: 0}),
+    video: {metadata: {codec: 0}, stream: new ReadableStream()},
+    decoderFactory(options) {
+      renderer = options.renderer;
+      return {writable: new WritableStream(), dispose() {}};
+    },
+    streamFactory: sink => new WritableStream(sink),
+  });
+  t.after(() => capture.close());
+  const first = await capture.snapshot(signal());
+  assert.equal(first.bitmap.width, 100);
+  const started = Date.now();
+  const still = await capture.snapshot(signal());
+  assert.equal(still.bitmap.height, 200);
+  assert.ok(Date.now() - started < 1000, 'no wait for a frame a still screen never sends');
+
+  const drawn = []; const sizes = [];
+  const canvas = {width: 0, height: 0, getContext: () => ({drawImage: source => drawn.push(source)})};
+  capture.startLive(canvas, (width, height) => sizes.push([width, height]));
+  assert.deepEqual([canvas.width, canvas.height, drawn.length], [100, 200, 1], 'the latest frame shows at once');
+  assert.deepEqual(sizes, [[100, 200]]);
+  frame();
+  assert.equal(drawn.length, 2);
+  capture.stopLive();
+  frame();
+  assert.equal(drawn.length, 2);
 });

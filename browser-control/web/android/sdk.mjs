@@ -63,6 +63,15 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     }
     // The shared Android executor (ictl-adb, as a native node runs it) on this page's ADB, video and control
     const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller });
+    // The page's live view draws scrcpy's decoded video here, without the gateway; `view` maps its pixels
+    if (target.video) {
+      const video = target.video;
+      target.session = {
+        startLive: async (canvas, onSize) => video.startLive(canvas, onSize),
+        stopLive: async () => video.stopLive(),
+        get view() { return commands.view; },
+      };
+    }
     const url = new URL("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL, so it
@@ -86,7 +95,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
   }
 }
 export async function closeDeviceRelayTarget(target) {
-  target.closed = true;
+  target.closed = true; target.session = null;
   target.abort.abort(); target.relay?.close(); target.video?.close();
   await Promise.allSettled([target.device?.close(), target.adb?.close(), target.scrcpy?.close()]);
 }

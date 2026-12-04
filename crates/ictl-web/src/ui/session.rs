@@ -375,11 +375,18 @@ impl DeviceSession {
     }
     /// Device screen size in points, oriented like the given image.
     pub fn screen_points(self, landscape: bool) -> Option<(f64, f64)> {
-        self.session.with_untracked(|s| {
-            let screen = &s["daemon"]["persisted"]["screen"];
-            let (w, h) = (screen["width"].as_f64()?, screen["height"].as_f64()?);
-            Some(if landscape { (h.max(w), h.min(w)) } else { (h.min(w), h.max(w)) })
-        })
+        let (w, h) = self
+            .session
+            .with_untracked(|s| {
+                let screen = &s["daemon"]["persisted"]["screen"];
+                Some((screen["width"].as_f64()?, screen["height"].as_f64()?))
+            })
+            .or_else(|| {
+                // Android: the executor's screenshot coordinates, which its taps take
+                let view = get(&self.local_session(), "view");
+                Some((get(&view, "width").as_f64()?, get(&view, "height").as_f64()?))
+            })?;
+        Some(if landscape { (h.max(w), h.min(w)) } else { (h.min(w), h.max(w)) })
     }
 
     /// Run a gateway operation through the shared action queue: one at a time per
@@ -507,6 +514,10 @@ impl DeviceSession {
                             reason
                         }));
                     }
+                    // the page's own live view already shows the result
+                    if self.stream.with_untracked(|u| u == LOCAL_LIVE) {
+                        return Ok(());
+                    }
                     self.accept_screen(
                         &session_id,
                         resolved(client.screen(self.lean_screen(&session_id)).into()).await?,
@@ -626,6 +637,20 @@ impl DeviceSession {
             let _ = session_id.get();
             self.stream.set(String::new());
         });
+        // An Android phone on this page shows its own decoded video at once: screenshots through the gateway
+        // would lag a second or more behind it. Once per session, so stopping it sticks.
+        let auto_live = StoredValue::new_local(String::new());
+        Effect::new(move |_| {
+            let id = session_id.get();
+            let ready = self.ready() && self.platform.get() == Some(Platform::Android);
+            if id.is_empty() || !ready || auto_live.get_value() == id || self.local_session().is_null() {
+                return;
+            }
+            auto_live.set_value(id);
+            if untrack(|| self.stream.get().is_empty()) {
+                self.stream.set(LOCAL_LIVE.into());
+            }
+        });
         // Show every task observation as the model receives it. While a task owns the
         // device, `/preview` returns the gateway's cached observation without a capture.
         // When the task ends, one on-demand frame shows the final result.
@@ -722,6 +747,8 @@ impl DeviceSession {
                     // iPhone captures are explicit or task-driven; idle status polling
                     // must not create screenshot traffic on the shared USB link.
                     ("screenshots", (untrack(|| self.platform.get()) == Some(Platform::Android)).into()),
+                    // nor while the page shows the phone's own video
+                    ("previewActive", callback(move |_| self.stream.with_untracked(|u| u == LOCAL_LIVE).into())),
                     (
                         "onScreen",
                         callback(move |image| {

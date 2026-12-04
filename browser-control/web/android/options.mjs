@@ -6,7 +6,7 @@ export function createAndroidScrcpyOptions({ video = false } = {}) {
     video,
     videoCodec: "h264",
     maxSize: 1280,
-    maxFps: 10,
+    maxFps: 30,
     videoBitRate: 2_000_000,
     scid: Math.floor(Math.random() * 0x7fffffff).toString(16),
     audio: false,
