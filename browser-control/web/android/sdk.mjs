@@ -67,7 +67,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     if (target.video) {
       const video = target.video;
       target.session = {
-        startLive: async (canvas, onSize) => video.startLive(canvas, onSize),
+        startLive: async (canvas, onSize, onEnd) => video.startLive(canvas, onSize, onEnd),
         stopLive: async () => video.stopLive(),
         get view() { return commands.view; },
       };

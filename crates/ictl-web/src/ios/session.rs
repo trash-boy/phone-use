@@ -250,6 +250,14 @@ pub struct IosSession {
     alive: Rc<Cell<bool>>,
     /// bumped by every start/stop of the live view: a running viewer loop exits when it changes
     live: Rc<Cell<u32>>,
+    /// The screen in points at the latest request: the live view maps gestures through it
+    points: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+/// `status()["screen"]` as `(width, height)` points
+fn screen_points(e: &Executor) -> Option<(f64, f64)> {
+    let status = e.status();
+    Some((status["screen"]["width"].as_f64()?, status["screen"]["height"].as_f64()?))
 }
 
 impl IosSession {
@@ -277,6 +285,7 @@ impl IosSession {
             executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
             alive: Rc::new(Cell::new(true)),
             live: Rc::new(Cell::new(0)),
+            points: Rc::new(Cell::new(None)),
         };
         session.maintain_loop();
         session
@@ -309,7 +318,7 @@ impl IosSession {
     /// `ictl_protocol::Response` JSON. Requests run one at a time, in order. An aborted `signal` before the start
     /// skips it; a running one finishes (actions on a phone can't be half-undone)
     pub fn execute(&self, request: JsValue, signal: JsValue) -> Promise {
-        let executor = self.executor.clone();
+        let (executor, points) = (self.executor.clone(), self.points.clone());
         future_to_promise(async move {
             js::abort_check(&signal)?;
             let value: serde_json::Value =
@@ -317,7 +326,9 @@ impl IosSession {
             let mut guard = executor.lock().await;
             js::abort_check(&signal)?;
             let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
-            Ok(e.handle_json(value).await)
+            let response = e.handle_json(value).await;
+            points.set(screen_points(e).or(points.get()));
+            Ok(response)
         })
     }
 
@@ -406,10 +417,22 @@ impl IosSession {
     /// Shows the phone's own screen video (hardware HEVC from the HID session's media stream) on `canvas`,
     /// decoded by WebCodecs in this page: ~60 fps, nothing crosses the WAN. Resolves once the decoder is
     /// configured; rejects if the browser can't decode HEVC (then fall back to screenshots).
-    /// `on_frame(width, height)` (optional) is called when the picture size changes. Rejects on a WDA session.
+    /// `on_size(width, height)` (optional) is called when the picture size changes, `on_end()` (optional) if the
+    /// video stops by itself (not by `stopLive`). Rejects on a WDA session.
+    /// The screen in points (`{width, height}`, as turned at the latest request), or null before the first:
+    /// the live view's gestures map through it
+    #[wasm_bindgen(getter)]
+    pub fn view(&self) -> JsValue {
+        match self.points.get() {
+            Some((width, height)) => js::json(serde_json::json!({"width": width, "height": height})),
+            None => JsValue::NULL,
+        }
+    }
+
     #[wasm_bindgen(js_name = startLive)]
-    pub fn start_live(&self, canvas: JsValue, on_size: JsValue) -> Promise {
+    pub fn start_live(&self, canvas: JsValue, on_size: JsValue, on_end: JsValue) -> Promise {
         let (executor, alive, live) = (self.executor.clone(), self.alive.clone(), self.live.clone());
+        let points = self.points.clone();
         let generation = live.get().wrapping_add(1);
         live.set(generation);
         future_to_promise(async move {
@@ -421,7 +444,9 @@ impl IosSession {
             }
             let feed = {
                 let mut guard = executor.lock().await;
-                let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?.native()?;
+                let session = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
+                points.set(screen_points(session).or(points.get()));
+                let e = session.native()?;
                 e.set_live_viewers(1);
                 e.screen_feed().await.map_err(js::error)?
             };
@@ -456,10 +481,15 @@ impl IosSession {
                     JsValue::UNDEFINED
                 })
             };
-            let decoder = js::ctor("VideoDecoder", &[js::obj(&[("output", output), ("error", error)])])?;
+            // a decoder that failed is closed for good: the loop makes a new one
+            let make =
+                move || js::ctor("VideoDecoder", &[js::obj(&[("output", output.clone()), ("error", error.clone())])]);
+            let mut decoder = make()?;
             let (live_loop, executor_loop) = (live.clone(), executor.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 let mut configured = false;
+                // frames were dropped: the deltas until the next keyframe refer to pictures the decoder lacks
+                let mut need_key = false;
                 let mut timestamp = 0f64;
                 while alive.get() && live_loop.get() == generation {
                     let frame = match ictl_rt::time::timeout(Duration::from_secs(2), frames.recv()).await {
@@ -470,16 +500,26 @@ impl IosSession {
                         Ok(Ok(f)) => f,
                         Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
                             // fell behind: drop to the next keyframe
-                            configured = configured && !failed.get();
+                            need_key = true;
                             feed.request_keyframe();
                             continue;
                         }
                         Ok(Err(_)) => break, // the media stream stopped (HID session closed)
                     };
                     if failed.get() {
-                        let _ = js::call(&decoder, "reset", &[]);
+                        let _ = js::call(&decoder, "close", &[]);
+                        decoder = match make() {
+                            Ok(d) => d,
+                            Err(_) => break,
+                        };
                         failed.set(false);
                         configured = false;
+                    }
+                    if need_key {
+                        if !frame.key {
+                            continue;
+                        }
+                        need_key = false;
                     }
                     if !configured {
                         if !frame.key {
@@ -494,6 +534,8 @@ impl IosSession {
                     }
                     // a decoder that queues up is behind the phone: skip to the next keyframe
                     if js::number(&decoder, "decodeQueueSize") > 4.0 && !frame.key {
+                        need_key = true;
+                        feed.request_keyframe();
                         continue;
                     }
                     timestamp += 16_666.0;
@@ -510,10 +552,14 @@ impl IosSession {
                     }
                 }
                 let _ = js::call(&decoder, "close", &[]);
-                if live_loop.get() == generation
-                    && let Some(e) = executor_loop.lock().await.as_mut()
-                {
-                    e.set_live_viewers(0);
+                if live_loop.get() == generation {
+                    if let Some(e) = executor_loop.lock().await.as_mut() {
+                        e.set_live_viewers(0);
+                    }
+                    // stopped by itself (the media stream or the decoder): the page goes back to screenshots
+                    if on_end.is_function() {
+                        let _ = js::apply(&on_end, &JsValue::NULL, &[]);
+                    }
                 }
             });
             Ok(JsValue::UNDEFINED)

@@ -229,7 +229,18 @@ struct Live {
     canvas: JsValue,
     context: JsValue,
     on_size: JsValue,
+    /// Called once if the video stops on its own (the page then shows screenshots again)
+    on_end: JsValue,
     size: (f64, f64),
+}
+/// The live view of a video that failed or ended: tells the page once
+fn end_live(inner: &Rc<RefCell<Video>>) {
+    let live = inner.borrow_mut().live.take();
+    if let Some(live) = live
+        && live.on_end.is_function()
+    {
+        let _ = apply(&live.on_end, &JsValue::NULL, &[]);
+    }
 }
 impl Live {
     /// Copies `source` (the capture canvas) onto the shown canvas, resizing it first. Returns the call that tells
@@ -323,7 +334,10 @@ impl AndroidVideoCapture {
                         }
                         mailbox.publish(draw_canvas.clone())
                     }
-                    Err(error) => mailbox.fail(error),
+                    Err(error) => {
+                        mailbox.fail(error);
+                        end_live(&inner);
+                    }
                 }
             }
             JsValue::UNDEFINED
@@ -368,6 +382,7 @@ impl AndroidVideoCapture {
             if let Some(inner) = weak.upgrade() {
                 let mailbox = inner.borrow().mailbox.clone();
                 mailbox.fail(error("Android video stream ended"));
+                end_live(&inner);
             }
             JsValue::UNDEFINED
         });
@@ -381,6 +396,7 @@ impl AndroidVideoCapture {
                 let abort = i.abort.clone();
                 drop(i);
                 mailbox.fail(e);
+                end_live(&inner);
                 if !closed {
                     let sink = call(&options, "streamFactory", &[obj(&[("write", callback(|_| JsValue::UNDEFINED))])])
                         .unwrap_or_default();
@@ -420,18 +436,18 @@ impl AndroidVideoCapture {
         future_to_promise(async move { this.snapshot_inner(signal).await })
     }
     /// Shows the phone's screen on `canvas` (a page `<canvas>`) as scrcpy's video decodes it, in this page:
-    /// nothing crosses the gateway. `on_size(width, height)` is called when the picture size changes. The
-    /// latest frame is drawn at once, so a still screen shows too.
+    /// nothing crosses the gateway. `on_size(width, height)` is called when the picture size changes, `on_end()`
+    /// if the video fails or ends. The latest frame is drawn at once, so a still screen shows too.
     #[wasm_bindgen(js_name=startLive)]
-    pub fn start_live(&self, canvas: JsValue, on_size: JsValue) -> Result<(), JsValue> {
-        if self.closed() {
+    pub fn start_live(&self, canvas: JsValue, on_size: JsValue, on_end: JsValue) -> Result<(), JsValue> {
+        if self.closed() || truth(&self.mailbox().error()) {
             return Err(error("Android video closed"));
         }
         let context = call(&canvas, "getContext", &["2d".into(), json(serde_json::json!({"alpha":false}))])?;
         if !truth(&context) {
             return Err(error("Android live canvas unavailable"));
         }
-        let mut live = Live { canvas, context, on_size, size: (0.0, 0.0) };
+        let mut live = Live { canvas, context, on_size, on_end, size: (0.0, 0.0) };
         let latest = self.mailbox().latest();
         let resized = truth(&latest).then(|| live.show(&get(&latest, "canvas"))).flatten();
         self.inner.borrow_mut().live = Some(live);

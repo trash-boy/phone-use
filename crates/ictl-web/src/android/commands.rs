@@ -205,6 +205,8 @@ impl Images for BrowserHost {
 pub struct AndroidCommands {
     host: BrowserHost,
     executor: Rc<Mutex<AndroidExecutor<BrowserHost, BrowserHost>>>,
+    /// The executor's view after its latest request: readable while the next one runs
+    view: Rc<Cell<Option<ictl_adb::View>>>,
 }
 
 #[wasm_bindgen]
@@ -217,14 +219,13 @@ impl AndroidCommands {
             clipboard_sequence: Cell::new(1),
         }));
         let executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
-        Self { host, executor: Rc::new(Mutex::new(executor)) }
+        Self { host, executor: Rc::new(Mutex::new(executor)), view: Rc::new(Cell::new(None)) }
     }
 
     /// The latest screenshot's coordinate space (`{width, height, nativeWidth, nativeHeight, orientation}`), or null
     #[wasm_bindgen(getter)]
     pub fn view(&self) -> JsValue {
-        let Some(executor) = self.executor.try_lock() else { return JsValue::NULL };
-        match executor.view() {
+        match self.view.get() {
             Some(v) => json(serde_json::json!({"width":v.width,"height":v.height,"nativeWidth":v.native_width,
                 "nativeHeight":v.native_height,"orientation":v.orientation})),
             None => JsValue::NULL,
@@ -244,6 +245,7 @@ impl AndroidCommands {
             *this.host.0.signal.borrow_mut() = signal.clone();
             let response = executor.handle_json(request).await;
             let timing = executor.take_timing();
+            this.view.set(executor.view());
             drop(executor);
             abort_check(&signal)?;
             let response = json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?);

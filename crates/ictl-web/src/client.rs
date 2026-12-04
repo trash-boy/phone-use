@@ -601,8 +601,14 @@ impl BrowserClient {
         }
         let fetch = self.inner.borrow().fetch.clone();
         let response = resolved(apply(&fetch, &global(), &[format!("{base}{route}").into(), options])?).await?;
-        let value = invoke(&response, "json", &[]).await?;
-        if !truth(&get(&response, "ok")) {
+        let ok = truth(&get(&response, "ok"));
+        // an error page (a proxy's HTML) isn't JSON: its status still tells what happened
+        let value = match invoke(&response, "json", &[]).await {
+            Ok(value) => value,
+            Err(e) if ok => return Err(e),
+            Err(_) => JsValue::NULL,
+        };
+        if !ok {
             let status = get(&response, "status");
             let m = text(&value, "error");
             let e =
@@ -654,8 +660,13 @@ impl BrowserClient {
         future_to_promise(async move {
             let result = async {
                 let response = resolved(response?).await?;
-                let value = invoke(&response, "json", &[]).await?;
-                if !truth(&get(&response, "ok")) {
+                let ok = truth(&get(&response, "ok"));
+                let value = match invoke(&response, "json", &[]).await {
+                    Ok(value) => value,
+                    Err(e) if ok => return Err(e),
+                    Err(_) => JsValue::NULL,
+                };
+                if !ok {
                     let e = error(if text(&value, "error").is_empty() {
                         format!("请求失败（{}）", number(&response, "status"))
                     } else {

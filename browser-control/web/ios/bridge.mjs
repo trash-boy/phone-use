@@ -307,7 +307,10 @@ export async function openWdaSession(ios, { progress, log, isClosed = () => fals
   for (;;) {
     const status = await session.status();
     if (status?.state === "ready") return session;
-    if (isClosed()) throw new Error("连接已取消");
+    if (isClosed()) {
+      await session.close().catch(() => {});
+      throw new Error("连接已取消");
+    }
     const message =
       status?.deviceState === "needs_automation_pin"
         ? "请在手机上输入锁屏密码，允许「UI 自动化」（手机重启后需要一次）"

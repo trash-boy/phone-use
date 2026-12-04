@@ -842,7 +842,8 @@ impl Drop for MuxStream {
         if let Some(st) = inner.streams.get_mut(&self.sport) {
             st.local_closed = true;
             st.wake_all();
-            if st.phase == Phase::Closed {
+            // a reset still to send keeps the stream until the pump sends it
+            if st.phase == Phase::Closed && !st.reset_pending {
                 inner.streams.remove(&self.sport);
             }
         }

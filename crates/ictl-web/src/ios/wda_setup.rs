@@ -51,6 +51,10 @@ impl Inner {
             return Err(js::error("iOS setup closed"));
         }
         let mut guard = self.tunnel.lock().await;
+        // closed while this call waited for the lock: a tunnel opened now would outlive the setup
+        if self.closed.get() {
+            return Err(js::error("iOS setup closed"));
+        }
         if guard.is_none() {
             *guard = Some(self.device.open_tunnel().await.map_err(|e| js::error(e.to_string()))?);
         }

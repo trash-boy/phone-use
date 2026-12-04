@@ -447,6 +447,23 @@ impl DeviceSession {
         let Some(command) = pointer_command(start, end) else {
             return Ok(());
         };
+        let done = self.send_gesture(&command).await;
+        // Android refuses coordinates from before the screen turned (nothing was sent): the live view already shows
+        // the turned screen, so a screenshot updates the coordinates and the gesture goes again
+        let turned = |e: &String| e.contains("方向或尺寸已变化") || e.contains("screen turned");
+        match done {
+            Err(e)
+                if turned(&e)
+                    && self.platform.get_untracked() == Some(Platform::Android)
+                    && self.stream.with_untracked(|u| u == LOCAL_LIVE) =>
+            {
+                self.screenshot().await?;
+                self.send_gesture(&command).await
+            }
+            other => other,
+        }
+    }
+    async fn send_gesture(self, command: &Value) -> Result<(), String> {
         let args = &command["args"];
         let n = |key: &str| args[key].as_f64().unwrap_or_default();
         match command["tool"].as_str() {
@@ -544,7 +561,14 @@ impl DeviceSession {
         Ok(())
     }
     pub fn stop_live(self) {
+        let was_live = self.stream.with_untracked(|u| u == LOCAL_LIVE);
         self.stream.set(String::new());
+        // the shown screenshot is from before the live view (commands skip theirs meanwhile): take a fresh one
+        if was_live && untrack(|| self.can_control()) {
+            spawn_local(async move {
+                let _ = self.screenshot().await;
+            });
+        }
         let local = self.client().local_session();
         if !local.is_null()
             && let Ok(pending) = crate::js::call(&local, "stopLive", &[])

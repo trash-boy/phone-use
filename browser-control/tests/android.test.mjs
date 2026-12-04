@@ -404,4 +404,10 @@ test('a still screen snapshots its latest video frame at once, and the live view
   capture.stopLive();
   frame();
   assert.equal(drawn.length, 2);
+  let ended = 0;
+  capture.startLive(canvas, () => {}, () => ended++);
+  renderer.setSize(100, 200);
+  capture.close();
+  assert.equal(ended, 0, 'closing the session is not the video failing');
+  assert.throws(() => capture.startLive(canvas, () => {}, () => {}), /closed/);
 });

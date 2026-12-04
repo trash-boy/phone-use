@@ -80,8 +80,16 @@ fn LocalLive(
             }
             JsValue::UNDEFINED
         });
+        // the video stopped by itself (decoder error, stream ended): back to screenshots
+        let on_end = crate::js::callback(move |_| {
+            if d.live() {
+                c.toast("实时画面中断，已改回截图".to_string(), true);
+                d.stop_live();
+            }
+            JsValue::UNDEFINED
+        });
         let canvas: JsValue = canvas.into();
-        if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size]) {
+        if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size, on_end]) {
             spawn_local(async move {
                 if let Err(e) = crate::js::resolved(pending).await {
                     c.toast(format!("实时画面不可用：{}", crate::js::message(&e)), true);
@@ -90,11 +98,29 @@ fn LocalLive(
             });
         }
     });
+    // unmounted without `stop_live` (another session, a cleared frame): the session stops drawing too
+    on_cleanup(move || {
+        let session = d.local_session();
+        if !session.is_null()
+            && let Ok(pending) = crate::js::call(&session, "stopLive", &[])
+        {
+            spawn_local(async move {
+                let _ = crate::js::resolved(pending).await;
+            });
+        }
+    });
     let at = move |e: &PointerEvent| {
         let canvas = e.current_target()?.dyn_into::<HtmlCanvasElement>().ok()?;
         let landscape = canvas.width() > canvas.height();
-        // before Android's first screenshot, its coordinates are the video's (both fit the same 1280 px edge)
-        let size = d.screen_points(landscape).unwrap_or((canvas.width() as f64, canvas.height() as f64));
+        // before Android's first request its coordinates are the video's (both fit the same 1280 px edge); iOS
+        // video is in pixels, not the points it acts in, so it waits for its screen size
+        let size = match d.screen_points(landscape) {
+            Some(size) => size,
+            None if d.platform.get_untracked() == Some(Platform::Android) => {
+                (canvas.width() as f64, canvas.height() as f64)
+            }
+            None => return None,
+        };
         pointer_on(e, canvas.unchecked_ref(), size)
     };
     view! {
