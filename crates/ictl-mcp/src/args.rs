@@ -266,7 +266,7 @@ pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
                 match a.get("then_region") {
                     None => None,
                     Some(v) => {
-                        let xs: Option<Vec<f64>> = v.as_array().map(|arr| arr.iter().filter_map(number).collect());
+                        let xs: Option<Vec<f64>> = v.as_array().and_then(|arr| arr.iter().map(number).collect());
                         match xs.as_deref() {
                             Some([x, y, w, h]) if *w > 0.0 && *h > 0.0 => Some((*x, *y, *w, *h)),
                             _ => return Err(ictl_l10n::tr!(

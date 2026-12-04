@@ -416,6 +416,7 @@ impl Request {
                     | Self::Observe { .. }
                     | Self::ListElements { .. }
                     | Self::WaitFor { .. }
+                    | Self::WaitForDisappearance { .. }
                     | Self::UnlockReset
                     | Self::UnlockResetDevice { .. }
                     | Self::Resign { .. }

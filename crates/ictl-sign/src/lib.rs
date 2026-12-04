@@ -301,15 +301,33 @@ impl AccountDir {
     }
 
     /// 本机签名私钥（`keys/<团队>/key.pem`）的公钥，PKCS#1 DER，可以和 [`certificate_public_key`] 比。还没签过名时为空
+    /// With a shared signing root (`ICTL_SIGNING_ROOT`) new keys are written there, so it is read too.
     pub fn local_public_keys(&self) -> Vec<Vec<u8>> {
-        let Ok(dirs) = std::fs::read_dir(self.dir.join("keys")) else { return Vec::new() };
-        dirs.flatten()
+        let mut roots = vec![self.dir.join("keys")];
+        // the shared root is per account: the selected one's (its ADSID in accounts.json)
+        let selected = std::fs::read(self.store_path())
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .and_then(|v| {
+                let id = v["selected_account"].as_str()?;
+                v["accounts"][id]["adsid"].as_str().map(str::to_owned)
+            });
+        if let Some(shared) = selected.as_deref().and_then(signing_cache::shared_root) {
+            roots.push(shared.join("keys"));
+        }
+        let mut keys: Vec<Vec<u8>> = roots
+            .iter()
+            .filter_map(|root| std::fs::read_dir(root).ok())
+            .flat_map(|dirs| dirs.flatten())
             .filter_map(|e| {
                 let pem = std::fs::read_to_string(e.path().join("key.pem")).ok()?;
                 let key = rsa::RsaPrivateKey::from_pkcs8_pem(&pem).ok()?;
                 Some(key.to_public_key().to_pkcs1_der().ok()?.as_bytes().to_vec())
             })
-            .collect()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
     }
 
     /// 当前选中账号的邮箱
@@ -450,9 +468,8 @@ impl Session {
         let team = &self.team_id;
         let new_id = if orig.ends_with(&format!(".{team}")) { orig.clone() } else { format!("{orig}.{team}") };
 
-        // 证书必须在申请描述文件之前定下来：本地没有私钥时这里会吊销旧证书、新建一张，
-        // 而描述文件只包含生成那一刻团队里有效的证书，先拿描述文件会装不上（0xe8008015）。
-        // 证书满了要吊销旧的之前 plume 调这个回调（返回 true 继续），记下来告诉调用方
+        // 证书必须在申请描述文件之前定下来：本地没有私钥时这里新建一张（证书满了就报错，从不吊销），
+        // 而描述文件只包含生成那一刻团队里有效的证书，先拿描述文件会装不上（0xe8008015）
         let revoked_certificate = false;
         let lock = self.dir.lock().await?;
         let cache = signing_cache::Cache::from_env(&self.dir.dir, &self.account_id, team)?;

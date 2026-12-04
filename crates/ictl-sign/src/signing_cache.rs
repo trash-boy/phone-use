@@ -64,6 +64,11 @@ impl Cache {
         Ok(Self { root, candidates })
     }
 }
+/// Where [`Cache::from_env`] puts this account's signing material when a shared root is set (nothing is created)
+pub(super) fn shared_root(account_id: &str) -> Option<PathBuf> {
+    let shared = std::env::var_os(ictl_protocol::env::SIGNING_ROOT).map(PathBuf::from)?;
+    Some(shared.join(hex::encode(Sha256::digest(account_id.as_bytes()))))
+}
 fn reject_symlinks(path: &Path) -> std::io::Result<()> {
     for part in path.ancestors() {
         if part.as_os_str().is_empty() {

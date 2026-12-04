@@ -327,7 +327,25 @@ fn first_text(result: &CallToolResult) -> Option<String> {
     })
 }
 
+/// The bounds the strict parser (`ArgPolicy::Strict`, the command API's) holds remote input to, for requests the
+/// MCP parser built: no text past `MAX_TEXT` or with NUL, no fractional number (coordinates, seconds) past
+/// `MAX_COORDINATE` (integers are counts and times the parser bounds itself)
+fn within_bounds(value: &Value) -> Result<(), String> {
+    use ictl_protocol::tools::{MAX_COORDINATE, MAX_TEXT};
+    match value {
+        Value::String(s) if s.len() > MAX_TEXT => Err(format!("Text over {MAX_TEXT} bytes")),
+        Value::String(s) if s.contains('\0') => Err("Text with a NUL character".into()),
+        Value::Number(n) if n.is_f64() && n.as_f64().is_some_and(|f| !f.is_finite() || f.abs() > MAX_COORDINATE) => {
+            Err(format!("Number out of range: {n}"))
+        }
+        Value::Array(items) => items.iter().try_for_each(within_bounds),
+        Value::Object(fields) => fields.values().try_for_each(within_bounds),
+        _ => Ok(()),
+    }
+}
+
 fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), String> {
+    within_bounds(&serde_json::to_value(req).map_err(|e| e.to_string())?)?;
     match req {
         Request::OpenUrl { url } => {
             if url.is_empty() || url.len() > MAX_URL_LEN || url.chars().any(char::is_control) {
@@ -340,6 +358,11 @@ fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), Stri
             if !REMOTE_URL_SCHEMES.contains(&scheme.as_str()) {
                 return Err(format!("Unsupported URL scheme '{scheme}'; allowed: {}", REMOTE_URL_SCHEMES.join(", ")));
             }
+            if ["http", "https"].contains(&scheme.as_str())
+                && reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::is_empty)) != Some(false)
+            {
+                return Err("Invalid URL: no host".into());
+            }
         }
         Request::PressButton { button } if platform == Platform::Ios && button == "back" => {
             return Err("Back is supported on Android only".into());
@@ -347,6 +370,20 @@ fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), Stri
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn remote_requests_are_held_to_the_strict_bounds() {
+    let tap = |x: f64| Request::Tap { x, y: 10.0, count: 1 };
+    assert!(validate_remote_request(&tap(10.0), Platform::Android).is_ok());
+    assert!(validate_remote_request(&tap(1e300), Platform::Android).is_err());
+    let typed = |text: &str| Request::TypeText { text: text.into(), submit: false };
+    assert!(validate_remote_request(&typed("a\0b"), Platform::Android).is_err());
+    assert!(validate_remote_request(&typed(&"x".repeat(20_000)), Platform::Android).is_err());
+    let url = |url: &str| Request::OpenUrl { url: url.into() };
+    assert!(validate_remote_request(&url("https://example.com/a"), Platform::Android).is_ok());
+    assert!(validate_remote_request(&url("https:"), Platform::Android).is_err());
 }
 
 fn platform_label(platform: Platform) -> &'static str {
