@@ -233,7 +233,7 @@ contract('provider model catalog is cached and each task keeps its own validated
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'codex/default', LLM_API_KEY: 'fixture-catalog-key' });
   const configs = await Promise.all(Array.from({ length: 6 }, async () => (await app.api('/api/config')).json()));
-  for (const config of configs) assert.deepEqual(config, { backend: 'openai', aiReady: true, model: 'codex/default', models: ['codex/default', 'other/text', 'other/vision'] });
+  for (const config of configs) assert.deepEqual(config, { backend: 'openai', aiReady: true, model: 'codex/default', models: ['codex/default', 'other/text', 'other/vision'], build: 'dev' });
   assert.equal(catalogCalls, 1); assert.ok(!JSON.stringify(configs).includes('fixture-catalog-key'));
   const first = await app.session(); await peer(t, first); await ready(app, first);
   const second = await app.session({ device: { ...device, serialNumber: '00008110-001234567890001F' } });

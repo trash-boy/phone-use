@@ -115,6 +115,11 @@ fn Workspace(c: Console) -> impl IntoView {
                 <div class="brand">
                     <span class="brand-mark"><Icon name="phone" /></span>
                     <h1>"设备工作台"</h1>
+                    <span class="build-tag" title=move || {
+                        let server = c.server_build.get();
+                        if server.is_empty() { format!("页面版本 {}", crate::BUILD) }
+                        else { format!("页面版本 {}，服务器版本 {server}", crate::BUILD) }
+                    }>{crate::BUILD}</span>
                 </div>
                 <span class=move || format!("status-pill {}", d.state.with(|s| s.tone())) role="status">
                     <span class="dot" aria-hidden="true" />
@@ -135,6 +140,18 @@ fn Workspace(c: Console) -> impl IntoView {
                     </button>
                 </div>
             </header>
+            <Show when=move || c.stale()>
+                <div class="stale-banner" role="alert">
+                    <span>{move || format!(
+                        "页面是旧版本（{}），服务器已更新到 {}。请刷新页面后重新连接手机，否则手机仍按旧代码运行。",
+                        crate::BUILD,
+                        c.server_build.get()
+                    )}</span>
+                    <button class="button" on:click=move |_| {
+                        let _ = crate::js::call(&crate::js::get(&crate::js::global(), "location"), "reload", &[]);
+                    }>"刷新页面"</button>
+                </div>
+            </Show>
             <mcp::TakeoverBanner c />
             <main class="workspace" id="workspace" tabindex="-1">
                 <stage::Stage c />

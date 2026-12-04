@@ -120,6 +120,17 @@ async fn screenshots_are_scaled_to_points() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn requests_report_their_timings() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let _ = e.take_timing();
+    run(&mut e, Request::Screenshot { region: None }).await;
+    let t = e.take_timing();
+    assert!(t.contains("get_screenshot=1x") && t.contains("encode=1x"), "{t}");
+    assert_eq!(e.take_timing(), "");
+}
+
+#[tokio::test]
 async fn elements_are_listed_from_the_source() {
     let w = wda();
     let mut e = ready(&w).await;

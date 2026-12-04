@@ -35,6 +35,13 @@ use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+/// The source revision this gateway (and the page served with it) was built from (`ICTL_BUILD_REVISION` at build
+/// time; `dev` otherwise)
+pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
+    Some(v) => v,
+    None => "dev",
+};
+
 pub struct Config {
     pub token: String,
     pub origins: HashSet<String>,
@@ -856,6 +863,20 @@ impl Session {
             "DeviceHello identity mismatch"
         );
         anyhow::ensure!(device.platform == self.device.platform, "Device platform mismatch");
+        // which page build drives the device: an old tab left open keeps its old device code
+        let client_build: String = hello_json["build"]
+            .as_str()
+            .unwrap_or("unknown")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            .take(40)
+            .collect();
+        eprintln!(
+            "{} event=device_hello session={} client_build={client_build} server_build={BUILD}{}",
+            chrono::Utc::now().to_rfc3339(),
+            self.id,
+            if client_build == BUILD { "" } else { " stale_client=true" }
+        );
         self.hello.cancel();
         let controller = BrowserController::new(
             self.device.platform,
@@ -1146,7 +1167,10 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         return Ok(response);
     }
     if method == Method::GET && path == "/api/config" {
-        return Ok(reply(200, g.model.configuration().await));
+        let mut config = g.model.configuration().await;
+        // the page compares it with its own build: an open tab older than the server says to reload
+        config["build"] = json!(BUILD);
+        return Ok(reply(200, config));
     }
     if let Some(response) = crate::static_files::serve(&g.config.web_dist, &method, &path).await {
         return Ok(response);

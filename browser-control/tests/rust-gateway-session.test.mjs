@@ -31,7 +31,7 @@ contract('preview avoids accessibility snapshots and observation bounds slow ele
 
 contract('Rust entry point preserves auth, normalized identities, setup, screenshots and command deduplication', async t => {
   const app = await harness(t);
-  assert.deepEqual(await (await app.api('/api/config')).json(), { backend: 'openai', aiReady: false, model: null });
+  assert.deepEqual(await (await app.api('/api/config')).json(), { backend: 'openai', aiReady: false, model: null, build: 'dev' });
   assert.equal((await app.api('/api/sessions', 'bad', { device })).status, 401);
   assert.equal((await app.api('/api/config', token, undefined, { Origin: 'https://evil.test' })).status, 403);
   const s = await app.session({ device: { ...device, serialNumber: device.serialNumber.replace('-', '').toLowerCase() + '\0\0' } });
@@ -210,7 +210,7 @@ contract('gateway refuses to start without a controller secret and never prints 
   const [code] = await once(missing, 'exit');
   assert.notEqual(code, 0); assert.match(stderr, /CONTROL_ACCESS_TOKEN required/);
   const app = await harness(t);
-  assert.deepEqual(await (await fetch(app.base + '/api/config')).json(), { backend: 'openai', aiReady: false, model: null });
+  assert.deepEqual(await (await fetch(app.base + '/api/config')).json(), { backend: 'openai', aiReady: false, model: null, build: 'dev' });
   assert.ok(!app.output().includes(token) && !app.logs().includes(token));
 });
 

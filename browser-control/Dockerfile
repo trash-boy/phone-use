@@ -20,6 +20,9 @@ COPY apps/ ./apps/
 COPY vendor/ ./vendor/
 # The CLI embeds the settings template (apps/iphone-control/src/envfile.rs).
 COPY packaging/env.example ./packaging/env.example
+# The source revision (the deploy passes the commit): /api/config reports it and the page compares it with its
+# own, so a tab left open across a deploy says to reload. Only the crates reading it rebuild when it changes
+ARG ICTL_BUILD_REVISION=dev
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
@@ -51,6 +54,7 @@ COPY browser-control/scripts/build-wasm.sh browser-control/scripts/build-wasm.sh
 # The WASM build has its own target cache (separate id and CARGO_TARGET_DIR), so
 # it never reuses artifacts written by the native rust-build stage above.
 ENV CARGO_TARGET_DIR=/src/target-wasm
+ARG ICTL_BUILD_REVISION=dev
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=phone-use-wasm-target,target=/src/target-wasm,sharing=locked \

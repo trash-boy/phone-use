@@ -31,6 +31,9 @@ pub struct Console {
     pub ai: RwSignal<Value>,
     pub config_error: RwSignal<String>,
     pub config_revision: RwSignal<u64>,
+    /// The server's build (`/api/config`'s `build`), checked again every minute: another than this page's means
+    /// the page is stale
+    pub server_build: RwSignal<String>,
     /// `session/task` whose stop request is in flight.
     pub stop_key: RwSignal<String>,
     pub tab: RwSignal<Tab>,
@@ -88,6 +91,7 @@ impl Console {
             ai: RwSignal::new(Value::Null),
             config_error: RwSignal::new(String::new()),
             config_revision: RwSignal::new(0),
+            server_build: RwSignal::new(String::new()),
             stop_key,
             tab: RwSignal::new(Tab::Task),
             sheet_expanded: RwSignal::new(false),
@@ -95,6 +99,7 @@ impl Console {
             next_toast,
         };
         console.watch_config();
+        console.watch_build();
         console
     }
 
@@ -227,10 +232,40 @@ impl Console {
                     return;
                 }
                 match result {
-                    Ok(value) => self.ai.set(value_from_js(value)),
+                    Ok(value) => {
+                        let value = value_from_js(value);
+                        if let Some(build) = value["build"].as_str() {
+                            self.server_build.set(build.to_owned());
+                        }
+                        self.ai.set(value)
+                    }
                     Err(_) => self.config_error.set("无法读取服务器配置，请检查地址和服务状态。".into()),
                 }
             });
+        });
+    }
+}
+
+impl Console {
+    /// Whether the server runs another build than this page (an open tab across a deploy): the page should be
+    /// reloaded, its device code is the old one
+    pub fn stale(self) -> bool {
+        self.server_build.with(|b| !b.is_empty() && b != crate::BUILD && crate::BUILD != "dev")
+    }
+
+    /// Reads the server's build every minute (a tab stays open for hours; deploys happen meanwhile)
+    fn watch_build(self) {
+        spawn_local(async move {
+            loop {
+                let _ = resolved(timeout(60_000.0).into()).await;
+                let base = self.base.get_untracked();
+                if let Ok(value) = resolved(self.device.client().config(Some(base)).into()).await
+                    && let Some(build) = value_from_js(value)["build"].as_str()
+                    && self.server_build.get_untracked() != build
+                {
+                    self.server_build.set(build.to_owned());
+                }
+            }
         });
     }
 }

@@ -15,6 +15,15 @@ pub fn encode_frame(kind: f64, id: Option<f64>, value: JsValue) -> Result<Uint8A
         return Err(error("Invalid relay header"));
     }
     let value = if value.is_undefined() { JsValue::NULL } else { value };
+    // The device hello says which page build drives the device (the gateway logs it: a tab left open keeps its
+    // old device code after a deploy)
+    let value = if kind == 1.0 && value.is_object() {
+        let copy = crate::js::copy(&value);
+        crate::js::set(&copy, "build", &crate::BUILD.into());
+        copy
+    } else {
+        value
+    };
     let payload = js_sys::JSON::stringify(&value)?.as_string().unwrap_or_default().into_bytes();
     if payload.len() > MAX {
         return Err(error("Android relay payload too large"));
