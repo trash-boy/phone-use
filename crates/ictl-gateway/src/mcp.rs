@@ -279,6 +279,47 @@ fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
     }
 }
 
+/// One line per MCP tool call: which call of the session, the tool, how long it took, which device requests it
+/// made (their `event=device_request id=`s) and how long since the previous call ended (the agent's own time:
+/// its model, its network). Names only, no argument values
+#[allow(clippy::too_many_arguments)]
+fn log_tool_call(
+    session: &crate::gateway::Session,
+    name: &str,
+    args: &Map<String, Value>,
+    call_no: u64,
+    since_prev: Option<u128>,
+    first_request: Option<u32>,
+    started: Instant,
+    ok: bool,
+) {
+    let end = Instant::now();
+    session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = Some(end);
+    let tool: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(48).collect();
+    let then: String = args
+        .get("then")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(16)
+        .collect();
+    let first = first_request.or_else(|| session.controller.get().map(|_| 0));
+    let last = session.controller.get().map(crate::browser::BrowserController::next_request_id);
+    let requests = match (first, last) {
+        (Some(a), Some(b)) if b > a => format!("{a}-{}", b - 1),
+        _ => "none".into(),
+    };
+    eprintln!(
+        "{} event=mcp_tool session={} call={call_no} tool={tool}{} ok={ok} duration_ms={} device_requests={requests} since_prev_ms={}",
+        chrono::Utc::now().to_rfc3339(),
+        session.id,
+        if then.is_empty() { String::new() } else { format!(" then={then}") },
+        end.duration_since(started).as_millis(),
+        since_prev.map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
+    );
+}
+
 fn first_text(result: &CallToolResult) -> Option<String> {
     result.content.iter().find_map(|c| {
         let v = serde_json::to_value(c).ok()?;
@@ -413,6 +454,12 @@ impl GatewayMcp {
         };
 
         let started = Instant::now();
+        let (call_no, since_prev) = {
+            let mut calls = session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            calls.0 += 1;
+            (calls.0, calls.1.map(|end| end.elapsed().as_millis()))
+        };
+        let first_request = session.controller.get().map(crate::browser::BrowserController::next_request_id);
         let event_id =
             session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
@@ -446,6 +493,7 @@ impl GatewayMcp {
         let ok = result.is_error != Some(true);
         let err_text = (!ok).then(|| first_text(&result)).flatten();
         session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
+        log_tool_call(&session, name, &args, call_no, since_prev, first_request, started, ok);
         result
     }
 

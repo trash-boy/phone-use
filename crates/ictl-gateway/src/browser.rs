@@ -65,6 +65,8 @@ struct Inner {
     pending: Mutex<HashMap<u32, oneshot::Sender<Value>>>,
     state: watch::Sender<DeviceState>,
     cancel: CancellationToken,
+    /// The session this controller serves, for its log lines
+    log_session: std::sync::OnceLock<String>,
 }
 fn label(platform: Platform) -> &'static str {
     match platform {
@@ -124,6 +126,7 @@ impl BrowserController {
             pending: Mutex::new(HashMap::new()),
             state: watch::channel(initial).0,
             cancel,
+            log_session: std::sync::OnceLock::new(),
         }))
     }
     pub fn platform(&self) -> Platform {
@@ -151,6 +154,16 @@ impl BrowserController {
     pub async fn request(&self, request: Value, timeout: Duration, cancel: CancellationToken) -> Result<Value> {
         self.request_with_deadline(request, timeout, cancel, None).await
     }
+    /// Names the session in this controller's log lines
+    pub fn set_log_session(&self, id: &str) {
+        let _ = self.0.log_session.set(id.to_owned());
+    }
+
+    /// The ID the next device request gets: the requests a tool call made are the IDs between this before and after
+    pub fn next_request_id(&self) -> u32 {
+        self.0.next.load(Ordering::SeqCst)
+    }
+
     pub async fn request_with_deadline(
         &self,
         request: Value,
@@ -235,11 +248,21 @@ impl BrowserController {
                 ("failed".to_owned(), format!(" error={:?}", e.to_string().chars().take(160).collect::<String>()))
             }
         };
+        // the browser says how long it worked on the request: the rest of the round trip is the network (gateway ⇄
+        // browser, both ways) and the page's event loop
+        let total = started.elapsed().as_millis() as u64;
+        let split = match result.as_ref().ok().and_then(|v| v["browserMs"].as_f64()) {
+            Some(b) if b >= 0.0 => {
+                let b = (b as u64).min(total);
+                format!(" browser_ms={b} net_ms={}", total - b)
+            }
+            _ => String::new(),
+        };
         eprintln!(
-            "{} event=device_request device={} op={op} id={id} result={outcome} duration_ms={}{detail}",
+            "{} event=device_request session={} device={} op={op} id={id} result={outcome} duration_ms={total}{split}{detail}",
             chrono::Utc::now().to_rfc3339(),
+            self.0.log_session.get().map_or("-", String::as_str),
             platform,
-            started.elapsed().as_millis()
         );
         result
     }

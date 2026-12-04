@@ -307,6 +307,7 @@ impl AndroidRelay {
         let timed_out = Rc::new(RefCell::new(false));
         let timer_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
         let stop_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
+        let started = js_sys::Date::now();
         let mut result = abort_check(&signal).map(|_| JsValue::UNDEFINED);
         if result.is_ok() {
             let timer_ref = timer_slot.clone();
@@ -359,6 +360,10 @@ impl AndroidRelay {
         let result = result.unwrap_or_else(|e| {
             obj(&[("kind", "error".into()), ("message", message(&e).chars().take(1600).collect::<String>().into())])
         });
+        // how long this page worked on it: the gateway takes it from its round trip to tell the network apart
+        if result.is_object() {
+            crate::js::set(&result, "browserMs", &(js_sys::Date::now() - started).round().into());
+        }
         let (device_id, socket) = {
             let i = self.inner.borrow();
             (i.device_id.clone(), i.socket.clone())

@@ -4,6 +4,7 @@ pub mod browser;
 pub mod commands;
 mod control;
 pub mod error;
+pub mod event_log;
 pub mod gateway;
 pub mod identity;
 pub mod mcp;
