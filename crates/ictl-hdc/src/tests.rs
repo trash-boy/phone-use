@@ -192,9 +192,10 @@ fn handshake_screenshot_downscales_and_taps_map_to_native_pixels() {
         let region = dev.execute(json!({"op":"screenshot","region":[10.0,20.0,100.0,50.0]}), &abort).await;
         assert_eq!(region["kind"], "image", "{region}");
         assert_eq!(region["geometry"]["region"]["x"], 10.0);
+        // zoomed at the phone's own density (1260 px native over 593 in the screenshot)
         assert_eq!(
             (region["geometry"]["width"].as_u64(), region["geometry"]["height"].as_u64()),
-            (Some(100), Some(50))
+            (Some(212), Some(106))
         );
         as_protocol(&region);
 

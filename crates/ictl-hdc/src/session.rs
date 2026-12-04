@@ -147,6 +147,8 @@ pub(crate) struct State {
     next_channel: u32,
     pub(crate) abilities: HashMap<String, (String, Option<String>)>,
     pub(crate) view: Option<crate::executor::View>,
+    /// The screen turned since the view's screenshot (seen in a layout dump): coordinates from it are refused
+    pub(crate) turned: bool,
 }
 
 pub(crate) struct Inner<T, H> {
@@ -241,8 +243,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     pub async fn connect(&self, timeout_ms: u64, abort: &Abort) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.0.state.borrow_mut().ready_tx = Some(tx);
-        // Clear any stale daemon session on this pipe first.
-        self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec()).await?;
         let hs = SessionHandShake {
             banner: HANDSHAKE_MESSAGE.into(),
             auth_type: AUTH_NONE,
@@ -252,11 +252,19 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             version: HDC_HOST_VERSION.into(),
         };
         self.set_status("正在与鸿蒙设备进行 HDC 握手…");
-        self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await?;
-        match race(&self.0.host, timeout_ms, abort, rx).await {
-            Raced::Done(Ok(Ok(()))) => Ok(()),
-            Raced::Done(Ok(Err(e))) => Err(anyhow!(e)),
-            Raced::Done(Err(_)) => Err(anyhow!("HarmonyOS session closed during handshake")),
+        // the writes too are bounded by the timeout and the cancel: a device that stops reading USB can't hang this
+        let handshake = async {
+            // Clear any stale daemon session on this pipe first.
+            self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec()).await?;
+            self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await?;
+            match rx.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(anyhow!(e)),
+                Err(_) => Err(anyhow!("HarmonyOS session closed during handshake")),
+            }
+        };
+        match race(&self.0.host, timeout_ms, abort, handshake).await {
+            Raced::Done(result) => result,
             Raced::TimedOut => {
                 self.fail("等待鸿蒙设备 HDC 握手与 USB 调试授权超时，请在手机弹窗点击允许后重试");
                 Err(anyhow!(self.status_message()))
@@ -293,16 +301,31 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 let _ = self.send_hdc(msg.channel_id, CMD_HEARTBEAT_MSG, &msg.payload).await;
             }
             CMD_KERNEL_ECHO | CMD_KERNEL_ECHO_RAW => {
-                let mut st = self.0.state.borrow_mut();
-                if let Some(ch) = st.channels.get_mut(&msg.channel_id) {
-                    if ch.buf.len().saturating_add(msg.payload.len()) > MAX_SHELL_OUTPUT {
-                        if let Some(tx) = ch.done.take() {
-                            let _ = tx.send(Err("HarmonyOS command output exceeded limit".into()));
+                // ECHO starts with the message's level byte; ECHO_RAW is the output as is
+                let data = match msg.command {
+                    CMD_KERNEL_ECHO => msg.payload.get(1..).unwrap_or_default(),
+                    _ => &msg.payload[..],
+                };
+                let overflowed = {
+                    let mut st = self.0.state.borrow_mut();
+                    match st.channels.get_mut(&msg.channel_id) {
+                        Some(ch) if ch.buf.len().saturating_add(data.len()) > MAX_SHELL_OUTPUT => {
+                            if let Some(tx) = ch.done.take() {
+                                let _ = tx.send(Err("HarmonyOS command output exceeded limit".into()));
+                            }
+                            st.channels.remove(&msg.channel_id);
+                            true
                         }
-                        st.channels.remove(&msg.channel_id);
-                    } else {
-                        ch.buf.extend_from_slice(&msg.payload);
+                        Some(ch) => {
+                            ch.buf.extend_from_slice(data);
+                            false
+                        }
+                        None => false,
                     }
+                };
+                // the command still runs on the phone: close its channel so it stops streaming
+                if overflowed {
+                    let _ = self.send_hdc(msg.channel_id, CMD_KERNEL_CHANNEL_CLOSE, &[0]).await;
                 }
             }
             CMD_KERNEL_CHANNEL_CLOSE => {
@@ -440,18 +463,30 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         };
         let mut payload = cmd.as_bytes().to_vec();
         payload.push(0);
-        if let Err(e) = self.send_hdc(channel_id, CMD_UNITY_EXECUTE, &payload).await {
-            self.0.state.borrow_mut().channels.remove(&channel_id);
-            return Err(e);
-        }
-        let result = match race(&self.0.host, timeout_ms, abort, rx).await {
-            Raced::Done(Ok(Ok(bytes))) => Ok(bytes),
-            Raced::Done(Ok(Err(e))) => Err(anyhow!(e)),
-            Raced::Done(Err(_)) => Err(anyhow!("HarmonyOS command interrupted")),
+        // the write is inside the timeout and the cancel too: a USB write that never completes holds the send
+        // lock, and with it every later command, so it fails the session
+        let sent = std::cell::Cell::new(false);
+        let run = async {
+            self.send_hdc(channel_id, CMD_UNITY_EXECUTE, &payload).await?;
+            sent.set(true);
+            match rx.await {
+                Ok(Ok(bytes)) => Ok(bytes),
+                Ok(Err(e)) => Err(anyhow!(e)),
+                Err(_) => Err(anyhow!("HarmonyOS command interrupted")),
+            }
+        };
+        let raced = race(&self.0.host, timeout_ms, abort, run).await;
+        let stuck = !sent.get() && matches!(raced, Raced::TimedOut);
+        let result = match raced {
+            Raced::Done(result) => result,
             Raced::TimedOut => Err(anyhow!("HarmonyOS command timed out; sent actions are not retried")),
             Raced::Aborted => Err(anyhow!("HarmonyOS 操作已取消，已发出的操作不会重试")),
         };
-        if result.is_err() && self.0.state.borrow_mut().channels.remove(&channel_id).is_some() {
+        if stuck {
+            self.fail("鸿蒙设备不再接收 USB 数据，请重新连接");
+            return result;
+        }
+        if result.is_err() && self.0.state.borrow_mut().channels.remove(&channel_id).is_some() && sent.get() {
             let _ = self.send_hdc(channel_id, CMD_KERNEL_CHANNEL_CLOSE, &[0]).await;
         }
         result

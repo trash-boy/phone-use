@@ -26,8 +26,14 @@ const CAPTURE_MS: u64 = 20_000;
 const LAYOUT_MS: u64 = 10_000;
 const SWIPE_SPEED_MIN: f64 = 200.0;
 const SWIPE_SPEED_MAX: f64 = 40_000.0;
-const SCREENSHOT_CMD: &str = "rm -f /data/local/tmp/ictl_s.jpeg && (snapshot_display -f /data/local/tmp/ictl_s.jpeg >/dev/null 2>&1 || screenshot /data/local/tmp/ictl_s.jpeg >/dev/null 2>&1) && cat /data/local/tmp/ictl_s.jpeg";
-const LAYOUT_CMD: &str = "rm -f /data/local/tmp/ictl_l.json && uitest dumpLayout -p /data/local/tmp/ictl_l.json >/dev/null 2>&1 && cat /data/local/tmp/ictl_l.json";
+/// Files per shell (`$$`): a command left running by a cancelled request can't overwrite or delete the next one's
+const SCREENSHOT_CMD: &str = "f=/data/local/tmp/ictl_s_$$.jpeg; (snapshot_display -f $f >/dev/null 2>&1 || screenshot $f >/dev/null 2>&1) && cat $f; rm -f $f";
+const LAYOUT_CMD: &str =
+    "f=/data/local/tmp/ictl_l_$$.json; uitest dumpLayout -p $f >/dev/null 2>&1 && cat $f; rm -f $f";
+/// Longest edge of a zoomed region
+const MAX_ZOOM_EDGE: f64 = 1600.0;
+/// As `ictl_protocol::MAX_TAP_COUNT`
+const MAX_TAP_COUNT: u32 = 10;
 
 /// The coordinate space of the latest screenshot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,8 +218,11 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         Ok(())
     }
 
+    /// The view of a new screenshot: its coordinates are current
     fn set_view(&self, view: View) {
-        self.0.state.borrow_mut().view = Some(view);
+        let mut st = self.0.state.borrow_mut();
+        st.view = Some(view);
+        st.turned = false;
     }
 
     /// The device's current JPEG at native resolution; updates the view.
@@ -242,6 +251,9 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     /// The view taps map through; takes a screenshot first if there is none yet.
     async fn ensure_view(&self, abort: &Abort) -> Result<View> {
+        if std::mem::take(&mut self.0.state.borrow_mut().turned) {
+            bail!("鸿蒙屏幕方向或尺寸已变化，请先重新截取全屏再操作");
+        }
         if let Some(v) = self.view() {
             return Ok(v);
         }
@@ -258,7 +270,17 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     async fn op_status(&self, abort: &Abort) -> Result<Response> {
-        let out = self.exec_shell_text("aa dump -l", SHELL_MS, abort).await.unwrap_or_default();
+        let out = match self.exec_shell_text("aa dump -l", SHELL_MS, abort).await {
+            Ok(out) => out,
+            // a cancel is the caller's; an unreadable foreground app is only missing from the status
+            Err(e) => {
+                abort.check()?;
+                if self.is_closed() {
+                    return Err(e);
+                }
+                String::new()
+            }
+        };
         let fg = parse_foreground_bundle(&out).unwrap_or_else(|| "System Home".into());
         let screen = self
             .view()
@@ -305,7 +327,9 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             self.set_view(view);
             bail!("鸿蒙屏幕方向或尺寸已变化，请先重新截取全屏");
         }
-        let (out_w, out_h) = (w.round().max(1.0), h.round().max(1.0));
+        // the region at the phone's own density (up to a 1600 px edge): zooming in shows more than the screenshot
+        let scale = view.sx().max(1.0).min(MAX_ZOOM_EDGE / w.max(h));
+        let (out_w, out_h) = ((w * scale).round().max(1.0), (h * scale).round().max(1.0));
         let source = Rect { x: x * view.sx(), y: y * view.sy(), width: w * view.sx(), height: h * view.sy() };
         let jpeg = self.0.host.render_jpeg(raw, source, out_w as u32, out_h as u32).await?;
         Ok(Response::Image {
@@ -376,11 +400,23 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .map(|(x, y, w, h)| (x + w, y + h));
         let view = match (self.view(), screen) {
             (Some(v), Some((w, h))) if v.native_width == w && v.native_height == h => v,
-            (_, Some((w, h))) => View::for_native(w, h),
+            (Some(_), Some((w, h))) => {
+                // the screen turned: these elements map through the new size, but coordinates the caller took
+                // from the last screenshot don't (until the next one)
+                let view = View::for_native(w, h);
+                let mut st = self.0.state.borrow_mut();
+                st.view = Some(view);
+                st.turned = true;
+                view
+            }
+            (None, Some((w, h))) => {
+                let view = View::for_native(w, h);
+                self.set_view(view);
+                view
+            }
             (Some(v), None) => v,
             (None, None) => self.ensure_view(abort).await?,
         };
-        self.set_view(view);
         let mut items = Vec::new();
         collect_layout_elements(&root, &mut items);
         Ok((items, view))
@@ -431,7 +467,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if count == 2 {
             self.ui_input(&format!("doubleClick {nx} {ny}"), abort).await?;
         } else {
-            for _ in 0..count.clamp(1, 10) {
+            for _ in 0..count.clamp(1, MAX_TAP_COUNT) {
                 self.ui_input(&format!("click {nx} {ny}"), abort).await?;
             }
         }
