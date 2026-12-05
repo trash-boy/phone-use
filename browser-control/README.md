@@ -35,10 +35,12 @@ Chrome Network 中 5 次空闲设置页面 `/preview` 请求为 494、501、470�
 
 ## HarmonyOS NEXT（浏览器 WebUSB HDC，纯 Rust 协议栈，实验性）
 
-连接面板选择 **HarmonyOS NEXT (鸿蒙)**（仅适用于纯血鸿蒙 HarmonyOS 5+ / OpenHarmony；HarmonyOS 2/3/4 请直接选择 **Android**）。手机开启「开发者选项 → USB 调试」，退出本地 `hdc` / DevEco Studio 释放 USB 接口，使用支持 WebUSB 的 Chrome 插线即可连接——**用户电脑零安装 DevEco Studio 或 `hdc`**。
+连接面板选择 **HarmonyOS NEXT（鸿蒙）**。仅适用于纯血鸿蒙 HarmonyOS 5+ / OpenHarmony；HarmonyOS 2/3/4 请直接选择 **Android**。手机开启「开发者选项 → USB 调试」，退出本地 `hdc` / DevEco Studio 释放 USB 接口，用支持 WebUSB 的 Chrome 或 Edge 插线连接，在手机上允许调试授权。**电脑上不需要安装 DevEco Studio 或 `hdc`**。
 
-- **零安装架构**：浏览器（`web/harmony/bridge.mjs`）仅打开设备 HDC USB 接口（`class=0xff, subclass=0x50, protocol=0x01`）并经 `/device/ws`（Frame 18/19/20）透明转发 bulk 字节流；服务端 Rust 网关（`crates/ictl-gateway/src/hdc_proto.rs` & `harmony.rs`）原生实现 HDC USB 封包、RSA-3072（`RSA-PSS + SHA-512` / 旧版 `RSA_ENCRYPT`）握手认证与密钥持久化、Channel 复用、`snapshot_display` JPEG 截图、`uitest dumpLayout` JSON 元素树解析、`uitest uiInput` 原生中文输入与手势、`bm dump` Ability 解析与 `aa start` 应用管理。
-- **全功能复用**：接入后自动支持 `/mcp`、`/api/sessions/{id}/mcp`、`GET /api/sessions`、网页实时红点观战、`phone_request_human_takeover` 人工接管、手动触控以及网页聊天任务。遇到支付/密码等系统隐私保护画面导致截图被拒时，网关会返回明确提示引导外部 Agent 调用 `phone_request_human_takeover`。
+- **协议栈在页面里**：HDC 由 `crates/ictl-hdc` 用纯 Rust 实现，编译成 WebAssembly 在页面里运行（`crates/ictl-web/src/harmony`）。页面打开设备的 HDC USB 接口（`class=0xff, subclass=0x50, protocol=0x01`），完成 USB 封包、RSA-3072 握手（`RSA-PSS + SHA-512`，兼容旧版 `RSA_ENCRYPT`）与密钥保存、通道复用；只按会话（USBHead 里的 session ID）读取自己的数据包。网关只收发高层请求和结果，与安卓、iPhone 共用同一套帧协议。
+- **能做什么**：`snapshot_display` JPEG 截图（可放大区域）、`uitest dumpLayout` 元素树、`uitest uiInput` 点击、长按、滑动、中文输入和按键（Home、返回、音量、电源），`bm dump` 解析入口 Ability、`aa start` 启动应用、结束应用、打开链接。截图和元素坐标都是截图像素，执行时换算成设备原生像素。
+- **全功能复用**：接入后自动支持 `/mcp`、`/api/sessions/{id}/mcp`、`GET /api/sessions`、网页观战、`phone_request_human_takeover` 人工接管、手动触控以及网页聊天任务。支付、密码等受系统保护的画面无法截图时，网关会提示外部 Agent 调用 `phone_request_human_takeover`。
+- **限制**：暂无实时视频，页面显示截图；长按和滑动暂不区分时长；屏幕旋转在下一次读取元素树时才会发现。这些都还需要真机验证。
 
 ## Rust/WASM 浏览器客户端
 

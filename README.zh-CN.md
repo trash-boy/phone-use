@@ -58,9 +58,24 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 
 - **手机旁边什么都不用装**：用 Chrome 或 Edge 打开页面，选手机、允许 USB 即可。设备协议栈在页面里运行，网络上只走命令和压缩后的结果。
 - **三个平台一个样**：截图、元素列表、点击、滑动、长按、输入文字（含中文）、按键、App 和链接，iPhone、安卓、鸿蒙用同样的工具和坐标。
-- **页面里的实时画面**：iPhone 用 WebDriverAgent 的 MJPEG 或 iOS 27 的视频，安卓用 scrcpy 的 H.264，在本地直接绘制，不绕网关；可以直接在画面上点和滑。
+- **页面里的实时画面**：iPhone 用 WebDriverAgent 的 MJPEG 或 iOS 27 的视频，安卓用 scrcpy 的 H.264，在本地直接绘制，不绕网关；可以直接在画面上点和滑。鸿蒙目前显示截图。
 - **AI 从哪都能接**：`/mcp`（所有会话，用 `iphone_select_device` 切换）和 `/api/sessions/{id}/mcp`（单个会话）提供 Streamable-HTTP MCP；页面里也能把任务交给 Claude、Codex 或其他模型，所有 AI 后端一视同仁。
 - **人始终说了算**：网关同一时间只让一方控制，页面可以随时接管任务，agent 遇到短信验证码、面容 ID、付款等情况可以用 `phone_request_human_takeover` 请人接手。
+
+### 支持的手机
+
+| | iPhone / iPad | 安卓 | 鸿蒙 NEXT（纯血鸿蒙） |
+| --- | --- | --- | --- |
+| 系统版本 | iOS 17+（推荐 iOS 27+） | Android 8+ | HarmonyOS 5+ / OpenHarmony；HarmonyOS 2/3/4 请选 **安卓** |
+| 手机上要做的 | 信任电脑、打开开发者模式；iOS 17–26 用免费 Apple ID 给 WebDriverAgent 签名（网关的签名服务） | 打开 USB 调试，允许浏览器的 RSA 授权 | 开发者选项 → 打开 USB 调试，允许调试授权弹窗 |
+| 页面里的协议栈 | usbmux、lockdown；WebDriverAgent（iOS 17–26）或原生 HID / 无障碍（iOS 27+） | ADB（Tango）+ 临时推送的 scrcpy 3.3.3 server，不装 APK | HDC，纯 Rust 实现（RSA-3072 握手、通道复用） |
+| 画面和元素 | MJPEG 帧或截图；WDA / 无障碍元素树 | scrcpy H.264 帧或 `screencap`；`uiautomator` | `snapshot_display` JPEG；`uitest dumpLayout` |
+| 输入 | WDA 手势或 HID | `input` 和 scrcpy 控制通道（文字经剪贴板粘贴） | `uitest uiInput`（手势、中文文字、按键） |
+| 按键 | Home、音量、锁屏 | Home、返回、音量、锁屏 | Home、返回、音量、电源 |
+| 实时画面 | ✅ | ✅ | 暂为截图 |
+| 状态 | 验收环境日常使用 | 实验性 | 实验性 |
+
+纯血鸿蒙在电脑上**什么都不用装**：不需要 DevEco Studio，也不需要 `hdc`。连接前先退出本机的 `hdc` 或 DevEco Studio，让页面能占用手机的 USB 接口。支付、密码这类受系统保护的画面无法截图，网关会提示 agent 调用 `phone_request_human_takeover` 请人接手。
 
 要求：Chrome 或 Edge（Safari、Firefox 不支持 WebUSB）和能传数据的线。目前在 macOS 上开发和测试；Windows 上安卓装好厂商的 USB 调试驱动应该可用，iPhone 需要把苹果驱动换成 WinUSB，尚未验证。网关的运行与部署见 [browser-control/README.md](browser-control/README.md)，设计与线协议见 [docs/v2-browser-stack.md](docs/v2-browser-stack.md)。
 

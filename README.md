@@ -58,9 +58,24 @@ There are two routes to a phone:
 
 - **Nothing to install next to the phone**: open the page in Chrome or Edge, pick the phone and allow USB. The device stacks run in the page, so only commands and compressed results cross the network.
 - **Every platform alike**: screenshots, element lists, tap, swipe, long-press, text input (Chinese too), buttons, apps and URLs, the same tools and coordinates on iPhone, Android and HarmonyOS.
-- **Live screen in the page**: an iPhone's WebDriverAgent MJPEG or iOS 27 video, Android's scrcpy H.264, drawn locally without a trip through the gateway; tap and swipe on it.
+- **Live screen in the page**: an iPhone's WebDriverAgent MJPEG or iOS 27 video, Android's scrcpy H.264, drawn locally without a trip through the gateway; tap and swipe on it. HarmonyOS shows screenshots for now.
 - **AI from anywhere**: Streamable-HTTP MCP on `/mcp` (every session, switch with `iphone_select_device`) and `/api/sessions/{id}/mcp` (one session), plus AI tasks in the page with Claude, Codex or any other model. Every AI backend is treated alike.
 - **A person stays in charge**: the gateway admits one controller at a time, the page can take over any task, and an agent can ask for help with `phone_request_human_takeover` (SMS codes, Face ID, payments).
+
+### Supported phones
+
+| | iPhone / iPad | Android | HarmonyOS NEXT (pure HarmonyOS) |
+| --- | --- | --- | --- |
+| Versions | iOS 17+ (iOS 27+ recommended) | Android 8+ | HarmonyOS 5+ / OpenHarmony; for HarmonyOS 2/3/4 pick **Android** |
+| On the phone | Trust the computer, Developer Mode; on iOS 17–26 a free Apple ID signs WebDriverAgent (the gateway's signing service) | USB debugging on, allow the browser's RSA key | Developer options → USB debugging on, allow the debugging prompt |
+| Protocol in the page | usbmux, lockdown; WebDriverAgent (iOS 17–26) or native HID / accessibility (iOS 27+) | ADB (Tango) + scrcpy 3.3.3 server, pushed temporarily, nothing installed | HDC, a pure-Rust implementation (RSA-3072 handshake, channels) |
+| Screen and elements | MJPEG frame or screenshot; WDA / accessibility element tree | scrcpy H.264 frame or `screencap`; `uiautomator` | `snapshot_display` JPEG; `uitest dumpLayout` |
+| Input | WDA gestures or HID | `input` and scrcpy control (text by paste) | `uitest uiInput` (gestures, Chinese text, keys) |
+| Buttons | Home, volume, lock | Home, back, volume, lock | Home, back, volume, power |
+| Live screen | ✅ | ✅ | screenshots for now |
+| Release state | daily use on the acceptance instance | experimental | experimental |
+
+For HarmonyOS NEXT nothing is installed on the computer: no DevEco Studio and no `hdc`. Quit any local `hdc` or DevEco Studio first so the page can claim the phone's USB interface. Screens protected by the system (payments, passwords) can't be captured; the gateway then tells the agent to call `phone_request_human_takeover`.
 
 Requirements: Chrome or Edge (Safari and Firefox have no WebUSB) and a data cable. Developed and tested on macOS; on Windows an Android phone should work with its vendor's USB debugging driver, and iPhones need a WinUSB driver in place of Apple's, which hasn't been verified yet. Running and deploying the gateway: [browser-control/README.md](browser-control/README.md); design and wire protocol: [docs/v2-browser-stack.md](docs/v2-browser-stack.md).
 
