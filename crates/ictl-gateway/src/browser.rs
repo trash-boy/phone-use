@@ -249,6 +249,17 @@ impl BrowserController {
             }
             _ => String::new(),
         };
+        // the page's own account of the rest: how long the request waited there before it started, and how long
+        // its previous result took to leave the page (its upload)
+        let page_ms = |key: &str| result.as_ref().ok().and_then(|v| v[key].as_f64()).filter(|ms| *ms >= 0.0);
+        let split = match (page_ms("queueMs"), page_ms("prevUploadMs")) {
+            (None, None) => split,
+            (queue, upload) => format!(
+                "{split}{}{}",
+                queue.map_or_else(String::new, |q| format!(" queue_ms={}", q as u64)),
+                upload.map_or_else(String::new, |u| format!(" prev_upload_ms={}", u as u64)),
+            ),
+        };
         // the MCP tool call this request answers, when there is one: it counts its own requests
         let call = crate::mcp::CALL_TRACE
             .try_with(|trace| {

@@ -51,6 +51,9 @@ struct RelayState {
     last_id: u32,
     closed: bool,
     chain: Promise,
+    /// How long the last result took to leave this page (the socket's buffer drained), for the next result's
+    /// `prevUploadMs`: the gateway's log tells this page's network apart from the phone
+    last_upload_ms: Option<f64>,
     ready: Promise,
     resolve: JsValue,
     reject: JsValue,
@@ -83,6 +86,7 @@ impl AndroidRelay {
                 last_id: 0,
                 closed: false,
                 chain: Promise::resolve(&JsValue::UNDEFINED),
+                last_upload_ms: None,
                 ready,
                 resolve: resolve_value,
                 reject: reject_value,
@@ -217,13 +221,14 @@ impl AndroidRelay {
         let request = get(&value, "request");
         // the language the gateway's caller reads (its texts come from the executor)
         let lang = get(&value, "lang");
+        let arrived = js_sys::Date::now();
         let handler = callback(move |_| {
             let this = this.clone();
             let abort = abort.clone();
             let request = request.clone();
             let lang = lang.clone();
             future_to_promise(async move {
-                this.execute_one(id, request, abort, lang).await;
+                this.execute_one(id, request, abort, lang, arrived).await;
                 Ok(JsValue::UNDEFINED)
             })
             .into()
@@ -285,7 +290,7 @@ impl AndroidRelay {
     }
 }
 impl AndroidRelay {
-    async fn execute_one(&self, id: u32, request: JsValue, abort: JsValue, lang: JsValue) {
+    async fn execute_one(&self, id: u32, request: JsValue, abort: JsValue, lang: JsValue, arrived: f64) {
         let signal = get(&abort, "signal");
         let timed_out = Rc::new(RefCell::new(false));
         let timer_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
@@ -346,6 +351,11 @@ impl AndroidRelay {
         // how long this page worked on it: the gateway takes it from its round trip to tell the network apart
         if result.is_object() {
             crate::js::set(&result, "browserMs", &(js_sys::Date::now() - started).round().into());
+            // waited behind earlier requests on this page before it started
+            crate::js::set(&result, "queueMs", &(started - arrived).round().max(0.0).into());
+            if let Some(ms) = self.inner.borrow_mut().last_upload_ms.take() {
+                crate::js::set(&result, "prevUploadMs", &ms.round().into());
+            }
         }
         let (device_id, socket) = {
             let i = self.inner.borrow();
@@ -358,9 +368,21 @@ impl AndroidRelay {
         );
         match frame {
             Ok(frame) => {
+                let sent = js_sys::Date::now();
                 if let Err(e) = call(&socket, "send", &[frame.into()]) {
                     self.fail(e);
+                    return;
                 }
+                // until the socket's buffer has drained: the result has left this page
+                let inner = Rc::downgrade(&self.inner);
+                wasm_bindgen_futures::spawn_local(async move {
+                    while crate::js::number(&socket, "bufferedAmount") > 0.0 && js_sys::Date::now() - sent < 60_000.0 {
+                        ictl_rt::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    if let Some(inner) = inner.upgrade() {
+                        inner.borrow_mut().last_upload_ms = Some(js_sys::Date::now() - sent);
+                    }
+                });
             }
             Err(e) => self.fail(e),
         }
