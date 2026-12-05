@@ -1,6 +1,7 @@
 pub mod apple;
 pub mod attachments;
 pub mod browser;
+mod client_log;
 pub mod commands;
 mod control;
 pub mod error;

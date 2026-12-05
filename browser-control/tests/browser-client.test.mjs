@@ -763,3 +763,51 @@ test("iOS 17–26: WebDriverAgent is signed by the gateway, installed when missi
   );
   await assert.rejects(run({ app: { installed: false }, launch: async () => { throw new Error("refused"); } }), /信任/);
 });
+test("a failed HarmonyOS pairing uploads its connection log before the session is deleted", async () => {
+  const calls = [];
+  const harmonySdk = {
+    requestUSBAccess: ({ log }) => {
+      log("Selecting USB device");
+      return Promise.resolve({
+        hello: { platform: "harmony", serialNumber: "harmony:4GHGL25C14000071", vendorId: 0x12d1, productId: 0x1101 },
+        device: {},
+      });
+    },
+    getPairRecord: async () => undefined,
+    putPairRecord: async () => {},
+    pairDevice: async ({ log }) => {
+      log("Claiming usbmux interface");
+      log("HDC handshake reply", "auth_type=4 buf=\"DAEMON_UNAUTH\"");
+      await new Promise((r) => setTimeout(r, 0));
+      throw new Error("Failed to execute 'transferOut' on 'USBDevice': A transfer error has occurred.");
+    },
+    closeDeviceRelayTarget: async () => calls.push(["usb.close"]),
+  };
+  const fetchImpl = async (url, options = {}) => {
+    calls.push(["fetch", url, options]);
+    return {
+      ok: true,
+      status: 200,
+      json: async () =>
+        url.endsWith("/api/sessions") ? { id: "session", deviceId: "harmony:4GHGL25C14000071", token: "SESSION_SECRET" } : {},
+    };
+  };
+  const client = new mod.BrowserClient({ sdk: {}, harmonySdk, fetchImpl, uuid: () => "r", cleanupTimeoutMs: 5000 });
+  await assert.rejects(client.connect({ apiBase: "http://cloud", accessToken: "token", platform: "harmony" }), /transferOut/);
+  await new Promise((r) => setTimeout(r, 10));
+  const fetches = calls.filter((c) => c[0] === "fetch");
+  const uploads = fetches.filter((c) => c[1] === "http://cloud/api/sessions/session/client-log");
+  assert.ok(uploads.length >= 1, JSON.stringify(fetches.map((c) => c[1])));
+  for (const u of uploads) {
+    assert.equal(u[2].method, "POST");
+    assert.equal(u[2].headers.Authorization, "Bearer SESSION_SECRET");
+  }
+  const lines = uploads.flatMap((u) => JSON.parse(u[2].body).lines.map((l) => l.text));
+  for (const want of ["Selecting USB device", "Claiming usbmux interface", "HDC handshake reply auth_type=4", "pairDevice failed: Failed to execute 'transferOut'"]) {
+    assert.ok(lines.some((l) => l.includes(want)), `${want} missing from ${JSON.stringify(lines)}`);
+  }
+  assert.equal(new Set(lines).size, lines.length, "no line is sent twice");
+  const failedAt = fetches.findIndex((c) => c[1].endsWith("/client-log") && c[2].body.includes("pairDevice failed"));
+  const deletedAt = fetches.findIndex((c) => c[2].method === "DELETE");
+  assert.ok(failedAt >= 0 && deletedAt > failedAt, "the failure reaches the gateway before the session is deleted");
+});

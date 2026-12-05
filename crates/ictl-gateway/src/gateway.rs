@@ -1293,6 +1293,11 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             crate::transport_diagnostics::record(&s.id, input)?;
             Ok(reply(200, json!({"recorded":true})))
         }
+        (Method::POST, ["client-log"]) => {
+            let input = body_with_limit(request, 128 * 1024).await?;
+            let recorded = crate::client_log::record(&s.id, input)?;
+            Ok(reply(200, json!({"recorded":recorded})))
+        }
         (Method::POST, ["attachments"]) => {
             let input = body_with_limit(request, crate::attachments::MAX_UPLOAD_BODY).await?;
             Ok(reply(201, s.attachments.add(input).await?))

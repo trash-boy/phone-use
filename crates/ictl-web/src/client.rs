@@ -24,7 +24,14 @@ struct Attempt {
     detach: JsValue,
     diagnostics: JsValue,
     claim_failures: Vec<String>,
+    /// HarmonyOS: the connection log, sent to the gateway (`client-log`) as it happens, so a failed pairing that never
+    /// reaches the relay can still be diagnosed there. `(ms since epoch, text)`; `trace_sent` lines are uploaded.
+    trace: Vec<(f64, String)>,
+    trace_sent: usize,
 }
+
+/// Lines kept for one HarmonyOS connection attempt.
+const MAX_TRACE: usize = 400;
 struct Inner {
     sdk: JsValue,
     android_sdk: JsValue,
@@ -199,6 +206,16 @@ impl BrowserClient {
                 let _ = call(&get(&global(), "console"), "info", &["[usb]".into(), value.clone(), detail.clone()]);
                 if let (Some(inner), Some(attempt)) = (weak.upgrade(), attempt_weak.upgrade()) {
                     let this = BrowserClient { inner };
+                    if attempt.borrow().platform == "harmony" {
+                        let line = match (value.as_string(), detail.is_undefined()) {
+                            (Some(v), true) => v,
+                            (Some(v), false) => {
+                                format!("{v} {}", detail.as_string().unwrap_or_else(|| message(&detail)))
+                            }
+                            (None, _) => message(&value),
+                        };
+                        this.trace(&attempt, line);
+                    }
                     if attempt.borrow().cancelled {
                         return JsValue::UNDEFINED;
                     }
@@ -573,6 +590,44 @@ impl BrowserClient {
         }
         safe_message.chars().take(1600).collect()
     }
+    /// Record one line of the HarmonyOS connection log and upload what the gateway hasn't got yet (once the session
+    /// exists). Best effort: a failed upload is retried with the next line.
+    fn trace(&self, a: &Rc<RefCell<Attempt>>, line: String) {
+        {
+            let mut a = a.borrow_mut();
+            if a.trace.len() >= MAX_TRACE {
+                return;
+            }
+            a.trace.push((now_epoch_ms(), line));
+        }
+        let this = self.clone();
+        let a = a.clone();
+        wasm_bindgen_futures::spawn_local(async move { this.flush_trace(&a).await });
+    }
+
+    async fn flush_trace(&self, a: &Rc<RefCell<Attempt>>) {
+        let (base, route, token, lines, upto) = {
+            let a = a.borrow();
+            let id = text(&a.session, "id");
+            let token = text(&a.session, "token");
+            if id.is_empty() || token.is_empty() || a.trace_sent >= a.trace.len() {
+                return;
+            }
+            let lines: Vec<_> =
+                a.trace[a.trace_sent..].iter().map(|(at, text)| serde_json::json!({"at": at, "text": text})).collect();
+            (a.base.clone(), format!("/api/sessions/{id}/client-log"), token, lines, a.trace.len())
+        };
+        // claimed before the upload so concurrent flushes don't send the same lines twice
+        let from = std::mem::replace(&mut a.borrow_mut().trace_sent, upto);
+        let data = json(serde_json::json!({ "lines": lines }));
+        if self.request(&base, &route, &token, "POST", data, JsValue::UNDEFINED).await.is_err() {
+            let mut a = a.borrow_mut();
+            if a.trace_sent == upto {
+                a.trace_sent = from;
+            }
+        }
+    }
+
     async fn request(
         &self,
         base: &str,
@@ -837,6 +892,14 @@ impl BrowserClient {
             ("log", a.borrow().log.clone()),
         ]);
         let result = invoke(&sdk, "pairDevice", &[options]).await;
+        if a.borrow().platform == "harmony" {
+            let outcome = match &result {
+                Ok(_) => "pairDevice ok".to_owned(),
+                Err(e) => format!("pairDevice failed: {}", message(e)),
+            };
+            a.borrow_mut().trace.push((now_epoch_ms(), outcome));
+            self.flush_trace(&a).await;
+        }
         if !truth(&a.borrow().target) {
             a.borrow_mut().target = target;
         }
@@ -1003,4 +1066,8 @@ fn progress_label(value: &str) -> Option<&'static str> {
         "Pair record received" => "设备配对记录已保存",
         _ => return None,
     })
+}
+
+fn now_epoch_ms() -> f64 {
+    js_sys::Date::now()
 }

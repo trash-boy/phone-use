@@ -76,9 +76,14 @@ pub async fn claim(device: &JsValue) -> Result<HdcInterface, JsValue> {
 
 /// Clear a halt left on the bulk endpoints (a phone that reset its USB function mid-transfer may leave one; on
 /// Windows closing and reopening the device doesn't clear it). Best effort: errors are ignored.
-pub async fn clear_halts(device: &JsValue, iface: &HdcInterface) {
-    let _ = invoke(device, "clearHalt", &["in".into(), iface.ep_in.into()]).await;
-    let _ = invoke(device, "clearHalt", &["out".into(), iface.ep_out.into()]).await;
+pub async fn clear_halts(device: &JsValue, iface: &HdcInterface) -> String {
+    let result = |r: Result<JsValue, JsValue>| match r {
+        Ok(_) => "ok".to_owned(),
+        Err(e) => message(&e),
+    };
+    let r_in = result(invoke(device, "clearHalt", &["in".into(), iface.ep_in.into()]).await);
+    let r_out = result(invoke(device, "clearHalt", &["out".into(), iface.ep_out.into()]).await);
+    format!("clearHalt in={r_in} out={r_out}")
 }
 
 #[derive(Clone)]

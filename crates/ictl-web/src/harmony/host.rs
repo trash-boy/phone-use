@@ -70,6 +70,9 @@ impl Host for BrowserHost {
     async fn render_jpeg(&self, jpeg: Vec<u8>, source: Rect, width: u32, height: u32) -> Result<Vec<u8>> {
         render(jpeg, source, width, height).await.map_err(js_err)
     }
+    fn trace(&self, message: &str) {
+        self.log(message);
+    }
     fn status(&self, message: &str) {
         // `BrowserClient` turns these stable keys into progress text.
         if message.contains("允许 USB 调试") {

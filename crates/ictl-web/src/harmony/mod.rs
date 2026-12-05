@@ -140,7 +140,18 @@ impl HarmonyDevice {
                         host.log("Claimed usbmux interface");
                         // like hdc's host: a halt left by an earlier session (on Windows it even survives closing
                         // the device) would fail our very first transfer
-                        clear_halts(&usb_device, &iface).await;
+                        let halts = clear_halts(&usb_device, &iface).await;
+                        host.log(&format!(
+                            "HDC interface {} alt {} ep in={} out={} packet={} (device {:04x}:{:04x} serial={}); {halts}",
+                            iface.interface_number,
+                            iface.alternate_setting,
+                            iface.ep_in,
+                            iface.ep_out,
+                            iface.max_packet_size,
+                            number(&usb_device, "vendorId") as u32,
+                            number(&usb_device, "productId") as u32,
+                            text(&usb_device, "serialNumber"),
+                        ));
                         let usb = WebUsb { device: usb_device.clone(), iface };
                         let device = HdcDevice::new(
                             device_id.clone(),

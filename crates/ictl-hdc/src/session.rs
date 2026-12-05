@@ -61,6 +61,8 @@ pub trait Host {
     ) -> impl Future<Output = Result<Vec<u8>>>;
     /// Progress for the page ("tap Allow on the phone…"). Optional.
     fn status(&self, _message: &str) {}
+    /// A diagnostic line for the connection log (no secrets). Optional.
+    fn trace(&self, _message: &str) {}
 }
 
 /// Cancellation shared between the page (an `AbortSignal`) and a running command.
@@ -289,8 +291,11 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             version: HDC_HOST_VERSION.into(),
         };
         // Clear any stale daemon session on this pipe first.
-        self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec()).await?;
-        self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await?;
+        self.0.host.trace("HDC sending USB reset + handshake");
+        self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec())
+            .await
+            .map_err(|e| e.context("HDC USB reset write"))?;
+        self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await.map_err(|e| e.context("HDC handshake write"))?;
         match rx.await {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(e)) => Err(anyhow!(e)),
@@ -370,6 +375,12 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     async fn handle_handshake(&self, payload: &[u8]) -> Result<()> {
         let hs = SessionHandShake::decode(payload).context("decode HDC SessionHandShake")?;
+        // what the phone answered: auth type, its version, and its message (TLV / challenge / error text)
+        let shown: String = hs.buf.chars().map(|c| if c.is_control() { ' ' } else { c }).take(240).collect();
+        self.0.host.trace(&format!(
+            "HDC handshake reply banner={:?} auth_type={} version={:?} buf={shown:?}",
+            hs.banner, hs.auth_type, hs.version
+        ));
         if hs.banner == HANDSHAKE_FAILED {
             return self.handshake_failed(format!("HarmonyOS HDC handshake rejected: {}", hs.buf));
         }
