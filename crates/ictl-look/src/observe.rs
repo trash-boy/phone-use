@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_note_reports_each_cutoff_reason() {
+    fn incomplete_note_reports_each_native_ax_cutoff_reason() {
         let mut tree = Tree::default();
         assert_eq!(incomplete_note(&tree), None);
         tree.incomplete = true;
