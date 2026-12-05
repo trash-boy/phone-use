@@ -72,7 +72,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     // the page's live screen (client.localSession()): frames drawn straight from the phone, as Android's video
     const live = target.harmony;
     target.session = {
-      startLive: (canvas, onSize, onEnd) => live.startLive(canvas, onSize, onEnd),
+      startLive: (canvas, onSize, onEnd, onStats) => live.startLive(canvas, onSize, onEnd, onStats),
       stopLive: () => live.stopLive(),
     };
     const url = new URL("/device/ws", registryApiUrl);

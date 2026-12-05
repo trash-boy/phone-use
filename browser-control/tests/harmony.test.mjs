@@ -44,12 +44,13 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
   // (on Windows a halted endpoint even stays halted across close/open, until clearHalt)
   let broken = startBroken; let unauthorized = 0; let cleared = 0; let asking = false;
+  const liveChannels = new Set(); const closedChannels = [];
   const challenge = "harmony-challenge-token-01234567";
   // like the real phone: when the pipe breaks, the pending transferIn fails too
   const breakPipe = () => { broken = true; for (const w of waiters.splice(0)) w.reject(new DOMException("Failed to execute 'transferIn' on 'USBDevice': A transfer error has occurred.", "NetworkError")); };
@@ -84,9 +85,24 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
         const ok = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 64 }, publicKey, Buffer.from(hs[5], "base64"), enc.encode(challenge));
         reply(hs, ok ? 4 : 5, ok ? tlv([["devname", "Mate70Pro"], ["daemonauthstatus", "SUCCESS"]]) : "bad signature");
       }
+    } else if (command === 2) {
+      // the page closed a channel: a capture loop on it stops
+      if (liveChannels.delete(channel)) closedChannels.push(channel);
     } else if (command === 1001) {
       const cmd = dec.decode(payload).replace(/\0$/, ""); commands.push(cmd);
       let out = "ok\n";
+      // the live capture loop: framed JPEGs on this channel until the page closes it
+      if (cmd.includes("ICTLFRAME") && streams) {
+        liveChannels.add(channel);
+        const pump = () => {
+          if (!liveChannels.has(channel)) return;
+          const bytes = screen ? Uint8Array.from([...enc.encode(`ICTLFRAME ${screen.length}\n`), ...screen]) : enc.encode("ICTLFAIL\n");
+          push(frame(sessionId, channel, 10, bytes));
+          setTimeout(pump, 30);
+        };
+        pump();
+        return;
+      }
       if (cmd.includes("snapshot_display") && screen) {
         push(frame(sessionId, channel, 10, screen));
         push(frame(sessionId, channel, 2, Uint8Array.of(0)));
@@ -143,7 +159,7 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
     },
   };
   return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized, cleared: () => cleared,
-    setScreen: (bytes) => { screen = bytes; } };
+    setScreen: (bytes) => { screen = bytes; }, liveLoops: () => liveChannels.size, stoppedLoops: () => closedChannels.length };
 }
 
 const layout = {
@@ -288,10 +304,10 @@ function jpegOf(width, height) {
     0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9]);
 }
 
-test("HarmonyDevice draws a live screen on a canvas until stopped, beside commands", { timeout: 60000 }, async () => {
+test("HarmonyDevice streams a live screen from one capture loop until stopped, beside commands", { timeout: 60000 }, async () => {
   const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720) });
   const harmony = await HarmonyDevice.open(phone.device, { deviceId: "harmony:MATE70PRO" });
-  const draws = []; const sizes = []; let ended = 0;
+  const draws = []; const sizes = []; const stats = []; let ended = 0;
   const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: (...args) => draws.push(args.slice(1)) }) };
   const bitmaps = [];
   globalThis.createImageBitmap = async (blob) => {
@@ -300,33 +316,62 @@ test("HarmonyDevice draws a live screen on a canvas until stopped, beside comman
     bitmaps.push(bitmap);
     return bitmap;
   };
+  const waitFor = async (check, ms = 8000) => {
+    const until = Date.now() + ms;
+    while (!check() && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(check(), String(check));
+  };
   try {
-    await harmony.startLive(canvas, (w, h) => sizes.push([w, h]), () => ended++);
+    await harmony.startLive(canvas, (w, h) => sizes.push([w, h]), () => ended++, (fps, mode) => stats.push([fps, mode]));
     // the canvas is in screenshot coordinates: 1260x2720 shown at a 1280 px long edge
     assert.deepEqual([canvas.width, canvas.height], [593, 1280]);
     assert.deepEqual(sizes, [[593, 1280]]);
-    const deadline = Date.now() + 5000;
-    while (draws.length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
-    assert.ok(draws.length >= 3, `frames drawn: ${draws.length}`);
+    await waitFor(() => draws.length >= 5);
     assert.deepEqual(draws[0], [0, 0, 593, 1280]);
     assert.ok(bitmaps.slice(0, -1).every((b) => b.closed));
-    // scaled on the phone to the canvas size
-    assert.ok(phone.commands.some((c) => c.includes("snapshot_display -f $f -w 593 -h 1280")), phone.commands.join("\n"));
+    // one loop on the phone, scaled there to the canvas size; no command per frame
+    const loops = phone.commands.filter((c) => c.includes("ICTLFRAME"));
+    assert.equal(loops.length, 1, phone.commands.join("\n"));
+    assert.ok(loops[0].includes("a='-w 593 -h 1280'"), loops[0]);
+    assert.equal(phone.liveLoops(), 1);
     // commands go on meanwhile
     assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
+    await waitFor(() => stats.length >= 1, 6000);
+    assert.equal(stats[0][1], "stream");
+    assert.ok(stats[0][0] > 0, String(stats[0]));
     await harmony.stopLive();
-    await new Promise((r) => setTimeout(r, 400));
+    // the loop is closed on the phone
+    await waitFor(() => phone.stoppedLoops() === 1 && phone.liveLoops() === 0);
     const stopped = draws.length;
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 300));
     assert.equal(draws.length, stopped);
     assert.equal(ended, 0);
 
-    // frames that keep failing (a privacy screen) end the live view by themselves
+    // a privacy screen (captures fail): the live screen ends by itself
     await harmony.startLive(canvas, () => {}, () => ended++);
     phone.setScreen(null);
-    const until = Date.now() + 8000;
-    while (!ended && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
-    assert.equal(ended, 1);
+    await waitFor(() => ended === 1);
+    await waitFor(() => phone.liveLoops() === 0);
+  } finally {
+    delete globalThis.createImageBitmap;
+    await harmony.close();
+  }
+});
+
+test("HarmonyDevice falls back to one screenshot after another where the capture loop can't run", { timeout: 60000 }, async () => {
+  const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720), streams: false });
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: "harmony:MATE70PRO" });
+  const draws = []; const stats = [];
+  const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: (...args) => draws.push(args.slice(1)) }) };
+  globalThis.createImageBitmap = async () => ({ close() {} });
+  try {
+    await harmony.startLive(canvas, () => {}, () => {}, (fps, mode) => stats.push(mode));
+    const until = Date.now() + 15000;
+    while ((draws.length < 3 || !stats.length) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(draws.length >= 3, `frames drawn: ${draws.length}`);
+    assert.equal(stats[0], "screenshots");
+    assert.ok(phone.commands.some((c) => c.includes("snapshot_display -f $f -w 593 -h 1280") && !c.includes("ICTLFRAME")));
+    await harmony.stopLive();
   } finally {
     delete globalThis.createImageBitmap;
     await harmony.close();

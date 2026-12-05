@@ -9,6 +9,7 @@
 //! I/O through [`Transport`] and [`Host`].
 
 mod executor;
+pub mod live;
 pub mod parse;
 pub mod proto;
 mod session;

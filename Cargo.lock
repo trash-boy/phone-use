@@ -2650,6 +2650,7 @@ version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "futures-channel",
  "futures-util",
  "ictl-adb",
  "ictl-device",

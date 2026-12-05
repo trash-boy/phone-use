@@ -12,7 +12,7 @@ use crate::proto::{
     encode_usb_message, parse_tlv,
 };
 use anyhow::{Context, Result, anyhow, bail};
-use futures_channel::oneshot;
+use futures_channel::{mpsc, oneshot};
 use futures_util::{FutureExt, lock::Mutex as AsyncMutex, pin_mut, select_biased};
 use rsa::rand_core::{OsRng, RngCore};
 use std::{
@@ -133,6 +133,9 @@ pub(crate) async fn race<T>(host: &impl Host, ms: u64, abort: &Abort, fut: impl 
 struct PendingChannel {
     buf: Vec<u8>,
     done: Option<oneshot::Sender<Result<Vec<u8>, String>>>,
+    /// A streaming command (see [`HdcDevice::open_shell_stream`]): output goes here as it comes, unbuffered;
+    /// dropping the sender (channel closed, session failed) ends the stream
+    stream: Option<mpsc::UnboundedSender<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -337,6 +340,10 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 let overflowed = {
                     let mut st = self.0.state.borrow_mut();
                     match st.channels.get_mut(&msg.channel_id) {
+                        Some(PendingChannel { stream: Some(tx), .. }) => {
+                            let _ = tx.unbounded_send(data.to_vec());
+                            false
+                        }
                         Some(ch) if ch.buf.len().saturating_add(data.len()) > MAX_SHELL_OUTPUT => {
                             if let Some(tx) = ch.done.take() {
                                 let _ = tx.send(Err("HarmonyOS command output exceeded limit".into()));
@@ -507,7 +514,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             let id = st.next_channel;
             st.next_channel = st.next_channel.checked_add(1).filter(|n| *n != 0).unwrap_or(1);
             let (tx, rx) = oneshot::channel();
-            st.channels.insert(id, PendingChannel { buf: Vec::new(), done: Some(tx) });
+            st.channels.insert(id, PendingChannel { buf: Vec::new(), done: Some(tx), stream: None });
             (id, rx)
         };
         let mut payload = cmd.as_bytes().to_vec();
@@ -539,6 +546,42 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             let _ = self.send_hdc(channel_id, CMD_KERNEL_CHANNEL_CLOSE, &[0]).await;
         }
         result
+    }
+
+    /// Start a long-running shell command whose output is read as it comes (the live screen's frames). The
+    /// receiver ends when the command exits or the session fails; [`Self::close_shell_stream`] stops it early.
+    pub async fn open_shell_stream(&self, cmd: &str) -> Result<(u32, mpsc::UnboundedReceiver<Vec<u8>>)> {
+        let (channel_id, rx) = {
+            let mut st = self.0.state.borrow_mut();
+            if st.closed {
+                bail!("{}", st.failed.clone().unwrap_or_else(|| "HarmonyOS session closed".into()));
+            }
+            if !st.ready {
+                bail!("HarmonyOS HDC handshake is not ready yet");
+            }
+            if st.channels.len() >= MAX_OPEN_CHANNELS {
+                bail!("HarmonyOS command queue full");
+            }
+            let id = st.next_channel;
+            st.next_channel = st.next_channel.checked_add(1).filter(|n| *n != 0).unwrap_or(1);
+            let (tx, rx) = mpsc::unbounded();
+            st.channels.insert(id, PendingChannel { buf: Vec::new(), done: None, stream: Some(tx) });
+            (id, rx)
+        };
+        let mut payload = cmd.as_bytes().to_vec();
+        payload.push(0);
+        if let Err(e) = self.send_hdc(channel_id, CMD_UNITY_EXECUTE, &payload).await {
+            self.0.state.borrow_mut().channels.remove(&channel_id);
+            return Err(e);
+        }
+        Ok((channel_id, rx))
+    }
+
+    /// Stop a streaming command: the phone closes its shell (whose next write then ends it).
+    pub async fn close_shell_stream(&self, channel_id: u32) {
+        if self.0.state.borrow_mut().channels.remove(&channel_id).is_some() && !self.is_closed() {
+            let _ = self.send_hdc(channel_id, CMD_KERNEL_CHANNEL_CLOSE, &[0]).await;
+        }
     }
 
     pub async fn exec_shell_text(&self, cmd: &str, timeout_ms: u64, abort: &Abort) -> Result<String> {

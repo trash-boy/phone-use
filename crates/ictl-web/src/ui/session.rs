@@ -222,6 +222,8 @@ pub struct DeviceSession {
     pub busy: RwSignal<bool>,
     still: RwSignal<Option<Still>>,
     stream: RwSignal<String>,
+    /// The page-local live screen's rate, as `"3.2 帧/秒"` (HarmonyOS reports it; empty otherwise)
+    pub live_rate: RwSignal<String>,
     pending_platform: RwSignal<Option<Platform>>,
     /// Discards image loads that finish after a newer screen or a session change.
     frame_generation: StoredValue<u64, LocalStorage>,
@@ -296,6 +298,7 @@ impl DeviceSession {
         });
         let still = RwSignal::new(None::<Still>);
         let stream = RwSignal::new(String::new());
+        let live_rate = RwSignal::new(String::new());
         let frame = Memo::new(move |_| {
             let url = stream.get();
             if !url.is_empty() { Frame::Stream(url) } else { still.get().map_or(Frame::Empty, Frame::Still) }
@@ -313,6 +316,7 @@ impl DeviceSession {
             busy,
             still,
             stream,
+            live_rate,
             pending_platform,
             frame_generation: StoredValue::new_local(0),
             screen_jpg_unsupported: StoredValue::new_local(String::new()),
@@ -563,6 +567,7 @@ impl DeviceSession {
     pub fn stop_live(self) {
         let was_live = self.stream.with_untracked(|u| u == LOCAL_LIVE);
         self.stream.set(String::new());
+        self.live_rate.set(String::new());
         // the shown screenshot is from before the live view (commands skip theirs meanwhile): take a fresh one
         if was_live && untrack(|| self.can_control()) {
             spawn_local(async move {

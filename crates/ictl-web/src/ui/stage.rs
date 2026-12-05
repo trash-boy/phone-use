@@ -139,13 +139,20 @@ fn DeviceView(c: Console) -> impl IntoView {
                 <i class="live-dot" class:on=move || !matches!(d.frame.get(), Frame::Empty) />
                 {move || {
                     if d.live() {
-                        if d.live_fresh() { "实时画面" } else { "实时画面连接中" }
+                        let rate = d.live_rate.get();
+                        if !d.live_fresh() {
+                            "实时画面连接中".to_string()
+                        } else if rate.is_empty() {
+                            "实时画面".to_string()
+                        } else {
+                            format!("实时画面 · {rate}")
+                        }
                     } else if c.running() {
-                        "任务最近一次观察"
+                        "任务最近一次观察".into()
                     } else if matches!(d.frame.get(), Frame::Empty) {
-                        "按需截图"
+                        "按需截图".into()
                     } else {
-                        "最近一次截图（非实时）"
+                        "最近一次截图（非实时）".into()
                     }
                 }}
                 {move || {

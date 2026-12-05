@@ -88,8 +88,15 @@ fn LocalLive(
             }
             JsValue::UNDEFINED
         });
+        // HarmonyOS reports its frame rate (its frames are screenshots, not video)
+        let on_stats = crate::js::callback2(move |fps, mode| {
+            let fps = fps.as_f64().unwrap_or(0.0);
+            let how = if mode.as_string().as_deref() == Some("screenshots") { "（逐张截图）" } else { "" };
+            d.live_rate.set(format!("{fps:.1} 帧/秒{how}"));
+            JsValue::UNDEFINED
+        });
         let canvas: JsValue = canvas.into();
-        if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size, on_end]) {
+        if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size, on_end, on_stats]) {
             spawn_local(async move {
                 if let Err(e) = crate::js::resolved(pending).await {
                     c.toast(format!("实时画面不可用：{}", crate::js::message(&e)), true);
