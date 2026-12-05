@@ -17,8 +17,8 @@ use crate::codec::{Bitmap, ImageCodec};
 use crate::error::{Error, Result};
 use crate::imaging::{self, fmt_g};
 use crate::look::{Look, Screen};
-use crate::observe::{self, Waited};
 use crate::timing::Timings;
+use ictl_look::observe::{self, Waited};
 
 /// The lock state is asked at most this often before actions (iOS auto-locks after 30 s without a touch at the
 /// earliest; every ask is an HTTP round trip to WDA)
@@ -158,11 +158,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
 
     /// The note after a read that WDA's snapshot limits cut short (with its newline); empty otherwise
     pub(super) fn snapshot_note(&self, tree: &Tree) -> String {
-        self.client
-            .snapshot_note()
-            .or_else(|| observe::incomplete_note(tree))
-            .map(|n| format!("\n{n}"))
-            .unwrap_or_default()
+        observe::snapshot_note(self.client.snapshot_note(), tree)
     }
 
     /// WDA's PNG of the screen (about 11 MB of base64: seconds over WebUSB)
@@ -197,19 +193,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.ensure_unlocked().await?;
         }
         let tree = self.tree(max_age).await?;
-        Ok(match self.client.snapshot_note() {
-            // WDA's own note on its snapshot limits, as the daemon said it
-            Some(note) => {
-                let mut plain = tree.clone();
-                (plain.incomplete, plain.incomplete_reason) = (false, None);
-                let (text, mut data) = observe::list_elements(&plain, filter, limit);
-                if let Data::Elements { incomplete, .. } = &mut data {
-                    *incomplete = tree.incomplete.then_some(true);
-                }
-                (format!("{text}\n{note}"), data)
-            }
-            None => observe::list_elements(&tree, filter, limit),
-        })
+        // WDA's own note on its snapshot limits first, as the daemon says it
+        Ok(observe::list_elements(&tree, filter, limit, &self.snapshot_note(&tree)))
     }
 
     /// A system alert over the screen: the note for the agent, and the alert's text. Looked for when SpringBoard is

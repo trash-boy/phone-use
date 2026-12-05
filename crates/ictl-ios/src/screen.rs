@@ -13,9 +13,9 @@ use crate::device::{AX_WAIT, lock_text};
 use crate::error::Result;
 use crate::imaging::{self, fmt_g};
 use crate::look::{Look, Screen};
-use crate::observe::{self, Cover, Waited};
 use crate::timing::Timings;
 use crate::{IosExecutor, State};
+use ictl_look::observe::{self, Cover, Waited};
 
 /// After the live video failed or didn't fit, screenshots take the PNG this long
 const VIDEO_RETRY: Duration = Duration::from_secs(60);
@@ -105,7 +105,7 @@ impl IosExecutor {
             self.ensure_unlocked().await?;
         }
         let tree = self.tree(max_age).await?;
-        Ok(observe::list_elements(&tree, filter, limit))
+        Ok(observe::list_elements(&tree, filter, limit, &observe::snapshot_note(None, &tree)))
     }
 
     /// A system alert over the screen: the note for the agent, and the alert's text

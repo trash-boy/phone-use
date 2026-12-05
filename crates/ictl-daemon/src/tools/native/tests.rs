@@ -30,50 +30,6 @@ fn a_stuck_tunnel_is_dropped_not_the_accessibility_daemon() {
 }
 
 #[test]
-fn only_a_recognisable_unlocked_springboard_can_confirm_absence() {
-    let screen = |springboard_front| ictl_device::ax::AxScreen {
-        app: Vec::new(),
-        app_complete: true,
-        app_cutoff: None,
-        overlays: Vec::new(),
-        overlays_complete: true,
-        overlays_cutoff: None,
-        app_pid: 1,
-        springboard_front,
-        at: Instant::now(),
-    };
-    let cover = |markers: &str, springboard_front| {
-        let xml = format!(r#"<App>{markers}</App>"#);
-        let src = elements::Source::from_xml(&xml);
-        let tree = Tree::of(&src, ScreenSize { width: 390.0, height: 844.0 });
-        native_cover(&src, &screen(springboard_front), &tree)
-    };
-    let icon = r#"<XCUIElementTypeIcon type="Icon" label="Clock" x="10" y="10" width="54" height="54"/>"#;
-    // the home screen
-    assert_eq!(cover(icon, true), Cover::None);
-    // the lock screen by its marks, in front or not
-    assert_eq!(cover(r#"<Other name="proud-lock"/>"#, true), Cover::Locked);
-    assert_eq!(cover(r#"<Other name="proud-lock"/>"#, false), Cover::Locked);
-    // notification center pulled over an app
-    assert_eq!(cover(&format!(r#"{icon}<Other name="lockscreen-date-view"/>"#), false), Cover::Other);
-    // the lock screen as read natively: no marks, SpringBoard in front, no icons
-    let lock = r#"<XCUIElementTypeStaticText label="22:53" x="120" y="120" width="200" height="90"/>
-<XCUIElementTypeButton label="手电筒" x="40" y="860" width="50" height="50"/>"#;
-    assert_eq!(cover(lock, true), Cover::Other);
-    // an app in front: its own screen, whatever is on it
-    assert_eq!(cover(lock, false), Cover::None);
-    // the sleep lock screen: another process in front, SpringBoard's flashlight and camera over it
-    let sleep = r#"<XCUIElementTypeButton label="无闹钟" name="UIA.SleepLockScreen.Alarm.Button" x="100" y="300" width="200" height="50"/>
-<XCUIElementTypeStaticText label="00:04" x="120" y="120" width="200" height="90"/>
-<XCUIElementTypeButton label="手电筒" name="flashlight-orb-button" x="40" y="760" width="50" height="50"/>
-<XCUIElementTypeButton label="相机" name="system-orb-button-com.apple.camera.deeplink.button" x="350" y="760" width="50" height="50"/>"#;
-    assert_eq!(cover(sleep, false), Cover::Other);
-    let orb =
-        r#"<XCUIElementTypeButton label="手电筒" name="flashlight-orb-button" x="40" y="760" width="50" height="50"/>"#;
-    assert_eq!(cover(orb, false), Cover::Other);
-}
-
-#[test]
 fn apply_ax_completeness_records_app_and_overlay_cutoffs() {
     let make = |app_cutoff: Option<ictl_ax::WalkCutoff>, overlays_cutoff: Option<ictl_ax::WalkCutoff>| {
         ictl_device::ax::AxScreen {

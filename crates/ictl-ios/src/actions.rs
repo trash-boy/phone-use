@@ -16,10 +16,10 @@ use ictl_ui::{self as elements, TapPoint, Tree};
 use crate::device::AX_WAIT;
 use crate::error::{Error, Result};
 use crate::imaging::fmt_g;
-use crate::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 use crate::search::{self, SEARCH_SWIPE_SECONDS};
 use crate::text::{self, PasteTarget, Pasted};
 use crate::{IosExecutor, SPRINGBOARD, scroll};
+use ictl_look::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 
 /// Between the taps of a multi-tap, and of a tap sequence (WDA's gaps)
 const MULTI_TAP_GAP: Duration = Duration::from_millis(100);
@@ -306,7 +306,7 @@ impl IosExecutor {
         self.look.before_action = Some(std::mem::take(&mut self.look.seen));
         let matches = elements::find_matching(&tree.elements, sel);
         if matches.is_empty() {
-            let limited = observe::snapshot_note(&tree);
+            let limited = observe::snapshot_note(None, &tree);
             let hint = if scroll.is_some() {
                 ""
             } else {
@@ -986,7 +986,7 @@ impl IosExecutor {
                     text.push('\n');
                     text.push_str(&line);
                 }
-                text += &observe::snapshot_note(&tree);
+                text += &observe::snapshot_note(None, &tree);
                 return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
             }
             previous = Some(tree);

@@ -49,42 +49,13 @@ impl Daemon {
             self.ensure_unlocked(g).await?;
         }
         let tree = self.tree(g, max_age).await?;
-        let els = &tree.elements;
-        let shown: Vec<&elements::Element> =
-            if filter.is_empty() { els.iter().collect() } else { elements::filter(els, filter) };
-        let lines: Vec<_> = shown.iter().take(limit).map(|e| e.describe()).collect();
-        let matched_count = shown.len();
-        let truncated = matched_count > limit;
-        let data = crate::protocol::Data::Elements {
-            elements: shown.iter().take(limit).map(|e| element_data(e)).collect(),
-            matched_count: Some(matched_count),
-            truncated: Some(truncated),
-            incomplete: tree.incomplete.then_some(true),
-            incomplete_reason: tree.incomplete_reason.map(|r| r.as_str().to_owned()),
-        };
-        let more = if truncated {
-            ictl_l10n::trf!(
-                "\n……另有 {} 个未列出,可用 filter 缩小范围",
-                "\n…{} more not listed, narrow it down with filter",
-                shown.len() - limit
-            )
-        } else {
-            String::new()
-        };
-        let limited = self.snapshot_note(g, &tree);
-        Ok((
-            if lines.is_empty() { no_elements_text(filter, els.len()) } else { lines.join("\n") } + &more + &limited,
-            data,
-        ))
+        let note = self.snapshot_note(g, &tree);
+        Ok(ictl_look::observe::list_elements(&tree, filter, limit, &note))
     }
 
     /// 上一次读的元素树受了快照上限或原生无障碍截断时，接在结果后面的说明（含换行）；没有限制时为空
     pub(super) fn snapshot_note(&self, g: &mut Inner, tree: &Tree) -> String {
-        self.wda(g)
-            .and_then(|w| w.snapshot_note())
-            .or_else(|| incomplete_note(tree))
-            .map(|n| format!("\n{n}"))
-            .unwrap_or_default()
+        snapshot_note(self.wda(g).and_then(|w| w.snapshot_note()), tree)
     }
 
     /// 等界面稳定，最多等 `max`：
@@ -261,11 +232,11 @@ impl Daemon {
         let r = async {
             loop {
                 let tree = w.tree().await?;
-                let why = match wait_match_matching(&tree, sel, &desc, disappeared, t0.elapsed()) {
+                let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                     Some(result) if !disappeared => return Ok(result),
                     // the lock screen lacks the text too: asked only when it would count as gone
                     Some(result) => match w.check_lock(None, true).await {
-                        Ok(c) if c.locked => return Err(wait_locked()),
+                        Ok(c) if c.locked => return Err(wait_locked().into()),
                         Ok(c) if !c.uncertain => return Ok(result),
                         Ok(_) => Waited::Covered,
                         // not known whether locked: not gone yet, asked again on the next read
@@ -274,10 +245,10 @@ impl Daemon {
                             Waited::Covered
                         }
                     },
-                    None => Waited::after_matching(&tree, sel, disappeared),
+                    None => Waited::after(&tree, sel, disappeared),
                 };
                 if t0.elapsed() >= timeout {
-                    return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why));
+                    return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why).into());
                 }
                 if !may_continue() {
                     return Err(wait_interrupted(&desc, t0.elapsed()));
@@ -298,115 +269,6 @@ pub(super) fn wait_interrupted(text: &str, waited: Duration) -> Error {
         "等「{text}」时被打断（任务暂停、被接管或调用方已离开），已等 {waited:.1} 秒",
         "Waiting for \"{text}\" was interrupted (the task was paused or taken over, or the caller went away) after {waited:.1} s"
     ))
-}
-
-#[cfg(test)]
-pub(super) fn wait_match(tree: &Tree, text: &str, disappeared: bool, elapsed: Duration) -> Option<String> {
-    wait_match_matching(tree, elements::Selector::text(text), text, disappeared, elapsed)
-}
-
-pub(super) fn wait_match_matching(
-    tree: &Tree,
-    sel: elements::Selector<'_>,
-    desc: &str,
-    disappeared: bool,
-    elapsed: Duration,
-) -> Option<String> {
-    let matches = elements::find_shown_matching(&tree.elements, sel);
-    let elapsed = elapsed.as_secs_f64();
-    if disappeared {
-        if matches.is_empty() && !tree.incomplete && !tree.elements.is_empty() {
-            return Some(ictl_l10n::trf!(
-                "已消失「{desc}」({elapsed:.1} 秒)",
-                "Disappeared: \"{desc}\" ({elapsed:.1} s)"
-            ));
-        }
-        return None;
-    }
-    matches
-        .first()
-        .map(|e| ictl_l10n::trf!("已出现 {}({elapsed:.1} 秒)", "Appeared: {} ({elapsed:.1} s)", e.describe()))
-}
-
-/// Why [`Daemon::wait_for`] isn't done after the last read, for its timeout to say
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Waited {
-    /// Waiting for text to appear: it hasn't
-    NotAppeared,
-    /// Waiting for it to disappear: it was read, still there
-    Present,
-    /// Not seen, but the read can't tell it is gone: nothing read, or cut short ([`wait_match_matching`])
-    Unread,
-    /// Not seen, but something is over the screen (notification center, control center, a lock screen not known
-    /// by its marks), or whether the phone is locked couldn't be found out
-    Covered,
-}
-
-impl Waited {
-    /// A read where the text didn't count as appeared, or as gone ([`wait_match_matching`] gave nothing)
-    #[cfg(test)]
-    pub(super) fn after(tree: &Tree, text: &str, disappeared: bool) -> Self {
-        Self::after_matching(tree, elements::Selector::text(text), disappeared)
-    }
-
-    pub(super) fn after_matching(tree: &Tree, sel: elements::Selector<'_>, disappeared: bool) -> Self {
-        if !disappeared {
-            Self::NotAppeared
-        } else if elements::find_shown_matching(&tree.elements, sel).is_empty() {
-            Self::Unread
-        } else {
-            Self::Present
-        }
-    }
-}
-
-pub(super) fn wait_timeout(text: &str, composite: bool, timeout: Duration, why: Waited) -> crate::error::Error {
-    let seconds = timeout.as_secs_f64();
-    let target_en = if composite { text.to_owned() } else { format!("\"{text}\"") };
-    match why {
-        Waited::NotAppeared => {}
-        Waited::Present => {
-            return ictl_l10n::trf!(
-                "{seconds:.1} 秒内「{text}」没消失,截图看看屏幕",
-                "{target_en} did not disappear within {seconds:.1} s; take a screenshot"
-            )
-            .into();
-        }
-        Waited::Unread => {
-            return ictl_l10n::trf!(
-                "{seconds:.1} 秒内无法确认「{text}」已消失:界面没读到或没读全(元素太多、读得太慢),截图看看屏幕",
-                "Couldn't confirm within {seconds:.1} s that {target_en} disappeared: the screen wasn't read, or not in full (too many elements, a slow read); take a screenshot"
-            )
-            .into();
-        }
-        Waited::Covered => {
-            return ictl_l10n::trf!(
-                "{seconds:.1} 秒内无法确认「{text}」已消失:屏幕被通知中心、控制中心或锁屏挡着,或查不到是否锁屏,截图看看屏幕",
-                "Couldn't confirm within {seconds:.1} s that {target_en} disappeared: notification center, control center or the lock screen is over the screen, or the lock state couldn't be found out; take a screenshot"
-            )
-            .into();
-        }
-    }
-    if composite {
-        ictl_l10n::trf!(
-            "{seconds:.0} 秒内没出现匹配 {text} 的元素,截图看看屏幕",
-            "No element matching {text} appeared within {seconds:.0} s; take a screenshot to look at the screen"
-        )
-    } else {
-        ictl_l10n::trf!(
-            "{seconds:.0} 秒内没出现包含 \"{text}\" 的元素,截图看看屏幕",
-            "No element containing \"{text}\" appeared within {seconds:.0} s; take a screenshot to look at the screen"
-        )
-    }
-    .into()
-}
-
-pub(super) fn wait_locked() -> crate::error::Error {
-    ictl_l10n::tr!(
-        "等待时手机锁屏了,无法确认文字已消失;解锁后再等",
-        "The phone locked while waiting, so disappearance can't be confirmed; wait again once it is unlocked"
-    )
-    .into()
 }
 
 /// 屏幕中间（上下各去掉一段，留给导航栏、标签栏）几乎没有元素：加载中、空白页
@@ -460,100 +322,6 @@ pub(super) enum Polled {
     },
 }
 
-/// 列元素一个都没列出来时的说明。带 filter 没匹配上时要说清楚，不然 agent 会以为屏幕上什么都没有
-pub(super) fn no_elements_text(filter: &str, total: usize) -> String {
-    if filter.is_empty() || total == 0 {
-        // 与 toolkit 的返回文字一致
-        ictl_l10n::tr!("没有找到带文字的元素", "No elements with text found").into()
-    } else {
-        ictl_l10n::trf!(
-            "没有找到包含 \"{filter}\" 的元素(屏幕上另有 {total} 个带文字的元素,不带 filter 可全部列出)",
-            "No element containing \"{filter}\" ({total} other elements with text on screen; leave out filter to list them all)"
-        )
-    }
-}
-
-/// An element as data: the text it shows (its label, else its name, else its value) and its box
-pub(super) fn element_data(e: &elements::Element) -> ElementData {
-    let text = [&e.label, &e.name, &e.value].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
-    let (w, h) = (e.size.0 as f64, e.size.1 as f64);
-    ElementData {
-        kind: e.kind.clone(),
-        label: text.chars().take(200).collect(),
-        x: e.center.0 as f64 - w / 2.0,
-        y: e.center.1 as f64 - h / 2.0,
-        width: w,
-        height: h,
-    }
-}
-
-pub(super) fn alert_msg(text: &str) -> String {
-    ictl_l10n::trf!(
-        "\n注意:{},点击、滑动都会落在弹窗上;{TAP_ALERT}",
-        "\nNote: {}, taps and swipes land on the alert; {TAP_ALERT_EN}",
-        blocking(text)
-    )
-}
-
-pub(super) const TAP_ALERT: &str = "先用 iphone_tap_element 点弹窗上的按钮";
-
-pub(super) const TAP_ALERT_EN: &str = "first tap a button on the alert with iphone_tap_element";
-
-/// 「屏幕上有系统弹窗「…」挡着」（客户端据 [`crate::protocol::Outcome::alert_reported`] 判断）
-pub(super) fn blocking(text: &str) -> String {
-    ictl_l10n::trf!("屏幕上有系统弹窗「{text}」挡着", "a system alert is on screen: “{text}”")
-}
-
-/// Human-readable note when a native accessibility walk (or truncated tree) stopped before the end.
-pub(super) fn incomplete_note(tree: &Tree) -> Option<String> {
-    if !tree.incomplete && tree.incomplete_reason.is_none() {
-        return None;
-    }
-    Some(
-        match tree.incomplete_reason {
-            Some(elements::IncompleteReason::ElementLimit) => ictl_l10n::tr!(
-                "注意：本次读界面触及元素数上限，后面的元素未读全；没找到目标时请截图确认",
-                "Note: this screen read hit the element limit, so later elements may be missing; take a screenshot if the target is absent"
-            ),
-            Some(elements::IncompleteReason::Timeout) => ictl_l10n::tr!(
-                "注意：本次读界面超时，只读出了一部分元素；没找到目标时请截图确认",
-                "Note: this screen read timed out, so only part of the tree was read; take a screenshot if the target is absent"
-            ),
-            Some(elements::IncompleteReason::DepthLimit) => ictl_l10n::tr!(
-                "注意：界面层级过深，深层元素未读全；没找到目标时请截图确认",
-                "Note: the view hierarchy exceeded the depth limit, so nested elements may be missing; take a screenshot if the target is absent"
-            ),
-            Some(elements::IncompleteReason::Unreadable) => ictl_l10n::tr!(
-                "注意：部分界面元素未能读出，元素树可能不完整；没找到目标时请截图确认",
-                "Note: some elements could not be read, so the tree may be incomplete; take a screenshot if the target is absent"
-            ),
-            Some(elements::IncompleteReason::OverlaysIncomplete) => ictl_l10n::tr!(
-                "注意：系统浮层（弹窗/横幅）未读全；如界面被弹窗挡住，请截图确认",
-                "Note: system overlays (alerts/banners) could not be read in full; take a screenshot if a dialog may be covering the screen"
-            ),
-            None => ictl_l10n::tr!(
-                "注意：本次界面未读全，部分元素可能遗漏；没找到目标时请截图确认",
-                "Note: this screen read was incomplete, so some elements may be missing; take a screenshot if the target is absent"
-            ),
-        }
-        .to_owned(),
-    )
-}
-
-/// 树里有弹窗就返回提醒
-pub(super) fn alert_note(tree: &Tree) -> String {
-    match tree.alert() {
-        Some(a) => {
-            let title = [&a.label, &a.name].into_iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
-            ictl_l10n::trf!(
-                "\n注意:屏幕上有弹窗「{title}」,先点弹窗上的按钮(见元素列表或截图)",
-                "\nNote: an alert “{title}” is on screen; tap a button on it first (see the element list or the screenshot)"
-            )
-        }
-        None => String::new(),
-    }
-}
-
 impl Daemon {
     pub(crate) async fn observe(
         &self,
@@ -583,67 +351,5 @@ impl Daemon {
             }
         }
         Ok(value.to_string())
-    }
-}
-
-#[cfg(test)]
-mod wait_tests {
-    use super::*;
-
-    #[test]
-    fn disappearance_requires_a_readable_complete_screen_without_the_target() {
-        let screen = ScreenSize { width: 390.0, height: 844.0 };
-        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert!(wait_match(&tree, "Clock", false, Duration::ZERO).is_some());
-        assert!(wait_match(&tree, "Clock", true, Duration::ZERO).is_none());
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_some());
-        tree.incomplete = true;
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_none());
-        assert!(wait_match(&Tree::default(), "Timer", true, Duration::ZERO).is_none());
-    }
-
-    /// The timeout says why: still there, not read in full, or not appeared
-    #[test]
-    fn a_timeout_tells_present_from_unread() {
-        let screen = ScreenSize { width: 390.0, height: 844.0 };
-        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&tree, "Clock", false), Waited::NotAppeared);
-        tree.incomplete = true;
-        assert_eq!(Waited::after(&tree, "Timer", true), Waited::Unread);
-        // read even though cut short: it is still there
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&Tree::default(), "Timer", true), Waited::Unread);
-        let msg = |w| wait_timeout("Clock", false, Duration::from_secs(2), w).to_string();
-        let all = [Waited::NotAppeared, Waited::Present, Waited::Unread, Waited::Covered].map(msg);
-        assert!(all.iter().collect::<std::collections::HashSet<_>>().len() == 4, "{all:?}");
-        let composite_msg = wait_timeout("kind=Button", true, Duration::from_secs(2), Waited::NotAppeared).to_string();
-        assert!(
-            !composite_msg.contains("\"kind=Button\""),
-            "composite selector should not be double-quoted: {composite_msg}"
-        );
-        assert!(composite_msg.contains("kind=Button"), "{composite_msg}");
-    }
-
-    #[test]
-    fn incomplete_note_reports_each_native_ax_cutoff_reason() {
-        let mut tree = Tree::default();
-        assert_eq!(incomplete_note(&tree), None);
-        tree.incomplete = true;
-        let generic = incomplete_note(&tree).unwrap();
-        let mut seen = std::collections::HashSet::from([generic]);
-        for reason in [
-            elements::IncompleteReason::ElementLimit,
-            elements::IncompleteReason::Timeout,
-            elements::IncompleteReason::DepthLimit,
-            elements::IncompleteReason::Unreadable,
-            elements::IncompleteReason::OverlaysIncomplete,
-        ] {
-            tree.incomplete_reason = Some(reason);
-            let note = incomplete_note(&tree).unwrap();
-            assert!(!note.is_empty());
-            seen.insert(note);
-        }
-        assert_eq!(seen.len(), 6, "each cutoff reason produces a distinct note");
     }
 }

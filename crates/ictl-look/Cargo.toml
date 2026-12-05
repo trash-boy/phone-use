@@ -1,6 +1,6 @@
 [package]
 name = "ictl-look"
-description = "Looking at an iPhone's screen, the pure parts the daemon and the browser executor share: screenshot geometry and captions, picture fingerprints, when the screen has settled, whether an action changed it"
+description = "Looking at an iPhone's screen, the pure parts the daemon and the browser executor share: screenshot geometry and captions, picture fingerprints, when the screen has settled, whether an action changed it, the element list and the texts of selectors, alerts and waits"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

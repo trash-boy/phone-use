@@ -30,11 +30,14 @@ use crate::protocol::{ElementData, StatusData};
 use crate::protocol::{Response, TouchPhase};
 pub(crate) use ictl_look::change::{Repeats, Seen};
 use ictl_look::change::{change_text, compare, repeat_text};
+use ictl_look::observe::{
+    Cover, TAP_ALERT, TAP_ALERT_EN, Waited, alert_msg, alert_note, blocking, cover, describe_selector, element_data,
+    snapshot_note, ui_selector, wait_locked, wait_match, wait_timeout,
+};
 use ictl_look::settle::{
     self, HOME_SETTLE, LOCAL_MOTION, SCROLL_SETTLE, STILL_TOLERANCE, SWIPED_TREE_FRESH, VISUAL_STILL,
 };
 pub(crate) use native::AX_WAIT;
-use observe::*;
 
 /// 锁屏后至少等这么久再自动解锁：锁屏过渡没走完就唤醒，WDA 第一下上滑卡约 16 秒后报 `point.x != INFINITY`
 pub(crate) const LOCK_SETTLE: Duration = Duration::from_secs(3);
@@ -46,39 +49,6 @@ const NEEDS_WDA_EN: &str = "reading elements, tapping by text and launching apps
 pub(crate) const PASTE_RESTORE_AFTER: Duration = Duration::from_secs(45);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
-
-/// Converts a protocol [`crate::protocol::ElementSelector`] + `text` into an [`elements::Selector`]
-pub(super) fn ui_selector<'a>(text: &'a str, sel: &'a crate::protocol::ElementSelector) -> elements::Selector<'a> {
-    let mode = match sel.mode {
-        crate::protocol::MatchMode::Auto => elements::MatchMode::Auto,
-        crate::protocol::MatchMode::Exact => elements::MatchMode::Exact,
-        crate::protocol::MatchMode::Contains => elements::MatchMode::Contains,
-    };
-    elements::Selector { text, kind: sel.kind.as_deref(), id: sel.id.as_deref(), mode }
-}
-
-/// Human-readable description of a selector target; matches plain `text` verbatim when no extra filters are set
-pub(super) fn describe_selector(text: &str, sel: &crate::protocol::ElementSelector) -> String {
-    if sel.is_empty() {
-        return text.to_owned();
-    }
-    let mut parts = Vec::new();
-    if !text.is_empty() {
-        parts.push(format!("\"{text}\""));
-    }
-    if let Some(kind) = sel.kind.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("kind={kind}"));
-    }
-    if let Some(id) = sel.id.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("id=\"{id}\""));
-    }
-    match sel.mode {
-        crate::protocol::MatchMode::Auto => {}
-        crate::protocol::MatchMode::Exact => parts.push("match=exact".to_owned()),
-        crate::protocol::MatchMode::Contains => parts.push("match=contains".to_owned()),
-    }
-    parts.join(", ")
-}
 
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
@@ -662,14 +632,6 @@ mod tests {
         assert_eq!(hid_rotation(1290, 2796, None), Ok(Portrait));
         assert!(hid_rotation(0, 2796, fresh(Portrait)).is_err());
         assert!(hid_rotation(100, 100, fresh(Portrait)).is_err());
-    }
-
-    #[test]
-    fn no_match_with_filter_names_the_filter() {
-        assert_eq!(no_elements_text("", 0), "没有找到带文字的元素");
-        assert_eq!(no_elements_text("通用", 0), "没有找到带文字的元素");
-        let t = no_elements_text("通用", 12);
-        assert!(t.contains("\"通用\"") && t.contains("12 个"), "{t}");
     }
 
     #[test]

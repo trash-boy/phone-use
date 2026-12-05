@@ -17,9 +17,9 @@ use super::{WdaExecutor, wda_input};
 use crate::actions::TapTarget;
 use crate::error::{Error, Result};
 use crate::imaging::fmt_g;
-use crate::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 use crate::scroll;
 use crate::search::{self, SEARCH_SWIPE_SECONDS};
+use ictl_look::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 
 /// After a search found its target, read again this often until it stays put, at most this long
 const TARGET_REST_GAP: Duration = Duration::from_millis(250);

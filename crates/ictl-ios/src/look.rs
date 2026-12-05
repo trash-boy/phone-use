@@ -16,8 +16,8 @@ use ictl_ui::Tree;
 use crate::codec::{Bitmap, ImageCodec};
 use crate::error::Result;
 use crate::imaging;
-use crate::observe::alert_note;
 use crate::timing::Timings;
+use ictl_look::observe::alert_note;
 
 /// What was looked at around the current action
 #[derive(Default)]

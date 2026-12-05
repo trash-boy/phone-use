@@ -400,7 +400,6 @@ impl Daemon {
         disappeared: bool,
         may_continue: &mut dyn FnMut() -> bool,
     ) -> crate::error::Result<String> {
-        use super::observe::Waited;
         let t0 = Instant::now();
         let sel = ui_selector(text, selector);
         let desc = describe_selector(text, selector);
@@ -411,15 +410,15 @@ impl Daemon {
             let (src, size, _) = self.ax_render(g, &screen).await?;
             let mut tree = Tree::of(&src, size);
             apply_ax_completeness(&mut tree, &screen);
-            let why = match super::observe::wait_match_matching(&tree, sel, &desc, disappeared, t0.elapsed()) {
+            let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
                 Some(result) if !disappeared => return Ok(result),
                 Some(result) => {
                     // the read first (costs nothing more), then lockdown: it says locked before the read shows the
                     // lock screen, but only on a phone with a passcode, so it can't be the only check. Asked at most
                     // every LOCK_ASK_EVERY (a new connection each time); a failure leaves it unknown, not the wait
-                    let cover = native_cover(&src, &screen, &tree);
+                    let cover = cover(&src, screen.springboard_front, &tree);
                     if cover == Cover::Locked {
-                        return Err(super::observe::wait_locked());
+                        return Err(wait_locked().into());
                     }
                     let locked = match lock {
                         Some((at, answer)) if at.elapsed() < LOCK_ASK_EVERY => answer,
@@ -433,15 +432,15 @@ impl Daemon {
                         }
                     };
                     match (cover, locked) {
-                        (_, Some(true)) => return Err(super::observe::wait_locked()),
+                        (_, Some(true)) => return Err(wait_locked().into()),
                         (Cover::None, Some(false)) => return Ok(result),
                         _ => Waited::Covered,
                     }
                 }
-                None => Waited::after_matching(&tree, sel, disappeared),
+                None => Waited::after(&tree, sel, disappeared),
             };
             if t0.elapsed() >= timeout {
-                return Err(super::observe::wait_timeout(&desc, !selector.is_empty(), timeout, why));
+                return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why).into());
             }
             if !may_continue() {
                 return Err(super::observe::wait_interrupted(&desc, t0.elapsed()));
@@ -479,45 +478,6 @@ fn cutoff_reason(c: ictl_ax::WalkCutoff) -> elements::IncompleteReason {
         ictl_ax::WalkCutoff::DepthLimit => elements::IncompleteReason::DepthLimit,
         ictl_ax::WalkCutoff::Unreadable => elements::IncompleteReason::Unreadable,
     }
-}
-
-/// What is over the screen in a native read, for a wait for text to disappear
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Cover {
-    /// An app, or SpringBoard's home screen or Spotlight: what it shows is the screen
-    None,
-    /// The lock screen, known by its marks ([`elements::cover_sheet`])
-    Locked,
-    /// Notification center, control center, or the lock screen without the marks [`elements::cover_sheet`] knows it
-    /// by, as it often reads natively: SpringBoard in front without app icons (6-7 elements: date, time,
-    /// notifications, flashlight, camera; iPhone19,7, iOS 27.2.1), or another process in front with the lock
-    /// screen's buttons ([`cover_mark`]). Lockdown says locked only on a phone with a passcode
-    Other,
-}
-
-pub(super) fn native_cover(src: &elements::Source, screen: &ictl_device::ax::AxScreen, tree: &Tree) -> Cover {
-    match elements::cover_sheet(src) {
-        elements::CoverSheet::Locked => Cover::Locked,
-        elements::CoverSheet::NotificationCenter => Cover::Other,
-        elements::CoverSheet::None if screen.springboard_front && !unlocked_springboard(tree) => Cover::Other,
-        elements::CoverSheet::None if tree.elements.iter().any(cover_mark) => Cover::Other,
-        elements::CoverSheet::None => Cover::None,
-    }
-}
-
-/// An element only the lock screen and notification center show, whichever process is in front: the flashlight
-/// and camera buttons at the bottom, and the sleep lock screen's own elements. During a sleep focus the lock screen
-/// is another process (`SleepLockScreen`), not SpringBoard, with SpringBoard's elements over it (iPhone19,7, iOS
-/// 27.2.1, 2026-11-19 00:04)
-fn cover_mark(e: &elements::Element) -> bool {
-    e.name == "flashlight-orb-button"
-        || e.name.starts_with("system-orb-button-")
-        || e.name.starts_with("UIA.SleepLockScreen")
-}
-
-/// SpringBoard in front, recognisably unlocked: the home screen (app icons) or Spotlight
-fn unlocked_springboard(tree: &Tree) -> bool {
-    tree.elements.iter().any(|e| e.kind == "Icon" || e.name == "SpotlightSearchField")
 }
 
 /// A read that timed out in the tunnel itself (connecting to the service's port, a query through it): the tunnel

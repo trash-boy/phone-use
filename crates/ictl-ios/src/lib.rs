@@ -21,7 +21,6 @@ mod error;
 mod idle;
 mod imaging;
 mod look;
-mod observe;
 mod screen;
 mod scroll;
 mod search;
