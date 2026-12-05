@@ -23,6 +23,10 @@ const HANDSHAKE_TIMEOUT_MS: u64 = 120_000;
 /// Pause between handshakes while the phone shows "Allow USB debugging?" (each one resends our key, which the phone
 /// may answer with its dialog again: not too often, so the user has time to tap).
 const UNAUTHORIZED_RETRY_MS: u64 = 5_000;
+/// A USB transfer that failed before the phone answered (a pipe left broken by an earlier session): reopen the device
+/// and try again this many times, within this long, before reporting the error.
+const USB_RECOVERIES: u32 = 2;
+const USB_RECOVERY_WINDOW_MS: f64 = 10_000.0;
 
 /// The user never allowed it; the last attempt's error tells when it was something else (USB, driver).
 fn unauthorized_timeout(last: &str) -> String {
@@ -37,10 +41,11 @@ async fn wait_for_device(
     host: &BrowserHost,
     serial: &str,
     previous: &JsValue,
+    pause_ms: u64,
     deadline: f64,
     abort: &Abort,
 ) -> Option<JsValue> {
-    let mut pause = UNAUTHORIZED_RETRY_MS;
+    let mut pause = pause_ms;
     loop {
         let mut waited = 0;
         while waited < pause {
@@ -126,16 +131,16 @@ impl HarmonyDevice {
             let mut usb_device = usb_device;
             // the phone said "unauthorized" at least once: it is showing (or showed) its dialog
             let mut asked = false;
-            // a retry after "unauthorized": the phone may have reset its USB function
-            let mut retry = false;
+            let mut recoveries = 0;
             let result = loop {
                 host.log("Claiming usbmux interface");
+                let mut from_connect = false;
                 let reason: String = match claim(&usb_device).await {
                     Ok(iface) => {
                         host.log("Claimed usbmux interface");
-                        if retry {
-                            clear_halts(&usb_device, &iface).await;
-                        }
+                        // like hdc's host: a halt left by an earlier session (on Windows it even survives closing
+                        // the device) would fail our very first transfer
+                        clear_halts(&usb_device, &iface).await;
                         let usb = WebUsb { device: usb_device.clone(), iface };
                         let device = HdcDevice::new(
                             device_id.clone(),
@@ -150,6 +155,7 @@ impl HarmonyDevice {
                         match this.device.connect(remaining, &abort).await {
                             Ok(()) => break Ok(this),
                             Err(e) => {
+                                from_connect = true;
                                 asked |= this.device.was_unauthorized();
                                 this.shutdown(&format!("{e:#}")).await;
                                 format!("{e:#}")
@@ -165,17 +171,31 @@ impl HarmonyDevice {
                 if abort.is_aborted() {
                     break Err("连接已取消".to_owned());
                 }
-                // only an unanswered "Allow USB debugging" is worth waiting for; anything else is reported as is
-                if !asked || now() >= deadline {
-                    break Err(if asked { unauthorized_timeout(&reason) } else { reason });
-                }
-                retry = true;
-                host.status(UNAUTHORIZED_STATUS);
-                host.log(&format!("HarmonyOS not authorized yet, reconnecting: {reason}"));
-                match wait_for_device(&host, &serial, &usb_device, deadline, &abort).await {
-                    Some(found) => usb_device = found,
-                    None if abort.is_aborted() => break Err("连接已取消".to_owned()),
-                    None => break Err(unauthorized_timeout(&reason)),
+                if asked {
+                    // an unanswered "Allow USB debugging": keep trying until the user allows it
+                    if now() >= deadline {
+                        break Err(unauthorized_timeout(&reason));
+                    }
+                    host.status(UNAUTHORIZED_STATUS);
+                    host.log(&format!("HarmonyOS not authorized yet, reconnecting: {reason}"));
+                    match wait_for_device(&host, &serial, &usb_device, UNAUTHORIZED_RETRY_MS, deadline, &abort).await {
+                        Some(found) => usb_device = found,
+                        None if abort.is_aborted() => break Err("连接已取消".to_owned()),
+                        None => break Err(unauthorized_timeout(&reason)),
+                    }
+                } else if from_connect && recoveries < USB_RECOVERIES {
+                    // the handshake itself failed (a broken pipe): reopen the device and try again, briefly
+                    recoveries += 1;
+                    host.log(&format!("HarmonyOS USB transfer failed, reopening the device: {reason}"));
+                    let window = deadline.min(now() + USB_RECOVERY_WINDOW_MS);
+                    match wait_for_device(&host, &serial, &usb_device, 1_000, window, &abort).await {
+                        Some(found) => usb_device = found,
+                        None if abort.is_aborted() => break Err("连接已取消".to_owned()),
+                        None => break Err(reason),
+                    }
+                } else {
+                    // anything else (no HDC interface, interface taken by hdc…) is reported as is
+                    break Err(reason);
                 }
             };
             unfollow(&signal, listener);
