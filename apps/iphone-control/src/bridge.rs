@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::bail;
 
 use crate::client::target_device;
+use crate::viewer::host_is_loopback;
 
 /// 显式开启：127.0.0.1:port → 手机上的 WDA 8100。只绑本机回环地址。
 /// 本机的其他用户、浏览器里的网页都能访问到，而 WDA 没有认证。
@@ -83,17 +84,9 @@ pub(crate) const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 读到请求头结束；返回头部和跟着一起到的那部分请求体
 async fn read_head(client: &mut (impl tokio::io::AsyncRead + Unpin)) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
-    read_head_from(client, Vec::new()).await
-}
-
-/// [`read_head`] for the next request on a connection kept open: `data` is what already came of it
-async fn read_head_from(
-    client: &mut (impl tokio::io::AsyncRead + Unpin),
-    data: Vec<u8>,
-) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
     use tokio::io::AsyncReadExt;
     let read = async {
-        let mut data = data;
+        let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
             if let Some(i) = data.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -113,35 +106,4 @@ async fn read_head_from(
     tokio::time::timeout(HEAD_TIMEOUT, read)
         .await
         .map_err(|_| anyhow::anyhow!("{}", ictl_l10n::tr!("请求头没有按时发完", "request headers took too long")))?
-}
-
-/// HTTP 请求头里的 Host 是不是 `localhost` / `127.0.0.1` / `[::1]`（端口不限）
-fn host_is_loopback(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(head);
-    let Some(host) = text.split("\r\n").skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
-    }) else {
-        return false;
-    };
-    let name = match host.strip_prefix('[') {
-        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or_default()),
-        None => host.split(':').next().unwrap_or_default().to_owned(),
-    };
-    matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::host_is_loopback;
-
-    #[test]
-    fn bridge_only_accepts_loopback_host() {
-        assert!(host_is_loopback(b"GET /status HTTP/1.1\r\nHost: 127.0.0.1:8100\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"));
-        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nHost: [::1]:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: evil.example:8100\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\nHost: localhost.evil.example\r\n\r\n"));
-        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\n\r\n"));
-    }
 }

@@ -54,6 +54,8 @@ use ictl_daemon::protocol::{self, Request, Response};
 use serde_json::{Value, json};
 use tls::Conn;
 
+pub(crate) use lan::host_is_loopback;
+
 use crate::agent::{self, Agents};
 
 /// The control page, put together from `web/` by build.rs

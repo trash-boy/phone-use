@@ -133,8 +133,8 @@ pub fn peer_allowed(ip: IpAddr) -> bool {
     }
 }
 
-/// The `Host` header's name without the port, lowercase; an IPv6 address in brackets
-/// The `Host` header's name, lowercase, without the port; IPv6 in brackets
+/// The `Host` header's name, lowercase, without the port; IPv6 in brackets. One trailing `.` (a fully qualified
+/// name, `localhost.`) is dropped: it names the same host. More than one isn't a name, and is kept (so it matches none)
 pub fn host_header(head: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(head);
     let host = text.split("\r\n").skip(1).find_map(|l| {
@@ -143,8 +143,17 @@ pub fn host_header(head: &[u8]) -> Option<String> {
     })?;
     Some(match host.strip_prefix('[') {
         Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or_default()),
-        None => host.split(':').next().unwrap_or_default().trim_end_matches('.').to_owned(),
+        None => {
+            let name = host.split(':').next().unwrap_or_default();
+            name.strip_suffix('.').unwrap_or(name).to_owned()
+        }
     })
+}
+
+/// The request's `Host` is `localhost`, `127.0.0.1` or `[::1]` (any port): what `wda-bridge` and the viewer without
+/// `--lan` answer to
+pub fn host_is_loopback(head: &[u8]) -> bool {
+    host_header(head).is_some_and(|h| LOOPBACK.contains(&h.as_str()))
 }
 
 fn hostname() -> Option<String> {
@@ -262,6 +271,20 @@ mod tests {
         // what its certificate covers
         assert_eq!(a.names(), ["localhost", "127.0.0.1", "::1", "192.168.10.100", "nas.local", "nas"]);
         assert_eq!(Access::with_hosts(["[fd00::5]".into()]).names()[3], "fd00::5");
+    }
+
+    #[test]
+    fn only_loopback_hosts_are_loopback() {
+        for h in ["127.0.0.1:8100", "localhost", "LOCALHOST", "[::1]:8100", "[::1]", "localhost.", "localhost.:8100"] {
+            assert!(host_is_loopback(&head(h)), "{h}");
+        }
+        for h in ["evil.example:8100", "localhost.evil.example", "localhost..", "127.0.0.1..:8100", "", ":8100"] {
+            assert!(!host_is_loopback(&head(h)), "{h}");
+        }
+        assert!(host_is_loopback(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n"), "the name in any case");
+        assert!(!host_is_loopback(b"GET / HTTP/1.1\r\n\r\n"), "no Host");
+        assert_eq!(host_header(&head("NAS.local.:8202")).as_deref(), Some("nas.local"));
+        assert_eq!(host_header(&head("[FD00::5]:8202")).as_deref(), Some("[fd00::5]"));
     }
 
     #[test]

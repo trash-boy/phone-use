@@ -1132,6 +1132,11 @@ fn parses_request_head_and_query() {
     );
     assert_eq!(head("GET /api/apps HTTP/1.1\r\n\r\n").query("system"), None);
     assert_eq!(percent_decode("100%"), "100%");
+    assert_eq!(percent_decode("%41%7a%7A"), "Azz");
+    // `%` and then not two hex digits is kept as it is (`%+1` isn't 0x01, `%-1` isn't anything)
+    for (raw, want) in [("%+1x", "% 1x"), ("%-1", "%-1"), ("%4", "%4"), ("%G0", "%G0"), ("a%2", "a%2")] {
+        assert_eq!(percent_decode(raw), want, "{raw}");
+    }
     let h = head("GET /api/status HTTP/1.1\r\nHost: localhost\r\nX-Ictl-Lang: en\r\n\r\n");
     assert_eq!(h.lang, Some(ictl_l10n::Lang::En));
     // the device the page shows: its actions go only there, its picture comes from there
