@@ -155,11 +155,6 @@ impl BrowserController {
         let _ = self.0.log_session.set(id.to_owned());
     }
 
-    /// The ID the next device request gets: the requests a tool call made are the IDs between this before and after
-    pub fn next_request_id(&self) -> u32 {
-        self.0.next.load(Ordering::SeqCst)
-    }
-
     pub async fn request_with_deadline(
         &self,
         request: Value,
@@ -254,8 +249,16 @@ impl BrowserController {
             }
             _ => String::new(),
         };
+        // the MCP tool call this request answers, when there is one: it counts its own requests
+        let call = crate::mcp::CALL_TRACE
+            .try_with(|trace| {
+                trace.requests.fetch_add(1, Ordering::Relaxed);
+                trace.device_ms.fetch_add(total, Ordering::Relaxed);
+                format!(" call={}", trace.call)
+            })
+            .unwrap_or_default();
         eprintln!(
-            "{} event=device_request session={} device={} op={op} id={id} result={outcome} duration_ms={total}{split}{detail}",
+            "{} event=device_request session={} device={} op={op} id={id}{call} result={outcome} duration_ms={total}{split}{detail}",
             chrono::Utc::now().to_rfc3339(),
             self.0.log_session.get().map_or("-", String::as_str),
             platform,

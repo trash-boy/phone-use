@@ -168,9 +168,8 @@ pub struct Session {
     mcp: Arc<crate::mcp::HttpMcpService>,
     pub(crate) mcp_activity: crate::mcp_activity::McpActivity,
     pub tasks: TaskManager,
-    /// MCP tool calls on this session (numbers them in the log) and when the last one ended (the gap to the next
-    /// is the agent's own time: its model thinking, its network)
-    pub(crate) tool_calls: std::sync::Mutex<(u64, Option<Instant>)>,
+    /// MCP tool calls on this session, for their log lines
+    pub(crate) tool_calls: std::sync::Mutex<crate::mcp::ToolCalls>,
 }
 
 fn id() -> String {
@@ -318,7 +317,7 @@ impl Gateway {
             mcp: crate::mcp::session_service(weak.clone(), session_cancel),
             mcp_activity: crate::mcp_activity::McpActivity::default(),
             tasks: TaskManager::new(),
-            tool_calls: std::sync::Mutex::new((0, None)),
+            tool_calls: Default::default(),
         });
         registry.owners.insert(namespace, sid.clone());
         registry.sessions.insert(sid, session.clone());

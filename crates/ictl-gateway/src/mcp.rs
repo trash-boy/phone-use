@@ -39,7 +39,10 @@ use rmcp::{
 };
 use serde_json::{Map, Value, json};
 use std::{
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -276,45 +279,90 @@ fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
     }
 }
 
-/// One line per MCP tool call: which call of the session, the tool, how long it took, which device requests it
-/// made (their `event=device_request id=`s) and how long since the previous call ended (the agent's own time:
-/// its model, its network). Names only, no argument values
-#[allow(clippy::too_many_arguments)]
-fn log_tool_call(
-    session: &crate::gateway::Session,
-    name: &str,
-    args: &Map<String, Value>,
-    call_no: u64,
-    since_prev: Option<u128>,
-    first_request: Option<u32>,
+/// The MCP tool call this task is answering: the device requests it makes count themselves here (and name the call
+/// in their own `event=device_request` lines), so its log line says exactly which requests were its own
+pub(crate) struct CallTrace {
+    pub(crate) call: u64,
+    pub(crate) requests: AtomicU32,
+    pub(crate) device_ms: AtomicU64,
+}
+
+tokio::task_local! {
+    pub(crate) static CALL_TRACE: Arc<CallTrace>;
+}
+
+/// The session's MCP tool calls: how many so far (numbers them in the log), how many are running now, and when the
+/// last one ended (the gap to the next is the agent's own time: its model thinking, its network)
+#[derive(Default)]
+pub(crate) struct ToolCalls {
+    count: u64,
+    running: usize,
+    last_end: Option<Instant>,
+}
+
+/// One line per MCP tool call, written when the call ends — answered, failed, or dropped by a cancel: the call's
+/// number, the tool, how long it took, how many device requests it made and how long the device took over them, and
+/// the agent's time since the previous call ended (`overlap` when another call was still running). Names only, no
+/// argument values
+struct ToolCallLog {
+    session: Arc<crate::gateway::Session>,
+    tool: String,
+    then: String,
+    trace: Arc<CallTrace>,
+    since_prev: Option<Option<u128>>,
     started: Instant,
-    ok: bool,
-) {
-    let end = Instant::now();
-    session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 = Some(end);
-    let tool: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(48).collect();
-    let then: String = args
-        .get("then")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(16)
-        .collect();
-    let first = first_request.or_else(|| session.controller.get().map(|_| 0));
-    let last = session.controller.get().map(crate::browser::BrowserController::next_request_id);
-    let requests = match (first, last) {
-        (Some(a), Some(b)) if b > a => format!("{a}-{}", b - 1),
-        _ => "none".into(),
-    };
-    eprintln!(
-        "{} event=mcp_tool session={} call={call_no} tool={tool}{} ok={ok} duration_ms={} device_requests={requests} since_prev_ms={}",
-        chrono::Utc::now().to_rfc3339(),
-        session.id,
-        if then.is_empty() { String::new() } else { format!(" then={then}") },
-        end.duration_since(started).as_millis(),
-        since_prev.map_or_else(|| "-".to_owned(), |ms| ms.to_string()),
-    );
+    ok: Option<bool>,
+}
+
+impl ToolCallLog {
+    fn begin(session: &Arc<crate::gateway::Session>, name: &str, args: &Map<String, Value>) -> Self {
+        let (call, since_prev) = {
+            let mut calls = session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            calls.count += 1;
+            calls.running += 1;
+            let since_prev =
+                if calls.running > 1 { None } else { Some(calls.last_end.map(|end| end.elapsed().as_millis())) };
+            (calls.count, since_prev)
+        };
+        let keep = |s: &str, n| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(n).collect();
+        Self {
+            session: session.clone(),
+            tool: keep(name, 48),
+            then: keep(args.get("then").and_then(Value::as_str).unwrap_or(""), 16),
+            trace: Arc::new(CallTrace { call, requests: AtomicU32::new(0), device_ms: AtomicU64::new(0) }),
+            since_prev,
+            started: Instant::now(),
+            ok: None,
+        }
+    }
+}
+
+impl Drop for ToolCallLog {
+    fn drop(&mut self) {
+        let end = Instant::now();
+        {
+            let mut calls = self.session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            calls.running = calls.running.saturating_sub(1);
+            calls.last_end = Some(end);
+        }
+        let since_prev = match self.since_prev {
+            None => "overlap".to_owned(),
+            Some(None) => "-".to_owned(),
+            Some(Some(ms)) => ms.to_string(),
+        };
+        eprintln!(
+            "{} event=mcp_tool session={} call={} tool={}{} ok={} duration_ms={} device_requests={} device_ms={} since_prev_ms={since_prev}",
+            chrono::Utc::now().to_rfc3339(),
+            self.session.id,
+            self.trace.call,
+            self.tool,
+            if self.then.is_empty() { String::new() } else { format!(" then={}", self.then) },
+            self.ok.map_or("cancelled", |ok| if ok { "true" } else { "false" }),
+            end.duration_since(self.started).as_millis(),
+            self.trace.requests.load(Ordering::Relaxed),
+            self.trace.device_ms.load(Ordering::Relaxed),
+        );
+    }
 }
 
 fn first_text(result: &CallToolResult) -> Option<String> {
@@ -460,46 +508,48 @@ impl GatewayMcp {
         };
 
         let started = Instant::now();
-        let (call_no, since_prev) = {
-            let mut calls = session.tool_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            calls.0 += 1;
-            (calls.0, calls.1.map(|end| end.elapsed().as_millis()))
-        };
-        let first_request = session.controller.get().map(crate::browser::BrowserController::next_request_id);
+        let mut log = ToolCallLog::begin(&session, name, &args);
         let event_id =
             session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
-        let result = if name == "iphone_batch" {
-            self.handle_batch(&session, &args, then, cancel).await
-        } else {
-            match to_request(name, &args) {
-                Err(e) => to_result(Response::error(e)),
-                Ok(req) => match validate_remote_request(&req, session.device.platform) {
-                    Err(e) => to_result(Response::error(e)),
-                    Ok(()) => {
-                        let resp = self.dispatch(&session, &req, cancel.clone()).await;
-                        match resp {
-                            Response::Text { text, outcome, .. } if req.is_device_action() => {
-                                let check = session.device.platform == Platform::Ios
-                                    && wants_alert_check(&req)
-                                    && !outcome.is_some_and(|o| o.alert_reported);
-                                let settle = !tap_missed(outcome);
-                                self.finish(&session, text, false, then, check, settle, cancel).await
+        let result = CALL_TRACE
+            .scope(log.trace.clone(), async {
+                if name == "iphone_batch" {
+                    self.handle_batch(&session, &args, then, cancel).await
+                } else {
+                    match to_request(name, &args) {
+                        Err(e) => to_result(Response::error(e)),
+                        Ok(req) => match validate_remote_request(&req, session.device.platform) {
+                            Err(e) => to_result(Response::error(e)),
+                            Ok(()) => {
+                                let resp = self.dispatch(&session, &req, cancel.clone()).await;
+                                match resp {
+                                    Response::Text { text, outcome, .. } if req.is_device_action() => {
+                                        let check = session.device.platform == Platform::Ios
+                                            && wants_alert_check(&req)
+                                            && !outcome.is_some_and(|o| o.alert_reported);
+                                        let settle = !tap_missed(outcome);
+                                        self.finish(&session, text, false, then, check, settle, cancel).await
+                                    }
+                                    Response::Error { message, .. }
+                                        if then.then != Then::None && req.is_device_action() =>
+                                    {
+                                        self.finish(&session, message, true, then, false, false, cancel).await
+                                    }
+                                    other => to_result(other),
+                                }
                             }
-                            Response::Error { message, .. } if then.then != Then::None && req.is_device_action() => {
-                                self.finish(&session, message, true, then, false, false, cancel).await
-                            }
-                            other => to_result(other),
-                        }
+                        },
                     }
-                },
-            }
-        };
+                }
+            })
+            .await;
 
         let ok = result.is_error != Some(true);
         let err_text = (!ok).then(|| first_text(&result)).flatten();
         session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
-        log_tool_call(&session, name, &args, call_no, since_prev, first_request, started, ok);
+        log.ok = Some(ok);
+        drop(log);
         result
     }
 
@@ -1122,6 +1172,42 @@ mod tests {
         assert_eq!(st, 401);
 
         g.close().await;
+    }
+
+    #[tokio::test]
+    async fn tool_call_logs_count_their_own_requests_and_cancels() {
+        let (g, _dir) = test_gateway().await;
+        let (session, _token, rx) = g.create_test_android_session("android:pixel-9").await;
+        spawn_fake_android(session.clone(), rx, Arc::new(Mutex::new(Vec::new())));
+        let controller = session.controller.get().unwrap().clone();
+        let request = |trace: Arc<CallTrace>| {
+            let controller = controller.clone();
+            CALL_TRACE.scope(trace, async move {
+                controller
+                    .request(json!({"op":"status"}), Duration::from_secs(5), CancellationToken::new())
+                    .await
+                    .unwrap();
+            })
+        };
+
+        let first = ToolCallLog::begin(&session, "iphone_status", &Map::new());
+        let second = ToolCallLog::begin(&session, "iphone_status", &Map::new());
+        assert_eq!(first.since_prev, Some(None), "the session's first call has no previous one");
+        assert_eq!(second.since_prev, None, "a call starting while another runs overlaps it");
+        // interleaved: each counts only the requests made on its own behalf
+        request(first.trace.clone()).await;
+        request(second.trace.clone()).await;
+        request(first.trace.clone()).await;
+        controller.request(json!({"op":"status"}), Duration::from_secs(5), CancellationToken::new()).await.unwrap();
+        assert_eq!(first.trace.requests.load(Ordering::Relaxed), 2);
+        assert_eq!(second.trace.requests.load(Ordering::Relaxed), 1);
+
+        // a call dropped mid-flight (the client cancelled) still ends: it isn't counted as running any more
+        drop(first);
+        drop(second);
+        let next = ToolCallLog::begin(&session, "iphone_status", &Map::new());
+        assert!(matches!(next.since_prev, Some(Some(_))));
+        assert_eq!(next.trace.call, 3);
     }
 
     #[tokio::test]
