@@ -44,11 +44,12 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0 }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = false; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
-  let broken = false; let unauthorized = 0;
+  // (on Windows a halted endpoint even stays halted across close/open, until clearHalt)
+  let broken = false; let unauthorized = 0; let cleared = 0;
   const challenge = "harmony-challenge-token-01234567";
   const push = (bytes) => { const w = waiters.shift(); if (w) w.resolve(bytes); else inbox.push(bytes); };
   const reply = (hs, auth, buf) => push(frame(sessionId, 0, 1, protoEncode([[1, "OHOS HDC"], [2, auth], [3, hs[3]], [4, hs[4] || ""], [5, buf], [6, "Ver: 3.0.0e"]])));
@@ -100,7 +101,8 @@ function fakeDevice({ layout, refuse = 0 }) {
     configurations: [{ configurationValue: 1, interfaces: [{ interfaceNumber: 2, alternates: [{ alternateSetting: 0,
       interfaceClass: 0xff, interfaceSubclass: 0x50, interfaceProtocol: 0x01,
       endpoints: [{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 }, { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 }] }] }] }],
-    async open() { opened = true; broken = false; stream = new Uint8Array(0); },
+    async open() { opened = true; if (!haltSurvivesReopen) broken = false; stream = new Uint8Array(0); },
+    async clearHalt(direction) { if (direction === "out") { broken = false; cleared++; } },
     async close() { opened = false; for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
     async selectConfiguration(v) { this.configuration = this.configurations.find((c) => c.configurationValue === v); },
     async claimInterface(n) { claimed = n; },
@@ -120,7 +122,7 @@ function fakeDevice({ layout, refuse = 0 }) {
       return new Promise((resolve, reject) => waiters.push({ resolve: (b) => resolve(data(b)), reject }));
     },
   };
-  return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized };
+  return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized, cleared: () => cleared };
 }
 
 const layout = {
@@ -174,17 +176,29 @@ test("HarmonyDevice reports a missing HDC interface without claiming anything", 
 });
 
 test("HarmonyDevice waits for the user to allow USB debugging, reopening the phone's reset USB", { timeout: 60000 }, async () => {
-  const { device, unauthorized } = fakeDevice({ layout, refuse: 1 });
+  const { device, unauthorized, cleared } = fakeDevice({ layout, refuse: 1, haltSurvivesReopen: true });
   const usb = { getDevices: async () => [device] };
   Object.defineProperty(globalThis.navigator, "usb", { value: usb, configurable: true });
   try {
     const logs = [];
     const harmony = await HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(m) });
     assert.equal(unauthorized(), 1);
+    assert.equal(cleared(), 1); // only the retry clears halts; the first attempt is untouched
     assert.equal(harmony.deviceName, "Mate70Pro");
     assert.ok(logs.some((m) => String(m).includes("允许 USB 调试")), logs.join("|"));
     assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
     await harmony.close();
+
+    // the phone comes back as a new USBDevice (same serial) after resetting its USB function
+    const first = fakeDevice({ layout, refuse: 1 });
+    const again = fakeDevice({ layout });
+    Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [again.device] }, configurable: true });
+    const reenumerated = await HarmonyDevice.open(first.device, { deviceId: "harmony:MATE70PRO" });
+    assert.equal(first.unauthorized(), 1);
+    assert.equal(again.claimed(), 2);
+    assert.equal((await reenumerated.execute({ op: "status" }, new AbortController().signal)).kind, "text");
+    await reenumerated.close();
+    assert.equal(again.device.opened, false);
 
     // cancelling while the phone still asks stops waiting
     const { device: asking } = fakeDevice({ layout, refuse: 1000 });

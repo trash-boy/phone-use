@@ -14,16 +14,22 @@ use crate::js::*;
 use host::{BrowserHost, load_or_create_key};
 use ictl_hdc::{Abort, HdcDevice, Host, UNAUTHORIZED_STATUS};
 use js_sys::Promise;
-use usb::{WebUsb, claim, find_hdc_interface};
+use usb::{WebUsb, claim, clear_halts, find_hdc_interface};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
 /// How long the user has to tap "Allow USB debugging" on the phone.
-const HANDSHAKE_TIMEOUT_MS: u64 = 90_000;
-/// Pause between handshakes while the phone shows "Allow USB debugging?".
-const UNAUTHORIZED_RETRY_MS: u64 = 3_000;
-const UNAUTHORIZED_TIMEOUT: &str =
-    "鸿蒙手机一直没有允许 USB 调试：请在手机弹窗点击「允许」（没看到弹窗就拔插数据线）后重新连接";
+const HANDSHAKE_TIMEOUT_MS: u64 = 120_000;
+/// Pause between handshakes while the phone shows "Allow USB debugging?" (each one resends our key, which the phone
+/// may answer with its dialog again: not too often, so the user has time to tap).
+const UNAUTHORIZED_RETRY_MS: u64 = 5_000;
+
+/// The user never allowed it; the last attempt's error tells when it was something else (USB, driver).
+fn unauthorized_timeout(last: &str) -> String {
+    format!(
+        "鸿蒙手机一直没有允许 USB 调试：请在手机弹窗点击「允许」（没看到弹窗就拔插数据线）后重新连接。最后一次：{last}"
+    )
+}
 
 /// After a pause, the phone's HDC `USBDevice` again: the same object if it is still listed, else the one with the
 /// same serial number (a phone that reset its USB function comes back as a new device). Polls until `deadline`.
@@ -120,11 +126,16 @@ impl HarmonyDevice {
             let mut usb_device = usb_device;
             // the phone said "unauthorized" at least once: it is showing (or showed) its dialog
             let mut asked = false;
+            // a retry after "unauthorized": the phone may have reset its USB function
+            let mut retry = false;
             let result = loop {
                 host.log("Claiming usbmux interface");
                 let reason: String = match claim(&usb_device).await {
                     Ok(iface) => {
                         host.log("Claimed usbmux interface");
+                        if retry {
+                            clear_halts(&usb_device, &iface).await;
+                        }
                         let usb = WebUsb { device: usb_device.clone(), iface };
                         let device = HdcDevice::new(
                             device_id.clone(),
@@ -156,14 +167,15 @@ impl HarmonyDevice {
                 }
                 // only an unanswered "Allow USB debugging" is worth waiting for; anything else is reported as is
                 if !asked || now() >= deadline {
-                    break Err(if asked { UNAUTHORIZED_TIMEOUT.to_owned() } else { reason });
+                    break Err(if asked { unauthorized_timeout(&reason) } else { reason });
                 }
+                retry = true;
                 host.status(UNAUTHORIZED_STATUS);
                 host.log(&format!("HarmonyOS not authorized yet, reconnecting: {reason}"));
                 match wait_for_device(&host, &serial, &usb_device, deadline, &abort).await {
                     Some(found) => usb_device = found,
                     None if abort.is_aborted() => break Err("连接已取消".to_owned()),
-                    None => break Err(UNAUTHORIZED_TIMEOUT.to_owned()),
+                    None => break Err(unauthorized_timeout(&reason)),
                 }
             };
             unfollow(&signal, listener);
