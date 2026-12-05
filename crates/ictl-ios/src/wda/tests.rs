@@ -396,3 +396,23 @@ async fn gestures_in_a_row_stand_in_for_the_lock_check() {
     run(&mut e, swipe).await;
     assert!(w.count("GET", "/wda/locked") > asked_again, "untouched 30 s: asked again");
 }
+
+/// An observation right after a swipe lists the elements from the swipe's read of the list at rest: no second read
+#[tokio::test(start_paused = true)]
+async fn observing_after_a_swipe_reuses_its_read_of_the_stopped_list() {
+    let w = wda();
+    let labels: Vec<String> = (0..14).map(|i| format!("Row {i}")).collect();
+    let rows: Vec<(&str, &str, i64)> =
+        labels.iter().enumerate().map(|(i, l)| ("Cell", l.as_str(), 10 + 18 * i as i64)).collect();
+    w.on("GET", "/source", Reply::value(json!(xml(&rows))));
+    let mut e = ready(&w).await;
+    run(&mut e, Request::Swipe { from: (65.0, 400.0), to: (65.0, 100.0), seconds: 0.3, hold: 0.0 }).await;
+    let reads = w.count("GET", "/source");
+    let r = run(&mut e, Request::Observe { limit: 50, snapshot_timeout_ms: 5000 }).await;
+    assert!(text(&r).contains("Row 5"), "{r:?}");
+    assert_eq!(w.count("GET", "/source"), reads, "the swipe's read was used");
+    // later than that, the observation reads again
+    e.swiped.as_mut().unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
+    run(&mut e, Request::Observe { limit: 50, snapshot_timeout_ms: 5000 }).await;
+    assert!(w.count("GET", "/source") > reads);
+}

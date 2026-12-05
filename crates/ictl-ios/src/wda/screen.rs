@@ -432,6 +432,13 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        // a swipe just read the list at rest: that read is the screen now (an agent observes right after its swipe;
+        // reading again cost one more WDA round trip of about 0.2 s)
+        if let Some(s) = self.swiped.as_ref().filter(|s| s.still && s.at.elapsed() < SWIPED_TREE_FRESH) {
+            self.cache = Some((s.at, s.tree.clone()));
+            self.timings.add("reused_tree", Instant::now());
+            return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;
+        }
         self.list_elements("", limit, Duration::ZERO, false).await
     }
 
