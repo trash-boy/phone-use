@@ -12,14 +12,54 @@ mod usb;
 
 use crate::js::*;
 use host::{BrowserHost, load_or_create_key};
-use ictl_hdc::{Abort, HdcDevice};
+use ictl_hdc::{Abort, HdcDevice, Host, UNAUTHORIZED_STATUS};
 use js_sys::Promise;
-use usb::{WebUsb, claim};
+use usb::{WebUsb, claim, find_hdc_interface};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
 /// How long the user has to tap "Allow USB debugging" on the phone.
 const HANDSHAKE_TIMEOUT_MS: u64 = 90_000;
+/// Pause between handshakes while the phone shows "Allow USB debugging?".
+const UNAUTHORIZED_RETRY_MS: u64 = 3_000;
+const UNAUTHORIZED_TIMEOUT: &str =
+    "鸿蒙手机一直没有允许 USB 调试：请在手机弹窗点击「允许」（没看到弹窗就拔插数据线）后重新连接";
+
+/// After a pause, the phone's HDC `USBDevice` again: the same object if it is still listed, else the one with the
+/// same serial number (a phone that reset its USB function comes back as a new device). Polls until `deadline`.
+async fn wait_for_device(
+    host: &BrowserHost,
+    serial: &str,
+    previous: &JsValue,
+    deadline: f64,
+    abort: &Abort,
+) -> Option<JsValue> {
+    let mut pause = UNAUTHORIZED_RETRY_MS;
+    loop {
+        let mut waited = 0;
+        while waited < pause {
+            if abort.is_aborted() || now() >= deadline {
+                return None;
+            }
+            host.sleep(250).await;
+            waited += 250;
+        }
+        if let Some(found) = find_device(serial, previous).await {
+            return Some(found);
+        }
+        pause = 1_000;
+    }
+}
+
+async fn find_device(serial: &str, previous: &JsValue) -> Option<JsValue> {
+    let usb = get(&get(&global(), "navigator"), "usb");
+    let list = js_sys::Array::from(&invoke(&usb, "getDevices", &[]).await.ok()?);
+    let same_serial = |d: &JsValue| text(d, "serialNumber").trim_end_matches('\0') == serial;
+    if let Some(same) = list.iter().find(|d| d == previous) {
+        return Some(same);
+    }
+    list.iter().find(|d| same_serial(d) && find_hdc_interface(d).is_some())
+}
 
 type Device = HdcDevice<WebUsb, BrowserHost>;
 
@@ -60,39 +100,77 @@ impl HarmonyDevice {
     /// Claim the HDC interface of a `USBDevice` the user picked, authenticate (the phone may show "Allow USB
     /// debugging"), and resolve to a ready device. `options`: `{deviceId: "harmony:<serial>", log?, signal?,
     /// onClose?}`; `onClose` runs once the USB link is gone.
+    ///
+    /// A phone that doesn't trust the page's key yet answers the first handshake with "unauthorized" and asks the
+    /// user. It may reset its USB function meanwhile, so each retry releases the device, finds it again (it can
+    /// come back as a new `USBDevice`) and opens a fresh session, until the user allows it or the time is up.
     pub fn open(usb_device: JsValue, options: JsValue) -> Promise {
         future_to_promise(async move {
             let device_id = text(&options, "deviceId");
-            if !device_id.starts_with("harmony:") {
+            let Some(serial) = device_id.strip_prefix("harmony:").map(str::to_owned) else {
                 return Err(error("Invalid HarmonyOS device id"));
-            }
+            };
             let log = get(&options, "log");
             let host = BrowserHost { log: log.clone() };
-            host.log("Claiming usbmux interface");
-            let iface = claim(&usb_device).await?;
-            host.log("Claimed usbmux interface");
-            let usb = WebUsb { device: usb_device, iface };
-            let key = match load_or_create_key().await {
-                Ok(k) => k,
-                Err(e) => {
-                    usb.release().await;
-                    return Err(error(format!("无法生成 HDC 密钥：{e:#}")));
-                }
-            };
-            let max_packet = usb.iface.max_packet_size;
-            let device = HdcDevice::new(device_id, max_packet, key, usb.clone(), host);
-            let this = HarmonyDevice { device, usb };
-            this.spawn_reader(get(&options, "onClose"));
+            let key = load_or_create_key().await.map_err(|e| error(format!("无法生成 HDC 密钥：{e:#}")))?;
             let signal = get(&options, "signal");
             let abort = Abort::new();
             let listener = follow(&signal, &abort);
-            let connected = this.device.connect(HANDSHAKE_TIMEOUT_MS, &abort).await;
+            let deadline = now() + HANDSHAKE_TIMEOUT_MS as f64;
+            let mut usb_device = usb_device;
+            // the phone said "unauthorized" at least once: it is showing (or showed) its dialog
+            let mut asked = false;
+            let result = loop {
+                host.log("Claiming usbmux interface");
+                let reason: String = match claim(&usb_device).await {
+                    Ok(iface) => {
+                        host.log("Claimed usbmux interface");
+                        let usb = WebUsb { device: usb_device.clone(), iface };
+                        let device = HdcDevice::new(
+                            device_id.clone(),
+                            usb.iface.max_packet_size,
+                            key.clone(),
+                            usb.clone(),
+                            host.clone(),
+                        );
+                        let this = HarmonyDevice { device, usb };
+                        this.spawn_reader(get(&options, "onClose"));
+                        let remaining = (deadline - now()).max(1.0) as u64;
+                        match this.device.connect(remaining, &abort).await {
+                            Ok(()) => break Ok(this),
+                            Err(e) => {
+                                asked |= this.device.was_unauthorized();
+                                this.shutdown(&format!("{e:#}")).await;
+                                format!("{e:#}")
+                            }
+                        }
+                    }
+                    // the phone is re-plugging its USB function: claiming the stale device fails
+                    Err(e) => {
+                        let _ = invoke(&usb_device, "close", &[]).await;
+                        message(&e)
+                    }
+                };
+                if abort.is_aborted() {
+                    break Err("连接已取消".to_owned());
+                }
+                // only an unanswered "Allow USB debugging" is worth waiting for; anything else is reported as is
+                if !asked || now() >= deadline {
+                    break Err(if asked { UNAUTHORIZED_TIMEOUT.to_owned() } else { reason });
+                }
+                host.status(UNAUTHORIZED_STATUS);
+                host.log(&format!("HarmonyOS not authorized yet, reconnecting: {reason}"));
+                match wait_for_device(&host, &serial, &usb_device, deadline, &abort).await {
+                    Some(found) => usb_device = found,
+                    None if abort.is_aborted() => break Err("连接已取消".to_owned()),
+                    None => break Err(UNAUTHORIZED_TIMEOUT.to_owned()),
+                }
+            };
             unfollow(&signal, listener);
-            if let Err(e) = connected {
-                this.shutdown(&format!("{e:#}")).await;
-                return Err(error(format!("{e:#}")));
+            match result {
+                Ok(this) => Ok(this.into()),
+                Err(e) => Err(error(e)),
             }
-            Ok(this.into())
         })
     }
 

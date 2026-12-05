@@ -454,6 +454,7 @@ impl UsbStreamDecoder {
 
 // ---------- RSA-3072 identity & signing ----------
 
+#[derive(Clone)]
 pub struct HdcKeypair {
     private: RsaPrivateKey,
 }

@@ -15,7 +15,7 @@ mod session;
 
 pub use ictl_protocol::screen::{MAX_SCREENSHOT_EDGE, View};
 pub use proto::HdcKeypair;
-pub use session::{Abort, AbortWait, HdcDevice, Host, Rect, Transport};
+pub use session::{Abort, AbortWait, HdcDevice, Host, Rect, Transport, UNAUTHORIZED_STATUS};
 
 /// USB interface class/subclass/protocol of the HDC function on HarmonyOS devices.
 pub const HDC_USB_CLASS: u8 = 0xff;

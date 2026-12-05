@@ -44,9 +44,11 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout }) {
+function fakeDevice({ layout, refuse = 0 }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = false; let claimed = null;
+  // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
+  let broken = false; let unauthorized = 0;
   const challenge = "harmony-challenge-token-01234567";
   const push = (bytes) => { const w = waiters.shift(); if (w) w.resolve(bytes); else inbox.push(bytes); };
   const reply = (hs, auth, buf) => push(frame(sessionId, 0, 1, protoEncode([[1, "OHOS HDC"], [2, auth], [3, hs[3]], [4, hs[4] || ""], [5, buf], [6, "Ver: 3.0.0e"]])));
@@ -59,7 +61,10 @@ function fakeDevice({ layout }) {
         const pem = hs[5].split("\x0C")[1];
         const der = Buffer.from(pem.replace(/-----[^-]+-----|\s/g, ""), "base64");
         publicKey = await crypto.subtle.importKey("spki", der, { name: "RSA-PSS", hash: "SHA-512" }, false, ["verify"]);
-        reply(hs, 2, challenge);
+        if (refuse > 0) {
+          refuse--; unauthorized++; broken = true;
+          reply(hs, 4, tlv([["emgmsg", "[E000002]:The device unauthorized."], ["daemonauthstatus", "DAEMON_UNAUTH"]]));
+        } else reply(hs, 2, challenge);
       } else if (auth === 2) {
         const ok = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 64 }, publicKey, Buffer.from(hs[5], "base64"), enc.encode(challenge));
         reply(hs, ok ? 4 : 5, ok ? tlv([["devname", "Mate70Pro"], ["daemonauthstatus", "SUCCESS"]]) : "bad signature");
@@ -95,13 +100,15 @@ function fakeDevice({ layout }) {
     configurations: [{ configurationValue: 1, interfaces: [{ interfaceNumber: 2, alternates: [{ alternateSetting: 0,
       interfaceClass: 0xff, interfaceSubclass: 0x50, interfaceProtocol: 0x01,
       endpoints: [{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 }, { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 }] }] }] }],
-    async open() { opened = true; },
+    async open() { opened = true; broken = false; stream = new Uint8Array(0); },
     async close() { opened = false; for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
     async selectConfiguration(v) { this.configuration = this.configurations.find((c) => c.configurationValue === v); },
     async claimInterface(n) { claimed = n; },
     async releaseInterface() { claimed = null; },
     async transferOut(ep, data) {
-      assert.equal(ep, 2); const bytes = new Uint8Array(data);
+      assert.equal(ep, 2);
+      if (broken) throw new DOMException("Failed to execute 'transferOut' on 'USBDevice': A transfer error has occurred.", "NetworkError");
+      const bytes = new Uint8Array(data);
       const next = new Uint8Array(stream.length + bytes.length); next.set(stream); next.set(bytes, stream.length); stream = next;
       await parse(); return { status: "ok", bytesWritten: bytes.length };
     },
@@ -113,7 +120,7 @@ function fakeDevice({ layout }) {
       return new Promise((resolve, reject) => waiters.push({ resolve: (b) => resolve(data(b)), reject }));
     },
   };
-  return { device, commands, claimed: () => claimed };
+  return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized };
 }
 
 const layout = {
@@ -164,4 +171,28 @@ test("HarmonyDevice reports a missing HDC interface without claiming anything", 
   device.configurations[0].interfaces[0].alternates[0].interfaceSubclass = 0x42;
   await assert.rejects(HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO" }), /HDC USB 接口/);
   await assert.rejects(HarmonyDevice.open(device, { deviceId: "android:X" }), /Invalid HarmonyOS device id/);
+});
+
+test("HarmonyDevice waits for the user to allow USB debugging, reopening the phone's reset USB", { timeout: 60000 }, async () => {
+  const { device, unauthorized } = fakeDevice({ layout, refuse: 1 });
+  const usb = { getDevices: async () => [device] };
+  Object.defineProperty(globalThis.navigator, "usb", { value: usb, configurable: true });
+  try {
+    const logs = [];
+    const harmony = await HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(m) });
+    assert.equal(unauthorized(), 1);
+    assert.equal(harmony.deviceName, "Mate70Pro");
+    assert.ok(logs.some((m) => String(m).includes("允许 USB 调试")), logs.join("|"));
+    assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
+    await harmony.close();
+
+    // cancelling while the phone still asks stops waiting
+    const { device: asking } = fakeDevice({ layout, refuse: 1000 });
+    Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [asking] }, configurable: true });
+    const abort = new AbortController();
+    setTimeout(() => abort.abort(), 500);
+    await assert.rejects(HarmonyDevice.open(asking, { deviceId: "harmony:MATE70PRO", signal: abort.signal }), /取消/);
+  } finally {
+    delete globalThis.navigator.usb;
+  }
 });

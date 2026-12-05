@@ -47,6 +47,7 @@ impl Drop for Sleep {
     }
 }
 
+#[derive(Clone)]
 pub struct BrowserHost {
     pub log: JsValue,
 }

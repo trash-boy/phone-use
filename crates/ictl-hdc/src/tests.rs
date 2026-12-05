@@ -321,53 +321,26 @@ fn abort_and_timeout_retire_shell_channels() {
 }
 
 #[test]
-fn unauthorized_phone_is_retried_until_the_user_allows_it() {
+fn unauthorized_phone_fails_the_session_so_the_page_can_reopen_usb() {
     local(async {
-        let (tx, rx) = mpsc::unbounded();
         let key = HdcKeypair::generate(2048).unwrap();
-        let dev = HdcDevice::new("harmony:NEW".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+        // first USB session: the phone doesn't trust the key yet and asks the user
+        let (tx, rx) = mpsc::unbounded();
+        let dev = HdcDevice::new("harmony:NEW".into(), 512, key.clone(), ChanTransport(tx), TokioHost(Instant::now()));
         let seen = Rc::new(RefCell::new(Vec::new()));
-        spawn_daemon(dev.clone(), rx, seen.clone(), 2);
-        dev.connect(5000, &Abort::new()).await.expect("connects once the user allows");
-        assert!(dev.is_ready());
-        assert_eq!(seen.borrow().iter().filter(|s| *s == "unauthorized").count(), 2);
-        assert_eq!(dev.exec_shell_text("echo ok", 2000, &Abort::new()).await.unwrap(), "ok\n");
-    });
-}
-
-#[test]
-fn unauthorized_phone_times_out_with_a_hint_and_cancel_stops_waiting() {
-    local(async {
-        let (tx, rx) = mpsc::unbounded();
-        let dev = HdcDevice::new(
-            "harmony:NEW".into(),
-            512,
-            HdcKeypair::generate(1024).unwrap(),
-            ChanTransport(tx),
-            TokioHost(Instant::now()),
-        );
-        spawn_daemon(dev.clone(), rx, Rc::new(RefCell::new(Vec::new())), usize::MAX);
-        let err = dev.connect(200, &Abort::new()).await.unwrap_err().to_string();
-        assert!(err.contains("允许"), "{err}");
+        spawn_daemon(dev.clone(), rx, seen.clone(), 1);
+        let err = dev.connect(5000, &Abort::new()).await.unwrap_err().to_string();
+        assert!(err.contains("E000002"), "{err}");
+        assert!(dev.was_unauthorized());
         assert!(dev.is_closed());
-
+        // after the user allowed it, a fresh session with the same key connects
         let (tx, rx) = mpsc::unbounded();
-        let dev = HdcDevice::new(
-            "harmony:NEW".into(),
-            512,
-            HdcKeypair::generate(1024).unwrap(),
-            ChanTransport(tx),
-            TokioHost(Instant::now()),
-        );
-        spawn_daemon(dev.clone(), rx, Rc::new(RefCell::new(Vec::new())), usize::MAX);
-        let abort = Abort::new();
-        let waiting = {
-            let (dev, abort) = (dev.clone(), abort.clone());
-            tokio::task::spawn_local(async move { dev.connect(10_000, &abort).await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-        abort.abort();
-        assert!(waiting.await.unwrap().unwrap_err().to_string().contains("取消"));
+        let dev = HdcDevice::new("harmony:NEW".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+        spawn_daemon(dev.clone(), rx, seen.clone(), 0);
+        dev.connect(5000, &Abort::new()).await.expect("connects once the user allowed it");
+        assert!(dev.is_ready());
+        assert!(!dev.was_unauthorized());
+        assert_eq!(seen.borrow().iter().filter(|s| *s == "unauthorized").count(), 1);
     });
 }
 
