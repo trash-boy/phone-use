@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::core::Daemon;
@@ -73,39 +73,68 @@ impl Forwards {
     }
 }
 
+/// Writes one answer line to a streaming request's client. `false`: the client is gone
+pub(crate) async fn answer(w: &mut (impl AsyncWrite + Unpin), r: Response) -> bool {
+    let mut line = serde_json::to_string(&r).unwrap_or_default();
+    line.push('\n');
+    w.write_all(line.as_bytes()).await.is_ok()
+}
+
+/// What [`relay`] does with what the client sends after its request
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Upstream {
+    /// Passed on to the phone (`wda-bridge`: WDA's HTTP both ways)
+    Forward,
+    /// Read and dropped (the MJPEG picture: the client sends nothing more, and end of input from it means it went
+    /// away, which a still screen would otherwise never show, nothing being written)
+    Discard,
+}
+
+/// Passes the phone's bytes to the client, and the client's on as `upstream` says, until either side is done or
+/// `until` (the daemon switched devices, the pass was revoked, a task ended the forwards)
+pub(crate) async fn relay(
+    phone: impl AsyncRead + AsyncWrite + Unpin,
+    mut client_r: impl AsyncRead + Unpin,
+    mut client_w: impl AsyncWrite + Unpin,
+    upstream: Upstream,
+    until: impl std::future::Future<Output = ()>,
+) {
+    let (mut from_phone, mut to_phone) = tokio::io::split(phone);
+    tokio::select! {
+        () = until => {}
+        _ = tokio::io::copy(&mut from_phone, &mut client_w) => {}
+        _ = async {
+            let mut b = [0u8; 16 * 1024];
+            while let Ok(n) = client_r.read(&mut b).await {
+                if n == 0 || (upstream == Upstream::Forward && to_phone.write_all(&b[..n]).await.is_err()) {
+                    break;
+                }
+            }
+        } => {}
+    }
+}
+
 impl Daemon {
     /// Serves one [`crate::protocol::Request::WdaForward`] connection until either side closes it
-    pub(crate) async fn wda_forward(&self, mut reader: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, udid: &str) {
-        let opened = self.open_forward(udid).await;
-        let (phone, pass, open) = match opened {
+    pub(crate) async fn wda_forward(&self, reader: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, udid: &str) {
+        let (phone, pass, open) = match self.open_forward(udid).await {
             Ok(o) => o,
             Err(e) => {
-                let mut line = serde_json::to_string(&Response::error(e)).unwrap_or_default();
-                line.push('\n');
-                let _ = w.write_all(line.as_bytes()).await;
+                answer(&mut w, Response::error(e)).await;
                 return;
             }
         };
-        let mut line = serde_json::to_string(&Response::text("streaming")).unwrap_or_default();
-        line.push('\n');
-        if w.write_all(line.as_bytes()).await.is_err() {
+        if !answer(&mut w, Response::text("streaming")).await {
             return;
         }
-        let (mut from_phone, mut to_phone) = tokio::io::split(phone);
         let forwards = self.forwards.clone();
-        tokio::select! {
-            () = pass.revoked() => {}
-            () = forwards.ended(open.1) => {}
-            _ = tokio::io::copy(&mut from_phone, &mut w) => {}
-            _ = async {
-                let mut b = [0u8; 16 * 1024];
-                while let Ok(n) = reader.read(&mut b).await {
-                    if n == 0 || to_phone.write_all(&b[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            } => {}
-        }
+        let until = async {
+            tokio::select! {
+                () = pass.revoked() => {}
+                () = forwards.ended(open.1) => {}
+            }
+        };
+        relay(phone, reader, w, Upstream::Forward, until).await;
         drop(open);
     }
 
@@ -135,5 +164,32 @@ impl Daemon {
         let open = self.forwards.open();
         let phone = device.connect_port(ictl_wda::runner::WDA_PORT).await.map_err(|e| e.to_string())?;
         Ok((phone, pass, open))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A forward passes bytes both ways, and ends when the client goes
+    #[tokio::test]
+    async fn a_forward_passes_bytes_both_ways() {
+        let (mut phone, phone_end) = tokio::io::duplex(1024);
+        let (client, mut page) = tokio::io::duplex(1024);
+        let (client_r, client_w) = tokio::io::split(client);
+        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, Upstream::Forward, std::future::pending()));
+        let ask = b"GET /status HTTP/1.1\r\n\r\n";
+        page.write_all(ask).await.unwrap();
+        let mut got = vec![0u8; ask.len()];
+        phone.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, ask);
+        let answer = b"HTTP/1.1 200 OK\r\n\r\n";
+        phone.write_all(answer).await.unwrap();
+        let mut got = vec![0u8; answer.len()];
+        page.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, answer);
+        drop(page);
+        tokio::time::timeout(Duration::from_secs(2), relayed).await.expect("ends with the client").unwrap();
+        assert_eq!(phone.read(&mut [0]).await.unwrap(), 0, "the phone's side is closed");
     }
 }

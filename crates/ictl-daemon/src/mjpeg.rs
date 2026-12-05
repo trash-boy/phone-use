@@ -11,10 +11,11 @@
 
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::core::Daemon;
+use crate::forward::{Upstream, answer, relay};
 use crate::protocol::Response;
 
 /// Connecting to WDA's port and sending the request, at most
@@ -30,19 +31,24 @@ pub(crate) async fn stream(
     // held while the stream runs; a switch to another device ends it ([`crate::admission`])
     let pass = match d.gate.admit(None) {
         Ok(p) => p,
-        Err(e) => return answer(&mut w, Response::error(e)).await,
+        Err(e) => {
+            answer(&mut w, Response::error(e)).await;
+            return;
+        }
     };
     let (phone, udid) = match tokio::time::timeout(OPEN_TIMEOUT, open(d, expect_udid.as_deref())).await {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => return answer(&mut w, Response::error(e)).await,
+        Ok(Err(e)) => {
+            answer(&mut w, Response::error(e)).await;
+            return;
+        }
         Err(_) => {
             let e = ictl_l10n::tr!("连接 WDA 的画面端口超时", "Connecting to WDA's picture port timed out");
-            return answer(&mut w, Response::error(e)).await;
+            answer(&mut w, Response::error(e)).await;
+            return;
         }
     };
-    let mut line = serde_json::to_string(&Response::text("streaming")).unwrap_or_default();
-    line.push('\n');
-    if w.write_all(line.as_bytes()).await.is_err() {
+    if !answer(&mut w, Response::text("streaming")).await {
         return;
     }
     // ends when the daemon switches to another device: the page then asks for that one's picture
@@ -52,13 +58,7 @@ pub(crate) async fn stream(
             () = pass.revoked() => {}
         }
     };
-    relay(phone, reader, w, until).await;
-}
-
-async fn answer(w: &mut OwnedWriteHalf, r: Response) {
-    let mut line = serde_json::to_string(&r).unwrap_or_default();
-    line.push('\n');
-    let _ = w.write_all(line.as_bytes()).await;
+    relay(phone, reader, w, Upstream::Discard, until).await;
 }
 
 /// The controlled phone's MJPEG stream, asked for: the device the page shows (`expect_udid`) or else none
@@ -73,29 +73,10 @@ async fn open(d: &Daemon, expect_udid: Option<&str>) -> Result<(impl AsyncRead +
     Ok((phone, udid))
 }
 
-/// Passes what the phone sends to the client until either side is done, or `until` (the daemon switched devices).
-/// The client sends nothing after its request: end of input from it means it went away (a still screen would
-/// otherwise never show that, nothing being written)
-async fn relay(
-    phone: impl AsyncRead + AsyncWrite + Unpin,
-    mut client_r: impl AsyncRead + Unpin,
-    mut client_w: impl AsyncWrite + Unpin,
-    until: impl std::future::Future<Output = ()>,
-) {
-    let (mut from_phone, _to_phone) = tokio::io::split(phone);
-    tokio::select! {
-        () = until => {}
-        _ = tokio::io::copy(&mut from_phone, &mut client_w) => {}
-        _ = async {
-            let mut b = [0u8; 64];
-            while matches!(client_r.read(&mut b).await, Ok(n) if n > 0) {}
-        } => {}
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     /// The phone's bytes reach the client as they are; the client going away closes the phone's side, also on a
     /// still screen (nothing to write that would fail)
@@ -104,7 +85,7 @@ mod tests {
         let (mut phone, phone_end) = tokio::io::duplex(1024);
         let (client, mut page) = tokio::io::duplex(1024);
         let (client_r, client_w) = tokio::io::split(client);
-        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, std::future::pending()));
+        let relayed = tokio::spawn(relay(phone_end, client_r, client_w, Upstream::Discard, std::future::pending()));
         let part = b"HTTP/1.1 200 OK\r\n\r\n--wda\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n";
         phone.write_all(part).await.unwrap();
         let mut got = vec![0u8; part.len()];
@@ -123,7 +104,7 @@ mod tests {
         let (_phone, phone_end) = tokio::io::duplex(1024);
         let (client, _page) = tokio::io::duplex(1024);
         let (client_r, client_w) = tokio::io::split(client);
-        let relayed = relay(phone_end, client_r, client_w, d.controlled_changes_from("phone"));
+        let relayed = relay(phone_end, client_r, client_w, Upstream::Discard, d.controlled_changes_from("phone"));
         tokio::pin!(relayed);
         assert!(tokio::time::timeout(Duration::from_millis(50), &mut relayed).await.is_err(), "same device: goes on");
         d.fake_controlled("tablet");
