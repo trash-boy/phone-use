@@ -170,6 +170,12 @@ impl WdaExecutor<DeviceTransport> {
         me.wait_ready(wait).await;
         Ok(me)
     }
+
+    /// Where the live view reads WDA's MJPEG stream ([`DeviceTransport::mjpeg_stream`]): a connection of its own,
+    /// opened and read without this executor, so requests go on meanwhile
+    pub fn live_transport(&self) -> DeviceTransport {
+        self.transport.clone()
+    }
 }
 
 impl<T: Transport + Clone + 'static> WdaExecutor<T> {
@@ -364,7 +370,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         &self.info
     }
 
-    /// Kept for the page's bookkeeping (the live view of a WDA phone isn't drawn by this executor)
+    /// Kept for the page's bookkeeping (the live view of a WDA phone is WDA's MJPEG stream: [`Self::live_stream`])
     pub fn set_live_viewers(&mut self, n: usize) {
         self.viewers = n;
     }

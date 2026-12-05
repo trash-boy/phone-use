@@ -1,6 +1,7 @@
-//! Read exactly one bounded MJPEG frame, then release the connection.
+//! WDA's MJPEG stream: one bounded frame ([`capture`], then the connection is released) or every frame as it comes
+//! ([`MjpegStream`], the live view).
 use std::io::{Error, ErrorKind, Result};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const MAX_HEADER: usize = 16 * 1024;
 /// A full-size frame at quality 100 (what [`crate::WdaClient::fast_stream`] asks for) of a busy, colourful screen
@@ -26,58 +27,78 @@ async fn line<R: AsyncBufRead + Unpin>(input: &mut R, remaining: &mut usize) -> 
 }
 
 pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> Result<Vec<u8>> {
-    socket.write_all(b"GET / HTTP/1.0\r\nHost: localhost:9100\r\nConnection: close\r\n\r\n").await?;
-    socket.flush().await?;
-    let mut input = BufReader::new(socket);
-    let mut budget = MAX_HEADER;
-    let status = line(&mut input, &mut budget).await?;
-    if status.split_whitespace().nth(1) != Some("200") {
-        return Err(invalid_because(&format!("status {}", status.chars().take(40).collect::<String>())));
-    }
-    let mut multipart = false;
-    loop {
-        let header = line(&mut input, &mut budget).await?;
-        if header.is_empty() {
-            break;
+    MjpegStream::open(socket).await?.next_frame().await
+}
+
+/// WDA's MJPEG stream, its frames read one after another (JPEGs, each checked and bounded)
+pub struct MjpegStream<S> {
+    input: BufReader<S>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> MjpegStream<S> {
+    /// Asks for the stream on `socket` (connected to WDA's MJPEG port) and reads its response head
+    pub async fn open(mut socket: S) -> Result<Self> {
+        socket.write_all(b"GET / HTTP/1.0\r\nHost: localhost:9100\r\nConnection: close\r\n\r\n").await?;
+        socket.flush().await?;
+        let mut input = BufReader::new(socket);
+        let mut budget = MAX_HEADER;
+        let status = line(&mut input, &mut budget).await?;
+        if status.split_whitespace().nth(1) != Some("200") {
+            return Err(invalid_because(&format!("status {}", status.chars().take(40).collect::<String>())));
         }
-        if let Some((key, value)) = header.split_once(':') {
-            if key.eq_ignore_ascii_case("transfer-encoding") {
-                return Err(invalid_because("chunked"));
+        let mut multipart = false;
+        loop {
+            let header = line(&mut input, &mut budget).await?;
+            if header.is_empty() {
+                break;
             }
-            if key.eq_ignore_ascii_case("content-type") {
-                multipart = value.trim().to_ascii_lowercase().starts_with("multipart/x-mixed-replace");
+            if let Some((key, value)) = header.split_once(':') {
+                if key.eq_ignore_ascii_case("transfer-encoding") {
+                    return Err(invalid_because("chunked"));
+                }
+                if key.eq_ignore_ascii_case("content-type") {
+                    multipart = value.trim().to_ascii_lowercase().starts_with("multipart/x-mixed-replace");
+                }
             }
         }
-    }
-    if !multipart {
-        return Err(invalid_because("not multipart"));
-    }
-    budget = MAX_HEADER;
-    let mut length = None;
-    loop {
-        let header = line(&mut input, &mut budget).await?;
-        if header.is_empty() && length.is_some() {
-            break;
+        if !multipart {
+            return Err(invalid_because("not multipart"));
         }
-        if let Some((key, value)) = header.split_once(':')
-            && key.eq_ignore_ascii_case("content-length")
-        {
-            let size = value.trim().parse::<usize>().map_err(|_| invalid())?;
-            if length.is_some() {
-                return Err(invalid_because("two lengths"));
+        Ok(Self { input })
+    }
+}
+
+impl<S: AsyncRead + Unpin> MjpegStream<S> {
+    /// The next frame: waits for WDA to send it
+    pub async fn next_frame(&mut self) -> Result<Vec<u8>> {
+        let input = &mut self.input;
+        let mut budget = MAX_HEADER;
+        let mut length = None;
+        loop {
+            let header = line(input, &mut budget).await?;
+            if header.is_empty() && length.is_some() {
+                break;
             }
-            if !(4..=MAX_FRAME).contains(&size) {
-                return Err(invalid_because(&format!("frame of {size} bytes")));
+            if let Some((key, value)) = header.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                let size = value.trim().parse::<usize>().map_err(|_| invalid())?;
+                if length.is_some() {
+                    return Err(invalid_because("two lengths"));
+                }
+                if !(4..=MAX_FRAME).contains(&size) {
+                    return Err(invalid_because(&format!("frame of {size} bytes")));
+                }
+                length = Some(size);
             }
-            length = Some(size);
         }
+        let mut jpeg = vec![0; length.ok_or_else(invalid)?];
+        input.read_exact(&mut jpeg).await?;
+        if !jpeg.starts_with(b"\xff\xd8") || !jpeg.ends_with(b"\xff\xd9") {
+            return Err(invalid_because("not a JPEG"));
+        }
+        Ok(jpeg)
     }
-    let mut jpeg = vec![0; length.ok_or_else(invalid)?];
-    input.read_exact(&mut jpeg).await?;
-    if !jpeg.starts_with(b"\xff\xd8") || !jpeg.ends_with(b"\xff\xd9") {
-        return Err(invalid_because("not a JPEG"));
-    }
-    Ok(jpeg)
 }
 
 #[cfg(test)]
@@ -101,6 +122,33 @@ mod tests {
         let jpeg =
             tokio::time::timeout(std::time::Duration::from_secs(1), capture(&mut client)).await.unwrap().unwrap();
         assert_eq!(jpeg, b"\xff\xd8\xff\xd9");
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn streams_frame_after_frame() {
+        let (mut server, client) = tokio::io::duplex(64);
+        let peer = tokio::spawn(async move {
+            let mut request = BufReader::new(&mut server);
+            let mut budget = MAX_HEADER;
+            while !line(&mut request, &mut budget).await.unwrap().is_empty() {}
+            let mut response =
+                b"HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=--BoundaryString\r\n\r\n"
+                    .to_vec();
+            for body in [&b"\xff\xd8\x01\xff\xd9"[..], &b"\xff\xd8\x02\x02\xff\xd9"[..]] {
+                response.extend_from_slice(
+                    format!("--BoundaryString\r\nContent-type: image/jpg\r\nContent-Length: {}\r\n\r\n", body.len())
+                        .as_bytes(),
+                );
+                response.extend_from_slice(body);
+                response.extend_from_slice(b"\r\n\r\n");
+            }
+            server.write_all(&response).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut stream = MjpegStream::open(client).await.unwrap();
+        assert_eq!(stream.next_frame().await.unwrap(), b"\xff\xd8\x01\xff\xd9");
+        assert_eq!(stream.next_frame().await.unwrap(), b"\xff\xd8\x02\x02\xff\xd9");
         peer.abort();
     }
 

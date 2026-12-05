@@ -40,6 +40,7 @@ pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]
 pub use codec::NativeCodec;
 pub use codec::{Bitmap, Crop, ImageCodec, LocalFuture};
+pub use ictl_wda::{MjpegStream, http::DeviceTransport};
 pub use idle::{DEFAULT_HID_IDLE, Due, hid_close_due};
 pub use wda::{WdaExecutor, WdaOptions, WdaProblem};
 

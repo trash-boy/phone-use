@@ -243,6 +243,111 @@ impl Executor {
 
 type Shared = Rc<tokio::sync::Mutex<Option<Executor>>>;
 
+/// How long the live view waits for WDA's next MJPEG frame before opening the stream again (WDA sends frames while
+/// a client is connected, a still screen included)
+const MJPEG_STALL: Duration = Duration::from_secs(5);
+
+/// The live view of a WDA phone: WDA's MJPEG stream on a usbmux connection of its own, each JPEG drawn on the canvas
+/// as it comes. A frame arriving while the last is still being decoded is skipped, so the picture never falls
+/// behind the phone. iPhone frames stay portrait when the interface turns (`fast_stream`): then the live view ends
+/// and the page goes back to screenshots, which are turned upright
+struct WdaLive {
+    canvas: JsValue,
+    on_size: JsValue,
+    on_end: JsValue,
+    executor: Shared,
+    alive: Rc<Cell<bool>>,
+    live: Rc<Cell<u32>>,
+    generation: u32,
+    points: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+type MjpegFrames = ictl_ios::MjpegStream<Box<dyn idevice::ReadWrite>>;
+
+impl WdaLive {
+    fn current(&self) -> bool {
+        self.alive.get() && self.live.get() == self.generation
+    }
+
+    async fn run(self, transport: ictl_ios::DeviceTransport, mut stream: MjpegFrames) {
+        let ctx = js::call(&self.canvas, "getContext", &["2d".into()]).unwrap_or(JsValue::NULL);
+        let size = Rc::new(Cell::new((0u32, 0u32)));
+        let drawing = Rc::new(Cell::new(false));
+        let turned = Rc::new(Cell::new(false));
+        let mut reopened = false;
+        while self.current() && !turned.get() && js::truth(&ctx) {
+            let jpeg = match ictl_rt::time::timeout(MJPEG_STALL, stream.next_frame()).await {
+                Ok(Ok(jpeg)) => {
+                    reopened = false;
+                    jpeg
+                }
+                // stalled or broken: one new stream, then give up (back to screenshots)
+                _ if !reopened && self.current() => {
+                    reopened = true;
+                    match transport.mjpeg_stream().await {
+                        Ok(s) => {
+                            stream = s;
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ => break,
+            };
+            if drawing.get() {
+                continue;
+            }
+            drawing.set(true);
+            let (canvas, ctx, size, drawing, turned) =
+                (self.canvas.clone(), ctx.clone(), size.clone(), drawing.clone(), turned.clone());
+            let (on_size, points, live, generation) =
+                (self.on_size.clone(), self.points.clone(), self.live.clone(), self.generation);
+            wasm_bindgen_futures::spawn_local(async move {
+                let drawn = async {
+                    let bytes = Uint8Array::from(jpeg.as_slice());
+                    let blob = js::ctor(
+                        "Blob",
+                        &[js_sys::Array::of1(&bytes).into(), js::obj(&[("type", "image/jpeg".into())])],
+                    )?;
+                    let bitmap = js::resolved(js::global_call("createImageBitmap", &[blob])?).await?;
+                    let (w, h) = (js::number(&bitmap, "width") as u32, js::number(&bitmap, "height") as u32);
+                    // the interface turned and the frame didn't: its picture would be sideways, its taps wrong
+                    if let Some((pw, ph)) = points.get()
+                        && (pw > ph) != (w > h)
+                    {
+                        turned.set(true);
+                    } else if live.get() == generation {
+                        if size.get() != (w, h) {
+                            size.set((w, h));
+                            js::set(&canvas, "width", &w.into());
+                            js::set(&canvas, "height", &h.into());
+                            if on_size.is_function() {
+                                let _ = js::apply(&on_size, &JsValue::NULL, &[w.into(), h.into()]);
+                            }
+                        }
+                        let _ = js::call(&ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+                    }
+                    let _ = js::call(&bitmap, "close", &[]);
+                    Ok::<(), JsValue>(())
+                }
+                .await;
+                if let Err(e) = drawn {
+                    web_sys::console::warn_2(&"iOS live frame not drawn".into(), &e);
+                }
+                drawing.set(false);
+            });
+        }
+        if self.live.get() == self.generation {
+            if let Some(e) = self.executor.lock().await.as_mut() {
+                e.set_live_viewers(0);
+            }
+            if self.alive.get() && self.on_end.is_function() {
+                let _ = js::apply(&self.on_end, &JsValue::NULL, &[]);
+            }
+        }
+    }
+}
+
 /// One phone under control in this page: answers the gateway's requests
 #[wasm_bindgen]
 pub struct IosSession {
@@ -436,8 +541,26 @@ impl IosSession {
         let generation = live.get().wrapping_add(1);
         live.set(generation);
         future_to_promise(async move {
-            if let Some(e) = executor.lock().await.as_mut() {
-                e.native()?;
+            let wda = match executor.lock().await.as_mut() {
+                Some(Executor::Wda(e)) => {
+                    e.set_live_viewers(1);
+                    Some(e.live_transport())
+                }
+                _ => None,
+            };
+            if let Some(transport) = wda {
+                let stream = match transport.mjpeg_stream().await {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        if let Some(e) = executor.lock().await.as_mut() {
+                            e.set_live_viewers(0);
+                        }
+                        return Err(js::error(format!("WDA 视频流打不开：{e}")));
+                    }
+                };
+                let live = WdaLive { canvas, on_size, on_end, executor, alive, live, generation, points };
+                wasm_bindgen_futures::spawn_local(live.run(transport, stream));
+                return Ok(JsValue::UNDEFINED);
             }
             if !js::truth(&js::get(&js::global(), "VideoDecoder")) {
                 return Err(js::error("这个浏览器不支持 WebCodecs 视频解码"));

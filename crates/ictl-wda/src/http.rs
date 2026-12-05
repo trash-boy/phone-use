@@ -160,6 +160,23 @@ impl DeviceTransport {
         }
     }
 
+    /// WDA's MJPEG stream on a connection of its own, for a live view: frame after frame until it is dropped
+    pub async fn mjpeg_stream(&self) -> std::io::Result<crate::MjpegStream<Box<dyn idevice::ReadWrite>>> {
+        let open = async {
+            let socket = self
+                .provider
+                .connect(self.mjpeg_port)
+                .await
+                .map_err(std::io::Error::other)?
+                .get_socket()
+                .ok_or_else(|| std::io::Error::other("MJPEG socket unavailable"))?;
+            crate::MjpegStream::open(socket).await
+        };
+        within(CONNECT_TIMEOUT, open)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "MJPEG stream didn't open"))?
+    }
+
     /// WDA's MJPEG server on another port than [`crate::MJPEG_PORT`] (`MJPEG_SERVER_PORT` given at launch)
     pub fn with_mjpeg_port(mut self, port: u16) -> Self {
         self.mjpeg_port = port;

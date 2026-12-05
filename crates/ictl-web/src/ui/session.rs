@@ -550,8 +550,8 @@ impl DeviceSession {
         outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
     }
 
-    /// Start the live screen. iOS decodes the phone's own HEVC video in this page (see [`LOCAL_LIVE`]);
-    /// nothing is streamed through the gateway.
+    /// Start the live screen: the phone's own video, decoded in this page (see [`LOCAL_LIVE`]); nothing is
+    /// streamed through the gateway.
     pub async fn start_live(self) -> Result<(), String> {
         let local = self.client().local_session();
         if local.is_null() {
@@ -661,12 +661,13 @@ impl DeviceSession {
             let _ = session_id.get();
             self.stream.set(String::new());
         });
-        // An Android phone on this page shows its own decoded video at once: screenshots through the gateway
-        // would lag a second or more behind it. Once per session, so stopping it sticks.
+        // A phone on this page shows its own video at once (Android's scrcpy, an iPhone's WDA MJPEG or iOS 27's
+        // HEVC): screenshots through the gateway would lag a second or more behind it. Once per session, so
+        // stopping it sticks.
         let auto_live = StoredValue::new_local(String::new());
         Effect::new(move |_| {
             let id = session_id.get();
-            let ready = self.ready() && self.platform.get() == Some(Platform::Android);
+            let ready = self.ready() && matches!(self.platform.get(), Some(Platform::Android | Platform::Ios));
             if id.is_empty() || !ready || auto_live.get_value() == id || self.local_session().is_null() {
                 return;
             }
