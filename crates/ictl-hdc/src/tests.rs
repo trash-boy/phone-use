@@ -1,6 +1,8 @@
 use crate::{
     Abort, HdcDevice, HdcKeypair, Host, Rect, Transport, View,
-    parse::{collect_layout_elements, jpeg_dimensions, parse_bounds, parse_foreground_bundle, parse_launch_ability},
+    parse::{
+        Layout, collect_layout_elements, jpeg_dimensions, parse_bounds, parse_foreground_bundle, parse_launch_ability,
+    },
     proto::*,
 };
 use anyhow::Result;
@@ -607,6 +609,168 @@ fn typing_needs_a_focused_input_and_is_read_back() {
     });
 }
 
+/// BRE-AL80 launcher geometry: 1224×2700 native pixels, shown as 580×1280.
+fn launcher_cell(clickable: bool) -> Value {
+    json!({"attributes": {"type": "root", "bounds": "[0,0][1224,2700]"}, "children": [
+        {"attributes": {"type": "Column", "clickable": clickable, "bounds": "[330,860][600,1160]"}, "children": [
+            {"attributes": {"type": "Image", "bounds": "[380,900][550,1080]"}},
+            {"attributes": {"type": "Text", "text": "实用工具", "bounds": "[350,1082][582,1146]"}}
+        ]}
+    ]})
+}
+
+#[test]
+fn launcher_labels_tap_icons_with_or_without_a_clickable_cell() {
+    for clickable in [true, false] {
+        let layout = Layout::parse(&launcher_cell(clickable));
+        let label = layout.labelled().next().unwrap();
+        assert_eq!(label.in_clickable, clickable);
+        assert_eq!(layout.tap_point(label), (465.0, 990.0));
+    }
+}
+
+#[test]
+fn list_row_and_button_text_keep_their_own_centres() {
+    let layout = Layout::parse(&json!({"attributes": {"type": "root", "bounds": "[0,0][600,1000]"}, "children": [
+        {"attributes": {"type": "Row", "clickable": true, "bounds": "[0,100][600,200]"}, "children": [
+            {"attributes": {"type": "Image", "bounds": "[20,120][80,180]"}},
+            {"attributes": {"type": "Text", "text": "系统", "bounds": "[100,130][300,170]"}}
+        ]},
+        {"attributes": {"type": "Button", "clickable": true, "text": "确认", "bounds": "[100,400][300,500]"},
+            "children": [{"attributes": {"type": "Text", "text": "确认", "bounds": "[150,430][250,470]"}}]}
+    ]}));
+    for node in layout.labelled() {
+        assert_eq!(layout.tap_point(node), node.center(), "{}", node.kind);
+    }
+}
+
+#[test]
+fn calculator_grid_labels_stay_inside_their_own_buttons() {
+    let buttons: Vec<Value> = (1..=9)
+        .map(|digit| {
+            let x = ((digit - 1) % 3) * 68;
+            let y = ((digit - 1) / 3) * 68;
+            json!({"attributes": {"type": "Button", "clickable": true,
+                "bounds": format!("[{x},{y}][{},{}]", x + 60, y + 60)}, "children": [
+                {"attributes": {"type": "Text", "text": digit.to_string(),
+                    "bounds": format!("[{},{}][{},{}]", x + 20, y + 20, x + 40, y + 40)}}
+            ]})
+        })
+        .collect();
+    // A clickable outer container ensures that each Button replaces the inherited clickable area.
+    let layout = Layout::parse(&json!({"attributes": {"type": "Column", "clickable": true,
+        "bounds": "[0,0][240,240]"}, "children": buttons}));
+    for label in layout.labelled() {
+        assert!(std::ptr::eq(layout.tap_target(label), label), "digit {}", label.label);
+    }
+    let seven = layout.labelled().find(|n| n.label == "7").unwrap();
+    assert_eq!(seven.clickable_area, Some((0.0, 136.0, 60.0, 60.0)));
+    assert_eq!(layout.tap_point(seven), (30.0, 166.0));
+    let button = layout.nodes.iter().find(|n| n.kind == "Button").unwrap();
+    assert_eq!(button.clickable_area, Some((0.0, 0.0, 60.0, 60.0)));
+}
+
+#[test]
+fn clickable_labels_only_use_icons_fully_inside_the_innermost_area() {
+    for (kind, bounds, expected) in [
+        ("Image", "[130,195][170,215]", (150.0, 205.0)),
+        ("Image", "[130,170][170,200]", (150.0, 230.0)), // partly outside
+        ("Icon", "[130,140][170,180]", (150.0, 230.0)),  // outside, but inside outer area
+        ("Button", "[130,195][170,215]", (150.0, 230.0)), // clickable non-icon
+    ] {
+        let layout = Layout::parse(&json!({"attributes": {"type": "Column", "clickable": true,
+            "bounds": "[0,0][600,600]"}, "children": [
+            {"attributes": {"type": kind, "clickable": true, "bounds": bounds}},
+            {"attributes": {"type": "Column", "clickable": true, "bounds": "[100,190][200,260]"}, "children": [
+                {"attributes": {"type": "Text", "text": "label", "bounds": "[120,220][180,240]"}}
+            ]}
+        ]}));
+        let label = layout.labelled().next().unwrap();
+        assert_eq!(label.clickable_area, Some((100.0, 190.0, 100.0, 70.0)));
+        assert_eq!(layout.tap_point(label), expected, "{kind} {bounds}");
+    }
+}
+
+#[test]
+fn clickable_row_background_images_do_not_redirect_label_taps() {
+    for bounds in ["[0,100][600,220]", "[130,140][170,180]"] {
+        let layout = Layout::parse(&json!({"attributes": {"type": "Row", "clickable": true,
+            "bounds": "[0,100][600,220]"}, "children": [
+            {"attributes": {"type": "Image", "bounds": bounds}},
+            {"attributes": {"type": "Text", "text": "label", "bounds": "[100,160][200,200]"}}
+        ]}));
+        let label = layout.labelled().next().unwrap();
+        // Check both a large background and an overlapping image small enough to pass the size cap.
+        assert!(std::ptr::eq(layout.tap_target(label), label), "{bounds}");
+    }
+}
+
+#[test]
+fn neighbour_selection_respects_geometry_size_and_clickable_ties() {
+    // Label centre (150, 210), height 20: minimum reference height is 24, reach 36, icon limit 96.
+    let candidate =
+        |kind, clickable, bounds| json!({"attributes": {"type": kind, "clickable": clickable, "bounds": bounds}});
+    let cases = [
+        (vec![candidate("customIMAGE", false, "[130,150][170,190]")], (150.0, 170.0)),
+        (vec![candidate("appIcon", false, "[130,230][170,270]")], (150.0, 250.0)),
+        // Partial overlap and containing backgrounds must never count as neighbours.
+        (vec![candidate("Image", false, "[130,180][170,210]")], (150.0, 210.0)),
+        (vec![candidate("Column", true, "[90,100][210,240]")], (150.0, 210.0)),
+        (vec![candidate("Image", false, "[100,100][200,190]")], (150.0, 210.0)),
+        (vec![candidate("Image", false, "[130,90][170,190]")], (150.0, 210.0)),
+        (vec![candidate("Image", false, "[130,100][170,163]")], (150.0, 210.0)),
+        (vec![candidate("Image", false, "[20,150][60,190]")], (150.0, 210.0)),
+        (vec![candidate("Row", true, "[0,150][600,190]")], (150.0, 210.0)),
+        (vec![candidate("Stack", false, "[130,150][170,190]")], (150.0, 210.0)),
+        (vec![candidate("Image", false, "[130,124][170,164]")], (150.0, 144.0)),
+        (
+            vec![candidate("Image", false, "[130,150][170,190]"), candidate("Button", true, "[130,230][170,270]")],
+            (150.0, 250.0),
+        ),
+        (
+            vec![candidate("Button", true, "[130,140][170,180]"), candidate("Image", false, "[130,230][170,270]")],
+            (150.0, 250.0),
+        ),
+    ];
+    for (mut children, expected) in cases {
+        children.push(json!({"attributes": {"type": "Text", "text": "label", "bounds": "[100,200][200,220]"}}));
+        let layout = Layout::parse(&json!({"children": children}));
+        assert_eq!(layout.tap_point(layout.labelled().next().unwrap()), expected, "{:?}", layout.nodes);
+    }
+    // Explicit clickability and editability take priority even with an adjacent icon.
+    for (kind, clickable) in [("Text", true), ("TextInput", false)] {
+        let layout = Layout::parse(&json!({"children": [
+            candidate("Image", false, "[130,150][170,190]"),
+            {"attributes": {"type": kind, "clickable": clickable, "text": "label", "bounds": "[100,200][200,220]"}}
+        ]}));
+        assert_eq!(layout.tap_point(layout.labelled().next().unwrap()), (150.0, 210.0));
+    }
+}
+
+#[test]
+fn launcher_tap_message_reports_the_neighbour_in_screenshot_pixels() {
+    local(async {
+        let (dev, seen) = connected().await;
+        script(FakeUi { layout: launcher_cell(true), ..FakeUi::default() });
+        let abort = Abort::new();
+        let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
+        assert_eq!(r["text"], "已点击 Text \"实用工具\" 上方的图标 @(220,469)", "{r}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 465 990"]);
+
+        // Put the icon below the label to check the direction in the success message too.
+        let mut desktop = launcher_cell(true);
+        desktop["children"][0]["attributes"]["bounds"] = json!("[330,860][600,1350]");
+        desktop["children"][0]["children"][0]["attributes"]["bounds"] = json!("[380,1150][550,1330]");
+        script(FakeUi { layout: desktop, ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
+        assert_eq!(r["text"], "已点击 Text \"实用工具\" 下方的图标 @(220,588)", "{r}");
+
+        script(FakeUi { layout: calculator(vec![]), ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"tap_element","text":"7","index":0}), &abort).await;
+        assert_eq!(r["text"], "已点击 Text \"7\" @(94,752)", "{r}");
+    });
+}
+
 #[test]
 fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
     local(async {
@@ -633,7 +797,7 @@ fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
         script(FakeUi { layout: desktop, ..FakeUi::default() });
         seen.borrow_mut().clear();
         let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
-        assert!(r["text"].as_str().unwrap().contains("紧挨着"), "{r}");
+        assert_eq!(r["text"], "已点击 Text \"实用工具\" 上方的可点元素 @(94,518)", "{r}");
         assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 1100".to_owned()]);
     });
 }

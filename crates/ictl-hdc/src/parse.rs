@@ -104,6 +104,8 @@ pub struct LayoutNode {
     pub clickable: bool,
     /// The node or an ancestor is clickable: a tap on it reaches that handler
     pub in_clickable: bool,
+    /// Bounds (x, y, width, height) of the innermost clickable ancestor or this node itself.
+    pub clickable_area: Option<(f64, f64, f64, f64)>,
     pub focused: bool,
     pub editable: bool,
     /// The node or an ancestor is a popup layer
@@ -163,12 +165,12 @@ impl Layout {
                 .map(|(x, y, w, h)| (x + w, y + h)),
             ..Layout::default()
         };
-        layout.walk(root, false, false);
+        layout.walk(root, None, false);
         layout
     }
 
-    fn walk(&mut self, node: &Value, in_clickable: bool, in_overlay: bool) {
-        let (mut in_clickable, mut in_overlay) = (in_clickable, in_overlay);
+    fn walk(&mut self, node: &Value, clickable_area: Option<(f64, f64, f64, f64)>, in_overlay: bool) {
+        let (mut clickable_area, mut in_overlay) = (clickable_area, in_overlay);
         if let Some(attrs) = node.get("attributes").and_then(Value::as_object) {
             let visible = attrs.get("visible").and_then(Value::as_str) != Some("false");
             let kind = attr(attrs, "type");
@@ -181,7 +183,9 @@ impl Layout {
                 }
                 self.has_web |= kind.eq_ignore_ascii_case("Web");
                 let clickable = flag(attrs, "clickable");
-                in_clickable |= clickable;
+                if clickable {
+                    clickable_area = Some((x, y, width, height));
+                }
                 let text = attr(attrs, "text");
                 let editable = is_editable(kind);
                 let label = [text, attr(attrs, "description")]
@@ -205,7 +209,8 @@ impl Layout {
                     width,
                     height,
                     clickable,
-                    in_clickable,
+                    in_clickable: clickable_area.is_some(),
+                    clickable_area,
                     focused: flag(attrs, "focused"),
                     editable,
                     in_overlay,
@@ -214,7 +219,7 @@ impl Layout {
         }
         if let Some(children) = node.get("children").and_then(Value::as_array) {
             for child in children {
-                self.walk(child, in_clickable, in_overlay);
+                self.walk(child, clickable_area, in_overlay);
             }
         }
     }
@@ -229,19 +234,43 @@ impl Layout {
         self.nodes.iter().rev().find(|n| n.editable && n.focused)
     }
 
-    /// Where to tap `node` (native pixels). A node inside something clickable is tapped at its centre (the tap
-    /// reaches that handler). A label outside any (a desktop folder's name under its icon) is tapped on the
-    /// clickable node right above or below it, when one sits there.
+    /// Where to tap `node` (native pixels). Clickable/editable nodes use their own centre. Labels
+    /// inside a clickable area only consider small Image/Icon nodes fully inside that same area.
+    /// Other labels may also use nearby clickable nodes, subject to the existing width cap.
+    /// Candidates must span the label's centre x, lie above or below without vertical overlap, and
+    /// be within 1.5 × max(label height, 24) edge-to-edge. Icons must have positive dimensions at
+    /// most 4 × max(label height, 24). The smallest gap wins, preferring clickable candidates on
+    /// ties; without a candidate, use the node's own centre.
     pub fn tap_point(&self, node: &LayoutNode) -> (f64, f64) {
-        if node.in_clickable {
-            return node.center();
+        self.tap_target(node).center()
+    }
+
+    pub(crate) fn tap_target<'a>(&'a self, node: &'a LayoutNode) -> &'a LayoutNode {
+        if node.clickable || node.editable {
+            return node;
         }
-        let (cx, cy) = node.center();
-        let reach = node.height.max(24.0) * 1.5;
+        let (cx, _) = node.center();
+        let height = node.height.max(24.0);
+        let reach = height * 1.5;
         let wide = node.width.max(node.height * 4.0) * 2.0;
         self.nodes
             .iter()
-            .filter(|n| n.clickable && n.width <= wide && cx >= n.x && cx <= n.x + n.width)
+            .filter(|n| {
+                let kind = n.kind.to_ascii_lowercase();
+                let icon = (kind.contains("image") || kind.contains("icon"))
+                    && n.width > 0.0
+                    && n.height > 0.0
+                    && n.width <= height * 4.0
+                    && n.height <= height * 4.0;
+                let eligible = if node.in_clickable {
+                    icon && node.clickable_area.is_some_and(|(x, y, width, height)| {
+                        n.x >= x && n.y >= y && n.x + n.width <= x + width && n.y + n.height <= y + height
+                    })
+                } else {
+                    (n.clickable && n.width <= wide) || icon
+                };
+                eligible && cx >= n.x && cx <= n.x + n.width
+            })
             .filter_map(|n| {
                 let gap = if n.y + n.height <= node.y {
                     node.y - (n.y + n.height)
@@ -252,8 +281,8 @@ impl Layout {
                 };
                 (gap <= reach).then_some((gap, n))
             })
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map_or((cx, cy), |(_, n)| n.center())
+            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.clickable.cmp(&a.1.clickable)))
+            .map_or(node, |(_, n)| n)
     }
 }
 

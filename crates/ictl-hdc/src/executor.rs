@@ -558,18 +558,21 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                     ))
                     .with_failure(Delivery::NotSent, FailureStage::Preflight));
                 }
-                let (tx, ty) = layout.tap_point(target);
+                let tap_target = layout.tap_target(target);
+                let (tx, ty) = tap_target.center();
                 self.ui_input(&format!("click {} {}", tx.round() as i64, ty.round() as i64), abort).await?;
-                let (vx, vy) = to_view(&view, &target.element()).center();
-                let moved = if (tx, ty) == target.center() {
-                    String::new()
+                let ((vx, vy), moved) = if (tx, ty) == target.center() {
+                    (to_view(&view, &target.element()).center(), String::new())
                 } else {
                     let p = view.element("", "", Rect { x: tx, y: ty, width: 0.0, height: 0.0 });
-                    let (px, py) = (p.x, p.y);
-                    format!("（文字本身不可点，点的是紧挨着它的可点元素 @({px:.0},{py:.0})）")
+                    let direction = if ty < target.center().1 { "上方" } else { "下方" };
+                    let kind = tap_target.kind.to_ascii_lowercase();
+                    let description =
+                        if kind.contains("image") || kind.contains("icon") { "图标" } else { "可点元素" };
+                    ((p.x, p.y), format!(" {direction}的{description}"))
                 };
                 return Ok(Response::text(format!(
-                    "已点击 {} \"{}\" @({vx:.0},{vy:.0}){moved}",
+                    "已点击 {} \"{}\"{moved} @({vx:.0},{vy:.0})",
                     target.kind, target.label
                 )));
             }
