@@ -58,14 +58,6 @@ pub(super) async fn post(
     if name == "agent/tasks" {
         let prompt = b["prompt"].as_str().unwrap_or_default();
         let backend = b["agent"].as_str().unwrap_or("claude");
-        // Codex keeps a shell that reads every file of this account (only Claude runs with the phone tools alone):
-        // operating the phone from another machine must not become reading this one's files
-        if backend == "codex" && caller.remote {
-            return (
-                403,
-                json!({"ok": false, "message": "Codex tasks can be started from this computer only; use Claude from other devices"}),
-            );
-        }
         // the apps the task is limited to (bundle IDs from the page's picker); absent or empty: no limit
         let apps: Vec<String> = match &b["apps"] {
             Value::Null => Vec::new(),
