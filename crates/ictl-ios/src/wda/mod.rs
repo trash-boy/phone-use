@@ -101,7 +101,10 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     acted_at: Option<Instant>,
     swiped: Option<Swiped>,
     apps: HashMap<bool, Vec<AppInfo>>,
+    /// The phone was last known unlocked: checked, or touched since (a touch keeps it from locking by itself)
     unlocked_at: Option<Instant>,
+    /// When WDA last said the phone is unlocked: touches stand in for that check a while (`ensure_unlocked`)
+    lock_checked_at: Option<Instant>,
     /// Which Home worked on this phone: XCTest's (`true`) or IOHID's (`false`); IOHID first until known
     home_via_xctest: bool,
     /// WDA's lock worked where the power key didn't
@@ -204,6 +207,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             swiped: None,
             apps: HashMap::new(),
             unlocked_at: None,
+            lock_checked_at: None,
             home_via_xctest: false,
             lock_via_wda: false,
             checked_at: None,
@@ -473,6 +477,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 | Request::PressButton { .. }
         );
         let r = Box::pin(self.dispatch(req, meta)).await;
+        // a gesture the phone took resets its auto-lock: it is still unlocked (a button may have locked it)
+        if acted && !switches_app && self.unlocked_at.is_some() && !matches!(r, Response::Error { .. }) {
+            self.unlocked_at = Some(Instant::now());
+        }
         if switches_app {
             self.client.forget_orientation();
         }

@@ -23,6 +23,11 @@ use ictl_look::observe::{self, Waited};
 /// The lock state is asked at most this often before actions (iOS auto-locks after 30 s without a touch at the
 /// earliest; every ask is an HTTP round trip to WDA)
 const FRESH: Duration = Duration::from_secs(10);
+/// A touch keeps the phone from locking by itself (30 s at the earliest), so gestures in a row stand in for the ask
+/// this long after the last one...
+const TOUCH_KEEPS_AWAKE: Duration = Duration::from_secs(25);
+/// ...and at most this long after WDA last said unlocked: a phone locked by hand meanwhile is found at the next ask
+const LOCK_RECHECK: Duration = Duration::from_secs(60);
 /// After WDA's MJPEG stream failed or didn't fit, screenshots take the PNG this long
 const MJPEG_RETRY: Duration = Duration::from_secs(60);
 
@@ -99,7 +104,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// Before an action: the browser executor doesn't type the passcode, so a locked phone is an error the agent
     /// can tell the user about. WDA unreachable stops the action (nothing would be sent); another failed check doesn't
     pub(super) async fn ensure_unlocked(&mut self) -> Result<()> {
-        if self.unlocked_at.is_some_and(|t| t.elapsed() < FRESH) {
+        let checked = |within: Duration| self.lock_checked_at.is_some_and(|t| t.elapsed() < within);
+        if checked(FRESH)
+            || (self.unlocked_at.is_some_and(|t| t.elapsed() < TOUCH_KEEPS_AWAKE) && checked(LOCK_RECHECK))
+        {
             return Ok(());
         }
         match self.client.check_lock(None, false).await {
@@ -109,6 +117,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             ))),
             Ok(_) => {
                 self.unlocked_at = Some(Instant::now());
+                self.lock_checked_at = self.unlocked_at;
                 Ok(())
             }
             Err(e @ WdaError::Unavailable(_)) => Err(super::wda_input(e)),

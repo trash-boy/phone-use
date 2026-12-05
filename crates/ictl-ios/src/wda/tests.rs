@@ -369,3 +369,30 @@ async fn wda_only_requests_are_refused_without_wda() {
     let r = run(&mut e, Request::ListDevices).await;
     assert!(text(&r).contains("00008101-TEST"));
 }
+
+/// An agent's swipes some seconds apart don't each ask WDA whether the phone locked: a touch keeps it awake. The
+/// ask comes back once the touches stop a while, and at the latest a minute after WDA last answered
+#[tokio::test(start_paused = true)]
+async fn gestures_in_a_row_stand_in_for_the_lock_check() {
+    use std::time::Duration;
+    let w = wda();
+    let mut e = ready(&w).await;
+    let swipe = Request::Swipe { from: (65.0, 200.0), to: (65.0, 60.0), seconds: 0.3, hold: 0.0 };
+    run(&mut e, swipe.clone()).await;
+    let asked = w.count("GET", "/wda/locked");
+    // asked 40 s ago, touched 12 s ago
+    let ago = |s: u64| Some(Instant::now() - Duration::from_secs(s));
+    (e.lock_checked_at, e.unlocked_at) = (ago(40), ago(12));
+    run(&mut e, swipe.clone()).await;
+    assert_eq!(w.count("GET", "/wda/locked"), asked, "touched 12 s ago: no ask");
+    assert!(e.unlocked_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)), "the swipe counts as a touch");
+    // asked over a minute ago
+    (e.lock_checked_at, e.unlocked_at) = (ago(61), ago(5));
+    run(&mut e, swipe.clone()).await;
+    let asked_again = w.count("GET", "/wda/locked");
+    assert!(asked_again > asked, "a minute since WDA last said: asked again");
+    // untouched 30 s
+    (e.lock_checked_at, e.unlocked_at) = (ago(30), ago(30));
+    run(&mut e, swipe).await;
+    assert!(w.count("GET", "/wda/locked") > asked_again, "untouched 30 s: asked again");
+}
