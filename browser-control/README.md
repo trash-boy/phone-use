@@ -13,7 +13,7 @@ flowchart LR
 
 网页必须保持打开：手机拔出或页面关闭时，对应会话随之结束。电脑上不需要安装任何原生程序。设计与线协议见 [docs/v2-browser-stack.md](../docs/v2-browser-stack.md)。下文部分小节记录的是早期（v1，服务器端运行原生引擎）的实测与说明，以 v2 文档为准。
 
-## Android（浏览器 WebADB，实验性）
+## Android（浏览器 WebADB）
 
 连接面板选择 **Android**，使用 Android 8+、支持 WebUSB 的 Chrome 及可传数据的 USB 线。先在手机「开发者选项」开启 USB 调试，再在手机上允许当前浏览器的 RSA 授权。退出本地 `adb`、Android Studio、scrcpy 和占用同一设备的其他标签页，释放 USB 接口。Android 不使用 Apple ID、Apple 配对记录、开发者签名或 WDA；iPhone 连接流程保持独立。Windows 还可能需要设备厂商提供的 USB 调试驱动，未做 Windows 真机认证。
 

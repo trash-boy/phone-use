@@ -73,7 +73,7 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 | 输入 | WDA 手势或 HID | `input` 和 scrcpy 控制通道（文字经剪贴板粘贴） | `uitest uiInput`（手势、中文文字、按键） |
 | 按键 | Home、音量、锁屏 | Home、返回、音量、锁屏 | Home、返回、音量、电源 |
 | 实时画面 | ✅ | ✅ | 暂为截图 |
-| 状态 | 验收环境日常使用 | 实验性 | 实验性 |
+| 状态 | 验收环境实测可用 | 验收环境实测可用（含实时画面） | 实验性 |
 
 纯血鸿蒙在电脑上**什么都不用装**：不需要 DevEco Studio，也不需要 `hdc`。连接前先退出本机的 `hdc` 或 DevEco Studio，让页面能占用手机的 USB 接口。支付、密码这类受系统保护的画面无法截图，网关会提示 agent 调用 `phone_request_human_takeover` 请人接手。
 

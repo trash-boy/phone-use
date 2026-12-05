@@ -73,7 +73,7 @@ There are two routes to a phone:
 | Input | WDA gestures or HID | `input` and scrcpy control (text by paste) | `uitest uiInput` (gestures, Chinese text, keys) |
 | Buttons | Home, volume, lock | Home, back, volume, lock | Home, back, volume, power |
 | Live screen | ✅ | ✅ | screenshots for now |
-| Release state | daily use on the acceptance instance | experimental | experimental |
+| Release state | tested on the acceptance instance | tested on the acceptance instance (live screen included) | experimental |
 
 For HarmonyOS NEXT nothing is installed on the computer: no DevEco Studio and no `hdc`. Quit any local `hdc` or DevEco Studio first so the page can claim the phone's USB interface. Screens protected by the system (payments, passwords) can't be captured; the gateway then tells the agent to call `phone_request_human_takeover`.
 
