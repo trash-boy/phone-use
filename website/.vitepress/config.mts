@@ -1,14 +1,14 @@
 import { defineConfig } from 'vitepress'
 
-const repo = 'https://github.com/Derrors/iphone-control'
+const repo = 'https://github.com/trash-boy/phone-use'
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
-  // 发布到 GitHub Pages：https://derrors.github.io/iphone-control/
-  base: '/iphone-control/',
-  title: 'iphone-control',
-  description: '在 Linux 或 macOS 上通过 USB 控制真实 iPhone，以 MCP 工具交给 AI agent',
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/iphone-control/logo.svg' }]],
+  // 发布到 GitHub Pages：https://trash-boy.github.io/phone-use/
+  base: '/phone-use/',
+  title: 'Phone Use',
+  description: '让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机：浏览器 WebUSB 直连，或在 Linux / macOS 本机运行',
+  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/phone-use/logo.svg' }]],
   lastUpdated: true,
   cleanUrls: true,
 
@@ -26,7 +26,7 @@ export default defineConfig({
           {
             text: '指南',
             items: [
-              { text: '什么是 iphone-control？', link: '/guide/what-is-iphone-control' },
+              { text: '什么是 Phone Use？', link: '/guide/what-is-iphone-control' },
               { text: '快速开始', link: '/guide/getting-started' },
               { text: '接入 AI 客户端', link: '/guide/mcp-clients' },
               { text: '工具一览', link: '/guide/tools' },
@@ -74,14 +74,14 @@ export default defineConfig({
         darkModeSwitchLabel: '外观',
         footer: {
           message: '基于 MIT 协议开源 · 与 Apple Inc. 无关',
-          copyright: 'Copyright © 2026-present iphone-control contributors',
+          copyright: 'Copyright © 2026-present Phone Use contributors · based on Derrors/iphone-control (MIT)',
         },
       },
     },
     en: {
       label: 'English',
       lang: 'en-US',
-      description: 'Control a real iPhone over USB from Linux or macOS and hand it to AI agents as MCP tools',
+      description: 'Let AI agents operate real iPhone, Android and HarmonyOS phones: straight from the browser over WebUSB, or on your own Linux or macOS machine',
       themeConfig: {
         nav: [
           { text: 'Home', link: '/en/' },
@@ -92,7 +92,7 @@ export default defineConfig({
           {
             text: 'Guide',
             items: [
-              { text: 'What is iphone-control?', link: '/en/guide/what-is-iphone-control' },
+              { text: 'What is Phone Use?', link: '/en/guide/what-is-iphone-control' },
               { text: 'Getting Started', link: '/en/guide/getting-started' },
               { text: 'Connect an AI Client', link: '/en/guide/mcp-clients' },
               { text: 'Tools', link: '/en/guide/tools' },
@@ -134,7 +134,7 @@ export default defineConfig({
         editLink: { pattern: `${repo}/edit/main/website/:path`, text: 'Edit this page on GitHub' },
         footer: {
           message: 'Released under the MIT License · Not affiliated with Apple Inc.',
-          copyright: 'Copyright © 2026-present iphone-control contributors',
+          copyright: 'Copyright © 2026-present Phone Use contributors · based on Derrors/iphone-control (MIT)',
         },
       },
     },

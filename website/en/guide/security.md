@@ -29,4 +29,4 @@ This page has the essentials. What is stored, who can reach it and the details o
 
 This project is not affiliated with, endorsed by, or sponsored by Apple Inc. iPhone, iOS and Xcode are trademarks of Apple Inc. Only use it with devices and accounts you own or are authorized to control; automating third-party apps may violate their terms; Apple may limit free developer accounts. The software is provided "as is", without warranty of any kind.
 
-Found a security problem? [Report it privately](https://github.com/Derrors/iphone-control/security/advisories/new).
+Found a security problem? [Report it privately](https://github.com/trash-boy/phone-use/security/advisories/new).

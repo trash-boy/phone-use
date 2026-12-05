@@ -1,31 +1,28 @@
 <div align="center">
-  <a href="https://github.com/Derrors/iphone-control">
-    <img src="docs/images/banner.svg" alt="iphone-control: Let AI agents operate a real iPhone" width="100%">
+  <a href="https://github.com/trash-boy/phone-use">
+    <img src="docs/images/banner.svg" alt="Phone Use: let AI agents operate real phones" width="100%">
   </a>
 
   <p align="center">
-    Let an AI agent operate a real iPhone or iPad plugged into a Linux machine or a Mac, reliably and fast — one Rust binary, no Xcode, no paid developer account, no jailbreak, and from iOS 27 no Apple ID either.
+    Let an AI agent operate a real iPhone, Android or HarmonyOS phone. Plug the phone into any computer with Chrome and control it from the browser, or run the local <code>iphone-control</code> on Linux or a Mac. One gateway, one protocol, MCP tools for Claude, Codex and any other AI.
   </p>
 
   <p align="center">
-    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat" alt="Release"></a>
-    <img src="https://img.shields.io/badge/iOS-27%2B%20recommended%20%C2%B7%2017%2B%20supported-black?style=flat&logo=apple" alt="iOS: 27+ recommended, 17+ supported">
-    <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-0E7490?style=flat" alt="Platform: Linux | macOS">
-    <img src="https://img.shields.io/badge/MCP-18%20tools-8A2BE2?style=flat" alt="MCP">
+    <img src="https://img.shields.io/badge/devices-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="Devices: iPhone, Android, HarmonyOS">
+    <img src="https://img.shields.io/badge/browser-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="Browser: Chrome / Edge (WebUSB)">
+    <img src="https://img.shields.io/badge/MCP-remote%20%2B%20local-8A2BE2?style=flat" alt="MCP">
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-CE422B?style=flat&logo=rust&logoColor=white" alt="Rust"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat" alt="License"></a>
-    <a href="https://m8ven.ai/mcp/derrors-iphone-control-1pcmse?s=readme"><img src="https://m8ven.ai/badge/mcp/derrors-iphone-control-1pcmse?variant=verified" alt="M8ven verified"></a>
-    <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/trash-boy/phone-use?style=flat" alt="License"></a>
   </p>
 
   <p align="center">
-    <a href="#quick-start"><strong>🚀 Quick Start</strong></a>
+    <a href="#browser-route"><strong>🌐 Browser route</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://derrors.github.io/iphone-control/en/"><strong>📖 Docs</strong></a>
+    <a href="#local-route-iphone-control"><strong>💻 Local route</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Derrors/iphone-control/releases">📦 Releases</a>
+    <a href="docs/v2-browser-stack.md">📐 Architecture</a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Derrors/iphone-control/issues">🐛 Issues</a>
+    <a href="https://github.com/trash-boy/phone-use/issues">🐛 Issues</a>
     &nbsp;·&nbsp;
     <a href="README.zh-CN.md">🌐 简体中文</a>
   </p>
@@ -37,11 +34,41 @@
 
 ## Overview
 
-AI agents can drive browsers and desktops, but a real iPhone is harder: Apple's automation tools need a Mac and Xcode, and the open-source alternatives come as separate pieces that each need their own setup, signing and babysitting.
+AI agents can drive browsers and desktops, but real phones are harder: every platform has its own debugging protocol, drivers and signing, and the tools come as separate pieces that each need their own setup and babysitting.
 
-iphone-control does it all in **one Rust binary** on Linux or macOS, built on [idevice](https://github.com/jkcoxson/idevice), [Impactor](https://github.com/claration/impactor) and [WebDriverAgent](https://github.com/appium/WebDriverAgent). It succeeds [iphone-control-toolkit](https://github.com/Derrors/iphone-control-toolkit) and keeps its MCP tools compatible.
+Phone Use puts iPhone, Android and HarmonyOS behind **one gateway and one protocol** (`ictl_protocol::Request`/`Response`), with the same MCP tools for all three. It grew out of [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT) and is built on [idevice](https://github.com/jkcoxson/idevice), [Impactor](https://github.com/claration/impactor), [WebDriverAgent](https://github.com/appium/WebDriverAgent), [Tango ADB](https://github.com/yume-chan/ya-webadb) and [scrcpy](https://github.com/Genymobile/scrcpy).
 
-It has three layers, and device control is the core:
+There are two routes to a phone:
+
+| Route | Where the device code runs | Phones | Good for |
+| --- | --- | --- | --- |
+| **Browser route** | In a Chrome tab, compiled from Rust to WebAssembly; the phone is on the tab's USB (WebUSB) | iPhone / iPad, Android, HarmonyOS NEXT | A phone on any computer, nothing installed on it; remote AI agents through the gateway's MCP |
+| **Local route** (`iphone-control`) | A daemon on the Linux or Mac machine the phone is plugged into | iPhone / iPad | One machine, unattended, local AI clients over stdio |
+
+## Browser route
+
+```
+ phone ─USB─ Chrome tab (Rust → WebAssembly)
+               │  iPhone: usbmux → lockdown → WebDriverAgent (iOS 17–26) or native HID / accessibility (iOS 27+)
+               │  Android: ADB + scrcpy        HarmonyOS: HDC
+               │  one authenticated WebSocket per session: high-level requests and compressed results only
+               ▼
+ gateway (ictl-gateway): sessions, MCP (/mcp, /api/sessions/{id}/mcp), AI tasks, OCR, model calls, WDA signing
+```
+
+- **Nothing to install next to the phone**: open the page in Chrome or Edge, pick the phone and allow USB. The device stacks run in the page, so only commands and compressed results cross the network.
+- **Every platform alike**: screenshots, element lists, tap, swipe, long-press, text input (Chinese too), buttons, apps and URLs, the same tools and coordinates on iPhone, Android and HarmonyOS.
+- **Live screen in the page**: an iPhone's WebDriverAgent MJPEG or iOS 27 video, Android's scrcpy H.264, drawn locally without a trip through the gateway; tap and swipe on it.
+- **AI from anywhere**: Streamable-HTTP MCP on `/mcp` (every session, switch with `iphone_select_device`) and `/api/sessions/{id}/mcp` (one session), plus AI tasks in the page with Claude, Codex or any other model. Every AI backend is treated alike.
+- **A person stays in charge**: the gateway admits one controller at a time, the page can take over any task, and an agent can ask for help with `phone_request_human_takeover` (SMS codes, Face ID, payments).
+
+Requirements: Chrome or Edge (Safari and Firefox have no WebUSB) and a data cable. Developed and tested on macOS; on Windows an Android phone should work with its vendor's USB debugging driver, and iPhones need a WinUSB driver in place of Apple's, which hasn't been verified yet. Running and deploying the gateway: [browser-control/README.md](browser-control/README.md); design and wire protocol: [docs/v2-browser-stack.md](docs/v2-browser-stack.md).
+
+## Local route: iphone-control
+
+The original command-line route. The command is still called `iphone-control`, and its settings and data still live under `~/.config/iphone-control` and `~/.local/share/iphone-control`.
+
+The local route has three layers, and device control is the core:
 
 | Layer | What it does | Needs the control page? |
 | --- | --- | --- |
@@ -64,7 +91,7 @@ Device control has two routes, picked by iOS version:
   </picture>
 </p>
 
-## Features
+### Features
 
 <p align="center">
   <img src="docs/images/features.svg" alt="Device control (core): native on iOS 27+, 18 MCP tools, fewer round trips, runs unattended, a person in charge, doctor and alerts. Access: on this machine, remotely. Control page (optional)" width="900">
@@ -93,14 +120,12 @@ Device control has two routes, picked by iOS version:
 - **Act on it**: the mouse taps and drags like a finger; system alerts missing from the video are drawn on it and can be tapped
 - **Hand out tasks**: give a task to a local Claude Code or Codex, watch it work and take over at any time
 
-## Quick Start
+### Quick Start
 
 You need an iPhone or iPad (iOS 27+ recommended, iOS 17+ supported) connected by a **data** cable, and a Mac (macOS 11+, Apple Silicon or Intel) or a Linux machine. On iOS 26 and earlier you also need a free Apple ID (use a dedicated one) to sign WebDriverAgent.
-For the Mac Chrome WebUSB client with a server-side native engine and optional AI, see the [browser/cloud control console](browser-control/README.md). This path has separate physical-device and deployment acceptance requirements.
 
-You need an iPhone or iPad on iOS 17+ connected by a **data** cable, a free Apple ID (use a dedicated one), and a Linux host with Docker or an Apple Silicon Mac.
 
-**macOS or Linux, one command** (upstream example; for a fork, use the installer asset from its own signed release)
+**macOS or Linux, one command** (installs the upstream Derrors/iphone-control release; this repository publishes no releases, [build from source](website/en/deploy/source.md) for its version)
 
 ```bash
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
@@ -108,7 +133,7 @@ curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/
 
 It downloads the release for your machine, verifies the Ed25519 release manifest and archive SHA-256 (Python 3 and OpenSSL 3 required), installs `iphone-control` into `~/.local/bin` and runs the daemon as a per-user service that starts at login (launchd on macOS, systemd on Linux). Run it as your regular user. Use `iphone-control update` to upgrade this managed service. Running `sh iphone-control-install.sh --uninstall` removes it and keeps your data.
 
-Upstream v0.2.0 predates the signed installer. To install that release or migrate an existing script installation, follow the [v0.2.0 instructions](https://derrors.github.io/iphone-control/en/guide/getting-started#legacy-script).
+Upstream v0.2.0 predates the signed installer. To install that release or migrate an existing script installation, follow the [v0.2.0 instructions](website/en/guide/getting-started.md#legacy-script).
 
 **Or with a package manager**
 
@@ -132,11 +157,11 @@ iphone-control
 
 The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, and registering with Claude Code and Codex. Do what it asks on the phone. Steps already done are skipped; afterwards, `iphone-control` just shows the status.
 
-Then open a new Claude Code or Codex session and ask, for example, *“Open Clock, switch to the stopwatch and start it.”* That is device control, complete; the control page is optional. To watch the phone in a browser, run `iphone-control viewer` for the control page in the browser (http://127.0.0.1:8200; log in with the link `iphone-control viewer token` prints), where you can act on the live screen and hand tasks to a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](https://derrors.github.io/iphone-control/en/guide/remote).
+Then open a new Claude Code or Codex session and ask, for example, *“Open Clock, switch to the stopwatch and start it.”* That is device control, complete; the control page is optional. To watch the phone in a browser, run `iphone-control viewer` for the control page in the browser (http://127.0.0.1:8200; log in with the link `iphone-control viewer token` prints), where you can act on the live screen and hand tasks to a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](website/en/guide/remote.md).
 
-More: [step-by-step guide](https://derrors.github.io/iphone-control/en/guide/getting-started) · [build from source](https://derrors.github.io/iphone-control/en/deploy/source) · [macOS guide](https://derrors.github.io/iphone-control/en/deploy/macos) · [other MCP clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients).
+More: [step-by-step guide](website/en/guide/getting-started.md) · [build from source](website/en/deploy/source.md) · [macOS guide](website/en/deploy/macos.md) · [other MCP clients](website/en/guide/mcp-clients.md).
 
-## MCP Tools
+### MCP Tools
 
 | Tool | Description |
 | --- | --- |
@@ -159,9 +184,9 @@ More: [step-by-step guide](https://derrors.github.io/iphone-control/en/guide/get
 
 Action tools accept `then: "elements" | "screenshot"` to return the screen after the action. Screenshot pixels are tap coordinates, so the agent can tap what it sees. Games, maps and video players draw their own UI and have no element tree — use screenshots and coordinates there. Full parameters: [docs/tools.md](docs/tools.md).
 
-Tool texts, results, CLI output and logs are in Simplified Chinese by default; set `IPHONE_CONTROL_LANG=en` for English ([configuration](https://derrors.github.io/iphone-control/en/guide/configuration)).
+Tool texts, results, CLI output and logs are in Simplified Chinese by default; set `IPHONE_CONTROL_LANG=en` for English ([configuration](website/en/guide/configuration.md)).
 
-## Everyday Commands
+### Everyday Commands
 
 | Command | What it does |
 | --- | --- |
@@ -188,30 +213,30 @@ Tool texts, results, CLI output and logs are in Simplified Chinese by default; s
 | `update [check\|apply\|policy\|unpin\|recover]` | Check for and install an update (no subcommand), or each step on its own; `unpin` releases a version pin set by the installer (without turning on automatic updates), `recover` finishes or rolls back a replacement that was interrupted |
 | `completions <shell>` | Bash, Zsh or Fish completion script |
 
-All commands and options: [CLI reference](https://derrors.github.io/iphone-control/en/guide/cli).
+All commands and options: [CLI reference](website/en/guide/cli.md).
 
-Run `iphone-control update` to check for a stable release. When an upgrade is available, it uses the signed update for a managed service, Homebrew for a tap installation, or apt for a Debian package. It reports when you're up to date. Source installations follow the [source upgrade instructions](https://derrors.github.io/iphone-control/en/deploy/source#upgrade).
+Run `iphone-control update` to check for a stable release. When an upgrade is available, it uses the signed update for a managed service, Homebrew for a tap installation, or apt for a Debian package. It reports when you're up to date. Source installations follow the [source upgrade instructions](website/en/deploy/source.md#upgrade).
 
 To check versions, open **About & updates** in Viewer or run `iphone-control update check --json`. Managed services can opt in to signed patches while idle with `iphone-control update policy auto-patch`. Use `iphone-control update policy notify` to return to checks only. Read the [upgrade notes](CHANGELOG.md) before upgrading.
 
-Uninstall with `sh iphone-control-install.sh --uninstall`, `brew uninstall iphone-control` or `sudo apt remove iphone-control`; your data stays. Settings live in `~/.config/iphone-control/env`: the guide writes it, and after editing it by hand run `iphone-control service restart` — see [configuration](https://derrors.github.io/iphone-control/en/guide/configuration). All state lives in `~/.local/share/iphone-control`: the Apple ID session and signing key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
+Uninstall with `sh iphone-control-install.sh --uninstall`, `brew uninstall iphone-control` or `sudo apt remove iphone-control`; your data stays. Settings live in `~/.config/iphone-control/env`: the guide writes it, and after editing it by hand run `iphone-control service restart` — see [configuration](website/en/guide/configuration.md). All state lives in `~/.local/share/iphone-control`: the Apple ID session and signing key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
 
 ## Documentation
 
 | | |
 | --- | --- |
-| Guide | [What is it](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control) · [Limitations](https://derrors.github.io/iphone-control/en/guide/what-is-iphone-control#limitations) · [Getting started](https://derrors.github.io/iphone-control/en/guide/getting-started) · [AI clients](https://derrors.github.io/iphone-control/en/guide/mcp-clients) · [Tools](https://derrors.github.io/iphone-control/en/guide/tools) |
-| Usage | [Configuration](https://derrors.github.io/iphone-control/en/guide/configuration) · [CLI](https://derrors.github.io/iphone-control/en/guide/cli) · [Several devices](https://derrors.github.io/iphone-control/en/guide/multi-device) · [Notifications](https://derrors.github.io/iphone-control/en/guide/notifications) · [Auto-unlock](https://derrors.github.io/iphone-control/en/guide/auto-unlock) · [Viewer and remote use](https://derrors.github.io/iphone-control/en/guide/remote) |
-| Deployment | [Install](https://derrors.github.io/iphone-control/en/guide/getting-started#install) · [Build from source](https://derrors.github.io/iphone-control/en/deploy/source) · [macOS](https://derrors.github.io/iphone-control/en/deploy/macos) · [Data and backups](https://derrors.github.io/iphone-control/en/deploy/backup) |
-| Problems | [FAQ](https://derrors.github.io/iphone-control/en/troubleshoot/faq) · [Troubleshooting](docs/troubleshooting.md) · [Issues](https://github.com/Derrors/iphone-control/issues) |
-| Security | [Security and privacy](https://derrors.github.io/iphone-control/en/guide/security) · [SECURITY.md](SECURITY.md): what is stored, who can reach it, reporting vulnerabilities |
+| Guide | [What is Phone Use](website/en/guide/what-is-iphone-control.md) · [Limitations](website/en/guide/what-is-iphone-control.md#limitations) · [Getting started](website/en/guide/getting-started.md) · [AI clients](website/en/guide/mcp-clients.md) · [Tools](website/en/guide/tools.md) |
+| Usage | [Configuration](website/en/guide/configuration.md) · [CLI](website/en/guide/cli.md) · [Several devices](website/en/guide/multi-device.md) · [Notifications](website/en/guide/notifications.md) · [Auto-unlock](website/en/guide/auto-unlock.md) · [Viewer and remote use](website/en/guide/remote.md) |
+| Deployment | [Install](website/en/guide/getting-started.md#install) · [Build from source](website/en/deploy/source.md) · [macOS](website/en/deploy/macos.md) · [Data and backups](website/en/deploy/backup.md) |
+| Problems | [FAQ](website/en/troubleshoot/faq.md) · [Troubleshooting](docs/troubleshooting.md) · [Issues](https://github.com/trash-boy/phone-use/issues) |
+| Security | [Security and privacy](website/en/guide/security.md) · [SECURITY.md](SECURITY.md): what is stored, who can reach it, reporting vulnerabilities |
 | Development | [Contributing](CONTRIBUTING.md) · [Architecture](docs/architecture.md) · [Decisions](docs/decisions.md) · [Changelog](CHANGELOG.md) |
 | Licensing | [THIRD_PARTY.md](THIRD_PARTY.md): vendored components, versions and licenses |
 
 The architecture and design documents are in Chinese for now.
 
 > [!WARNING]
-> This tool can fully control your phone. An agent may tap payment, delete or send buttons — keep tool-call confirmation on in your MCP client. Not affiliated with Apple; use it only with devices and accounts you own. Read [SECURITY.md](SECURITY.md) before enabling auto-unlock.
+> Phone Use can fully control your phone. An agent may tap payment, delete or send buttons — keep tool-call confirmation on in your MCP client. Not affiliated with Apple; use it only with devices and accounts you own. Read [SECURITY.md](SECURITY.md) before enabling auto-unlock.
 
 ## Contributing
 
@@ -219,4 +244,4 @@ Issues and pull requests are welcome — see the [contributing guide](CONTRIBUTI
 
 ## License
 
-[MIT](LICENSE). Third-party components: [THIRD_PARTY.md](THIRD_PARTY.md).
+[MIT](LICENSE). Phone Use is based on [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT); third-party components: [THIRD_PARTY.md](THIRD_PARTY.md).

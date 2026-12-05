@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report vulnerabilities privately through GitHub: **[Report a vulnerability](https://github.com/Derrors/iphone-control/security/advisories/new)** (Security tab → *Report a vulnerability*). Do not open a public issue for security problems. Reports in English or Chinese are both fine.
+Please report vulnerabilities privately through GitHub: **[Report a vulnerability](https://github.com/trash-boy/phone-use/security/advisories/new)** (Security tab → *Report a vulnerability*). Do not open a public issue for security problems. Reports in English or Chinese are both fine.
 
 You can expect an acknowledgement within a week. Fixes go into the latest release; older versions are not patched while the project is at 0.x.
 

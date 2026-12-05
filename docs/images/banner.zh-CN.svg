@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="iphone-control: 让 AI agent 操作一台真实的 iPhone">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="Phone Use：让 AI agent 操作真实的手机">
   <title>iphone-control</title>
   <defs>
     <linearGradient id="bn-bg" x1="0" y1="0" x2="1" y2="1">
@@ -61,8 +61,8 @@
   <path d="M346 330 L346 410 L366 390 L382 424 L398 416 L382 384 L410 382 Z" fill="#0b1220" stroke="#0b1220" stroke-width="6" stroke-linejoin="round"/>
   </g>
   <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Zen Hei', Helvetica, Arial, sans-serif">
-    <text x="300" y="138" font-size="64" font-weight="700" fill="url(#bn-title)">iphone-control</text>
-    <text x="302" y="194" font-size="28" font-weight="600" fill="#e0f2fe">让 AI agent 操作一台真实的 iPhone</text>
-    <text x="302" y="238" font-size="20" fill="#94a3b8">一个 Rust 二进制 · Linux 和 macOS · 不需要 Xcode · 不越狱</text>
+    <text x="300" y="138" font-size="64" font-weight="700" fill="url(#bn-title)">Phone Use</text>
+    <text x="302" y="194" font-size="28" font-weight="600" fill="#e0f2fe">让 AI agent 操作真实的手机</text>
+    <text x="302" y="238" font-size="20" fill="#94a3b8">iPhone · 安卓 · 鸿蒙 · 浏览器直连或本机运行</text>
   </g>
 </svg>

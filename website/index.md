@@ -2,22 +2,22 @@
 layout: home
 
 hero:
-  name: iphone-control
-  text: 让 AI agent 操作真实的 iPhone
-  tagline: 在 Linux 或 Mac 上通过 USB 稳定、高效地控制 iPhone 或 iPad，以 MCP 工具交给 Claude 等 AI。不需要 Xcode，不需要付费开发者账号；推荐 iOS 27 及以上，连 Apple ID 都不用。
+  name: Phone Use
+  text: 让 AI agent 操作真实的手机
+  tagline: iPhone、安卓、鸿蒙，一个网关、一套协议。手机插在任何装了 Chrome 的电脑上，浏览器经 WebUSB 直接控制；也可以在 Linux 或 Mac 上运行本机版 iphone-control。以 MCP 工具交给 Claude、Codex 等 AI。
   image:
     src: /logo.svg
-    alt: iphone-control
+    alt: Phone Use
   actions:
     - theme: brand
-      text: 什么是 iphone-control？
+      text: 什么是 Phone Use？
       link: /guide/what-is-iphone-control
     - theme: alt
       text: 快速开始
       link: /guide/getting-started
     - theme: alt
       text: GitHub
-      link: https://github.com/Derrors/iphone-control
+      link: https://github.com/trash-boy/phone-use
 
 features:
   - icon: 🤖

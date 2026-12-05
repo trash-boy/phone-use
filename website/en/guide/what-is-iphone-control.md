@@ -1,4 +1,13 @@
-# What is iphone-control?
+# What is Phone Use?
+
+Phone Use lets AI agents operate real iPhone, Android and HarmonyOS phones, all three behind one gateway and one protocol with the same MCP tools. There are two routes to a phone:
+
+- **Browser route**: the phone is plugged into any computer with Chrome or Edge, the device stacks run in the web page, and remote AI agents reach it through the gateway's MCP. See [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md) in the repository.
+- **Local route**: run `iphone-control` on the Linux machine or Mac the phone is plugged into. The rest of this page is about this route.
+
+Phone Use grew out of [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT).
+
+## The local route: iphone-control
 
 iphone-control lets an AI agent such as Claude use a real iPhone or iPad that is plugged into a Linux machine or a Mac: look at the screen, tap buttons, type, open apps — like a person holding the phone.
 

@@ -1,18 +1,17 @@
-# Chrome 手机控制台（iPhone / Android）
+# Phone Use 浏览器路线：网关与网页控制台
 
-在自己的 Mac 上插入 iPhone，用 Chrome 授权 USB，再从网页发起手动操作或自然语言任务。浏览器负责真实 USB 数据转发，服务器运行 Rust 网关 `iphone-control-gateway`、现有 Rust 控制引擎 `iphone-control`、WDA 准备和可选 AI。生产环境由同一 HTTPS origin 提供网页、REST API 和 WebSocket。
+手机（iPhone / iPad、安卓、鸿蒙 NEXT）插在任何装了 Chrome 或 Edge 的电脑上，在网页里授权 USB，就能手动操作、看实时画面、下达自然语言任务，或让远程 AI 经 MCP 控制。设备协议栈（usbmux / lockdown / WebDriverAgent、ADB + scrcpy、HDC）由 Rust 编译成 WebAssembly 在页面里运行；服务器只运行 Rust 网关（可执行文件 `iphone-control-gateway`，crate `ictl-gateway`），负责会话、鉴权、MCP、AI 任务、OCR、模型调用和 WDA 签名。生产环境由同一 HTTPS origin 提供网页、REST API 和 WebSocket。
 
 ```mermaid
 flowchart LR
-  I[iPhone / USB] <--> B[用户的 Mac Chrome\n发布版 WebUSB SDK]
-  B <-->|HTTPS / WSS| G[服务器\nRust 网关与网页]
-  G <--> M[每会话独立虚拟 usbmuxd]
-  M <--> N[iphone-control\n配对、签名、WDA]
+  P[手机 / USB] <--> B[Chrome 标签页\nRust→WASM 设备协议栈]
+  B <-->|HTTPS / WSS\n只传高层请求与压缩结果| G[服务器\nRust 网关与网页]
   G <--> O[同容器常驻 PaddleOCR]
-  G -->|OCR 文字、置信度、坐标| A[可选文字模型\nAPI key 仅在服务器]
+  G --> M[MCP 客户端 / AI 模型]
+  G --> S[签名服务\nApple 账号、WDA]
 ```
 
-网页必须保持打开。所选 iPhone 拔出 USB 时，页面会立即显示断开并关闭对应 WebSocket 与会话；其他设备的拔出事件不会影响当前会话。部署后的用户 Mac 无需额外安装原生 helper；服务器必须安装原生引擎。仅部署静态网页不能提供手机控制。把服务器在本机启动，是开发时模拟云端角色，不能据此称为已部署云服务。
+网页必须保持打开：手机拔出或页面关闭时，对应会话随之结束。电脑上不需要安装任何原生程序。设计与线协议见 [docs/v2-browser-stack.md](../docs/v2-browser-stack.md)。下文部分小节记录的是早期（v1，服务器端运行原生引擎）的实测与说明，以 v2 文档为准。
 
 ## Android（浏览器 WebADB，实验性）
 

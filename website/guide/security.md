@@ -29,4 +29,4 @@ iphone-control 本质上是一个手机遥控器：能访问它的人，就能�
 
 本项目与 Apple Inc. 没有任何关联，也未获其认可或赞助。iPhone、iOS、Xcode 是 Apple Inc. 的商标。只在你自己拥有或获得授权的设备和账号上使用；自动操作第三方 App 可能违反其服务条款；苹果可能限制免费开发者账号。本软件按「原样」提供，不提供任何担保。
 
-发现安全问题请[私下报告](https://github.com/Derrors/iphone-control/security/advisories/new)。
+发现安全问题请[私下报告](https://github.com/trash-boy/phone-use/security/advisories/new)。

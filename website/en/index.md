@@ -2,22 +2,22 @@
 layout: home
 
 hero:
-  name: iphone-control
-  text: Let AI agents use a real iPhone
-  tagline: Control an iPhone or iPad over USB from Linux or a Mac, reliably and fast, and hand it to Claude and other AI as MCP tools. No Xcode, no paid developer account; on iOS 27 and later, recommended, no Apple ID either.
+  name: Phone Use
+  text: Let AI agents use real phones
+  tagline: iPhone, Android and HarmonyOS behind one gateway and one protocol. Plug the phone into any computer with Chrome and control it from the browser over WebUSB, or run the local iphone-control on Linux or a Mac, and hand it to Claude, Codex and other AI as MCP tools.
   image:
     src: /logo.svg
-    alt: iphone-control
+    alt: Phone Use
   actions:
     - theme: brand
-      text: What is iphone-control?
+      text: What is Phone Use?
       link: /en/guide/what-is-iphone-control
     - theme: alt
       text: Getting Started
       link: /en/guide/getting-started
     - theme: alt
       text: GitHub
-      link: https://github.com/Derrors/iphone-control
+      link: https://github.com/trash-boy/phone-use
 
 features:
   - icon: 🤖

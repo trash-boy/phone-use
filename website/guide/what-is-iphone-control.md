@@ -1,4 +1,13 @@
-# 什么是 iphone-control？
+# 什么是 Phone Use？
+
+Phone Use 让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机，三个平台在一个网关、一套协议后面，用同一套 MCP 工具。接手机有两条路线：
+
+- **浏览器路线**：手机插在任何装了 Chrome 或 Edge 的电脑上，设备协议栈在网页里运行，远程 AI 经网关的 MCP 接入。见仓库的 [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md)。
+- **本机路线**：在手机所接的 Linux 或 Mac 上运行 `iphone-control`。本页以下内容介绍的就是这条路线。
+
+Phone Use 源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
+
+## 本机路线：iphone-control
 
 iphone-control 让 AI agent（例如 Claude）操作一台用数据线接在 Linux 主机或 Mac 上的真实 iPhone 或 iPad：看屏幕、点按钮、输入文字、打开 App，就像人拿着手机一样。
 

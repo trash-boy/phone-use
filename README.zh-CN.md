@@ -1,31 +1,28 @@
 <div align="center">
-  <a href="https://github.com/Derrors/iphone-control">
-    <img src="docs/images/banner.zh-CN.svg" alt="iphone-control：让 AI agent 操作一台真实的 iPhone" width="100%">
+  <a href="https://github.com/trash-boy/phone-use">
+    <img src="docs/images/banner.zh-CN.svg" alt="Phone Use：让 AI agent 操作真实的手机" width="100%">
   </a>
 
   <p align="center">
-    让 AI agent 稳定、高效地操作一台接在 Linux 或 Mac 上的真实 iPhone 或 iPad：一个 Rust 二进制，不需要 Xcode，不需要付费开发者账号，不越狱；iOS 27 起连 Apple ID 都不用。
+    让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机。手机插在任何装了 Chrome 的电脑上，在浏览器里直接控制；也可以在 Linux 或 Mac 上运行本机版 <code>iphone-control</code>。一个网关、一套协议，以 MCP 工具交给 Claude、Codex 等任何 AI。
   </p>
 
   <p align="center">
-    <a href="https://github.com/Derrors/iphone-control/releases/latest"><img src="https://img.shields.io/github/v/release/Derrors/iphone-control?style=flat" alt="Release"></a>
-    <img src="https://img.shields.io/badge/iOS-27%2B%20%E6%8E%A8%E8%8D%90%20%C2%B7%2017%2B%20%E5%8F%AF%E7%94%A8-black?style=flat&logo=apple" alt="iOS：推荐 27+，17+ 可用">
-    <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-0E7490?style=flat" alt="平台：Linux | macOS">
-    <img src="https://img.shields.io/badge/MCP-18%20tools-8A2BE2?style=flat" alt="MCP">
+    <img src="https://img.shields.io/badge/%E8%AE%BE%E5%A4%87-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="设备：iPhone、安卓、鸿蒙">
+    <img src="https://img.shields.io/badge/%E6%B5%8F%E8%A7%88%E5%99%A8-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="浏览器：Chrome / Edge（WebUSB）">
+    <img src="https://img.shields.io/badge/MCP-remote%20%2B%20local-8A2BE2?style=flat" alt="MCP">
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-CE422B?style=flat&logo=rust&logoColor=white" alt="Rust"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/Derrors/iphone-control?style=flat" alt="License"></a>
-    <a href="https://m8ven.ai/mcp/derrors-iphone-control-1pcmse?s=readme"><img src="https://m8ven.ai/badge/mcp/derrors-iphone-control-1pcmse?variant=verified" alt="M8ven 已验证"></a>
-    <a href="https://glama.ai/mcp/servers/Derrors/iphone-control"><img src="https://glama.ai/mcp/servers/Derrors/iphone-control/badges/score.svg" alt="Derrors/iphone-control MCP server"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/trash-boy/phone-use?style=flat" alt="License"></a>
   </p>
 
   <p align="center">
-    <a href="#快速开始"><strong>🚀 快速开始</strong></a>
+    <a href="#浏览器路线"><strong>🌐 浏览器路线</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://derrors.github.io/iphone-control/"><strong>📖 文档</strong></a>
+    <a href="#本机路线iphone-control"><strong>💻 本机路线</strong></a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Derrors/iphone-control/releases">📦 版本发布</a>
+    <a href="docs/v2-browser-stack.md">📐 架构</a>
     &nbsp;·&nbsp;
-    <a href="https://github.com/Derrors/iphone-control/issues">🐛 问题反馈</a>
+    <a href="https://github.com/trash-boy/phone-use/issues">🐛 问题反馈</a>
     &nbsp;·&nbsp;
     <a href="README.md">🌐 English</a>
   </p>
@@ -37,11 +34,41 @@
 
 ## 简介
 
-AI agent 已经能操作浏览器和电脑桌面，但真实的 iPhone 难得多：苹果的自动化工具需要 Mac 和 Xcode，开源替代品又是零散的几块，每一块都要单独安装、签名、看护。
+AI agent 已经能操作浏览器和电脑桌面，但真实的手机难得多：每个平台都有自己的调试协议、驱动和签名，工具又是零散的几块，每一块都要单独安装、看护。
 
-iphone-control 在 Linux 或 macOS 上用**一个 Rust 二进制**把这些事都做了，基于 [idevice](https://github.com/jkcoxson/idevice)、[Impactor](https://github.com/claration/impactor) 和 [WebDriverAgent](https://github.com/appium/WebDriverAgent)。它是 [iphone-control-toolkit](https://github.com/Derrors/iphone-control-toolkit) 的继任者，MCP 工具保持兼容。
+Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`ictl_protocol::Request`/`Response`）后面，三个平台用同一套 MCP 工具。它源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT），基于 [idevice](https://github.com/jkcoxson/idevice)、[Impactor](https://github.com/claration/impactor)、[WebDriverAgent](https://github.com/appium/WebDriverAgent)、[Tango ADB](https://github.com/yume-chan/ya-webadb) 和 [scrcpy](https://github.com/Genymobile/scrcpy)。
 
-它分三层，核心是设备控制：
+接手机有两条路线：
+
+| 路线 | 设备代码在哪运行 | 支持的手机 | 适合 |
+| --- | --- | --- | --- |
+| **浏览器路线** | Chrome 标签页里，Rust 编译成 WebAssembly；手机接在这台电脑的 USB 上（WebUSB） | iPhone / iPad、安卓、鸿蒙 NEXT | 手机插在任何电脑上，电脑上什么都不用装；远程 AI 经网关的 MCP 接入 |
+| **本机路线**（`iphone-control`） | 手机所接的 Linux 或 Mac 上的常驻守护进程 | iPhone / iPad | 单机、无人值守，本机 AI 客户端经 stdio 接入 |
+
+## 浏览器路线
+
+```
+ 手机 ─USB─ Chrome 标签页（Rust → WebAssembly）
+              │  iPhone：usbmux → lockdown → WebDriverAgent（iOS 17–26）或原生 HID / 无障碍（iOS 27+）
+              │  安卓：ADB + scrcpy        鸿蒙：HDC
+              │  每个会话一条鉴权过的 WebSocket，只传高层请求和压缩后的结果
+              ▼
+ 网关（ictl-gateway）：会话、MCP（/mcp、/api/sessions/{id}/mcp）、AI 任务、OCR、模型调用、WDA 签名
+```
+
+- **手机旁边什么都不用装**：用 Chrome 或 Edge 打开页面，选手机、允许 USB 即可。设备协议栈在页面里运行，网络上只走命令和压缩后的结果。
+- **三个平台一个样**：截图、元素列表、点击、滑动、长按、输入文字（含中文）、按键、App 和链接，iPhone、安卓、鸿蒙用同样的工具和坐标。
+- **页面里的实时画面**：iPhone 用 WebDriverAgent 的 MJPEG 或 iOS 27 的视频，安卓用 scrcpy 的 H.264，在本地直接绘制，不绕网关；可以直接在画面上点和滑。
+- **AI 从哪都能接**：`/mcp`（所有会话，用 `iphone_select_device` 切换）和 `/api/sessions/{id}/mcp`（单个会话）提供 Streamable-HTTP MCP；页面里也能把任务交给 Claude、Codex 或其他模型，所有 AI 后端一视同仁。
+- **人始终说了算**：网关同一时间只让一方控制，页面可以随时接管任务，agent 遇到短信验证码、面容 ID、付款等情况可以用 `phone_request_human_takeover` 请人接手。
+
+要求：Chrome 或 Edge（Safari、Firefox 不支持 WebUSB）和能传数据的线。目前在 macOS 上开发和测试；Windows 上安卓装好厂商的 USB 调试驱动应该可用，iPhone 需要把苹果驱动换成 WinUSB，尚未验证。网关的运行与部署见 [browser-control/README.md](browser-control/README.md)，设计与线协议见 [docs/v2-browser-stack.md](docs/v2-browser-stack.md)。
+
+## 本机路线：iphone-control
+
+最早的命令行路线。命令仍叫 `iphone-control`，配置和数据仍在 `~/.config/iphone-control` 和 `~/.local/share/iphone-control`。
+
+本机路线分三层，核心是设备控制：
 
 | 层 | 做什么 | 要不要开控制台 |
 | --- | --- | --- |
@@ -64,7 +91,7 @@ iphone-control 在 Linux 或 macOS 上用**一个 Rust 二进制**把这些事�
   </picture>
 </p>
 
-## 功能特性
+### 功能特性
 
 <p align="center">
   <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、18 个 MCP 工具、少走往返、无人值守、人工把关、诊断与通知。接入：本机接入、远程接入。控制台（可选）" width="900">
@@ -93,13 +120,13 @@ iphone-control 在 Linux 或 macOS 上用**一个 Rust 二进制**把这些事�
 - **直接操作**：鼠标像手指一样点按、拖动；看不到的系统弹窗画在画面上，也能点
 - **下达任务**：把任务交给本机的 Claude Code 或 Codex，看着它做，随时接管
 
-## 快速开始
+### 快速开始
 
 需要一部 iPhone 或 iPad（推荐 iOS 27 及以上，iOS 17 起都能用）和能**传数据**的线，以及一台 Mac（macOS 11 及以上，Apple Silicon 或 Intel）或一台 Linux 机器。iOS 26 及以下还要一个免费 Apple ID（建议专门注册一个），用来给 WebDriverAgent 签名。
 
 **macOS 或 Linux，一行命令安装**
 
-以下为上游示例；使用 fork 时，从该 fork 的签名发行版获取安装脚本。
+以下安装的是上游 Derrors/iphone-control 的发行版；本仓库不发布 Release，要用本仓库的版本请[从源码编译](website/deploy/source.md)。
 
 ```bash
 curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
@@ -107,7 +134,7 @@ curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/
 
 安装器会下载适合这台机器的版本，用 Python 3 和 OpenSSL 3 验证发行清单签名和安装包 SHA-256，把 `iphone-control` 装到 `~/.local/bin`，并把守护进程装成登录后自动启动的用户服务（macOS 用 launchd，Linux 用 systemd）。以普通用户运行。受管服务用 `iphone-control update` 升级，用 `sh iphone-control-install.sh --uninstall` 卸载，数据保留。国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
 
-上游 v0.2.0 发布时还没有签名安装器。安装该版本，或从已有的脚本安装迁移，请按 [v0.2.0 安装与迁移说明](https://derrors.github.io/iphone-control/guide/getting-started#legacy-script)操作。
+上游 v0.2.0 发布时还没有签名安装器。安装该版本，或从已有的脚本安装迁移，请按 [v0.2.0 安装与迁移说明](website/guide/getting-started.md#legacy-script)操作。
 
 **或者用包管理器**
 
@@ -131,11 +158,11 @@ iphone-control
 
 第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `iphone-control` 只显示状态。
 
-然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。想在浏览器里看着手机，可以运行 `iphone-control viewer` 打开浏览器里的控制台（http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code 或 Codex；局域网和别的机器也能用，见[控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote)。
+然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。想在浏览器里看着手机，可以运行 `iphone-control viewer` 打开浏览器里的控制台（http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code 或 Codex；局域网和别的机器也能用，见[控制台与远程使用](website/guide/remote.md)。
 
-更多：[分步指南](https://derrors.github.io/iphone-control/guide/getting-started) · [从源码编译](https://derrors.github.io/iphone-control/deploy/source) · [macOS 指南](https://derrors.github.io/iphone-control/deploy/macos) · [其他 MCP 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients)
+更多：[分步指南](website/guide/getting-started.md) · [从源码编译](website/deploy/source.md) · [macOS 指南](website/deploy/macos.md) · [其他 MCP 客户端](website/guide/mcp-clients.md)
 
-## MCP 工具
+### MCP 工具
 
 | 工具 | 作用 |
 | --- | --- |
@@ -158,9 +185,9 @@ iphone-control
 
 操作类工具可以带 `then: "elements" | "screenshot"`，顺带返回操作后的界面。截图的像素就是点击坐标，agent 看到哪里就能点哪里。游戏、地图、视频自己绘制界面，没有元素树，只能看截图按坐标操作。完整参数见 [docs/tools.md](docs/tools.md)（英文）。
 
-工具说明和结果、命令行输出、日志默认是简体中文；设 `IPHONE_CONTROL_LANG=en` 改成英文（见[配置](https://derrors.github.io/iphone-control/guide/configuration)）。
+工具说明和结果、命令行输出、日志默认是简体中文；设 `IPHONE_CONTROL_LANG=en` 改成英文（见[配置](website/guide/configuration.md)）。
 
-## 常用命令
+### 常用命令
 
 | 命令 | 作用 |
 | --- | --- |
@@ -187,23 +214,23 @@ iphone-control
 | `update [check\|apply\|policy\|unpin\|recover]` | 不带子命令：检查并安装更新；也可以分步做；`unpin` 解除安装时固定的版本（不会因此打开自动更新），`recover` 把中断的替换做完或退回 |
 | `completions <shell>` | 生成 Bash、Zsh 或 Fish 的补全脚本 |
 
-全部命令和参数见[命令行](https://derrors.github.io/iphone-control/guide/cli)。
+全部命令和参数见[命令行](website/guide/cli.md)。
 
-运行 `iphone-control update` 检查最新稳定版。有新版时，受管服务安装签名更新，Homebrew 安装通过原来的 tap 升级，Debian 软件包通过 apt 升级。版本已是最新时会直接提示。源码安装请按[源码升级说明](https://derrors.github.io/iphone-control/deploy/source#升级)操作。
+运行 `iphone-control update` 检查最新稳定版。有新版时，受管服务安装签名更新，Homebrew 安装通过原来的 tap 升级，Debian 软件包通过 apt 升级。版本已是最新时会直接提示。源码安装请按[源码升级说明](website/deploy/source.md#升级)操作。
 
 只想检查版本，可打开 Viewer 的「关于与更新」，或运行 `iphone-control update check --json`。受管服务可用 `iphone-control update policy auto-patch` 开启空闲时自动安装签名补丁，用 `iphone-control update policy notify` 改回只检查。升级前请阅读[更新日志](CHANGELOG.zh-CN.md)。
 
-卸载：`sh iphone-control-install.sh --uninstall`、`brew uninstall iphone-control` 或 `sudo apt remove iphone-control`，数据保留。设置在 `~/.config/iphone-control/env`，由设置引导写好；手改后运行 `iphone-control service restart`，见[配置说明](https://derrors.github.io/iphone-control/guide/configuration)。所有状态都在 `~/.local/share/iphone-control`：Apple ID 会话和签名私钥，开启自动解锁时还有锁屏密码。**要备份，不要提交或分享。**
+卸载：`sh iphone-control-install.sh --uninstall`、`brew uninstall iphone-control` 或 `sudo apt remove iphone-control`，数据保留。设置在 `~/.config/iphone-control/env`，由设置引导写好；手改后运行 `iphone-control service restart`，见[配置说明](website/guide/configuration.md)。所有状态都在 `~/.local/share/iphone-control`：Apple ID 会话和签名私钥，开启自动解锁时还有锁屏密码。**要备份，不要提交或分享。**
 
 ## 文档
 
 | | |
 | --- | --- |
-| 入门 | [什么是 iphone-control](https://derrors.github.io/iphone-control/guide/what-is-iphone-control) · [限制](https://derrors.github.io/iphone-control/guide/what-is-iphone-control#限制) · [快速开始](https://derrors.github.io/iphone-control/guide/getting-started) · [接入 AI 客户端](https://derrors.github.io/iphone-control/guide/mcp-clients) · [工具一览](https://derrors.github.io/iphone-control/guide/tools) |
-| 使用 | [配置](https://derrors.github.io/iphone-control/guide/configuration) · [命令行](https://derrors.github.io/iphone-control/guide/cli) · [多台设备](https://derrors.github.io/iphone-control/guide/multi-device) · [通知](https://derrors.github.io/iphone-control/guide/notifications) · [自动解锁](https://derrors.github.io/iphone-control/guide/auto-unlock) · [控制台与远程使用](https://derrors.github.io/iphone-control/guide/remote) |
-| 安装 | [安装](https://derrors.github.io/iphone-control/guide/getting-started#install) · [从源码编译](https://derrors.github.io/iphone-control/deploy/source) · [macOS](https://derrors.github.io/iphone-control/deploy/macos) · [数据与备份](https://derrors.github.io/iphone-control/deploy/backup) |
-| 问题 | [常见问题](https://derrors.github.io/iphone-control/troubleshoot/faq) · [排错（英文）](docs/troubleshooting.md) · [Issues](https://github.com/Derrors/iphone-control/issues) |
-| 安全 | [安全与隐私](https://derrors.github.io/iphone-control/guide/security) · [SECURITY.md](SECURITY.md)：存了什么、谁能访问、怎么报告漏洞 |
+| 入门 | [什么是 Phone Use](website/guide/what-is-iphone-control.md) · [限制](website/guide/what-is-iphone-control.md#限制) · [快速开始](website/guide/getting-started.md) · [接入 AI 客户端](website/guide/mcp-clients.md) · [工具一览](website/guide/tools.md) |
+| 使用 | [配置](website/guide/configuration.md) · [命令行](website/guide/cli.md) · [多台设备](website/guide/multi-device.md) · [通知](website/guide/notifications.md) · [自动解锁](website/guide/auto-unlock.md) · [控制台与远程使用](website/guide/remote.md) |
+| 安装 | [安装](website/guide/getting-started.md#install) · [从源码编译](website/deploy/source.md) · [macOS](website/deploy/macos.md) · [数据与备份](website/deploy/backup.md) |
+| 问题 | [常见问题](website/troubleshoot/faq.md) · [排错（英文）](docs/troubleshooting.md) · [Issues](https://github.com/trash-boy/phone-use/issues) |
+| 安全 | [安全与隐私](website/guide/security.md) · [SECURITY.md](SECURITY.md)：存了什么、谁能访问、怎么报告漏洞 |
 | 开发 | [贡献指南](CONTRIBUTING.md) · [架构](docs/architecture.md) · [关键取舍](docs/decisions.md) · [更新日志](CHANGELOG.zh-CN.md) |
 | 许可证 | [THIRD_PARTY.md](THIRD_PARTY.md)：vendor 组件、版本和许可证 |
 
@@ -212,8 +239,8 @@ iphone-control
 
 ## 参与贡献
 
-欢迎通过 [Issues](https://github.com/Derrors/iphone-control/issues) 反馈问题、提交 Pull Request，详见[贡献指南](CONTRIBUTING.md)。
+欢迎通过 [Issues](https://github.com/trash-boy/phone-use/issues) 反馈问题、提交 Pull Request，详见[贡献指南](CONTRIBUTING.md)。
 
 ## License
 
-[MIT](LICENSE)，第三方组件见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+[MIT](LICENSE)。Phone Use 基于 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）；第三方组件见 [THIRD_PARTY.md](THIRD_PARTY.md)。
