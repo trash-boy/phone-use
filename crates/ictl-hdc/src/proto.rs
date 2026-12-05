@@ -338,6 +338,11 @@ pub fn encode_usb_message(
 /// Incremental reassembler from arbitrary WebUSB bulk-IN chunks to complete `HdcMessage`s.
 #[derive(Default)]
 pub struct UsbStreamDecoder {
+    /// The session whose packets this host reads (`None`: any): another session's — a previous page's, still
+    /// draining from the phone — are skipped, so their bytes don't splice into this one's messages
+    session: Option<u32>,
+    /// The packet being read belongs to another session: its bytes are dropped
+    skipping: bool,
     usb_remaining: usize,
     usb_head_buf: Vec<u8>,
     payload_buf: Vec<u8>,
@@ -345,14 +350,23 @@ pub struct UsbStreamDecoder {
 }
 
 impl UsbStreamDecoder {
+    /// A decoder reading only `session`'s packets
+    pub fn for_session(session: u32) -> Self {
+        Self { session: Some(session), ..Self::default() }
+    }
+
     pub fn push(&mut self, mut chunk: &[u8]) -> Result<()> {
         while !chunk.is_empty() {
             if self.usb_remaining > 0 {
                 let take = chunk.len().min(self.usb_remaining);
-                self.payload_buf.extend_from_slice(&chunk[..take]);
+                if !self.skipping {
+                    self.payload_buf.extend_from_slice(&chunk[..take]);
+                }
                 self.usb_remaining -= take;
                 chunk = &chunk[take..];
-                self.drain_payloads()?;
+                if !self.skipping {
+                    self.drain_payloads()?;
+                }
                 continue;
             }
             // Accumulate an 11-byte USBHead.
@@ -363,11 +377,16 @@ impl UsbStreamDecoder {
             if self.usb_head_buf.len() < USB_HEAD_SIZE {
                 break;
             }
-            if let Some((option, _sid, data_size)) = decode_usb_head(&self.usb_head_buf) {
+            if let Some((option, sid, data_size)) = decode_usb_head(&self.usb_head_buf) {
                 self.usb_head_buf.clear();
                 let size = data_size as usize;
                 if size > MAX_HDC_PAYLOAD {
                     bail!("HDC USB packet too large: {size}");
+                }
+                self.skipping = self.session.is_some_and(|ours| ours != sid);
+                if self.skipping {
+                    self.usb_remaining = size;
+                    continue;
                 }
                 if (option & USB_OPTION_RESET) != 0 {
                     self.payload_buf.clear();
@@ -554,6 +573,29 @@ mod tests {
         assert_eq!((m1.channel_id, m1.command, m1.payload), (9, CMD_KERNEL_ECHO_RAW, big_payload));
         let m2 = dec.pop().expect("second message");
         assert_eq!((m2.channel_id, m2.command, m2.payload), (9, CMD_KERNEL_CHANNEL_CLOSE, vec![0]));
+        assert!(dec.pop().is_none());
+    }
+
+    #[test]
+    fn usb_decoder_skips_other_sessions_packets() {
+        let mut wire = Vec::new();
+        // a previous session's output, cut off mid-message, then ours
+        let stale = encode_usb_message(5, 3, CMD_KERNEL_ECHO_RAW, &[7; 900], 512);
+        for t in &stale[..2] {
+            wire.extend_from_slice(t);
+        }
+        for t in encode_usb_message(42, 9, CMD_KERNEL_CHANNEL_CLOSE, &[1], 512) {
+            wire.extend_from_slice(&t);
+        }
+        for t in stale[2..].iter() {
+            wire.extend_from_slice(t);
+        }
+        let mut dec = UsbStreamDecoder::for_session(42);
+        for piece in wire.chunks(17) {
+            dec.push(piece).unwrap();
+        }
+        let m = dec.pop().expect("our message");
+        assert_eq!((m.channel_id, m.command, m.payload), (9, CMD_KERNEL_CHANNEL_CLOSE, vec![1]));
         assert!(dec.pop().is_none());
     }
 

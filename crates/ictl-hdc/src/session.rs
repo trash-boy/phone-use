@@ -169,16 +169,18 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     /// `device_id` is the gateway identity (`harmony:<serial>`); the serial is the HDC connect key.
     pub fn new(device_id: String, max_packet_size: usize, keypair: HdcKeypair, transport: T, host: H) -> Self {
         let connect_key = device_id.strip_prefix("harmony:").unwrap_or(&device_id).to_owned();
+        let session_id = OsRng.next_u32() | 1;
         Self(Rc::new(Inner {
             transport,
             host,
             device_id,
             connect_key,
-            session_id: OsRng.next_u32() | 1,
+            session_id,
             max_packet_size: max_packet_size.clamp(64, 16384),
             keypair,
             send_lock: AsyncMutex::new(()),
             state: RefCell::new(State {
+                decoder: UsbStreamDecoder::for_session(session_id),
                 status_message: "正在与鸿蒙设备进行 HDC 握手…".into(),
                 next_channel: 1,
                 ..Default::default()
