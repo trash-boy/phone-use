@@ -370,11 +370,11 @@ async fn wait_scrolled(w: &mut WdaClient<DeviceTransport>, vertical: bool) -> (S
     // (stopped, confirmed by two reads, the last read)
     let r: Result<(bool, bool, Tree), WdaError> = async {
         let mut prev = w.tree().await?;
-        if prev.elements.len() < VISUAL_SETTLE_BELOW {
+        if settle::few_elements(&prev) {
             return Ok((true, false, prev));
         }
         while t0.elapsed() < SCROLL_SETTLE {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(settle::POLL_GAP).await;
             let cur = w.tree().await?;
             if cur.still_along(&prev, vertical, STILL_TOLERANCE) {
                 return Ok((true, true, cur));
@@ -387,14 +387,7 @@ async fn wait_scrolled(w: &mut WdaClient<DeviceTransport>, vertical: bool) -> (S
     w.end_polling().await;
     match r {
         Ok((true, still, tree)) => (String::new(), Some((tree, still))),
-        Ok((false, _, _)) => (
-            ictl_l10n::trf!(
-                "({:.1} 秒后列表还在动,可能还在滚动)",
-                " (the list was still moving after {:.1} s, it may still be scrolling)",
-                SCROLL_SETTLE.as_secs_f64()
-            ),
-            None,
-        ),
+        Ok((false, _, _)) => (settle::still_scrolling(), None),
         Err(_) => (String::new(), None),
     }
 }

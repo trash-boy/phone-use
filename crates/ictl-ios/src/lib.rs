@@ -20,6 +20,7 @@ mod device;
 mod error;
 mod idle;
 mod imaging;
+mod look;
 mod observe;
 mod screen;
 mod scroll;
@@ -44,7 +45,7 @@ pub use idle::{DEFAULT_HID_IDLE, Due, hid_close_due};
 pub use wda::{WdaExecutor, WdaOptions, WdaProblem};
 
 use error::{Error, Result};
-use observe::{Repeats, Seen};
+use look::Screen;
 
 /// The app on the home screen and the lock screen
 pub(crate) const SPRINGBOARD: &str = "com.apple.springboard";
@@ -98,9 +99,7 @@ pub struct IosExecutor {
     screen: Option<ScreenSize>,
     /// The tree last read, for requests that accept a recent one (`max_age_ms`)
     cache: Option<(Instant, Tree)>,
-    seen: Seen,
-    before_action: Option<Seen>,
-    repeats: Repeats,
+    look: crate::look::Look,
     /// When the current action started: the screen is read after it reacted
     acted_at: Option<Instant>,
     swiped: Option<Swiped>,
@@ -118,9 +117,6 @@ pub struct IosExecutor {
     rotation: Option<(Instant, Rotation)>,
     /// Where the current request's time went ([`Self::take_timing`])
     timings: timing::Timings,
-    /// The last frame looked at while waiting for the screen to settle, and when: a screenshot right after (no
-    /// action in between) is that frame instead of a new capture
-    settled_frame: Option<(Instant, codec::Bitmap)>,
     /// Screenshots take the PNG until then (the live video failed or didn't fit)
     video_off_until: Option<Instant>,
 }
@@ -157,9 +153,7 @@ impl IosExecutor {
             state: State::Preparing,
             screen: None,
             cache: None,
-            seen: Seen::default(),
-            before_action: None,
-            repeats: Repeats::default(),
+            look: crate::look::Look::default(),
             acted_at: None,
             swiped: None,
             apps: HashMap::new(),
@@ -172,7 +166,6 @@ impl IosExecutor {
             unlocked_at: None,
             rotation: None,
             timings: timing::Timings::default(),
-            settled_frame: None,
             video_off_until: None,
         };
         me.prepare().await;
@@ -353,15 +346,13 @@ impl IosExecutor {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
-            self.settled_frame = None;
-            self.before_action = self.seen.take_fresh();
-            self.repeats.start(&req);
+            self.look.start_action(&req);
             self.acted_at = Some(Instant::now());
             self.swiped = None;
         }
         let r = Box::pin(self.dispatch(req, meta)).await;
         if acted {
-            self.seen = Seen::default();
+            self.look.end_action();
             if !keeps_cache {
                 self.cache = None;
             }
@@ -456,7 +447,7 @@ impl IosExecutor {
                 self.tap_element(target).await.map(|(t, missed)| {
                     outcome.tapped_nothing = missed;
                     if missed {
-                        self.before_action = None;
+                        self.look.before_action = None;
                     }
                     t
                 })

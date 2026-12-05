@@ -6,9 +6,7 @@ use super::super::*;
 pub(crate) const AX_WAIT: Duration = Duration::from_secs(5);
 /// 无障碍服务不应答时，同一台设备这么久内最多重启一次 axauditd：重启了还不行就照常报错，不反复结束它
 pub(crate) const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
-/// After an action, the screen is first read this long after it started: an app reacts to a tap within about
-/// 0.1 s, a page slides in within about 0.35 s (the second read, which confirms, comes about 0.2 s later)
-const REACT: Duration = Duration::from_millis(300);
+use ictl_look::settle::REACT;
 
 /// How often a wait for text to disappear asks lockdown whether the phone is locked (a new connection each time)
 const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
@@ -296,15 +294,15 @@ impl Daemon {
             None => self.ax_snapshot(g, AX_WAIT, false).await?,
         };
         let mut prev = self.snapshot_tree(g, &snap).await?;
-        if prev.elements.len() < VISUAL_SETTLE_BELOW {
+        if settle::few_elements(&prev) {
             // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
             // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
             // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
             // fewer while it slides in)
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(settle::SPARSE_AGAIN).await;
             let again = self.ax_snapshot(g, AX_WAIT, false).await?;
             let cur = self.snapshot_tree(g, &again).await?;
-            let sparse = cur.elements.len() < VISUAL_SETTLE_BELOW && cur.close_to(&prev, STILL_TOLERANCE);
+            let sparse = settle::sparse(&prev, &cur);
             (snap, prev) = (again, cur);
             if sparse {
                 return Ok((String::new(), self.with_overlays(g, snap).await?));
@@ -312,30 +310,16 @@ impl Daemon {
         }
         loop {
             if t0.elapsed() >= max {
-                let msg = if prev.loading {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
-                        "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
-                        max.as_secs_f64()
-                    )
-                } else {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内界面一直在变(可能有动画),按最后的状态返回",
-                        "The screen kept changing for {:.1} s (perhaps an animation), returning the last state",
-                        max.as_secs_f64()
-                    )
-                };
+                let msg = settle::tree_kept_changing(&prev, max);
                 return Ok((msg, self.with_overlays(g, snap).await?));
             }
             snap = self.ax_snapshot(g, AX_WAIT, false).await?;
             let cur = self.snapshot_tree(g, &snap).await?;
-            let same = cur.close_to(&prev, STILL_TOLERANCE);
+            let still = settle::tree_still(&prev, &cur);
             prev = cur;
-            if same && !prev.loading {
+            if still {
                 let tree = self.with_overlays(g, snap).await?;
-                let msg =
-                    ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
-                return Ok((msg, tree));
+                return Ok((settle::tree_settled(t0), tree));
             }
         }
     }
@@ -386,7 +370,7 @@ impl Daemon {
         let t0 = Instant::now();
 
         let Ok((snap, mut prev)) = self.ax_app_read(g).await else { return (String::new(), None) };
-        if prev.elements.len() < VISUAL_SETTLE_BELOW {
+        if settle::few_elements(&prev) {
             return (String::new(), Some((snap, false)));
         }
         while t0.elapsed() < SCROLL_SETTLE {
@@ -403,12 +387,7 @@ impl Daemon {
             }
             prev = cur;
         }
-        let note = ictl_l10n::trf!(
-            "({:.1} 秒后列表还在动,可能还在滚动)",
-            " (the list was still moving after {:.1} s, it may still be scrolling)",
-            SCROLL_SETTLE.as_secs_f64()
-        );
-        (note, None)
+        (settle::still_scrolling(), None)
     }
 
     /// Text (or selector match) appearing on screen, natively: the tree read again every 0.3 s

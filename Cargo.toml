@@ -4,6 +4,7 @@ members = [
     "crates/ictl-rt",
     "crates/ictl-ax",
     "crates/ictl-ui",
+    "crates/ictl-look",
     "crates/ictl-device",
     "crates/ictl-ios",
     "crates/ictl-wda",
@@ -110,6 +111,7 @@ omnisette = { path = "vendor/omnisette", default-features = false, features = ["
 ictl-rt = { path = "crates/ictl-rt" }
 ictl-ax = { path = "crates/ictl-ax" }
 ictl-ui = { path = "crates/ictl-ui" }
+ictl-look = { path = "crates/ictl-look" }
 ictl-device = { path = "crates/ictl-device" }
 ictl-ios = { path = "crates/ictl-ios" }
 ictl-wda = { path = "crates/ictl-wda" }

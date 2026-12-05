@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use base64::Engine;
 use ictl_device::ScreenSize;
-use ictl_protocol::{Data, ElementSelector, Response, StatusData};
+use ictl_look::settle::{self, REACT, SCROLL_SETTLE, STILL_TOLERANCE, SWIPED_TREE_FRESH};
+use ictl_protocol::{Data, ElementSelector, StatusData};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 use ictl_wda::WdaError;
@@ -13,26 +13,18 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::Transport;
 
 use super::{State, Swiped, WdaExecutor};
-use crate::codec::Bitmap;
+use crate::codec::{Bitmap, ImageCodec};
 use crate::error::{Error, Result};
 use crate::imaging::{self, fmt_g};
-use crate::observe::{self, LOCAL_MOTION, STILL_TOLERANCE, VISUAL_SETTLE_BELOW, VISUAL_STILL, Waited, alert_note};
+use crate::look::{Look, Screen};
+use crate::observe::{self, Waited};
+use crate::timing::Timings;
 
-/// After an action, the screen is first read this long after it started
-const REACT: Duration = Duration::from_millis(300);
-/// A swipe's read of the stopped list is a starting point this long
-pub(super) const SWIPED_TREE_FRESH: Duration = Duration::from_secs(1);
-/// After a swipe, at most this long for the list to stop (a fling scrolls about 2 s)
-pub(super) const SCROLL_SETTLE: Duration = Duration::from_millis(2500);
 /// The lock state is asked at most this often before actions (iOS auto-locks after 30 s without a touch at the
 /// earliest; every ask is an HTTP round trip to WDA)
 const FRESH: Duration = Duration::from_secs(10);
-/// A frame the settling looked at stands for a screenshot asked this soon after
-const SETTLED_FRAME_FRESH: Duration = Duration::from_millis(800);
 /// After WDA's MJPEG stream failed or didn't fit, screenshots take the PNG this long
 const MJPEG_RETRY: Duration = Duration::from_secs(60);
-/// What the screenshots say they came through
-const VIA: &str = "WDA";
 
 /// An error as one word for a timing stage: letters and digits, the rest `_`, the part after the last `: ` (the
 /// cause) kept, at most 60 characters
@@ -142,12 +134,12 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
-            self.seen.saw_tree(&tree);
+            self.look.seen.saw_tree(&tree);
             return Ok(tree);
         }
         let tree = self.read_tree().await?;
         self.cache = Some((Instant::now(), tree.clone()));
-        self.seen.saw_tree(&tree);
+        self.look.seen.saw_tree(&tree);
         Ok(tree)
     }
 
@@ -181,133 +173,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             .map_err(|e| ictl_l10n::trf!("截图失败:{e}", "Screenshot failed: {e}").into())
     }
 
-    /// WDA's PNG, decoded
-    async fn png_bitmap(&mut self) -> Result<Bitmap> {
-        let png = self.png().await?;
-        let t0 = Instant::now();
-        let b = self.images.decode_png(&png).await;
-        self.timings.add("decode_png", t0);
-        Ok(b?)
-    }
-
-    /// The screen now as pixels: one frame of WDA's MJPEG stream (a JPEG of ~100 KB, a fraction of a second), else
-    /// the PNG. A stream that fails, or whose frame is turned otherwise than the screen (it isn't turned upright
-    /// in landscape), is left alone for a while
-    async fn frame(&mut self) -> Result<Bitmap> {
-        if self.mjpeg_off_until.is_none_or(|t| Instant::now() >= t) {
-            // why the frame wasn't taken goes into the request's timing (the host's log): `mjpeg_unfit_…`,
-            // `mjpeg_undecodable`, `mjpeg_failed_…`
-            let t0 = Instant::now();
-            match self.client.mjpeg_frame().await {
-                Ok(Some(jpeg)) => {
-                    let t0 = Instant::now();
-                    let b = self.images.decode_png(&jpeg).await;
-                    self.timings.add("decode_jpeg", t0);
-                    match b {
-                        Ok(b) if self.frame_fits(&b) => return Ok(b),
-                        Ok(b) => {
-                            let s = self.screen.unwrap_or(ScreenSize { width: 0.0, height: 0.0 });
-                            let why = format!(
-                                "mjpeg_unfit_{}x{}_screen_{}x{}",
-                                b.width, b.height, s.width as u32, s.height as u32
-                            );
-                            tracing::debug!("{why}");
-                            self.timings.add(&why, t0);
-                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
-                        }
-                        Err(e) => {
-                            tracing::debug!("MJPEG frame: {e}");
-                            self.timings.add("mjpeg_undecodable", t0);
-                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
-                        }
-                    }
-                }
-                Ok(None) => {
-                    self.timings.add("mjpeg_none", t0);
-                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY * 60);
-                }
-                Err(e) => {
-                    tracing::debug!("{e}");
-                    self.timings.add(&format!("mjpeg_failed_{}", stage_word(&e.to_string())), t0);
-                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
-                }
-            }
-        }
-        self.png_bitmap().await
-    }
-
     /// A frame turned as the screen last read: same orientation and about the same shape
     fn frame_fits(&self, b: &Bitmap) -> bool {
         imaging::fits_screen(b.width, b.height, self.screen)
-    }
-
-    /// The picture's fingerprint now (for screens without a tree); the frame is kept for a screenshot right after
-    async fn thumb(&mut self) -> Result<Vec<u8>> {
-        let b = self.frame().await?;
-        let thumb = imaging::thumbnail(&b);
-        self.settled_frame = Some((Instant::now(), b));
-        Ok(thumb)
-    }
-
-    pub(super) async fn screenshot(&mut self, region: Option<(f64, f64, f64, f64)>) -> Result<Response> {
-        self.ensure_unlocked().await?;
-        // the frame the settling just looked at (no action since) is the screen now; a region wants the PNG's
-        // full quality
-        let reused = self.settled_frame.take().filter(|(at, _)| at.elapsed() < SETTLED_FRAME_FRESH && region.is_none());
-        let bitmap = match reused {
-            Some((_, b)) => {
-                self.timings.add("reused_frame", Instant::now());
-                b
-            }
-            None if region.is_some() => self.png_bitmap().await?,
-            None => self.frame().await?,
-        };
-        let mut screen = self.screen_now().await?;
-        if !imaging::fits_screen(bitmap.width, bitmap.height, Some(screen)) {
-            // the orientation is remembered a while (`fast_client`): a picture turned otherwise says it changed
-            self.client.forget_orientation();
-            screen = self.screen_now().await?;
-        }
-        let t0 = Instant::now();
-        let plan = match region {
-            None => imaging::plan_full(bitmap.width, bitmap.height, screen, VIA),
-            Some(r) => imaging::plan_region(bitmap.width, bitmap.height, screen, r, VIA)?,
-        };
-        let jpeg = self.images.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await;
-        self.timings.add("encode", t0);
-        let jpeg = jpeg?;
-        self.seen.saw_thumb(imaging::thumbnail(&bitmap));
-        Ok(Response::Image {
-            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
-            caption: plan.caption,
-            geometry: Some(plan.geometry),
-        })
-    }
-
-    /// The gateway's observation: a screenshot and the element list in one answer (the daemon's JSON)
-    pub(super) async fn observe(&mut self, limit: usize, snapshot_timeout_ms: u64) -> Result<String> {
-        let start = Instant::now();
-        let Response::Image { jpeg_base64: jpeg, caption, geometry: Some(geometry) } = self.screenshot(None).await?
-        else {
-            return Err("Invalid screenshot response".into());
-        };
-        let screenshot_ms = start.elapsed().as_millis() as u64;
-        let mut value = serde_json::json!({
-            "imageBase64": jpeg, "caption": caption, "geometry": geometry,
-            "coordinateMapping": {"offsetX": geometry.region.x, "offsetY": geometry.region.y,
-                "scaleX": 1.0 / geometry.coordinate_scale, "scaleY": 1.0 / geometry.coordinate_scale},
-            "deviceId": self.info.udid, "elementsText": "",
-            "timings": {"screenshotMs": screenshot_ms}
-        });
-        if limit > 0 {
-            let budget = Duration::from_millis(snapshot_timeout_ms.max(1));
-            match ictl_rt::time::timeout(budget, self.list_elements("", limit, Duration::ZERO, false)).await {
-                Ok(Ok((text, _))) => value["elementsText"] = text.into(),
-                Ok(Err(e)) => value["elementsError"] = e.message.into(),
-                Err(_) => value["elementsError"] = "WDA element snapshot timed out".into(),
-            }
-        }
-        Ok(value.to_string())
     }
 
     pub(super) async fn list_elements(
@@ -373,17 +241,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let r = self.poll_stable(t0, max, seed).await;
         self.client.end_polling().await;
         let (msg, tree) = r?;
-        let note = alert_note(&tree);
-        if msg.is_empty() {
-            let left = max.saturating_sub(t0.elapsed()).max(Duration::from_millis(600));
-            let msg = self.settle_visually(Instant::now(), left).await?;
-            let change = self.change_note(None).await;
-            return Ok(msg + &change + &note);
-        }
-        let change = self.change_note(Some(&tree)).await;
-        self.seen.saw_tree(&tree);
-        self.cache = Some((Instant::now(), tree));
-        Ok(msg + &change + &note)
+        self.settled(t0, max, msg, tree).await
     }
 
     /// The tree part of [`Self::settle`]: an empty text when the screen has few elements (the picture decides then)
@@ -392,91 +250,22 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             Some(t) => t,
             None => self.read_tree().await?,
         };
-        if first.elements.len() < VISUAL_SETTLE_BELOW {
+        if settle::few_elements(&first) {
             return Ok((String::new(), first));
         }
         let mut prev = first;
         loop {
             if t0.elapsed() >= max {
-                let msg = if prev.loading {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
-                        "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
-                        max.as_secs_f64()
-                    )
-                } else {
-                    ictl_l10n::trf!(
-                        "{:.1} 秒内界面一直在变(可能有动画),按最后的状态返回",
-                        "The screen kept changing for {:.1} s (perhaps an animation), returning the last state",
-                        max.as_secs_f64()
-                    )
-                };
-                return Ok((msg, prev));
+                return Ok((settle::tree_kept_changing(&prev, max), prev));
             }
-            ictl_rt::time::sleep(Duration::from_millis(30)).await;
+            ictl_rt::time::sleep(settle::POLL_GAP).await;
             let cur = self.read_tree().await?;
-            let same = cur.close_to(&prev, STILL_TOLERANCE);
+            let still = settle::tree_still(&prev, &cur);
             prev = cur;
-            if same && !prev.loading {
-                let msg =
-                    ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
-                return Ok((msg, prev));
+            if still {
+                return Ok((settle::tree_settled(t0), prev));
             }
         }
-    }
-
-    /// Settled by the picture: two fingerprints in a row nearly alike
-    async fn settle_visually(&mut self, t0: Instant, max: Duration) -> Result<String> {
-        let deadline = t0 + max;
-        let mut prev: Option<Vec<u8>> = None;
-        loop {
-            let cur = self.thumb().await?;
-            self.seen.saw_thumb(cur.clone());
-            if let Some(p) = &prev {
-                let m = imaging::thumb_motion(p, &cur);
-                if m.mean < VISUAL_STILL {
-                    let local = if m.max_tile >= LOCAL_MOTION && imaging::mostly_blank(&cur) {
-                        ictl_l10n::tr!(
-                            ";但有一小块还在动(可能是加载圈或小动画),内容可能还没加载完,要等结果用 iphone_wait_for 或稍后再截图",
-                            "; but a small area is still moving (perhaps a spinner or a small animation), content may still be loading; to wait for a result use iphone_wait_for or take a screenshot later"
-                        )
-                    } else {
-                        ""
-                    };
-                    return Ok(ictl_l10n::trf!(
-                        "画面已静止({:.1} 秒){local}",
-                        "Picture still ({:.1} s){local}",
-                        t0.elapsed().as_secs_f64()
-                    ));
-                }
-            }
-            if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(300) {
-                return Ok(ictl_l10n::trf!(
-                    "{:.1} 秒内画面一直在动,按最后的状态返回",
-                    "The picture kept moving for {:.1} s, returning the last state",
-                    max.as_secs_f64()
-                ));
-            }
-            prev = Some(cur);
-            ictl_rt::time::sleep(Duration::from_millis(150)).await;
-        }
-    }
-
-    /// Whether the screen changed since before the action, after it settled
-    async fn change_note(&mut self, tree: Option<&Tree>) -> String {
-        let Some(before) = self.before_action.take() else { return String::new() };
-        let mut thumb = self.seen.thumb.clone();
-        if before.tree.as_ref().zip(tree).is_none()
-            && before.thumb.is_some()
-            && thumb.is_none()
-            && let Ok(t) = self.thumb().await
-        {
-            self.seen.saw_thumb(t.clone());
-            thumb = Some(t);
-        }
-        let change = observe::compare(&before, tree, thumb.as_deref());
-        let n = self.repeats.settled(change);
-        observe::change_text(change) + &observe::repeat_text(n)
     }
 
     /// After a swipe (WDA in polling mode, [`ictl_wda::WdaClient::swipe_into_polling`]), waits for the list to stop
@@ -486,11 +275,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let t0 = Instant::now();
         let r: Result<(bool, bool, Tree)> = async {
             let mut prev = self.read_tree().await?;
-            if prev.elements.len() < VISUAL_SETTLE_BELOW {
+            if settle::few_elements(&prev) {
                 return Ok((true, false, prev));
             }
             while t0.elapsed() < SCROLL_SETTLE {
-                ictl_rt::time::sleep(Duration::from_millis(30)).await;
+                ictl_rt::time::sleep(settle::POLL_GAP).await;
                 let cur = self.read_tree().await?;
                 if cur.still_along(&prev, vertical, STILL_TOLERANCE) {
                     return Ok((true, true, cur));
@@ -506,11 +295,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 self.swiped = Some(Swiped { at: Instant::now(), tree, still });
                 String::new()
             }
-            Ok((false, ..)) => ictl_l10n::trf!(
-                "({:.1} 秒后列表还在动,可能还在滚动)",
-                " (the list was still moving after {:.1} s, it may still be scrolling)",
-                SCROLL_SETTLE.as_secs_f64()
-            ),
+            Ok((false, ..)) => settle::still_scrolling(),
             Err(_) => String::new(),
         }
     }
@@ -557,5 +342,106 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         .await;
         self.client.end_polling().await;
         r
+    }
+}
+
+impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
+    const VIA: &'static str = "WDA";
+
+    fn look(&mut self) -> &mut Look {
+        &mut self.look
+    }
+
+    fn timings(&mut self) -> &mut Timings {
+        &mut self.timings
+    }
+
+    fn images(&self) -> &dyn ImageCodec {
+        &*self.images
+    }
+
+    fn udid(&self) -> &str {
+        &self.info.udid
+    }
+
+    fn keep_tree(&mut self, tree: Tree) {
+        self.cache = Some((Instant::now(), tree));
+    }
+
+    async fn unlocked(&mut self) -> Result<()> {
+        self.ensure_unlocked().await
+    }
+
+    /// WDA's PNG, decoded
+    async fn png_bitmap(&mut self) -> Result<Bitmap> {
+        let png = self.png().await?;
+        let t0 = Instant::now();
+        let b = self.images.decode_png(&png).await;
+        self.timings.add("decode_png", t0);
+        Ok(b?)
+    }
+
+    /// The screen now as pixels: one frame of WDA's MJPEG stream (a JPEG of ~100 KB, a fraction of a second), else
+    /// the PNG. A stream that fails, or whose frame is turned otherwise than the screen (it isn't turned upright
+    /// in landscape), is left alone for a while
+    async fn frame(&mut self) -> Result<Bitmap> {
+        if self.mjpeg_off_until.is_none_or(|t| Instant::now() >= t) {
+            // why the frame wasn't taken goes into the request's timing (the host's log): `mjpeg_unfit_…`,
+            // `mjpeg_undecodable`, `mjpeg_failed_…`
+            let t0 = Instant::now();
+            match self.client.mjpeg_frame().await {
+                Ok(Some(jpeg)) => {
+                    let t0 = Instant::now();
+                    let b = self.images.decode_png(&jpeg).await;
+                    self.timings.add("decode_jpeg", t0);
+                    match b {
+                        Ok(b) if self.frame_fits(&b) => return Ok(b),
+                        Ok(b) => {
+                            let s = self.screen.unwrap_or(ScreenSize { width: 0.0, height: 0.0 });
+                            let why = format!(
+                                "mjpeg_unfit_{}x{}_screen_{}x{}",
+                                b.width, b.height, s.width as u32, s.height as u32
+                            );
+                            tracing::debug!("{why}");
+                            self.timings.add(&why, t0);
+                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                        }
+                        Err(e) => {
+                            tracing::debug!("MJPEG frame: {e}");
+                            self.timings.add("mjpeg_undecodable", t0);
+                            self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    self.timings.add("mjpeg_none", t0);
+                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY * 60);
+                }
+                Err(e) => {
+                    tracing::debug!("{e}");
+                    self.timings.add(&format!("mjpeg_failed_{}", stage_word(&e.to_string())), t0);
+                    self.mjpeg_off_until = Some(Instant::now() + MJPEG_RETRY);
+                }
+            }
+        }
+        self.png_bitmap().await
+    }
+
+    async fn screen_for(&mut self, picture: &Bitmap) -> Result<ScreenSize> {
+        let screen = self.screen_now().await?;
+        if imaging::fits_screen(picture.width, picture.height, Some(screen)) {
+            return Ok(screen);
+        }
+        // the orientation is remembered a while (`fast_client`): a picture turned otherwise says it changed
+        self.client.forget_orientation();
+        self.screen_now().await
+    }
+
+    async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        self.list_elements("", limit, Duration::ZERO, false).await
+    }
+
+    async fn elements_timed_out(&mut self) -> &'static str {
+        "WDA element snapshot timed out"
     }
 }

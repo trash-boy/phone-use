@@ -28,33 +28,22 @@ use crate::notify::Event;
 use crate::protocol::{Delivery, FailureStage};
 use crate::protocol::{ElementData, StatusData};
 use crate::protocol::{Response, TouchPhase};
+pub(crate) use ictl_look::change::{Repeats, Seen};
+use ictl_look::change::{change_text, compare, repeat_text};
+use ictl_look::settle::{
+    self, HOME_SETTLE, LOCAL_MOTION, SCROLL_SETTLE, STILL_TOLERANCE, SWIPED_TREE_FRESH, VISUAL_STILL,
+};
 pub(crate) use native::AX_WAIT;
 use observe::*;
-pub(crate) use observe::{Repeats, Seen};
 
 /// 锁屏后至少等这么久再自动解锁：锁屏过渡没走完就唤醒，WDA 第一下上滑卡约 16 秒后报 `point.x != INFINITY`
 pub(crate) const LOCK_SETTLE: Duration = Duration::from_secs(3);
-/// 元素少于这么多个就按画面判断是否稳定（游戏只有几个状态栏元素；普通 App 页面通常几十个）
-const VISUAL_SETTLE_BELOW: usize = 12;
-/// 两帧缩略图平均逐像素差低于这个值算静止（0～255）。游戏背景的轻微摆动约 1～2，消除动画几十
-const VISUAL_STILL: f64 = 3.0;
-/// 整体静止时，某一小块的平均差超过这个值算「还有一小块在动」（加载圈、小动画）。完全没动的两帧差是 0。
-/// 只在画面大部分是空白时才提醒（[`imaging::mostly_blank`]），游戏、地图的待机动画不算
-const LOCAL_MOTION: f64 = 4.0;
-/// 等界面稳定时，前后两次元素位置差不超过这么多点就算没动（惯性滚动的尾巴）
-const STILL_TOLERANCE: i64 = 3;
-/// 滑动后最多等这么久让列表停下（快速滑动的惯性滚动约 2 秒）
-const SCROLL_SETTLE: Duration = Duration::from_millis(2500);
-/// 滑动时读到的树这么久之内还能当 settle 比较的起点
-const SWIPED_TREE_FRESH: Duration = Duration::from_secs(1);
 /// WDA 不可用时 status 里说明哪些功能用不了
 const NEEDS_WDA: &str =
     "读界面元素、按名字点击、启动 App 要等 WDA 恢复；输入中文改经剪贴板粘贴，要点手机弹出的「允许粘贴」";
 const NEEDS_WDA_EN: &str = "reading elements, tapping by text and launching apps wait until WDA is back; non-ASCII text is pasted through the pasteboard instead, which needs a tap on the phone's “Allow Paste” prompt";
 /// HID 粘贴后过这么久还原剪贴板：留时间给调用方截图、点「允许粘贴」（Poki 等 45 秒）
 pub(crate) const PASTE_RESTORE_AFTER: Duration = Duration::from_secs(45);
-/// 按 Home 后最多等这么久，确认主屏到了前台（iPhone 12 mini 上 IOHID 的 Home 约 1.3～1.5 秒）
-const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -555,42 +544,6 @@ mod tests {
     use super::keys::*;
     use super::*;
 
-    /// 操作前后的界面：树比树，没有树比画面，什么都没有不说
-    #[test]
-    fn screen_change_is_judged_by_tree_then_picture() {
-        use super::observe::{Change, Seen, compare};
-        let tree = |label: &str, y: i64| {
-            let xml = format!(
-                r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" label="A" x="0" y="0" width="430" height="932"><XCUIElementTypeButton type="XCUIElementTypeButton" label="{label}" x="20" y="{y}" width="100" height="44"/></XCUIElementTypeApplication>"#
-            );
-            elements::parse_tree(
-                &xml,
-                elements::View { screen: ScreenSize { width: 430.0, height: 932.0 }, rotation: None },
-            )
-        };
-        let mut before = Seen::default();
-        before.saw_tree(&tree("确定", 100));
-        assert_eq!(compare(&before, Some(&tree("确定", 102)), None), Change::Same, "moved within the tolerance");
-        assert_eq!(compare(&before, Some(&tree("确定", 300)), None), Change::Changed);
-        assert_eq!(compare(&before, Some(&tree("取消", 100)), None), Change::Changed);
-        // no tree after (a game, a map): the picture, if one was taken before
-        assert_eq!(compare(&before, None, Some(&[0u8; 10])), Change::Unknown);
-        let n = (imaging::THUMB_W * imaging::THUMB_H) as usize;
-        let mut pic = Seen::default();
-        pic.saw_thumb(vec![200; n]);
-        assert_eq!(compare(&pic, None, Some(&vec![200; n])), Change::Same);
-        // one small area changed (a switch flipped): the mean hardly moves, the tile does
-        let mut flipped = vec![200u8; n];
-        for y in 0..8 {
-            for x in 0..8 {
-                flipped[y * imaging::THUMB_W as usize + x] = 40;
-            }
-        }
-        assert_eq!(compare(&pic, None, Some(&flipped)), Change::Changed);
-        assert_eq!(compare(&Seen::default(), Some(&tree("确定", 100)), None), Change::Unknown);
-        assert!(super::observe::change_text(Change::Unknown).is_empty());
-    }
-
     /// 边滑边找只在文字完全相同时停下：找「App」时屏幕上只有「Apple账户」，包含它但不算找到，要接着滑
     #[test]
     fn a_scroll_search_stops_only_on_an_exact_match() {
@@ -620,46 +573,6 @@ mod tests {
         assert_eq!(to, (188.0, 268.0));
         assert!(from.1 - to.1 < 812.0 / 2.0);
         assert_eq!(input::search_stroke(375.0, 812.0, false), (to, from));
-    }
-
-    /// 同一个操作原样重做、界面还是没变，从第二次起说是第几次；换了操作、参数不同、界面变了都重新数，
-    /// 没法比（操作前没看过界面）的那次不数也不清零
-    #[test]
-    fn the_same_action_leaving_the_screen_unchanged_is_counted() {
-        use super::observe::{Change, Repeats, repeat_text};
-        use crate::protocol::Request;
-        let tap = |x| Request::Tap { x, y: 640.0, count: 1 };
-        let mut r = Repeats::default();
-        let mut run = |req: &Request, c| {
-            r.start(req);
-            r.settled(c)
-        };
-        assert_eq!(run(&tap(232.0), Change::Same), 1);
-        assert_eq!(run(&tap(232.0), Change::Same), 2);
-        assert_eq!(run(&tap(232.0), Change::Unknown), 0);
-        assert_eq!(run(&tap(232.0), Change::Same), 3);
-        // another point is another action
-        assert_eq!(run(&tap(100.0), Change::Same), 1);
-        assert_eq!(run(&tap(100.0), Change::Changed), 0);
-        assert_eq!(run(&tap(100.0), Change::Same), 1);
-        // something else in between starts the count again
-        assert_eq!(run(&Request::PressButton { button: "home".into() }, Change::Unknown), 0);
-        assert_eq!(run(&tap(100.0), Change::Same), 1);
-        // a settle without an action counts nothing
-        assert_eq!(r.settled(Change::Same), 0);
-        assert!(repeat_text(0).is_empty() && repeat_text(1).is_empty());
-        assert!(repeat_text(3).contains('3'));
-    }
-
-    /// 太久以前看过的界面不拿来比；拿走以后就没了
-    #[test]
-    fn seen_screens_are_taken_once() {
-        use super::observe::Seen;
-        let mut s = Seen::default();
-        assert!(s.take_fresh().is_none());
-        s.saw_thumb(vec![1]);
-        assert!(s.take_fresh().is_some());
-        assert!(s.take_fresh().is_none());
     }
 
     /// 默认先短按电源键；记过这台设备上它不灵，就先用 WDA 的。两种都会试

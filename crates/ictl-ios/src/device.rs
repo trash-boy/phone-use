@@ -199,12 +199,12 @@ impl IosExecutor {
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
-            self.seen.saw_tree(&tree);
+            self.look.seen.saw_tree(&tree);
             return Ok(tree);
         }
         let tree = self.ax_tree().await?;
         self.cache = Some((Instant::now(), tree.clone()));
-        self.seen.saw_tree(&tree);
+        self.look.seen.saw_tree(&tree);
         Ok(tree)
     }
 

@@ -146,7 +146,7 @@ impl Daemon {
         let note = alert_note(&tree);
         // no word from it: a screen with few elements that stay the same (a game, a map), judged by the picture
         if msg.is_empty() {
-            let left = max.saturating_sub(t0.elapsed()).max(Duration::from_millis(600));
+            let left = settle::picture_time_left(t0, max);
             let msg = self.settle_visually(g, Instant::now(), left).await?;
             let change = self.change_note(g, None).await;
             return Ok(msg + &change + &note);
@@ -183,41 +183,17 @@ impl Daemon {
         t0: Instant,
         max: Duration,
     ) -> crate::error::Result<String> {
-        let deadline = t0 + max;
-        let mut prev: Option<Vec<u8>> = None;
+        let mut picture = settle::PictureSettle::new(t0, max);
         loop {
             let png = self.raw_png(g).await?;
             let cur = thumbnail(png).await?;
             // 最后一帧就是操作后的画面：和操作前比（[`Self::change_note`]），也是下一个操作的「操作前」
             g.dev.seen.saw_thumb(cur.clone());
-            if let Some(p) = &prev {
-                let m = imaging::thumb_motion(p, &cur);
-                if m.mean < VISUAL_STILL {
-                    let local = if m.max_tile >= LOCAL_MOTION && imaging::mostly_blank(&cur) {
-                        ictl_l10n::tr!(
-                            ";但有一小块还在动(可能是加载圈或小动画),内容可能还没加载完,要等结果用 iphone_wait_for 或稍后再截图",
-                            "; but a small area is still moving (perhaps a spinner or a small animation), content may still be loading; to wait for a result use iphone_wait_for or take a screenshot later"
-                        )
-                    } else {
-                        ""
-                    };
-                    return Ok(ictl_l10n::trf!(
-                        "画面已静止({:.1} 秒){local}",
-                        "Picture still ({:.1} s){local}",
-                        t0.elapsed().as_secs_f64()
-                    ));
-                }
+            // 不够再截一张（约 0.2 秒）、隔一下再比的时间了也停
+            if let Some(msg) = picture.next(cur) {
+                return Ok(msg);
             }
-            // 不够再截一张（约 0.2 秒）、隔一下再比的时间了
-            if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(300) {
-                return Ok(ictl_l10n::trf!(
-                    "{:.1} 秒内画面一直在动,按最后的状态返回",
-                    "The picture kept moving for {:.1} s, returning the last state",
-                    max.as_secs_f64()
-                ));
-            }
-            prev = Some(cur);
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(settle::PICTURE_GAP).await;
         }
     }
 
@@ -433,68 +409,6 @@ pub(super) fn wait_locked() -> crate::error::Error {
     .into()
 }
 
-#[cfg(test)]
-mod wait_tests {
-    use super::*;
-
-    #[test]
-    fn disappearance_requires_a_readable_complete_screen_without_the_target() {
-        let screen = ScreenSize { width: 390.0, height: 844.0 };
-        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert!(wait_match(&tree, "Clock", false, Duration::ZERO).is_some());
-        assert!(wait_match(&tree, "Clock", true, Duration::ZERO).is_none());
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_some());
-        tree.incomplete = true;
-        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_none());
-        assert!(wait_match(&Tree::default(), "Timer", true, Duration::ZERO).is_none());
-    }
-
-    /// The timeout says why: still there, not read in full, or not appeared
-    #[test]
-    fn a_timeout_tells_present_from_unread() {
-        let screen = ScreenSize { width: 390.0, height: 844.0 };
-        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&tree, "Clock", false), Waited::NotAppeared);
-        tree.incomplete = true;
-        assert_eq!(Waited::after(&tree, "Timer", true), Waited::Unread);
-        // read even though cut short: it is still there
-        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
-        assert_eq!(Waited::after(&Tree::default(), "Timer", true), Waited::Unread);
-        let msg = |w| wait_timeout("Clock", false, Duration::from_secs(2), w).to_string();
-        let all = [Waited::NotAppeared, Waited::Present, Waited::Unread, Waited::Covered].map(msg);
-        assert!(all.iter().collect::<std::collections::HashSet<_>>().len() == 4, "{all:?}");
-        let composite_msg = wait_timeout("kind=Button", true, Duration::from_secs(2), Waited::NotAppeared).to_string();
-        assert!(
-            !composite_msg.contains("\"kind=Button\""),
-            "composite selector should not be double-quoted: {composite_msg}"
-        );
-        assert!(composite_msg.contains("kind=Button"), "{composite_msg}");
-    }
-
-    #[test]
-    fn incomplete_note_reports_each_native_ax_cutoff_reason() {
-        let mut tree = Tree::default();
-        assert_eq!(incomplete_note(&tree), None);
-        tree.incomplete = true;
-        let generic = incomplete_note(&tree).unwrap();
-        let mut seen = std::collections::HashSet::from([generic]);
-        for reason in [
-            elements::IncompleteReason::ElementLimit,
-            elements::IncompleteReason::Timeout,
-            elements::IncompleteReason::DepthLimit,
-            elements::IncompleteReason::Unreadable,
-            elements::IncompleteReason::OverlaysIncomplete,
-        ] {
-            tree.incomplete_reason = Some(reason);
-            let note = incomplete_note(&tree).unwrap();
-            assert!(!note.is_empty());
-            seen.insert(note);
-        }
-        assert_eq!(seen.len(), 6, "each cutoff reason produces a distinct note");
-    }
-}
-
 /// 屏幕中间（上下各去掉一段，留给导航栏、标签栏）几乎没有元素：加载中、空白页
 pub(super) fn middle_is_empty(tree: &Tree, screen_h: f64) -> bool {
     let (top, bottom) = ((screen_h * 0.25) as i64, (screen_h * 0.85) as i64);
@@ -514,35 +428,21 @@ pub(super) async fn poll_stable(
         Some(t) => t,
         None => w.tree().await?,
     };
-    if first.elements.len() < VISUAL_SETTLE_BELOW {
+    if settle::few_elements(&first) {
         return Ok(Polled::FewElements(first));
     }
     let mut prev = first;
     let (msg, settled) = loop {
         if t0.elapsed() >= max {
-            let msg = if prev.loading {
-                ictl_l10n::trf!(
-                    "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
-                    "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
-                    max.as_secs_f64()
-                )
-            } else {
-                ictl_l10n::trf!(
-                    "{:.1} 秒内界面一直在变(可能有动画),按最后的状态返回",
-                    "The screen kept changing for {:.1} s (perhaps an animation), returning the last state",
-                    max.as_secs_f64()
-                )
-            };
-            break (msg, false);
+            break (settle::tree_kept_changing(&prev, max), false);
         }
         // 一次读树本身约 0.2 秒，两次之间不用再多等
-        tokio::time::sleep(Duration::from_millis(30)).await;
+        tokio::time::sleep(settle::POLL_GAP).await;
         let cur = w.tree().await?;
-        let same = cur.close_to(&prev, STILL_TOLERANCE);
+        let still = settle::tree_still(&prev, &cur);
         prev = cur;
-        if same && !prev.loading {
-            let msg = ictl_l10n::trf!("界面已稳定({:.1} 秒)", "Screen settled ({:.1} s)", t0.elapsed().as_secs_f64());
-            break (msg, true);
+        if still {
+            break (settle::tree_settled(t0), true);
         }
     };
     Ok(Polled::Done { msg, settled, tree: prev })
@@ -571,122 +471,6 @@ pub(super) fn no_elements_text(filter: &str, total: usize) -> String {
             "No element containing \"{filter}\" ({total} other elements with text on screen; leave out filter to list them all)"
         )
     }
-}
-
-/// 有人读过的界面：元素树、画面指纹（截图时记下），从上一个操作做完以后算。
-/// 下一个操作开始时它就是「操作前的界面」（[`PerDevice::before_action`](crate::core::PerDevice)）
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Seen {
-    at: Option<Instant>,
-    pub tree: Option<Tree>,
-    pub thumb: Option<Vec<u8>>,
-}
-
-/// 操作前看过的界面隔了这么久就不拿来比：中间画面可能自己变了（视频、轮播、来消息）
-const SEEN_FRESH: Duration = Duration::from_secs(120);
-
-impl Seen {
-    pub fn saw_tree(&mut self, tree: &Tree) {
-        self.at = Some(Instant::now());
-        self.tree = Some(tree.clone());
-    }
-
-    pub fn saw_thumb(&mut self, thumb: Vec<u8>) {
-        self.at = Some(Instant::now());
-        self.thumb = Some(thumb);
-    }
-
-    /// 拿走记下的界面；太旧或什么都没有时为 None
-    pub fn take_fresh(&mut self) -> Option<Seen> {
-        let s = std::mem::take(self);
-        s.at.is_some_and(|t| t.elapsed() < SEEN_FRESH).then_some(s)
-    }
-}
-
-/// 操作前后界面比较的结果
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Change {
-    Changed,
-    Same,
-    /// 没有能比的：操作前没读过树也没截过图，或者前后一个是树一个是画面
-    Unknown,
-}
-
-/// 先比元素树（文字、值、大小一样，位置差不超过 [`STILL_TOLERANCE`]），没有树再比画面指纹
-/// （整体和每一小块都几乎没变才算一样：只有一个开关翻过来时整体平均差很小）
-pub(super) fn compare(before: &Seen, tree: Option<&Tree>, thumb: Option<&[u8]>) -> Change {
-    if let (Some(a), Some(b)) = (&before.tree, tree) {
-        return if a.close_to(b, STILL_TOLERANCE) { Change::Same } else { Change::Changed };
-    }
-    if let (Some(a), Some(b)) = (&before.thumb, thumb) {
-        let m = imaging::thumb_motion(a, b);
-        return if m.mean < VISUAL_STILL && m.max_tile < LOCAL_MOTION { Change::Same } else { Change::Changed };
-    }
-    Change::Unknown
-}
-
-pub(super) fn change_text(c: Change) -> String {
-    match c {
-        Change::Changed => ictl_l10n::tr!(";和操作前相比界面有变化", "; the screen changed since before the action").into(),
-        Change::Same => ictl_l10n::tr!(
-            ";但界面和操作前一样:操作可能没生效(点在了空白处、被别的东西挡住,或 App 还没反应过来),先截图看清再决定,不要原样再做一遍",
-            "; but the screen is the same as before the action: it may not have taken effect (it hit an empty spot, something covered the target, or the app hasn't reacted yet); take a screenshot before deciding, rather than repeating the same action"
-        )
-        .into(),
-        Change::Unknown => String::new(),
-    }
-}
-
-/// 同一个操作原样连续做了几次、界面都没变。操作开始时 [`Self::start`]，等界面稳定比较完 [`Self::settled`]
-#[derive(Debug, Default)]
-pub(crate) struct Repeats {
-    /// 正在做的操作
-    acting: Option<String>,
-    /// 上一个做完界面没变的操作，和它连续没变的次数
-    same: Option<(String, u32)>,
-}
-
-impl Repeats {
-    /// 一个操作开始：换了操作（参数不同也算）就重新数
-    pub(crate) fn start(&mut self, req: &crate::protocol::Request) {
-        let sig = serde_json::to_string(req).unwrap_or_default();
-        if self.same.as_ref().is_some_and(|(s, _)| *s != sig) {
-            self.same = None;
-        }
-        self.acting = Some(sig);
-    }
-
-    /// 操作做完、和操作前比过：界面没变时返回这是连续第几次（1 起），变了或没法比时为 0
-    pub(super) fn settled(&mut self, change: Change) -> u32 {
-        let Some(sig) = self.acting.take() else { return 0 };
-        match change {
-            Change::Same => {
-                let n = match &self.same {
-                    Some((s, n)) if *s == sig => n + 1,
-                    _ => 1,
-                };
-                self.same = Some((sig, n));
-                n
-            }
-            Change::Changed => {
-                self.same = None;
-                0
-            }
-            // 没法比（操作前没看过界面）：不数这一次，也不清零
-            Change::Unknown => 0,
-        }
-    }
-}
-
-/// 同一个操作原样做了 `n` 次界面都没变（第二次起）：明说在原地打转，要换做法
-pub(super) fn repeat_text(n: u32) -> String {
-    if n < 2 {
-        return String::new();
-    }
-    ictl_l10n::trf!(
-        ";这已经是连续第 {n} 次原样做这个操作、界面都没变:别再重复了,换个做法(截图看清目标在哪、换个位置或改用按名字点、先关掉挡住的东西),还不行就告诉用户卡在了哪一步",
-        "; this exact action has now left the screen unchanged {n} times in a row: stop repeating it and try something else (look at a screenshot to find the target, tap elsewhere or by text, close whatever is in the way), or tell the user where it is stuck"
-    )
 }
 
 /// An element as data: the text it shows (its label, else its name, else its value) and its box
@@ -799,5 +583,67 @@ impl Daemon {
             }
         }
         Ok(value.to_string())
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+
+    #[test]
+    fn disappearance_requires_a_readable_complete_screen_without_the_target() {
+        let screen = ScreenSize { width: 390.0, height: 844.0 };
+        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
+        assert!(wait_match(&tree, "Clock", false, Duration::ZERO).is_some());
+        assert!(wait_match(&tree, "Clock", true, Duration::ZERO).is_none());
+        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_some());
+        tree.incomplete = true;
+        assert!(wait_match(&tree, "Timer", true, Duration::ZERO).is_none());
+        assert!(wait_match(&Tree::default(), "Timer", true, Duration::ZERO).is_none());
+    }
+
+    /// The timeout says why: still there, not read in full, or not appeared
+    #[test]
+    fn a_timeout_tells_present_from_unread() {
+        let screen = ScreenSize { width: 390.0, height: 844.0 };
+        let mut tree = elements::parse_tree(r#"<Button label="Clock" x="0" y="0" width="80" height="40"/>"#, screen);
+        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
+        assert_eq!(Waited::after(&tree, "Clock", false), Waited::NotAppeared);
+        tree.incomplete = true;
+        assert_eq!(Waited::after(&tree, "Timer", true), Waited::Unread);
+        // read even though cut short: it is still there
+        assert_eq!(Waited::after(&tree, "Clock", true), Waited::Present);
+        assert_eq!(Waited::after(&Tree::default(), "Timer", true), Waited::Unread);
+        let msg = |w| wait_timeout("Clock", false, Duration::from_secs(2), w).to_string();
+        let all = [Waited::NotAppeared, Waited::Present, Waited::Unread, Waited::Covered].map(msg);
+        assert!(all.iter().collect::<std::collections::HashSet<_>>().len() == 4, "{all:?}");
+        let composite_msg = wait_timeout("kind=Button", true, Duration::from_secs(2), Waited::NotAppeared).to_string();
+        assert!(
+            !composite_msg.contains("\"kind=Button\""),
+            "composite selector should not be double-quoted: {composite_msg}"
+        );
+        assert!(composite_msg.contains("kind=Button"), "{composite_msg}");
+    }
+
+    #[test]
+    fn incomplete_note_reports_each_native_ax_cutoff_reason() {
+        let mut tree = Tree::default();
+        assert_eq!(incomplete_note(&tree), None);
+        tree.incomplete = true;
+        let generic = incomplete_note(&tree).unwrap();
+        let mut seen = std::collections::HashSet::from([generic]);
+        for reason in [
+            elements::IncompleteReason::ElementLimit,
+            elements::IncompleteReason::Timeout,
+            elements::IncompleteReason::DepthLimit,
+            elements::IncompleteReason::Unreadable,
+            elements::IncompleteReason::OverlaysIncomplete,
+        ] {
+            tree.incomplete_reason = Some(reason);
+            let note = incomplete_note(&tree).unwrap();
+            assert!(!note.is_empty());
+            seen.insert(note);
+        }
+        assert_eq!(seen.len(), 6, "each cutoff reason produces a distinct note");
     }
 }

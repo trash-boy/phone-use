@@ -31,7 +31,7 @@ use ictl_wda::{WdaClient, WdaError};
 
 use crate::check::{self, Plan, check_request, plan};
 use crate::error::{Error, Result};
-use crate::observe::{Repeats, Seen};
+use crate::look::Screen;
 use crate::{ImageCodec, Meta};
 
 /// Where WDA listens on the phone, and how long [`WdaExecutor::open`] waits for it
@@ -97,9 +97,7 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     /// The screen in points as turned at the last read
     screen: Option<ScreenSize>,
     cache: Option<(Instant, Tree)>,
-    seen: Seen,
-    before_action: Option<Seen>,
-    repeats: Repeats,
+    look: crate::look::Look,
     acted_at: Option<Instant>,
     swiped: Option<Swiped>,
     apps: HashMap<bool, Vec<AppInfo>>,
@@ -116,8 +114,6 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     viewers: usize,
     /// Where the current request's time went besides WDA's own requests ([`Self::take_timing`])
     timings: crate::timing::Timings,
-    /// The frame the settling last looked at: a screenshot right after (no action between) is that frame
-    settled_frame: Option<(Instant, crate::codec::Bitmap)>,
     /// Screenshots take WDA's PNG until then (its MJPEG stream failed or didn't fit)
     mjpeg_off_until: Option<Instant>,
 }
@@ -197,9 +193,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             state: State::Preparing,
             screen: None,
             cache: None,
-            seen: Seen::default(),
-            before_action: None,
-            repeats: Repeats::default(),
+            look: crate::look::Look::default(),
             acted_at: None,
             swiped: None,
             apps: HashMap::new(),
@@ -211,7 +205,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             log_watch: None,
             viewers: 0,
             timings: crate::timing::Timings::default(),
-            settled_frame: None,
             mjpeg_off_until: None,
         }
     }
@@ -459,9 +452,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
-            self.settled_frame = None;
-            self.before_action = self.seen.take_fresh();
-            self.repeats.start(&req);
+            self.look.start_action(&req);
             self.acted_at = Some(Instant::now());
             self.swiped = None;
         }
@@ -480,7 +471,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.client.forget_orientation();
         }
         if acted {
-            self.seen = Seen::default();
+            self.look.end_action();
             if !keeps_cache {
                 self.cache = None;
             }
@@ -596,7 +587,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 self.tap_element(target).await.map(|(t, missed)| {
                     outcome.tapped_nothing = missed;
                     if missed {
-                        self.before_action = None;
+                        self.look.before_action = None;
                     }
                     t
                 })

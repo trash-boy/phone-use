@@ -1,22 +1,10 @@
 //! Looking at the screen, the pure parts (as the daemon's `tools/observe.rs` and `tools/native/ax.rs`): matching
-//! elements, comparing the screen before and after an action, and the texts the agent reads.
+//! elements and the texts the agent reads. Comparing the screen before and after an action is [`ictl_look::change`]
 
 use std::time::Duration;
 
 use ictl_protocol::{ElementData, ElementSelector, MatchMode};
-use ictl_rt::Instant;
 use ictl_ui::{self as elements, Tree};
-
-use crate::imaging;
-
-/// Fewer elements than this: the screen is judged by its picture (a game shows a few status bar elements)
-pub const VISUAL_SETTLE_BELOW: usize = 12;
-/// Two fingerprints closer than this on average are still (0–255)
-pub const VISUAL_STILL: f64 = 3.0;
-/// A tile that moved this much while the rest is still: a spinner, a small animation
-pub const LOCAL_MOTION: f64 = 4.0;
-/// Elements that moved no more than this many points between two reads haven't moved (the tail of a fling)
-pub const STILL_TOLERANCE: i64 = 3;
 
 /// The protocol's selector as [`elements::Selector`]
 pub fn ui_selector<'a>(text: &'a str, sel: &'a ElementSelector) -> elements::Selector<'a> {
@@ -289,119 +277,10 @@ fn unlocked_springboard(tree: &Tree) -> bool {
     tree.elements.iter().any(|e| e.kind == "Icon" || e.name == "SpotlightSearchField")
 }
 
-// ------------------------------------------------------------------------------- before and after an action
-
-/// What someone looked at since the last action: the tree, the picture's fingerprint. When the next action starts
-/// it is "the screen before"
-#[derive(Debug, Clone, Default)]
-pub struct Seen {
-    at: Option<Instant>,
-    pub tree: Option<Tree>,
-    pub thumb: Option<Vec<u8>>,
-}
-
-/// A look older than this isn't compared with: the screen may have changed by itself (video, carousel, a message)
-const SEEN_FRESH: Duration = Duration::from_secs(120);
-
-impl Seen {
-    pub fn saw_tree(&mut self, tree: &Tree) {
-        self.at = Some(Instant::now());
-        self.tree = Some(tree.clone());
-    }
-
-    pub fn saw_thumb(&mut self, thumb: Vec<u8>) {
-        self.at = Some(Instant::now());
-        self.thumb = Some(thumb);
-    }
-
-    pub fn take_fresh(&mut self) -> Option<Seen> {
-        let s = std::mem::take(self);
-        s.at.is_some_and(|t| t.elapsed() < SEEN_FRESH).then_some(s)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Change {
-    Changed,
-    Same,
-    Unknown,
-}
-
-/// The trees if both are there (texts, values and sizes alike, places within [`STILL_TOLERANCE`]), else the pictures
-pub fn compare(before: &Seen, tree: Option<&Tree>, thumb: Option<&[u8]>) -> Change {
-    if let (Some(a), Some(b)) = (&before.tree, tree) {
-        return if a.close_to(b, STILL_TOLERANCE) { Change::Same } else { Change::Changed };
-    }
-    if let (Some(a), Some(b)) = (&before.thumb, thumb) {
-        let m = imaging::thumb_motion(a, b);
-        return if m.mean < VISUAL_STILL && m.max_tile < LOCAL_MOTION { Change::Same } else { Change::Changed };
-    }
-    Change::Unknown
-}
-
-pub fn change_text(c: Change) -> String {
-    match c {
-        Change::Changed => ictl_l10n::tr!(";和操作前相比界面有变化", "; the screen changed since before the action").into(),
-        Change::Same => ictl_l10n::tr!(
-            ";但界面和操作前一样:操作可能没生效(点在了空白处、被别的东西挡住,或 App 还没反应过来),先截图看清再决定,不要原样再做一遍",
-            "; but the screen is the same as before the action: it may not have taken effect (it hit an empty spot, something covered the target, or the app hasn't reacted yet); take a screenshot before deciding, rather than repeating the same action"
-        )
-        .into(),
-        Change::Unknown => String::new(),
-    }
-}
-
-/// The same action done again and again, the screen unchanged each time
-#[derive(Debug, Default)]
-pub struct Repeats {
-    acting: Option<String>,
-    same: Option<(String, u32)>,
-}
-
-impl Repeats {
-    pub fn start(&mut self, req: &ictl_protocol::Request) {
-        let sig = serde_json::to_string(req).unwrap_or_default();
-        if self.same.as_ref().is_some_and(|(s, _)| *s != sig) {
-            self.same = None;
-        }
-        self.acting = Some(sig);
-    }
-
-    pub fn settled(&mut self, change: Change) -> u32 {
-        let Some(sig) = self.acting.take() else { return 0 };
-        match change {
-            Change::Same => {
-                let n = match &self.same {
-                    Some((s, n)) if *s == sig => n + 1,
-                    _ => 1,
-                };
-                self.same = Some((sig, n));
-                n
-            }
-            Change::Changed => {
-                self.same = None;
-                0
-            }
-            Change::Unknown => 0,
-        }
-    }
-}
-
-pub fn repeat_text(n: u32) -> String {
-    if n < 2 {
-        return String::new();
-    }
-    ictl_l10n::trf!(
-        ";这已经是连续第 {n} 次原样做这个操作、界面都没变:别再重复了,换个做法(截图看清目标在哪、换个位置或改用按名字点、先关掉挡住的东西),还不行就告诉用户卡在了哪一步",
-        "; this exact action has now left the screen unchanged {n} times in a row: stop repeating it and try something else (look at a screenshot to find the target, tap elsewhere or by text, close whatever is in the way), or tell the user where it is stuck"
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ictl_device::ScreenSize;
-    use ictl_protocol::Request;
 
     const SCREEN: ScreenSize = ScreenSize { width: 390.0, height: 844.0 };
 
@@ -487,36 +366,4 @@ mod tests {
     }
 
     const DEFAULT_SEL: ElementSelector = ElementSelector { kind: None, id: None, mode: MatchMode::Auto };
-
-    #[test]
-    fn the_same_action_leaving_the_screen_unchanged_is_counted() {
-        let tap = |x| Request::Tap { x, y: 640.0, count: 1 };
-        let mut r = Repeats::default();
-        let mut run = |req: &Request, c| {
-            r.start(req);
-            r.settled(c)
-        };
-        assert_eq!(run(&tap(232.0), Change::Same), 1);
-        assert_eq!(run(&tap(232.0), Change::Same), 2);
-        assert_eq!(run(&tap(232.0), Change::Unknown), 0);
-        assert_eq!(run(&tap(232.0), Change::Same), 3);
-        assert_eq!(run(&tap(100.0), Change::Same), 1);
-        assert_eq!(run(&tap(100.0), Change::Changed), 0);
-        assert!(repeat_text(1).is_empty() && repeat_text(3).contains('3'));
-    }
-
-    #[test]
-    fn screens_are_compared_by_tree_then_picture() {
-        let at = |y| tree(&app(&button("OK", "", y)));
-        let mut before = Seen::default();
-        before.saw_tree(&at(100));
-        assert_eq!(compare(&before, Some(&at(102)), None), Change::Same);
-        assert_eq!(compare(&before, Some(&at(300)), None), Change::Changed);
-        assert_eq!(compare(&before, None, Some(&[0u8; 4])), Change::Unknown);
-        let n = (imaging::THUMB_W * imaging::THUMB_H) as usize;
-        let mut pic = Seen::default();
-        pic.saw_thumb(vec![200; n]);
-        assert_eq!(compare(&pic, None, Some(&vec![200; n])), Change::Same);
-        assert!(pic.take_fresh().is_some() && pic.take_fresh().is_none());
-    }
 }

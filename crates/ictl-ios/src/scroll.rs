@@ -4,7 +4,7 @@
 use ictl_protocol::ScrollStop;
 use ictl_ui::{Element, TapPoint, Tree};
 
-use crate::observe::STILL_TOLERANCE;
+use ictl_look::settle::STILL_TOLERANCE;
 
 /// A truncated read can omit the rows that moved. Only two complete, populated reads can show the end.
 pub fn unchanged_viewport(before: &Tree, after: &Tree) -> bool {

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use ictl_device::{AppInfo, Button, apps};
+use ictl_look::settle::{HOME_SETTLE, SWIPED_TREE_FRESH};
 use ictl_protocol::{Data, ScrollCollect, ScrollMatch, ScrollRow, ScrollStop};
 use ictl_rt::Instant;
 use ictl_ui::{self as elements, TapPoint, Tree};
@@ -12,7 +13,6 @@ use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::Transport;
 use ictl_wda::{Launch, WdaError};
 
-use super::screen::SWIPED_TREE_FRESH;
 use super::{WdaExecutor, wda_input};
 use crate::actions::TapTarget;
 use crate::error::{Error, Result};
@@ -24,8 +24,6 @@ use crate::search::{self, SEARCH_SWIPE_SECONDS};
 /// After a search found its target, read again this often until it stays put, at most this long
 const TARGET_REST_GAP: Duration = Duration::from_millis(250);
 const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
-/// After Home, at most this long for the home screen to come to the front
-const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// After the power key, at most this long for WDA to report the lock
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -105,7 +103,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         Box::pin(self.swipe(from, to, SEARCH_SWIPE_SECONDS, 0.0, false)).await?;
         if let Some(s) = self.swiped.take().filter(|s| s.still && s.at.elapsed() < SWIPED_TREE_FRESH) {
             self.cache = Some((Instant::now(), s.tree.clone()));
-            self.seen.saw_tree(&s.tree);
+            self.look.seen.saw_tree(&s.tree);
             return Ok(s.tree);
         }
         self.tree(Duration::ZERO).await
@@ -187,7 +185,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             && sel.mode == elements::MatchMode::Auto
             && !text.is_empty()
             && !search::reachable_exact(&tree, sel, index);
-        self.before_action = Some(std::mem::take(&mut self.seen));
+        self.look.before_action = Some(std::mem::take(&mut self.look.seen));
         let matches = elements::find_matching(&tree.elements, sel);
         if matches.is_empty() {
             let limited = self.snapshot_note(&tree);

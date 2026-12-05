@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ictl_device::ax::AxScreen;
 use ictl_device::{Button, DeviceError, apps};
+use ictl_look::settle::{HOME_SETTLE, SWIPED_TREE_FRESH};
 use ictl_protocol::{
     Data, Delivery, ElementSelector, FailureStage, Response, ScrollCollect, ScrollMatch, ScrollRow, ScrollSearch,
     ScrollStop, TouchPhase,
@@ -16,21 +17,16 @@ use crate::device::AX_WAIT;
 use crate::error::{Error, Result};
 use crate::imaging::fmt_g;
 use crate::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
-use crate::screen::SWIPED_TREE_FRESH;
 use crate::search::{self, SEARCH_SWIPE_SECONDS};
 use crate::text::{self, PasteTarget, Pasted};
 use crate::{IosExecutor, SPRINGBOARD, scroll};
 
-/// After a swipe, at most this long for the list to stop (a fling scrolls about 2 s)
-pub const SCROLL_SETTLE: Duration = Duration::from_millis(2500);
 /// Between the taps of a multi-tap, and of a tap sequence (WDA's gaps)
 const MULTI_TAP_GAP: Duration = Duration::from_millis(100);
 const SEQUENCE_GAP: Duration = Duration::from_millis(40);
 /// After a search found its target, read again this often until it stays put, at most this long
 const TARGET_REST_GAP: Duration = Duration::from_millis(250);
 const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
-/// How long Home may take to bring the home screen
-const HOME_SETTLE: Duration = Duration::from_secs(2);
 /// Home is answered no sooner than this after it was pressed (what it closes still animates)
 const HOME_ANIMATION: Duration = Duration::from_millis(600);
 /// How long an app may take to come to the front, and its zoom-in (a tap during it is lost)
@@ -223,7 +219,7 @@ impl IosExecutor {
             && let Ok(tree) = self.with_overlays(s.read).await
         {
             self.cache = Some((Instant::now(), tree.clone()));
-            self.seen.saw_tree(&tree);
+            self.look.seen.saw_tree(&tree);
             return Ok(tree);
         }
         self.tree(Duration::ZERO).await
@@ -307,7 +303,7 @@ impl IosExecutor {
             && !text.is_empty()
             && !search::reachable_exact(&tree, sel, index);
         // the tree just read is the screen before the tap
-        self.before_action = Some(std::mem::take(&mut self.seen));
+        self.look.before_action = Some(std::mem::take(&mut self.look.seen));
         let matches = elements::find_matching(&tree.elements, sel);
         if matches.is_empty() {
             let limited = observe::snapshot_note(&tree);
