@@ -14,6 +14,8 @@ use crate::js::*;
 use host::{BrowserHost, load_or_create_key};
 use ictl_hdc::{Abort, HdcDevice, Host, UNAUTHORIZED_STATUS};
 use js_sys::Promise;
+use std::cell::RefCell;
+use std::rc::Rc;
 use usb::{WebUsb, claim, clear_halts, find_hdc_interface};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
@@ -27,6 +29,10 @@ const UNAUTHORIZED_RETRY_MS: u64 = 5_000;
 /// and try again this many times, within this long, before reporting the error.
 const USB_RECOVERIES: u32 = 2;
 const USB_RECOVERY_WINDOW_MS: f64 = 10_000.0;
+/// Clear the endpoint halts only after this many handshakes in a row failed on a USB transfer error: a phone's hdcd
+/// drops its pending transfers on a CLEAR_FEATURE(HALT) and resets its USB function, so clearing a healthy pipe
+/// breaks the very first write (seen on a real phone: 5 of 5 handshakes failed with clearHalt on every claim).
+const CLEAR_HALT_AFTER_TRANSFER_ERRORS: u32 = 2;
 
 /// The user never allowed it; the last attempt's error tells when it was something else (USB, driver).
 fn unauthorized_timeout(last: &str) -> String {
@@ -79,6 +85,9 @@ type Device = HdcDevice<WebUsb, BrowserHost>;
 pub struct HarmonyDevice {
     device: Device,
     usb: WebUsb,
+    /// The page's `onClose`, armed once the handshake succeeded: a pipe that breaks during the handshake is
+    /// handled by `open` (reopen, retry), not reported as an unplugged phone.
+    on_close: Rc<RefCell<JsValue>>,
 }
 
 /// An `Abort` that follows a JS `AbortSignal`; returns the listener to remove afterwards.
@@ -132,15 +141,21 @@ impl HarmonyDevice {
             // the phone said "unauthorized" at least once: it is showing (or showed) its dialog
             let mut asked = false;
             let mut recoveries = 0;
+            // handshakes in a row that failed on a USB transfer error (not on the phone's answer)
+            let mut transfer_errors = 0;
             let result = loop {
                 host.log("Claiming usbmux interface");
                 let mut from_connect = false;
                 let reason: String = match claim(&usb_device).await {
                     Ok(iface) => {
                         host.log("Claimed usbmux interface");
-                        // like hdc's host: a halt left by an earlier session (on Windows it even survives closing
-                        // the device) would fail our very first transfer
-                        let halts = clear_halts(&usb_device, &iface).await;
+                        // a halt left by an earlier session (on Windows it may survive closing the device) is only
+                        // cleared when reopening alone didn't help: clearing a healthy pipe resets the phone's USB
+                        let halts = if transfer_errors >= CLEAR_HALT_AFTER_TRANSFER_ERRORS {
+                            clear_halts(&usb_device, &iface).await
+                        } else {
+                            "no clearHalt".to_owned()
+                        };
                         host.log(&format!(
                             "HDC interface {} alt {} ep in={} out={} packet={} (device {:04x}:{:04x} serial={}); {halts}",
                             iface.interface_number,
@@ -160,14 +175,19 @@ impl HarmonyDevice {
                             usb.clone(),
                             host.clone(),
                         );
-                        let this = HarmonyDevice { device, usb };
-                        this.spawn_reader(get(&options, "onClose"));
+                        let this = HarmonyDevice { device, usb, on_close: Rc::new(RefCell::new(JsValue::UNDEFINED)) };
+                        this.spawn_reader();
                         let remaining = (deadline - now()).max(1.0) as u64;
                         match this.device.connect(remaining, &abort).await {
-                            Ok(()) => break Ok(this),
+                            Ok(()) => {
+                                *this.on_close.borrow_mut() = get(&options, "onClose");
+                                break Ok(this);
+                            }
                             Err(e) => {
                                 from_connect = true;
-                                asked |= this.device.was_unauthorized();
+                                let unauthorized = this.device.was_unauthorized();
+                                asked |= unauthorized;
+                                transfer_errors = if unauthorized { 0 } else { transfer_errors + 1 };
                                 this.shutdown(&format!("{e:#}")).await;
                                 format!("{e:#}")
                             }
@@ -267,7 +287,7 @@ impl HarmonyDevice {
     }
 
     /// Bulk-IN pump: every chunk goes to the HDC session until the device or the session closes.
-    fn spawn_reader(&self, on_close: JsValue) {
+    fn spawn_reader(&self) {
         let this = self.clone();
         spawn_local(async move {
             let reason = loop {
@@ -290,6 +310,7 @@ impl HarmonyDevice {
                 this.device.host().log(&reason);
                 this.shutdown(&reason).await;
             }
+            let on_close = this.on_close.borrow().clone();
             if on_close.is_function() {
                 let _ = apply(&on_close, &JsValue::UNDEFINED, &[]);
             }

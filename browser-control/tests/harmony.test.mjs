@@ -44,13 +44,15 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
   // (on Windows a halted endpoint even stays halted across close/open, until clearHalt)
   let broken = startBroken; let unauthorized = 0; let cleared = 0;
   const challenge = "harmony-challenge-token-01234567";
+  // like the real phone: when the pipe breaks, the pending transferIn fails too
+  const breakPipe = () => { broken = true; for (const w of waiters.splice(0)) w.reject(new DOMException("Failed to execute 'transferIn' on 'USBDevice': A transfer error has occurred.", "NetworkError")); };
   const push = (bytes) => { const w = waiters.shift(); if (w) w.resolve(bytes); else inbox.push(bytes); };
   const reply = (hs, auth, buf) => push(frame(sessionId, 0, 1, protoEncode([[1, "OHOS HDC"], [2, auth], [3, hs[3]], [4, hs[4] || ""], [5, buf], [6, "Ver: 3.0.0e"]])));
   async function onMessage(channel, command, payload) {
@@ -102,14 +104,15 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
       interfaceClass: 0xff, interfaceSubclass: 0x50, interfaceProtocol: 0x01,
       endpoints: [{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 }, { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 }] }] }] }],
     async open() { opened = true; if (!haltSurvivesReopen) broken = false; stream = new Uint8Array(0); },
-    async clearHalt(direction) { if (direction === "out") { cleared++; if (clearHaltWorks) broken = false; } },
+    // a real phone's hdcd resets its USB function when a healthy pipe gets CLEAR_FEATURE(HALT)
+    async clearHalt(direction) { if (direction === "out") { cleared++; if (clearHaltResets && !broken) breakPipe(); else if (clearHaltWorks) broken = false; } },
     async close() { opened = false; for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
     async selectConfiguration(v) { this.configuration = this.configurations.find((c) => c.configurationValue === v); },
     async claimInterface(n) { claimed = n; },
     async releaseInterface() { claimed = null; },
     async transferOut(ep, data) {
       assert.equal(ep, 2);
-      if (broken) throw new DOMException("Failed to execute 'transferOut' on 'USBDevice': A transfer error has occurred.", "NetworkError");
+      if (broken) { breakPipe(); throw new DOMException("Failed to execute 'transferOut' on 'USBDevice': A transfer error has occurred.", "NetworkError"); }
       const bytes = new Uint8Array(data);
       const next = new Uint8Array(stream.length + bytes.length); next.set(stream); next.set(bytes, stream.length); stream = next;
       await parse(); return { status: "ok", bytesWritten: bytes.length };
@@ -176,14 +179,14 @@ test("HarmonyDevice reports a missing HDC interface without claiming anything", 
 });
 
 test("HarmonyDevice waits for the user to allow USB debugging, reopening the phone's reset USB", { timeout: 60000 }, async () => {
-  const { device, unauthorized, cleared } = fakeDevice({ layout, refuse: 1, haltSurvivesReopen: true });
+  const { device, unauthorized, cleared } = fakeDevice({ layout, refuse: 1 });
   const usb = { getDevices: async () => [device] };
   Object.defineProperty(globalThis.navigator, "usb", { value: usb, configurable: true });
   try {
     const logs = [];
     const harmony = await HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(m) });
     assert.equal(unauthorized(), 1);
-    assert.equal(cleared(), 2); // halts are cleared on every claim
+    assert.equal(cleared(), 0); // a healthy pipe is never cleared
     assert.equal(harmony.deviceName, "Mate70Pro");
     assert.ok(logs.some((m) => String(m).includes("允许 USB 调试")), logs.join("|"));
     assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
@@ -212,22 +215,37 @@ test("HarmonyDevice waits for the user to allow USB debugging, reopening the pho
 });
 
 test("HarmonyDevice recovers a USB pipe an earlier session left broken", { timeout: 60000 }, async () => {
-  // halted OUT endpoint that survives closing the device (Windows): cleared right after claiming
+  // a phone whose hdcd resets its USB on clearHalt (seen live): a fresh pipe is used as is
+  const phone = fakeDevice({ layout, clearHaltResets: true });
+  Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [phone.device] }, configurable: true });
+  const healthy = await HarmonyDevice.open(phone.device, { deviceId: "harmony:MATE70PRO" });
+  assert.equal(phone.cleared(), 0);
+  assert.equal((await healthy.execute({ op: "status" }, new AbortController().signal)).kind, "text");
+  await healthy.close();
+
+  // halted OUT endpoint that survives closing the device (Windows): cleared once reopening didn't help
   const halted = fakeDevice({ layout, startBroken: true, haltSurvivesReopen: true });
   Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [halted.device] }, configurable: true });
   try {
     const first = await HarmonyDevice.open(halted.device, { deviceId: "harmony:MATE70PRO" });
     assert.equal(first.deviceName, "Mate70Pro");
+    assert.equal(halted.cleared(), 1); // only after two plain reopens failed
     await first.close();
 
     // still open from an earlier session, with a pipe only reopening fixes: the failed handshake reopens it once
+    // (its pending read fails with the write: that is not an unplugged phone, onClose waits for a working session)
     const stuck = fakeDevice({ layout, startBroken: true, clearHaltWorks: false, startOpened: true });
     Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [stuck.device] }, configurable: true });
-    const logs = [];
-    const second = await HarmonyDevice.open(stuck.device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(String(m)) });
+    const logs = []; let closes = 0;
+    const second = await HarmonyDevice.open(stuck.device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(String(m)), onClose: () => closes++ });
     assert.equal(second.deviceName, "Mate70Pro");
     assert.ok(logs.some((m) => m.includes("reopening the device")), logs.join("|"));
+    assert.equal(stuck.cleared(), 0);
+    assert.equal(closes, 0);
+    assert.equal((await second.execute({ op: "status" }, new AbortController().signal)).kind, "text");
     await second.close();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(closes, 1);
 
     // a pipe that never recovers is reported with the browser's error after the bounded retries
     const dead = fakeDevice({ layout, startBroken: true, haltSurvivesReopen: true, clearHaltWorks: false });
