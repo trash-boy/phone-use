@@ -29,12 +29,10 @@ const MAX_OPEN_CHANNELS: usize = 32;
 /// Shown while the phone asks "Allow USB debugging?" (contains the key the page turns into its progress text).
 pub const UNAUTHORIZED_STATUS: &str = "请在鸿蒙手机上点击「允许 USB 调试」（建议勾选始终允许），允许后会自动连接…";
 
-/// How one handshake attempt ended (a hard failure goes through `Err`).
-enum Handshake {
-    Ready,
-    /// The daemon doesn't trust our key yet (`DAEMON_UNAUTH`): it is asking the user.
-    Unauthorized(String),
-}
+/// hdcd's answer while it shows "Allow USB debugging?" for our key. It then blocks until the user taps, and on
+/// "Allow" continues on this very session with an `AUTH_SIGNATURE` challenge (with "allow once" our key isn't even
+/// stored, so no other session would work); any other `DAEMON_UNAUTH` (refused, E000003…) is final.
+const ASKING_USER: &str = "[E000002]";
 
 /// Writes one USB bulk-OUT transfer. Called for each element of an encoded HDC message, in order; the session
 /// serialises messages so transfers of different messages never interleave.
@@ -148,7 +146,9 @@ pub(crate) struct State {
     ready: bool,
     closed: bool,
     unauthorized: bool,
-    ready_tx: Option<oneshot::Sender<Result<Handshake, String>>>,
+    /// the user (or the phone's policy) refused our key: final
+    refused: bool,
+    ready_tx: Option<oneshot::Sender<Result<(), String>>>,
     channels: HashMap<u32, PendingChannel>,
     next_channel: u32,
     pub(crate) abilities: HashMap<String, (String, Option<String>)>,
@@ -247,20 +247,14 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     /// USB soft reset + HDC handshake, then wait (up to `timeout_ms`) until the daemon accepts our key. A daemon
-    /// that doesn't know our key yet answers `DAEMON_UNAUTH` and shows "Allow USB debugging?": this session then
-    /// fails with [`Self::was_unauthorized`] set, and the caller retries with a freshly opened USB interface (the
-    /// daemon may reset its USB function, so the old pipe can't be reused). The caller's read loop must already be
-    /// feeding [`Self::feed`].
+    /// that doesn't know our key yet answers `[E000002] DAEMON_UNAUTH`, shows "Allow USB debugging?" and finishes
+    /// the authentication on this session once the user allows it, so we keep waiting here
+    /// ([`Self::was_unauthorized`] tells the caller the phone asked, should the USB link break meanwhile). The
+    /// caller's read loop must already be feeding [`Self::feed`].
     pub async fn connect(&self, timeout_ms: u64, abort: &Abort) -> Result<()> {
         self.set_status("正在与鸿蒙设备进行 HDC 握手…");
         match race(&self.0.host, timeout_ms, abort, self.handshake_once()).await {
-            Raced::Done(Ok(Handshake::Ready)) => Ok(()),
-            Raced::Done(Ok(Handshake::Unauthorized(msg))) => {
-                self.0.state.borrow_mut().unauthorized = true;
-                self.set_status(UNAUTHORIZED_STATUS);
-                self.fail(&msg);
-                Err(anyhow!(msg))
-            }
+            Raced::Done(Ok(())) => Ok(()),
             Raced::Done(Err(e)) => Err(e),
             Raced::TimedOut => {
                 self.fail("等待鸿蒙设备 HDC 握手与 USB 调试授权超时，请在手机弹窗点击允许后重试");
@@ -278,8 +272,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         self.0.state.borrow().unauthorized
     }
 
+    /// The phone refused our key (the user tapped "deny"): retrying won't help.
+    pub fn was_refused(&self) -> bool {
+        self.0.state.borrow().refused
+    }
+
     /// One handshake: reset the pipe's daemon session, say hello, wait for the daemon's verdict.
-    async fn handshake_once(&self) -> Result<Handshake> {
+    async fn handshake_once(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.0.state.borrow_mut().ready_tx = Some(tx);
         let hs = SessionHandShake {
@@ -297,7 +296,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .map_err(|e| e.context("HDC USB reset write"))?;
         self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await.map_err(|e| e.context("HDC handshake write"))?;
         match rx.await {
-            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(anyhow!(e)),
             Err(_) => Err(anyhow!("HarmonyOS session closed during handshake")),
         }
@@ -424,13 +423,24 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                     None => (hs.buf.clone(), String::new(), "SUCCESS".into()),
                 };
                 if auth_status == "DAEMON_UNAUTH" {
-                    // the phone is asking the user: `connect` reports it so the caller can reopen USB and retry
-                    let msg =
-                        if emg_msg.is_empty() { "鸿蒙设备尚未允许 USB 调试".to_owned() } else { emg_msg };
-                    if let Some(tx) = self.0.state.borrow_mut().ready_tx.take() {
-                        let _ = tx.send(Ok(Handshake::Unauthorized(msg)));
+                    if emg_msg.contains(ASKING_USER) {
+                        // the phone shows its dialog: the challenge follows on this session once the user allows
+                        self.0.state.borrow_mut().unauthorized = true;
+                        self.set_status(UNAUTHORIZED_STATUS);
+                        return Ok(());
                     }
-                    return Ok(());
+                    // refused (or not allowed at all): final, no point asking again
+                    {
+                        let mut st = self.0.state.borrow_mut();
+                        st.unauthorized = false;
+                        st.refused = true;
+                    }
+                    let msg = emg_msg.split_whitespace().collect::<Vec<_>>().join(" ");
+                    return self.handshake_failed(if msg.is_empty() {
+                        "鸿蒙手机拒绝了 USB 调试授权".to_owned()
+                    } else {
+                        format!("鸿蒙手机拒绝了 USB 调试授权：{msg}")
+                    });
                 }
                 let tx = {
                     let mut st = self.0.state.borrow_mut();
@@ -441,10 +451,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 };
                 self.set_status("HarmonyOS NEXT WebUSB HDC 已就绪");
                 if let Some(tx) = tx {
-                    let _ = tx.send(Ok(Handshake::Ready));
+                    let _ = tx.send(Ok(()));
                 }
             }
-            AUTH_FAIL => return self.handshake_failed(format!("鸿蒙 USB 调试授权被拒绝：{}", hs.buf)),
+            AUTH_FAIL => {
+                self.0.state.borrow_mut().refused = true;
+                return self.handshake_failed(format!("鸿蒙 USB 调试授权被拒绝：{}", hs.buf));
+            }
             other => return self.handshake_failed(format!("Unsupported HDC auth_type {other}")),
         }
         Ok(())

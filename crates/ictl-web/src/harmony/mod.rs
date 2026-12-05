@@ -121,9 +121,10 @@ impl HarmonyDevice {
     /// debugging"), and resolve to a ready device. `options`: `{deviceId: "harmony:<serial>", log?, signal?,
     /// onClose?}`; `onClose` runs once the USB link is gone.
     ///
-    /// A phone that doesn't trust the page's key yet answers the first handshake with "unauthorized" and asks the
-    /// user. It may reset its USB function meanwhile, so each retry releases the device, finds it again (it can
-    /// come back as a new `USBDevice`) and opens a fresh session, until the user allows it or the time is up.
+    /// A phone that doesn't trust the page's key yet answers "unauthorized" and asks the user; the session keeps
+    /// waiting, and the phone finishes the authentication on it once the user allows it (it ignores any other
+    /// handshake meanwhile). Should the USB link break while it asks, the device is found again (it can come back
+    /// as a new `USBDevice`) and a fresh session opened, until the user allows it or the time is up.
     pub fn open(usb_device: JsValue, options: JsValue) -> Promise {
         future_to_promise(async move {
             let device_id = text(&options, "deviceId");
@@ -185,6 +186,10 @@ impl HarmonyDevice {
                             }
                             Err(e) => {
                                 from_connect = true;
+                                if this.device.was_refused() {
+                                    this.shutdown(&format!("{e:#}")).await;
+                                    break Err(format!("{e:#}"));
+                                }
                                 let unauthorized = this.device.was_unauthorized();
                                 asked |= unauthorized;
                                 transfer_errors = if unauthorized { 0 } else { transfer_errors + 1 };
@@ -203,7 +208,7 @@ impl HarmonyDevice {
                     break Err("连接已取消".to_owned());
                 }
                 if asked {
-                    // an unanswered "Allow USB debugging": keep trying until the user allows it
+                    // the USB link broke while the phone asked "Allow USB debugging": reconnect until allowed
                     if now() >= deadline {
                         break Err(unauthorized_timeout(&reason));
                     }

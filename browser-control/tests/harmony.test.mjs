@@ -44,12 +44,12 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
   // (on Windows a halted endpoint even stays halted across close/open, until clearHalt)
-  let broken = startBroken; let unauthorized = 0; let cleared = 0;
+  let broken = startBroken; let unauthorized = 0; let cleared = 0; let asking = false;
   const challenge = "harmony-challenge-token-01234567";
   // like the real phone: when the pipe breaks, the pending transferIn fails too
   const breakPipe = () => { broken = true; for (const w of waiters.splice(0)) w.reject(new DOMException("Failed to execute 'transferIn' on 'USBDevice': A transfer error has occurred.", "NetworkError")); };
@@ -57,6 +57,8 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
   const reply = (hs, auth, buf) => push(frame(sessionId, 0, 1, protoEncode([[1, "OHOS HDC"], [2, auth], [3, hs[3]], [4, hs[4] || ""], [5, buf], [6, "Ver: 3.0.0e"]])));
   async function onMessage(channel, command, payload) {
     if (command === 1) {
+      // like hdcd, blocked on its "Allow USB debugging?" dialog: other handshakes go unanswered
+      if (asking) return;
       const hs = protoDecode(payload); sessionId = hs[3];
       const auth = hs[2] || 0;
       if (auth === 0) reply(hs, 3, tlv([["authtype", "1"]]));
@@ -65,8 +67,18 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
         const der = Buffer.from(pem.replace(/-----[^-]+-----|\s/g, ""), "base64");
         publicKey = await crypto.subtle.importKey("spki", der, { name: "RSA-PSS", hash: "SHA-512" }, false, ["verify"]);
         if (refuse > 0) {
-          refuse--; unauthorized++; broken = true;
+          refuse--; unauthorized++;
           reply(hs, 4, tlv([["emgmsg", "[E000002]:The device unauthorized."], ["daemonauthstatus", "DAEMON_UNAUTH"]]));
+          if (resetOnAsk) setTimeout(breakPipe, 10); // its USB resets while it asks (the user then allows for ever)
+          else if (answer !== "never") {
+            // the user taps: hdcd goes on with this very session
+            asking = true;
+            setTimeout(() => {
+              asking = false;
+              if (answer === "allow") reply(hs, 2, challenge);
+              else reply(hs, 4, tlv([["emgmsg", "[E000003]:The device unauthorized. The user denied the access."], ["daemonauthstatus", "DAEMON_UNAUTH"]]));
+            }, 100);
+          } else asking = true;
         } else reply(hs, 2, challenge);
       } else if (auth === 2) {
         const ok = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 64 }, publicKey, Buffer.from(hs[5], "base64"), enc.encode(challenge));
@@ -178,7 +190,7 @@ test("HarmonyDevice reports a missing HDC interface without claiming anything", 
   await assert.rejects(HarmonyDevice.open(device, { deviceId: "android:X" }), /Invalid HarmonyOS device id/);
 });
 
-test("HarmonyDevice waits for the user to allow USB debugging, reopening the phone's reset USB", { timeout: 60000 }, async () => {
+test("HarmonyDevice waits on the same session for the user to allow USB debugging", { timeout: 60000 }, async () => {
   const { device, unauthorized, cleared } = fakeDevice({ layout, refuse: 1 });
   const usb = { getDevices: async () => [device] };
   Object.defineProperty(globalThis.navigator, "usb", { value: usb, configurable: true });
@@ -187,13 +199,21 @@ test("HarmonyDevice waits for the user to allow USB debugging, reopening the pho
     const harmony = await HarmonyDevice.open(device, { deviceId: "harmony:MATE70PRO", log: (m) => logs.push(m) });
     assert.equal(unauthorized(), 1);
     assert.equal(cleared(), 0); // a healthy pipe is never cleared
+    assert.ok(!logs.some((m) => String(m).includes("reconnecting")), logs.join("|")); // no new session while it asks
     assert.equal(harmony.deviceName, "Mate70Pro");
     assert.ok(logs.some((m) => String(m).includes("允许 USB 调试")), logs.join("|"));
     assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
     await harmony.close();
 
-    // the phone comes back as a new USBDevice (same serial) after resetting its USB function
-    const first = fakeDevice({ layout, refuse: 1 });
+    // the user refuses: reported at once
+    const denied = fakeDevice({ layout, refuse: 1, answer: "deny" });
+    Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [denied.device] }, configurable: true });
+    const started = Date.now();
+    await assert.rejects(HarmonyDevice.open(denied.device, { deviceId: "harmony:MATE70PRO" }), /拒绝.*E000003/);
+    assert.ok(Date.now() - started < 3000);
+
+    // the phone resets its USB while asking and comes back as a new USBDevice (same serial)
+    const first = fakeDevice({ layout, refuse: 1, resetOnAsk: true });
     const again = fakeDevice({ layout });
     Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [again.device] }, configurable: true });
     const reenumerated = await HarmonyDevice.open(first.device, { deviceId: "harmony:MATE70PRO" });
@@ -204,7 +224,7 @@ test("HarmonyDevice waits for the user to allow USB debugging, reopening the pho
     assert.equal(again.device.opened, false);
 
     // cancelling while the phone still asks stops waiting
-    const { device: asking } = fakeDevice({ layout, refuse: 1000 });
+    const { device: asking } = fakeDevice({ layout, refuse: 1000, answer: "never" });
     Object.defineProperty(globalThis.navigator, "usb", { value: { getDevices: async () => [asking] }, configurable: true });
     const abort = new AbortController();
     setTimeout(() => abort.abort(), 500);

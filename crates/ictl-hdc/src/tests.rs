@@ -61,12 +61,15 @@ fn layout() -> Vec<u8> {
 
 /// A simulated HarmonyOS NEXT hdcd: AUTH_NONE → AUTH_PUBLICKEY (TLV authtype=1) → verifies the RSA-PSS-SHA512
 /// signature → AUTH_OK, then answers shell commands. Commands containing `hang` never complete. The first
-/// `refuse_first` public keys are answered like a phone still showing "Allow USB debugging?" (`DAEMON_UNAUTH`).
+/// `refuse_first` public keys are answered like a real hdcd showing "Allow USB debugging?": `[E000002]
+/// DAEMON_UNAUTH`, then (after the user's tap) the `AUTH_SIGNATURE` challenge on the same session when `allow`,
+/// else `[E000003]` (refused).
 fn spawn_daemon(
     dev: Dev,
     mut out: mpsc::UnboundedReceiver<Vec<u8>>,
     seen: Rc<RefCell<Vec<String>>>,
     mut refuse_first: usize,
+    allow: bool,
 ) {
     tokio::task::spawn_local(async move {
         let mut dec = UsbStreamDecoder::default();
@@ -102,10 +105,7 @@ fn spawn_daemon(
                                 let (host, pem) = hs.buf.split_once('\x0C').expect("hostname\\x0Cpem");
                                 assert_eq!(host, "phone-use");
                                 client_pubkey = Some(RsaPublicKey::from_public_key_pem(pem).unwrap());
-                                if refuse_first > 0 {
-                                    refuse_first -= 1;
-                                    seen.borrow_mut().push("unauthorized".into());
-                                    let emg = "[E000002]:The device unauthorized.";
+                                let unauth = |emg: &str| {
                                     reply(
                                         AUTH_OK,
                                         format!(
@@ -117,6 +117,20 @@ fn spawn_daemon(
                                             "13"
                                         ),
                                     )
+                                };
+                                if refuse_first > 0 {
+                                    refuse_first -= 1;
+                                    seen.borrow_mut().push("unauthorized".into());
+                                    let asking = unauth("[E000002]:The device unauthorized.");
+                                    send(dev.clone(), 0, CMD_KERNEL_HANDSHAKE, asking.encode()).await;
+                                    send(dev.clone(), 0, CMD_KERNEL_CHANNEL_CLOSE, vec![1]).await;
+                                    // the user looks at the dialog for a moment
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                    if allow {
+                                        reply(AUTH_SIGNATURE, challenge.into())
+                                    } else {
+                                        unauth("[E000003]:The device unauthorized. The user denied the access.")
+                                    }
                                 } else {
                                     reply(AUTH_SIGNATURE, challenge.into())
                                 }
@@ -170,7 +184,7 @@ async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
     let key = HdcKeypair::generate(2048).unwrap();
     let dev = HdcDevice::new("harmony:MATE70PRO".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
     let seen = Rc::new(RefCell::new(Vec::new()));
-    spawn_daemon(dev.clone(), rx, seen.clone(), 0);
+    spawn_daemon(dev.clone(), rx, seen.clone(), 0, true);
     dev.connect(5000, &Abort::new()).await.expect("HDC handshake");
     assert!(dev.is_ready());
     assert_eq!(dev.device_name(), "Mate70Pro");
@@ -321,26 +335,26 @@ fn abort_and_timeout_retire_shell_channels() {
 }
 
 #[test]
-fn unauthorized_phone_fails_the_session_so_the_page_can_reopen_usb() {
+fn unauthorized_phone_finishes_authentication_on_the_same_session_once_the_user_allows() {
     local(async {
         let key = HdcKeypair::generate(2048).unwrap();
-        // first USB session: the phone doesn't trust the key yet and asks the user
+        // the phone doesn't trust the key yet, asks the user, who allows it: same session, no reconnect
         let (tx, rx) = mpsc::unbounded();
         let dev = HdcDevice::new("harmony:NEW".into(), 512, key.clone(), ChanTransport(tx), TokioHost(Instant::now()));
         let seen = Rc::new(RefCell::new(Vec::new()));
-        spawn_daemon(dev.clone(), rx, seen.clone(), 1);
-        let err = dev.connect(5000, &Abort::new()).await.unwrap_err().to_string();
-        assert!(err.contains("E000002"), "{err}");
-        assert!(dev.was_unauthorized());
-        assert!(dev.is_closed());
-        // after the user allowed it, a fresh session with the same key connects
-        let (tx, rx) = mpsc::unbounded();
-        let dev = HdcDevice::new("harmony:NEW".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
-        spawn_daemon(dev.clone(), rx, seen.clone(), 0);
+        spawn_daemon(dev.clone(), rx, seen.clone(), 1, true);
         dev.connect(5000, &Abort::new()).await.expect("connects once the user allowed it");
         assert!(dev.is_ready());
-        assert!(!dev.was_unauthorized());
+        assert!(dev.was_unauthorized());
         assert_eq!(seen.borrow().iter().filter(|s| *s == "unauthorized").count(), 1);
+        // the user refuses: reported at once, and not as "still asking"
+        let (tx, rx) = mpsc::unbounded();
+        let dev = HdcDevice::new("harmony:NEW".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+        spawn_daemon(dev.clone(), rx, seen.clone(), 1, false);
+        let err = dev.connect(5000, &Abort::new()).await.unwrap_err().to_string();
+        assert!(err.contains("拒绝") && err.contains("E000003"), "{err}");
+        assert!(!dev.was_unauthorized());
+        assert!(dev.is_closed());
     });
 }
 
