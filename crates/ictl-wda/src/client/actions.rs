@@ -13,8 +13,7 @@ impl<T: Transport> WdaClient<T> {
     ///
     /// 和 `/wda/tap` 一样不等点击引起的动画结束，调用方要看结果就再截图
     pub async fn tap(&mut self, x: f64, y: f64) -> Result<()> {
-        let quick = self.quick();
-        self.quick_gesture(&tap_steps(x, y, TAP_PRESS_MS), quick).await
+        self.quick_gesture(&tap_steps(x, y, TAP_PRESS_MS), IdleSettings::NO_COOL_OFF).await
     }
 
     /// 依次点几个点，一个手势（[`tap_sequence_body`]）：同一个键盘、键盘上连按时用。分开点每下都要等界面空闲，
@@ -22,30 +21,26 @@ impl<T: Transport> WdaClient<T> {
     /// 所以只给点的时候布局不变的一串点用
     pub async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<()> {
         let body = tap_sequence_body(points, TAP_PRESS_MS, SEQUENCE_GAP_MS);
-        let quick = self.quick();
-        self.quick_actions(body, quick).await
+        self.quick_actions(body, IdleSettings::NO_COOL_OFF).await
     }
 
     /// 同一点连点 `count` 下（双击、「短时间内连点 N 下」的隐藏入口），一个 actions 手势，每下之间停
     /// [`MULTI_TAP_GAP_MS`]。分开点每下都要等界面空闲（约 0.6 秒），`iphone_batch` 连点 5 下约 2.9 秒，赶不上这类入口的时间窗
     pub async fn multi_tap(&mut self, x: f64, y: f64, count: u32) -> Result<()> {
         let steps = multi_tap_steps(x, y, count, TAP_PRESS_MS, MULTI_TAP_GAP_MS);
-        let quick = self.quick();
-        self.quick_gesture(&steps, quick).await
+        self.quick_gesture(&steps, IdleSettings::NO_COOL_OFF).await
     }
 
     /// 长按：按下、停 `seconds` 秒、抬起，一个 actions 手势。`/wda/touchAndHold` 前后都等界面空闲，
     /// 真机上主屏长按图标 1.2 秒要约 12 秒才返回。等待设置同 [`Self::tap`]
     pub async fn touch_and_hold(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {
-        let quick = self.quick();
-        self.quick_gesture(&tap_steps(x, y, (seconds * 1000.0) as u64), quick).await
+        self.quick_gesture(&tap_steps(x, y, (seconds * 1000.0) as u64), IdleSettings::NO_COOL_OFF).await
     }
 
     /// 滑动：一个 actions 手势，期间用 [`IdleSettings::NO_COOL_OFF`]。做完时列表可能还在惯性滚动，
     /// 要看结果的调用方自己等界面稳定
     pub async fn swipe(&mut self, from: (f64, f64), to: (f64, f64), ms: u64) -> Result<()> {
-        let quick = self.quick();
-        self.quick_gesture(&swipe_steps(from, to, ms), quick).await
+        self.quick_gesture(&swipe_steps(from, to, ms), IdleSettings::NO_COOL_OFF).await
     }
 
     /// The MJPEG stream (the live viewer) at up to `MJPEG_FPS` frames a second instead of WDA's 10, at full size
@@ -58,7 +53,7 @@ impl<T: Transport> WdaClient<T> {
         self.fast_stream = true;
     }
 
-    /// Keeps WDA from waiting for the app ([`IdleSettings::NO_WAIT`]) for good instead of only around each gesture and
+    /// Keeps WDA's idle waits short ([`IdleSettings::NO_COOL_OFF`]) for good instead of only around each gesture and
     /// poll: for a caller that judges itself when the screen has settled (it reads the screen again until it stops
     /// changing). Switching to and back cost two round trips of 0.3 to 1 s each per gesture and per settle over the
     /// browser's WebUSB. WDA's other reads then don't wait for the app to go idle either (at most 1 s)
@@ -66,16 +61,10 @@ impl<T: Transport> WdaClient<T> {
         self.stay_quick = true;
     }
 
-    /// The idle settings during gestures and polls: none at all when the caller judges the screen itself
-    /// ([`Self::stay_quick`]), else [`IdleSettings::NO_COOL_OFF`]
-    fn quick(&self) -> IdleSettings {
-        if self.stay_quick { IdleSettings::NO_WAIT } else { IdleSettings::NO_COOL_OFF }
-    }
-
     /// What the idle settings go back to after a gesture or a poll
     async fn idle_after(&mut self) -> Result<IdleSettings> {
         if self.stay_quick {
-            return Ok(IdleSettings::NO_WAIT);
+            return Ok(IdleSettings::NO_COOL_OFF);
         }
         self.baseline().await
     }
@@ -85,7 +74,7 @@ impl<T: Transport> WdaClient<T> {
     /// `hold_ms` > 0 holds the finger still at `from` first ([`drag_steps`])
     pub async fn swipe_into_polling(&mut self, from: (f64, f64), to: (f64, f64), hold_ms: u64, ms: u64) -> Result<()> {
         self.idle_after().await.map_err(WdaError::before_input)?;
-        self.set_idle_settings(self.quick()).await.map_err(WdaError::before_input)?;
+        self.set_idle_settings(IdleSettings::NO_COOL_OFF).await.map_err(WdaError::before_input)?;
         let r = self.actions(&drag_steps(from, to, hold_ms, ms)).await;
         if r.is_err() {
             self.end_polling().await;
@@ -97,12 +86,15 @@ impl<T: Transport> WdaClient<T> {
     /// 用完调 [`Self::end_polling`] 恢复
     pub async fn begin_polling(&mut self) -> Result<()> {
         self.idle_after().await?;
-        self.set_idle_settings(self.quick()).await
+        self.set_idle_settings(IdleSettings::NO_COOL_OFF).await
     }
 
     pub async fn end_polling(&mut self) {
-        let b =
-            if self.stay_quick { IdleSettings::NO_WAIT } else { self.idle_baseline.unwrap_or(IdleSettings::DEFAULT) };
+        let b = if self.stay_quick {
+            IdleSettings::NO_COOL_OFF
+        } else {
+            self.idle_baseline.unwrap_or(IdleSettings::DEFAULT)
+        };
         if let Err(e) = self.set_idle_settings(b).await {
             tracing::warn!(
                 "{}",
@@ -121,9 +113,7 @@ impl<T: Transport> WdaClient<T> {
         }
         // 上次没恢复成功的话读到的就是调小的值：按 WDA 默认值算
         let b = match self.idle_settings().await? {
-            s if s == IdleSettings::QUICK || s == IdleSettings::NO_COOL_OFF || s == IdleSettings::NO_WAIT => {
-                IdleSettings::DEFAULT
-            }
+            s if s == IdleSettings::QUICK || s == IdleSettings::NO_COOL_OFF => IdleSettings::DEFAULT,
             s => s,
         };
         self.idle_baseline = Some(b);
@@ -136,7 +126,7 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn quick_actions(&mut self, body: Value, during: IdleSettings) -> Result<()> {
-        let after = if self.stay_quick && during == IdleSettings::NO_WAIT {
+        let after = if self.stay_quick && during == IdleSettings::NO_COOL_OFF {
             during
         } else {
             self.baseline().await.map_err(WdaError::before_input)?

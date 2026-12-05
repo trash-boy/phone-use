@@ -206,13 +206,6 @@ async fn gestures_keep_wda_quick_and_the_orientation() {
     assert_eq!(w.count("POST", "/actions"), 6);
     assert_eq!(w.count("POST", "/appium/settings"), settings, "set once");
     assert_eq!(w.count("GET", "/appium/settings"), 0, "no baseline to go back to");
-    // the executor judges the screen itself: WDA doesn't wait for the app (a coasting list) at all
-    let idle: Vec<_> = w
-        .bodies("/appium/settings")
-        .into_iter()
-        .filter_map(|b| b["settings"].get("waitForIdleTimeout").cloned())
-        .collect();
-    assert!(!idle.is_empty() && idle.iter().all(|t| t == 0.0), "{idle:?}");
     assert_eq!(w.count("GET", "/orientation"), orientations);
     // another app in front may be turned: the next screenshot asks again
     run(&mut e, Request::PressButton { button: "home".into() }).await;

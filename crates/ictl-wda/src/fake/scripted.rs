@@ -51,8 +51,6 @@ struct Rule {
 struct Script {
     rules: Vec<Rule>,
     seen: Vec<(String, String)>,
-    /// The JSON bodies sent, with their paths
-    bodies: Vec<(String, serde_json::Value)>,
     /// MJPEG 单帧：None 是不支持（走普通截图），Some(Err) 是读帧失败
     jpeg: Option<Result<Vec<u8>, ErrorKind>>,
     jpeg_reads: usize,
@@ -94,11 +92,6 @@ impl ScriptedWda {
     /// 收到过几次 `method` 且路径以 `prefix` 开头的请求
     pub fn count(&self, method: &str, prefix: &str) -> usize {
         self.0.lock().unwrap().seen.iter().filter(|(m, p)| m == method && p.starts_with(prefix)).count()
-    }
-
-    /// The JSON bodies sent to paths starting with `prefix`, in order
-    pub fn bodies(&self, prefix: &str) -> Vec<serde_json::Value> {
-        self.0.lock().unwrap().bodies.iter().filter(|(p, _)| p.starts_with(prefix)).map(|(_, b)| b.clone()).collect()
     }
 
     pub fn jpeg_reads(&self) -> usize {
@@ -148,12 +141,9 @@ impl Transport for ScriptedWda {
         &self,
         method: &str,
         path: &str,
-        body: Option<Vec<u8>>,
+        _body: Option<Vec<u8>>,
         timeout: Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
-        if let Some(body) = body.as_deref().and_then(|b| serde_json::from_slice(b).ok()) {
-            self.0.lock().unwrap().bodies.push((strip_session(path), body));
-        }
         match self.reply(method, path) {
             Reply::Json(status, v) => Ok((status, v.to_string().into_bytes())),
             Reply::Fail(kind) => Err(std::io::Error::new(kind, format!("fake {kind:?}: {method} {path}"))),

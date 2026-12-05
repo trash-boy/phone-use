@@ -165,10 +165,6 @@ impl IdleSettings {
     /// - 上下滑 0.3 秒：冷却 0 约 1.0 秒；默认 2 秒约 3 秒；0.2～1.5 秒反而要 18～19 秒（惯性滚动期间一直等）
     /// - 滑完马上读元素树：冷却 0 约 0.2 秒；默认约 2.2 秒；0.2 秒要约 18 秒
     pub const NO_COOL_OFF: Self = Self { wait_for_idle_timeout: 1.0, animation_cool_off_timeout: 0.0 };
-    /// No waiting for the app at all, for a caller that judges itself when the screen has settled
-    /// ([`WdaClient::stay_quick`]): a swipe otherwise waited out most of `NO_COOL_OFF`'s second while the list still
-    /// coasted (0.9 s for a 0.35 s gesture over the browser's WebUSB)
-    pub const NO_WAIT: Self = Self { wait_for_idle_timeout: 0.0, animation_cool_off_timeout: 0.0 };
 }
 
 /// 读元素树时 WDA 快照的上限：appium settings 的 `snapshotMaxDepth`、`snapshotMaxChildren`，新会话重置成 WDA 的默认
