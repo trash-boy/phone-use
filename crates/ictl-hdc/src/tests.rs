@@ -60,8 +60,14 @@ fn layout() -> Vec<u8> {
 }
 
 /// A simulated HarmonyOS NEXT hdcd: AUTH_NONE → AUTH_PUBLICKEY (TLV authtype=1) → verifies the RSA-PSS-SHA512
-/// signature → AUTH_OK, then answers shell commands. Commands containing `hang` never complete.
-fn spawn_daemon(dev: Dev, mut out: mpsc::UnboundedReceiver<Vec<u8>>, seen: Rc<RefCell<Vec<String>>>) {
+/// signature → AUTH_OK, then answers shell commands. Commands containing `hang` never complete. The first
+/// `refuse_first` public keys are answered like a phone still showing "Allow USB debugging?" (`DAEMON_UNAUTH`).
+fn spawn_daemon(
+    dev: Dev,
+    mut out: mpsc::UnboundedReceiver<Vec<u8>>,
+    seen: Rc<RefCell<Vec<String>>>,
+    mut refuse_first: usize,
+) {
     tokio::task::spawn_local(async move {
         let mut dec = UsbStreamDecoder::default();
         let mut client_pubkey: Option<RsaPublicKey> = None;
@@ -96,7 +102,24 @@ fn spawn_daemon(dev: Dev, mut out: mpsc::UnboundedReceiver<Vec<u8>>, seen: Rc<Re
                                 let (host, pem) = hs.buf.split_once('\x0C').expect("hostname\\x0Cpem");
                                 assert_eq!(host, "phone-use");
                                 client_pubkey = Some(RsaPublicKey::from_public_key_pem(pem).unwrap());
-                                reply(AUTH_SIGNATURE, challenge.into())
+                                if refuse_first > 0 {
+                                    refuse_first -= 1;
+                                    seen.borrow_mut().push("unauthorized".into());
+                                    let emg = "[E000002]:The device unauthorized.";
+                                    reply(
+                                        AUTH_OK,
+                                        format!(
+                                            "{:<16}{:<16}{}{:<16}{:<16}DAEMON_UNAUTH",
+                                            TAG_EMGMSG,
+                                            emg.len(),
+                                            emg,
+                                            TAG_DAEMON_AUTHSTATUS,
+                                            "13"
+                                        ),
+                                    )
+                                } else {
+                                    reply(AUTH_SIGNATURE, challenge.into())
+                                }
                             }
                             AUTH_SIGNATURE => {
                                 let sig = base64::engine::general_purpose::STANDARD.decode(&hs.buf).unwrap();
@@ -147,7 +170,7 @@ async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
     let key = HdcKeypair::generate(2048).unwrap();
     let dev = HdcDevice::new("harmony:MATE70PRO".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
     let seen = Rc::new(RefCell::new(Vec::new()));
-    spawn_daemon(dev.clone(), rx, seen.clone());
+    spawn_daemon(dev.clone(), rx, seen.clone(), 0);
     dev.connect(5000, &Abort::new()).await.expect("HDC handshake");
     assert!(dev.is_ready());
     assert_eq!(dev.device_name(), "Mate70Pro");
@@ -294,6 +317,57 @@ fn abort_and_timeout_retire_shell_channels() {
         assert_eq!(dev.exec_shell_text("echo ok", 2000, &Abort::new()).await.unwrap(), "ok\n");
         // An aborted signal stops a request before anything is sent.
         assert_eq!(dev.execute(json!({"op":"press_button","button":"home"}), &abort).await["kind"], "error");
+    });
+}
+
+#[test]
+fn unauthorized_phone_is_retried_until_the_user_allows_it() {
+    local(async {
+        let (tx, rx) = mpsc::unbounded();
+        let key = HdcKeypair::generate(2048).unwrap();
+        let dev = HdcDevice::new("harmony:NEW".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        spawn_daemon(dev.clone(), rx, seen.clone(), 2);
+        dev.connect(5000, &Abort::new()).await.expect("connects once the user allows");
+        assert!(dev.is_ready());
+        assert_eq!(seen.borrow().iter().filter(|s| *s == "unauthorized").count(), 2);
+        assert_eq!(dev.exec_shell_text("echo ok", 2000, &Abort::new()).await.unwrap(), "ok\n");
+    });
+}
+
+#[test]
+fn unauthorized_phone_times_out_with_a_hint_and_cancel_stops_waiting() {
+    local(async {
+        let (tx, rx) = mpsc::unbounded();
+        let dev = HdcDevice::new(
+            "harmony:NEW".into(),
+            512,
+            HdcKeypair::generate(1024).unwrap(),
+            ChanTransport(tx),
+            TokioHost(Instant::now()),
+        );
+        spawn_daemon(dev.clone(), rx, Rc::new(RefCell::new(Vec::new())), usize::MAX);
+        let err = dev.connect(200, &Abort::new()).await.unwrap_err().to_string();
+        assert!(err.contains("允许"), "{err}");
+        assert!(dev.is_closed());
+
+        let (tx, rx) = mpsc::unbounded();
+        let dev = HdcDevice::new(
+            "harmony:NEW".into(),
+            512,
+            HdcKeypair::generate(1024).unwrap(),
+            ChanTransport(tx),
+            TokioHost(Instant::now()),
+        );
+        spawn_daemon(dev.clone(), rx, Rc::new(RefCell::new(Vec::new())), usize::MAX);
+        let abort = Abort::new();
+        let waiting = {
+            let (dev, abort) = (dev.clone(), abort.clone());
+            tokio::task::spawn_local(async move { dev.connect(10_000, &abort).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        abort.abort();
+        assert!(waiting.await.unwrap().unwrap_err().to_string().contains("取消"));
     });
 }
 
