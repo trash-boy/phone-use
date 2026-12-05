@@ -17,6 +17,7 @@ mod chat;
 mod connect;
 mod console;
 mod device;
+mod fleet;
 mod icons;
 mod login;
 mod mcp;
@@ -62,7 +63,13 @@ pub fn mount(options: JsValue) -> Result<(), JsValue> {
         .get_element_by_id("root")
         .ok_or_else(|| error("Missing #root"))?
         .dyn_into::<web_sys::HtmlElement>()?;
-    leptos::mount::mount_to(root, move || view! { <App options=options.clone() /> }).forget();
+    // `/console`: the fleet console (every phone, the controller token); anything else: the device workbench
+    let path = text(&get(&global(), "location"), "pathname");
+    if path == "/console" || path.starts_with("/console/") {
+        leptos::mount::mount_to(root, move || view! { <fleet::FleetApp /> }).forget();
+    } else {
+        leptos::mount::mount_to(root, move || view! { <App options=options.clone() /> }).forget();
+    }
     Ok(())
 }
 
@@ -126,6 +133,10 @@ fn Workspace(c: Console) -> impl IntoView {
                     <span class="status-text">{move || d.state.with(|s| s.label())}</span>
                 </span>
                 <div class="topbar-actions">
+                    <a class="button ghost" href="/console" aria-label="总控台">
+                        <Icon name="grid" />
+                        <span class="hide-narrow">"总控台"</span>
+                    </a>
                     <button
                         class="button ghost"
                         aria-label="连接外部 AI"

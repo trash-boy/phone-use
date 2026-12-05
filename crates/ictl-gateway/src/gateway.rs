@@ -44,6 +44,9 @@ pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
 
 /// How long a new task waits for commands already running on its session before it is refused
 const TASK_ADMISSION_WAIT: Duration = Duration::from_secs(10);
+/// Latest task steps and MCP calls a fleet console card shows.
+const FLEET_STEPS: usize = 4;
+const FLEET_MCP_EVENTS: usize = 6;
 
 pub struct Config {
     pub token: String,
@@ -232,6 +235,65 @@ impl Gateway {
             self.registry.lock().await.sessions.values().filter(|s| !s.cancel.is_cancelled()).cloned().collect();
         sessions.sort_by(|a, b| a.id.cmp(&b.id));
         sessions
+    }
+    /// Every connected device for the fleet console (`GET /api/fleet`).
+    pub(crate) async fn fleet(&self) -> Value {
+        let mut devices = Vec::new();
+        for s in self.active_sessions().await {
+            devices.push(s.fleet_card().await);
+        }
+        json!({ "devices": devices })
+    }
+    /// Start the same natural-language task on several devices at once (`POST /api/fleet/tasks`):
+    /// `{"sessions": [...], "instruction": "...", "model"?: "...", "autoConfirm"?: bool}`. Each device's AI runs it on
+    /// its own; one device refusing (busy, not ready) doesn't stop the others.
+    pub(crate) async fn fleet_tasks(&self, input: Value) -> Result<Value> {
+        let fields = input.as_object().ok_or_else(|| ApiError::new(400, "Invalid fleet task request"))?;
+        let instruction = input["instruction"].as_str().unwrap_or("").trim().to_owned();
+        let ids: Vec<String> = input["sessions"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        if fields.keys().any(|k| !["sessions", "instruction", "model", "autoConfirm"].contains(&k.as_str()))
+            || instruction.is_empty()
+            || instruction.chars().count() > 4000
+            || ids.is_empty()
+            || ids.len() > 64
+            || ids.len() != input["sessions"].as_array().map_or(0, Vec::len)
+            || input.get("autoConfirm").is_some_and(|v| !v.is_boolean())
+        {
+            return Err(ApiError::new(400, "Invalid fleet task request"));
+        }
+        let model = self.model.select(input.get("model")).await?;
+        let auto_confirm = input["autoConfirm"] == true;
+        let sessions = {
+            let registry = self.registry.lock().await;
+            ids.iter().map(|id| (id.clone(), registry.sessions.get(id).cloned())).collect::<Vec<_>>()
+        };
+        let starts = sessions.into_iter().map(|(id, session)| {
+            let (instruction, model) = (instruction.clone(), model.clone());
+            async move {
+                let started = async {
+                    let s = session
+                        .filter(|s| !s.cancel.is_cancelled())
+                        .ok_or_else(|| ApiError::new(404, "Session not found"))?;
+                    s.ready().await?;
+                    s.tasks.start(s.clone(), &instruction, model, Vec::new(), auto_confirm).await
+                }
+                .await;
+                eprintln!(
+                    "{} event=fleet_task session={id} ok={}{}",
+                    chrono::Utc::now().to_rfc3339(),
+                    started.is_ok(),
+                    started.as_ref().err().map(|e| format!(" error={:?}", e.message)).unwrap_or_default()
+                );
+                match started {
+                    Ok(task) => json!({"session": id, "ok": true, "task": task}),
+                    Err(e) => json!({"session": id, "ok": false, "status": e.status, "error": e.message}),
+                }
+            }
+        });
+        Ok(json!({ "results": futures_util::future::join_all(starts).await }))
     }
     pub(crate) async fn list_sessions(&self) -> Vec<SessionSummary> {
         let sessions = self.active_sessions().await;
@@ -840,6 +902,45 @@ impl Session {
             Some(CapturedScreen { at: Instant::now(), fresh: true, image: preview, jpeg: jpeg.clone() });
         Ok(Output { value: result, jpeg })
     }
+    /// One device for the fleet console: identity, state, the task with only its latest steps, pending MCP takeover
+    /// and recent MCP calls, and whether a captured frame exists (read with `frame.jpg`, never captured for it).
+    async fn fleet_card(&self) -> Value {
+        let summary = self.summary().await;
+        let mut task = self.tasks.snapshot().await;
+        if let Some(steps) = task.get_mut("steps").and_then(Value::as_array_mut) {
+            let keep = steps.len().saturating_sub(FLEET_STEPS);
+            steps.drain(..keep);
+            for step in steps.iter_mut() {
+                // results can be long (element lists, page text): the card shows the action and its reason
+                if let Some(step) = step.as_object_mut() {
+                    step.remove("result");
+                    step.remove("timings");
+                }
+            }
+        }
+        let mut mcp = self.mcp_activity.snapshot().await;
+        if let Some(events) = mcp.get_mut("events").and_then(Value::as_array_mut) {
+            let keep = events.len().saturating_sub(FLEET_MCP_EVENTS);
+            events.drain(..keep);
+        }
+        let frame = self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.as_ref().map(|_| f.at));
+        json!({
+            "id": self.id,
+            "deviceId": self.device.serial_number,
+            "platform": self.device.platform,
+            "productName": self.device.product_name,
+            "state": summary.state,
+            "ready": summary.ready,
+            "busy": summary.busy,
+            "task": task,
+            "mcpActivity": mcp,
+            "frameAgeMs": frame.map(|at| at.elapsed().as_millis() as u64),
+        })
+    }
+    /// The latest captured frame, without asking the phone for a new one.
+    async fn cached_frame(&self) -> Option<Arc<[u8]>> {
+        self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.clone())
+    }
     async fn snapshot(&self) -> Value {
         let device = match self.controller.get() {
             Some(c) => c.snapshot(),
@@ -1198,6 +1299,19 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return crate::mcp::serve_http(&g.mcp, request).await;
     }
+    if path == "/api/fleet" || path == "/api/fleet/tasks" {
+        if !equal(&token, &g.config.token) {
+            return Err(ApiError::new(401, "Authentication required"));
+        }
+        return match (method, path.as_str()) {
+            (Method::GET, "/api/fleet") => Ok(reply(200, g.fleet().await)),
+            (Method::POST, "/api/fleet/tasks") => {
+                let input = body_with_limit(request, 32 * 1024).await?;
+                Ok(reply(200, g.fleet_tasks(input).await?))
+            }
+            _ => Err(ApiError::new(404, "Route not found")),
+        };
+    }
     if method == Method::GET && path == "/api/sessions" {
         if !equal(&token, &g.config.token) {
             return Err(ApiError::new(401, "Authentication required"));
@@ -1268,9 +1382,15 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return s.attachments.serve(key).await;
     }
-    let admin_takeover_access =
-        method == Method::POST && matches!(route, ["takeover", _, "resume"]) && equal(&token, &g.config.token);
-    if s.cancel.is_cancelled() || (!admin_takeover_access && !equal(&token, &s.token)) {
+    // the controller token (fleet console, external agents) may also watch a device and answer or stop its task
+    let admin_access = equal(&token, &g.config.token)
+        && matches!(
+            (&method, route),
+            (&Method::POST, ["takeover", _, "resume"])
+                | (&Method::GET, ["frame.jpg"])
+                | (&Method::POST, ["tasks", _, "stop" | "confirm"])
+        );
+    if s.cancel.is_cancelled() || (!admin_access && !equal(&token, &s.token)) {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
@@ -1356,6 +1476,13 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
                 .expect("control route captured admission")
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
             Ok(reply(200, s.screen_admitted(s.cancel.clone(), None, entered, deadline, true).await?.value))
+        }
+        (Method::GET, ["frame.jpg"]) => {
+            let bytes = s.cached_frame().await.ok_or_else(|| ApiError::new(404, "No captured screen"))?;
+            let mut response = Response::new(Body::from(bytes.to_vec()));
+            response.headers_mut().insert("content-type", image_type(&bytes).parse().unwrap());
+            response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+            Ok(response)
         }
         (Method::GET, ["screen.jpg"]) => {
             let deadline = control_deadline
@@ -1533,6 +1660,129 @@ mod boundary_tests {
         });
         (gateway, session, sent, dir)
     }
+    async fn call(g: &Arc<Gateway>, method: Method, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        if !token.is_empty() {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(b) => request.header("content-type", "application/json").body(Body::from(b.to_string())),
+            None => request.body(Body::empty()),
+        }
+        .unwrap();
+        let response = match dispatch(g.clone(), request).await {
+            Ok(r) => r,
+            Err(e) => e.into_response(),
+        };
+        let status = response.status().as_u16();
+        let bytes = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn fleet_lists_devices_and_starts_tasks_only_for_the_controller_token() {
+        let (gateway, session, sent, _dir) = fixture().await;
+        assert_eq!(call(&gateway, Method::GET, "/api/fleet", "", None).await.0, 401);
+        assert_eq!(call(&gateway, Method::GET, "/api/fleet", &session.token, None).await.0, 401);
+        let (status, fleet) = call(&gateway, Method::GET, "/api/fleet", "fixture", None).await;
+        assert_eq!(status, 200);
+        let card = &fleet["devices"][0];
+        assert_eq!(card["id"], session.id.as_str());
+        assert_eq!(card["deviceId"], "android:fixture");
+        assert_eq!(card["platform"], "android");
+        assert!(card["task"].is_null() || card["task"].is_object(), "{card}");
+        assert!(card["frameAgeMs"].is_null(), "no frame captured yet: {card}");
+
+        let task = |body: Value| call(&gateway, Method::POST, "/api/fleet/tasks", "fixture", Some(body));
+        for bad in [
+            json!({"sessions":[session.id], "instruction":"  "}),
+            json!({"sessions":[], "instruction":"打开设置"}),
+            json!({"sessions":[session.id, 7], "instruction":"打开设置"}),
+            json!({"sessions":[session.id], "instruction":"打开设置", "extra":1}),
+            json!({"sessions":[session.id], "instruction":"打开设置", "autoConfirm":"yes"}),
+        ] {
+            assert_eq!(task(bad.clone()).await.0, 400, "{bad}");
+        }
+        assert_eq!(
+            call(
+                &gateway,
+                Method::POST,
+                "/api/fleet/tasks",
+                &session.token,
+                Some(json!({"sessions":[session.id],"instruction":"打开设置"}))
+            )
+            .await
+            .0,
+            401
+        );
+        // each device answers on its own: the connected one starts (or, without an AI model, refuses), an unknown
+        // session is reported missing
+        let (status, out) =
+            task(json!({"sessions":[session.id, "00000000-0000-0000-0000-000000000000"], "instruction":"打开设置"})).await;
+        assert_eq!(status, 200, "{out}");
+        let results = out["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["session"], session.id.as_str());
+        assert_eq!((results[1]["ok"].clone(), results[1]["status"].clone()), (json!(false), json!(404)), "{out}");
+        if results[0]["ok"] == true {
+            assert_eq!(results[0]["task"]["instruction"], "打开设置");
+            // the console stops it with the controller token
+            let id = results[0]["task"]["id"].as_str().unwrap();
+            let stop = format!("/api/sessions/{}/tasks/{id}/stop", session.id);
+            let (status, stopped) = call(&gateway, Method::POST, &stop, "fixture", Some(json!({}))).await;
+            assert_eq!(status, 200, "{stopped}");
+            let (_, fleet) = call(&gateway, Method::GET, "/api/fleet", "fixture", None).await;
+            assert_eq!(fleet["devices"][0]["task"]["id"], id);
+        } else {
+            assert!(results[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{out}");
+            assert_eq!(sent.load(Ordering::SeqCst), 0);
+        }
+        gateway.cancel.cancel();
+        session.cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn controller_token_watches_frames_and_stops_tasks_but_cannot_drive_the_phone() {
+        let (gateway, session, sent, _dir) = fixture().await;
+        let base = format!("/api/sessions/{}", session.id);
+        // no frame yet, and reading it never asks the phone for one
+        assert_eq!(call(&gateway, Method::GET, &format!("{base}/frame.jpg"), "fixture", None).await.0, 404);
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        *session.latest_screen.lock().await = Some(CapturedScreen {
+            at: Instant::now(),
+            fresh: true,
+            image: Value::Null,
+            jpeg: Some(Arc::from(&b"\xff\xd8\xff\xe0fixture"[..])),
+        });
+        let request = Request::get(format!("{base}/frame.jpg"))
+            .header("authorization", "Bearer fixture")
+            .body(Body::empty())
+            .unwrap();
+        let response = dispatch(gateway.clone(), request).await.unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers()["content-type"], "image/jpeg");
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        let (_, fleet) = call(&gateway, Method::GET, "/api/fleet", "fixture", None).await;
+        assert!(fleet["devices"][0]["frameAgeMs"].is_u64(), "{fleet}");
+        // stopping an unknown task is answered by the task manager, not refused as unauthenticated
+        let (status, _) =
+            call(&gateway, Method::POST, &format!("{base}/tasks/none/stop"), "fixture", Some(json!({}))).await;
+        assert_ne!(status, 401);
+        // but the controller token is not this session's token for anything else
+        for (method, route, body) in [
+            (Method::POST, "command", Some(tap("admin"))),
+            (Method::GET, "screen.jpg", None),
+            (Method::GET, "", None),
+            (Method::DELETE, "", None),
+        ] {
+            let path = if route.is_empty() { base.clone() } else { format!("{base}/{route}") };
+            assert_eq!(call(&gateway, method.clone(), &path, "fixture", body).await.0, 401, "{method} {route}");
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        gateway.cancel.cancel();
+        session.cancel.cancel();
+    }
+
     #[tokio::test]
     async fn deadline_is_rechecked_after_readiness_wait_without_reset() {
         let (gateway, _manual_session, _, _dir) = fixture().await;
