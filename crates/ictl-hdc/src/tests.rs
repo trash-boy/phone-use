@@ -343,6 +343,9 @@ fn parsers_handle_bounds_layout_foreground_bm_dump_and_jpeg_headers() {
     let bm_out = r#"com.demo.app:
 {"entryModuleName":"entry","hapModuleInfos":[{"moduleName":"entry","mainElementName":"EntryAbility"}]}"#;
     assert_eq!(parse_launch_ability(bm_out, "com.demo.app").unwrap(), ("EntryAbility".into(), Some("entry".into())));
+    // whatever `bm dump` prints after the JSON doesn't spoil it
+    let trailing = format!("{bm_out}\n{{\"another\":1}}\ndump done\n");
+    assert_eq!(parse_launch_ability(&trailing, "com.demo.app").unwrap(), ("EntryAbility".into(), Some("entry".into())));
 
     assert_eq!(jpeg_dimensions(&jpeg(40, 80)), Some((40, 80)));
     assert_eq!(jpeg_dimensions(b"not a jpeg"), None);

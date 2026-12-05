@@ -119,7 +119,12 @@ pub fn parse_foreground_bundle(output: &str) -> Option<String> {
 /// Resolve the launcher Ability and optional moduleName from `bm dump -n <bundle>`.
 pub fn parse_launch_ability(output: &str, bundle_name: &str) -> Result<(String, Option<String>)> {
     let start = output.find('{').ok_or_else(|| anyhow!("Cannot parse bm dump JSON for {bundle_name}"))?;
-    let info: Value = serde_json::from_str(&output[start..]).context("parse bm dump JSON")?;
+    // the first JSON value: `bm dump` may print more (a status line, a second module) after it
+    let info: Value = serde_json::Deserializer::from_str(&output[start..])
+        .into_iter::<Value>()
+        .next()
+        .ok_or_else(|| anyhow!("Cannot parse bm dump JSON for {bundle_name}"))?
+        .context("parse bm dump JSON")?;
     let entry_name = info["entryModuleName"].as_str().or_else(|| info["mainEntry"].as_str());
     let modules = info["hapModuleInfos"].as_array().ok_or_else(|| anyhow!("No hapModuleInfos for {bundle_name}"))?;
 
