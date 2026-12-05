@@ -158,7 +158,10 @@ fn spawn_daemon(
                         if cmd.contains("hang") {
                             continue;
                         }
-                        let body: Vec<u8> = if cmd.contains("snapshot_display") {
+                        let scripted = UI.with(|ui| ui.borrow_mut().as_mut().and_then(|ui| ui.answer(&cmd)));
+                        let body: Vec<u8> = if let Some(body) = scripted {
+                            body
+                        } else if cmd.contains("snapshot_display") {
                             jpeg(1260, 2720)
                         } else if cmd.contains("dumpLayout") {
                             layout()
@@ -177,6 +180,85 @@ fn spawn_daemon(
             }
         }
     });
+}
+
+/// A scripted phone screen for one test (thread-local: each test runs on its own thread). `layout` is the dump;
+/// a node with `"id": "field"` is the input, showing `field`. Typing appends (digits only when `digits_only`, as
+/// a calculator); select-all + Delete empties it only when `select_all`, else Delete removes the last character.
+#[derive(Default)]
+struct FakeUi {
+    layout: Value,
+    field: String,
+    digits_only: bool,
+    select_all: bool,
+    selected: bool,
+    /// `aa start` answers per ability
+    launch: Vec<(&'static str, &'static str)>,
+    bm: Option<&'static str>,
+    apps: Option<&'static str>,
+    params: Option<&'static str>,
+}
+
+thread_local! {
+    static UI: RefCell<Option<FakeUi>> = const { RefCell::new(None) };
+}
+
+fn script(ui: FakeUi) {
+    UI.with(|u| *u.borrow_mut() = Some(ui));
+}
+
+fn field_text() -> String {
+    UI.with(|u| u.borrow().as_ref().map(|ui| ui.field.clone()).unwrap_or_default())
+}
+
+impl FakeUi {
+    fn with_field(&self, node: &Value) -> Value {
+        let mut node = node.clone();
+        if node["attributes"]["id"] == "field" {
+            node["attributes"]["text"] = json!(self.field);
+        }
+        if let Some(children) = node["children"].as_array() {
+            node["children"] = Value::Array(children.iter().map(|c| self.with_field(c)).collect());
+        }
+        node
+    }
+
+    fn answer(&mut self, cmd: &str) -> Option<Vec<u8>> {
+        if cmd.contains("dumpLayout") {
+            return Some(self.with_field(&self.layout).to_string().into_bytes());
+        }
+        if cmd.starts_with("bm dump -n") {
+            return self.bm.map(|b| b.as_bytes().to_vec());
+        }
+        if cmd == "bm dump -a" {
+            return self.apps.map(|b| b.as_bytes().to_vec());
+        }
+        if cmd.starts_with("param get") {
+            return self.params.map(|b| b.as_bytes().to_vec());
+        }
+        if cmd.starts_with("aa start -a") {
+            let answer = self.launch.iter().find(|(ability, _)| cmd.contains(&format!("-a '{ability}'")));
+            return Some(answer.map_or("start ability successfully.", |(_, out)| out).as_bytes().to_vec());
+        }
+        if !cmd.starts_with("uitest uiInput") {
+            return None;
+        }
+        for part in cmd.split("; ") {
+            let part = part.trim_start_matches("uitest uiInput ");
+            if let Some(text) = part.strip_prefix("text '").and_then(|t| t.strip_suffix('\'')) {
+                self.field.extend(text.chars().filter(|c| !self.digits_only || c.is_ascii_digit()));
+            } else if part == "keyEvent 2072 2017" {
+                self.selected = self.select_all;
+            } else if part == "keyEvent 2055" {
+                if std::mem::take(&mut self.selected) {
+                    self.field.clear();
+                } else {
+                    self.field.pop();
+                }
+            }
+        }
+        Some(b"ok\n".to_vec())
+    }
 }
 
 async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
@@ -422,4 +504,229 @@ fn keypair_pkcs8_roundtrip() {
     let der_b64: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
     let der = base64::engine::general_purpose::STANDARD.decode(der_b64).unwrap();
     assert_eq!(HdcKeypair::from_pkcs8_der(&der).unwrap().public_key_pem().unwrap(), kp.public_key_pem().unwrap());
+}
+
+// ---------- the HarmonyOS test report (HM-01…HM-12) ----------
+
+/// A calculator-like screen: an input showing `field`, a "7" key, a settings row "系统" (id `sys`).
+fn calculator(extra: Vec<Value>) -> Value {
+    let mut children = vec![
+        json!({"attributes": {"type": "TextInput", "id": "field", "focused": "true", "clickable": "true",
+            "bounds": "[0,300][1260,500]"}}),
+        json!({"attributes": {"type": "Button", "clickable": "true", "focused": "false", "bounds": "[100,1500][300,1700]"},
+            "children": [{"attributes": {"type": "Text", "text": "7", "bounds": "[150,1550][250,1650]"}}]}),
+        json!({"attributes": {"type": "Row", "clickable": "true", "bounds": "[0,780][1260,880]"},
+            "children": [{"attributes": {"type": "Text", "text": "系统", "id": "sys", "bounds": "[100,800][400,860]"}}]}),
+    ];
+    children.extend(extra);
+    json!({"attributes": {"type": "root", "bounds": "[0,0][1260,2720]"}, "children": children})
+}
+
+fn clicks(seen: &Rc<RefCell<Vec<String>>>) -> Vec<String> {
+    seen.borrow().iter().filter(|c| c.contains("uiInput click")).cloned().collect()
+}
+
+#[test]
+fn ids_filter_matches_and_an_unknown_id_taps_nothing() {
+    local(async {
+        let (dev, seen) = connected().await;
+        script(FakeUi { layout: calculator(vec![]), ..FakeUi::default() });
+        let abort = Abort::new();
+        let exact = json!({"id": "__不存在的控件ID__", "mode": "exact"});
+        let r = dev.execute(json!({"op":"tap_element","text":"系统","index":0,"selector": exact}), &abort).await;
+        assert_eq!(r["outcome"]["tapped_nothing"], true, "{r}");
+        let r = dev
+            .execute(json!({"op":"tap_element","text":"","index":0,"selector": {"id": "__不存在的控件ID__"}}), &abort)
+            .await;
+        assert_eq!(r["outcome"]["tapped_nothing"], true, "{r}");
+        let r = dev
+            .execute(
+                json!({"op":"wait_for","text":"系统","timeout_ms":300,"selector": {"id": "__不存在的控件ID__"}}),
+                &abort,
+            )
+            .await;
+        assert_eq!(r["kind"], "error", "{r}");
+        assert!(clicks(&seen).is_empty(), "{:?}", clicks(&seen));
+        // the right id alone finds it; an empty selector is refused before anything happens
+        let r = dev.execute(json!({"op":"tap_element","text":"","index":0,"selector": {"id": "sys"}}), &abort).await;
+        assert!(r["text"].as_str().unwrap().contains("系统"), "{r}");
+        let r = dev.execute(json!({"op":"tap_element","text":" ","index":0}), &abort).await;
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        // index past the matches says so
+        let r = dev.execute(json!({"op":"tap_element","text":"7","index":1}), &abort).await;
+        assert!(r["text"].as_str().unwrap().contains("没有第 2 个"), "{r}");
+        assert_eq!(clicks(&seen).len(), 1);
+    });
+}
+
+#[test]
+fn wait_for_ignores_what_was_typed_into_an_input() {
+    local(async {
+        let (dev, _) = connected().await;
+        script(FakeUi { layout: calculator(vec![]), field: "7,777".into(), ..FakeUi::default() });
+        let abort = Abort::new();
+        let r = dev
+            .execute(json!({"op":"wait_for","text":"7,777","timeout_ms":300,"selector":{"mode":"exact"}}), &abort)
+            .await;
+        assert_eq!(r["kind"], "error", "{r}");
+        let gone = dev.execute(json!({"op":"wait_for_disappearance","text":"7,777","timeout_ms":300}), &abort).await;
+        assert!(gone["text"].as_str().unwrap().starts_with("已消失"), "{gone}");
+    });
+}
+
+#[test]
+fn typing_needs_a_focused_input_and_is_read_back() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+        // no input has the focus: nothing is typed
+        let mut unfocused = calculator(vec![]);
+        unfocused["children"][0]["attributes"]["focused"] = json!("false");
+        script(FakeUi { layout: unfocused, ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"type_text","text":"NoFocusTest","submit":false}), &abort).await;
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput text")), "{:?}", seen.borrow());
+
+        // a calculator field: select-all doesn't take, letters are dropped
+        script(FakeUi { layout: calculator(vec![]), field: "77".into(), digits_only: true, ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"replace_text","text":"42","submit":false}), &abort).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(field_text(), "42", "cleared from the end, then typed");
+        let r = dev.execute(json!({"op":"replace_text","text":"12abc34","submit":true}), &abort).await;
+        assert_eq!(r["kind"], "error", "{r}");
+        assert!(r["message"].as_str().unwrap().contains("1234"), "{r}");
+        assert!(!seen.borrow().iter().any(|c| c.ends_with("keyEvent 2054")), "no Enter after a mismatch");
+        // empty text clears it
+        let r = dev.execute(json!({"op":"replace_text","text":"","submit":false}), &abort).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(field_text(), "");
+        // appending checks the text arrived (grouping commas are fine)
+        script(FakeUi { layout: calculator(vec![]), field: "7,77".into(), select_all: true, ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"type_text","text":"7","submit":false}), &abort).await;
+        assert_eq!(r["kind"], "text", "{r}");
+    });
+}
+
+#[test]
+fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+        let menu = json!({"attributes": {"type": "Menu", "bounds": "[700,100][1200,400]"},
+            "children": [{"attributes": {"type": "MenuItem", "text": "科学计算器", "clickable": "true",
+                "bounds": "[720,120][1180,200]"}}]});
+        script(FakeUi { layout: calculator(vec![menu]), ..FakeUi::default() });
+        let r = dev
+            .execute(json!({"op":"tap_element","text":"7","index":0,"selector":{"kind":"Text","mode":"exact"}}), &abort)
+            .await;
+        assert_eq!(r["kind"], "error", "{r}");
+        assert!(r["message"].as_str().unwrap().contains("Menu"), "{r}");
+        assert!(clicks(&seen).is_empty());
+        let r = dev.execute(json!({"op":"tap_element","text":"科学计算器","index":0}), &abort).await;
+        assert_eq!(r["kind"], "text", "{r}");
+
+        // a desktop folder: its name sits under the clickable icon, outside it
+        let desktop = json!({"attributes": {"type": "root", "bounds": "[0,0][1260,2720]"}, "children": [
+            {"attributes": {"type": "Stack", "clickable": "true", "bounds": "[100,1000][300,1200]"}},
+            {"attributes": {"type": "Text", "text": "实用工具", "bounds": "[80,1210][320,1260]"}}
+        ]});
+        script(FakeUi { layout: desktop, ..FakeUi::default() });
+        seen.borrow_mut().clear();
+        let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
+        assert!(r["text"].as_str().unwrap().contains("紧挨着"), "{r}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 1100".to_owned()]);
+    });
+}
+
+#[test]
+fn launch_tries_the_next_ability_and_reports_a_locked_phone() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+        let bm = r#"{"entryModuleName":"phone","hapModuleInfos":[{"moduleName":"phone","mainElementName":"MainAbility",
+            "abilityInfos":[{"name":"MainAbility"},{"name":"CalculatorAbility","skills":[{"entities":["entity.system.home"],
+            "actions":["ohos.want.action.home"]}]}]}]}"#;
+        let missing = "error: failed to start ability.\nerror: 10104001 The specified ability does not exist.";
+        script(FakeUi { bm: Some(bm), launch: vec![("MainAbility", missing)], ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"launch_app","app":"com.huawei.hmos.calculator"}), &abort).await;
+        assert!(r["text"].as_str().unwrap().contains("CalculatorAbility"), "{r}");
+        assert!(seen.borrow().iter().any(|c| c.contains("-a 'MainAbility'")));
+        // the working ability is remembered
+        seen.borrow_mut().clear();
+        dev.execute(json!({"op":"launch_app","app":"com.huawei.hmos.calculator"}), &abort).await;
+        assert_eq!(seen.borrow().iter().filter(|c| c.starts_with("aa start")).count(), 1);
+
+        let locked = "error: failed to start ability.\nerror: 10106102 The current device screen is locked.";
+        script(FakeUi { bm: Some(bm), launch: vec![("Main", ""), ("MainAbility", locked)], ..FakeUi::default() });
+        let r = dev.execute(json!({"op":"launch_app","app":"com.ss.hm.ugc.aweme"}), &abort).await;
+        assert!(r["message"].as_str().unwrap().contains("锁屏"), "{r}");
+    });
+}
+
+#[test]
+fn apps_hide_system_bundles_unless_asked_and_regions_explain_the_scale() {
+    local(async {
+        let (dev, _) = connected().await;
+        let abort = Abort::new();
+        script(FakeUi {
+            layout: calculator(vec![]),
+            apps: Some("ID: 100:\n\tcom.huawei.hmos.calculator\n\tcom.ohos.launcher\n\tcom.ss.hm.ugc.aweme\n"),
+            ..FakeUi::default()
+        });
+        let user = dev.execute(json!({"op":"list_apps","include_system":false}), &abort).await;
+        let text = user["text"].as_str().unwrap();
+        assert!(
+            text.contains("com.ss.hm.ugc.aweme") && !text.contains("calculator") && text.contains("2 个系统包"),
+            "{text}"
+        );
+        let all = dev.execute(json!({"op":"list_apps","include_system":true}), &abort).await;
+        assert!(all["text"].as_str().unwrap().contains("com.huawei.hmos.calculator"), "{all}");
+
+        dev.execute(json!({"op":"screenshot"}), &abort).await;
+        let zoom = dev.execute(json!({"op":"screenshot","region":[10.0,20.0,100.0,50.0]}), &abort).await;
+        let caption = zoom["caption"].as_str().unwrap();
+        assert!(caption.contains("x + u /") && caption.contains("y + v /"), "{caption}");
+    });
+}
+
+#[test]
+fn scroll_collect_reads_rows_until_the_list_stops_moving() {
+    local(async {
+        let (dev, _) = connected().await;
+        let abort = Abort::new();
+        script(FakeUi { layout: calculator(vec![]), ..FakeUi::default() });
+        let r = dev
+            .execute(
+                json!({"op":"scroll_collect","down":true,"max_scrolls":3,"filter":"","until":"","limit":50}),
+                &abort,
+            )
+            .await;
+        assert_eq!(r["data"]["stop_reason"], "end", "{r}");
+        assert_eq!(r["data"]["scrolls"], 1, "{r}");
+        let labels: Vec<&str> =
+            r["data"]["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, vec!["系统", "7"], "{r}");
+        let found = dev
+            .execute(
+                json!({"op":"scroll_collect","down":true,"max_scrolls":3,"filter":"","until":"系统","limit":50}),
+                &abort,
+            )
+            .await;
+        assert_eq!(found["data"]["stop_reason"], "found", "{found}");
+        assert!(found["data"]["matched"]["point"].is_array(), "{found}");
+    });
+}
+
+#[test]
+fn a_host_named_phone_takes_its_marketing_name() {
+    local(async {
+        let (dev, _) = connected().await;
+        script(FakeUi { params: Some("HUAWEI Mate 40E\nNOH-AN00\n"), ..FakeUi::default() });
+        // the handshake named it already: kept
+        dev.load_product_name(&Abort::new()).await;
+        assert_eq!(dev.device_name(), "Mate70Pro");
+        dev.0.state.borrow_mut().dev_name = "localhost".into();
+        dev.load_product_name(&Abort::new()).await;
+        assert_eq!(dev.device_name(), "HUAWEI Mate 40E");
+    });
 }

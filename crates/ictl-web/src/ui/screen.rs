@@ -65,7 +65,7 @@ fn LocalLive(
             if w > 0.0 && h > 0.0 {
                 // Android acts in the coordinates of its latest screenshot: after a turn, take one
                 if loaded.get_untracked()
-                    && d.platform.get_untracked() == Some(Platform::Android)
+                    && matches!(d.platform.get_untracked(), Some(Platform::Android | Platform::Harmony))
                     && landscape.get_untracked() != (w > h)
                 {
                     spawn_local(async move {
@@ -116,7 +116,8 @@ fn LocalLive(
         // video is in pixels, not the points it acts in, so it waits for its screen size
         let size = match d.screen_points(landscape) {
             Some(size) => size,
-            None if d.platform.get_untracked() == Some(Platform::Android) => {
+            // HarmonyOS draws its frames at the screenshot size: the canvas is in its coordinates
+            None if matches!(d.platform.get_untracked(), Some(Platform::Android | Platform::Harmony)) => {
                 (canvas.width() as f64, canvas.height() as f64)
             }
             None => return None,

@@ -44,7 +44,7 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
@@ -87,6 +87,11 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
     } else if (command === 1001) {
       const cmd = dec.decode(payload).replace(/\0$/, ""); commands.push(cmd);
       let out = "ok\n";
+      if (cmd.includes("snapshot_display") && screen) {
+        push(frame(sessionId, channel, 10, screen));
+        push(frame(sessionId, channel, 2, Uint8Array.of(0)));
+        return;
+      }
       if (cmd.includes("dumpLayout")) out = JSON.stringify(layout);
       else if (cmd === "aa dump -l") out = "Mission ID #1\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n";
       else if (cmd.includes("snapshot_display")) out = "fail";
@@ -137,7 +142,8 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
       return new Promise((resolve, reject) => waiters.push({ resolve: (b) => resolve(data(b)), reject }));
     },
   };
-  return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized, cleared: () => cleared };
+  return { device, commands, claimed: () => claimed, unauthorized: () => unauthorized, cleared: () => cleared,
+    setScreen: (bytes) => { screen = bytes; } };
 }
 
 const layout = {
@@ -273,5 +279,56 @@ test("HarmonyDevice recovers a USB pipe an earlier session left broken", { timeo
     await assert.rejects(HarmonyDevice.open(dead.device, { deviceId: "harmony:MATE70PRO" }), /transfer error/);
   } finally {
     delete globalThis.navigator.usb;
+  }
+});
+
+/** A JPEG header the phone's screenshot parser reads the size from (the drawing is stubbed). */
+function jpegOf(width, height) {
+  return Uint8Array.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 255, width >> 8, width & 255,
+    0x03, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1, 0xff, 0xd9]);
+}
+
+test("HarmonyDevice draws a live screen on a canvas until stopped, beside commands", { timeout: 60000 }, async () => {
+  const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720) });
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: "harmony:MATE70PRO" });
+  const draws = []; const sizes = []; let ended = 0;
+  const canvas = { width: 0, height: 0, getContext: () => ({ drawImage: (...args) => draws.push(args.slice(1)) }) };
+  const bitmaps = [];
+  globalThis.createImageBitmap = async (blob) => {
+    assert.equal(blob.type, "image/jpeg");
+    const bitmap = { closed: false, close() { this.closed = true; } };
+    bitmaps.push(bitmap);
+    return bitmap;
+  };
+  try {
+    await harmony.startLive(canvas, (w, h) => sizes.push([w, h]), () => ended++);
+    // the canvas is in screenshot coordinates: 1260x2720 shown at a 1280 px long edge
+    assert.deepEqual([canvas.width, canvas.height], [593, 1280]);
+    assert.deepEqual(sizes, [[593, 1280]]);
+    const deadline = Date.now() + 5000;
+    while (draws.length < 3 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(draws.length >= 3, `frames drawn: ${draws.length}`);
+    assert.deepEqual(draws[0], [0, 0, 593, 1280]);
+    assert.ok(bitmaps.slice(0, -1).every((b) => b.closed));
+    // scaled on the phone to the canvas size
+    assert.ok(phone.commands.some((c) => c.includes("snapshot_display -f $f -w 593 -h 1280")), phone.commands.join("\n"));
+    // commands go on meanwhile
+    assert.equal((await harmony.execute({ op: "status" }, new AbortController().signal)).kind, "text");
+    await harmony.stopLive();
+    await new Promise((r) => setTimeout(r, 400));
+    const stopped = draws.length;
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(draws.length, stopped);
+    assert.equal(ended, 0);
+
+    // frames that keep failing (a privacy screen) end the live view by themselves
+    await harmony.startLive(canvas, () => {}, () => ended++);
+    phone.setScreen(null);
+    const until = Date.now() + 8000;
+    while (!ended && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(ended, 1);
+  } finally {
+    delete globalThis.createImageBitmap;
+    await harmony.close();
   }
 });

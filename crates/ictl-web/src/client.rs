@@ -904,6 +904,14 @@ impl BrowserClient {
             a.borrow_mut().target = target;
         }
         let result = result?;
+        // pairing may have learnt a better name (a HarmonyOS phone's USB descriptor only says "localhost")
+        let named = text(&get(&a.borrow().target, "hello"), "productName");
+        let shown = get(&self.inner.borrow().view, "device");
+        if !named.is_empty() && truth(&shown) && text(&shown, "productName") != named {
+            let device = copy(&shown);
+            set(&device, "productName", &named.into());
+            self.update(obj(&[("device", device)]));
+        }
         a.borrow_mut().relay = get(&result, "relay");
         if truth(&a.borrow().relay) {
             set(&a.borrow().relay, "continuousPreviewEnabled", &false.into());

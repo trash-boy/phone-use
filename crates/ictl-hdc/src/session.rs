@@ -148,6 +148,8 @@ pub(crate) struct State {
     unauthorized: bool,
     /// the user (or the phone's policy) refused our key: final
     refused: bool,
+    /// `snapshot_display` takes `-w`/`-h` (scales on the phone); `None` until a live frame tried it
+    pub(crate) live_scaled: Option<bool>,
     ready_tx: Option<oneshot::Sender<Result<(), String>>>,
     channels: HashMap<u32, PendingChannel>,
     next_channel: u32,

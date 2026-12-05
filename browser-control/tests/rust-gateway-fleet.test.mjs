@@ -15,11 +15,13 @@ contract('the fleet console lists phones, starts one task on several and stops t
   });
   const phones = [];
   for (const selected of [
-    { platform: 'harmony', serialNumber: 'HMOS_FLEET', vendorId: 0x12d1, productId: 0x5000 },
+    // a HarmonyOS USB descriptor names the phone after its host; its hello brings the marketing name
+    { platform: 'harmony', serialNumber: 'HMOS_FLEET', vendorId: 0x12d1, productId: 0x5000, productName: 'localhost' },
     { platform: 'android', serialNumber: 'ANDROID_FLEET', vendorId: 0x18d1, productId: 0x4ee7 },
   ]) {
     const s = await app.session({ device: selected });
-    await peer(t, s, selected, { ready: selected.platform === 'harmony' });
+    const hello = selected.platform === 'harmony' ? { ...selected, productName: 'HUAWEI Mate 40E' } : selected;
+    await peer(t, s, hello, { ready: selected.platform === 'harmony' });
     await ready(app, s);
     phones.push(s);
   }
@@ -33,6 +35,7 @@ contract('the fleet console lists phones, starts one task on several and stops t
     assert.ok(['harmony', 'android'].includes(d.platform));
     assert.equal(d.task, null);
   }
+  assert.equal(fleet.devices.find(d => d.platform === 'harmony').productName, 'HUAWEI Mate 40E');
 
   // a frame captured for the phone's own page is readable by the console; reading it asks the phone for nothing
   assert.equal((await app.api(`/api/sessions/${a.id}/frame.jpg`)).status, 404);

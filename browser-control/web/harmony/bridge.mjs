@@ -67,6 +67,14 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     });
     ensureOpen(target);
     log("HarmonyOS HDC ready", harmonyName(target.harmony));
+    // the USB descriptor names a HarmonyOS phone after its host ("localhost"): its marketing name is better
+    if (harmonyName(target.harmony)) target.hello.productName = harmonyName(target.harmony);
+    // the page's live screen (client.localSession()): frames drawn straight from the phone, as Android's video
+    const live = target.harmony;
+    target.session = {
+      startLive: (canvas, onSize, onEnd) => live.startLive(canvas, onSize, onEnd),
+      stopLive: () => live.stopLive(),
+    };
     const url = new URL("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL.
@@ -100,6 +108,7 @@ export async function closeDeviceRelayTarget(target) {
   try { target.relay?.close(); } catch {}
   const harmony = target.harmony;
   target.harmony = null;
+  target.session = null;
   if (harmony) {
     try { await harmony.close(); } catch {}
   } else if (target.device?.opened) {

@@ -14,7 +14,7 @@ use crate::js::*;
 use host::{BrowserHost, load_or_create_key};
 use ictl_hdc::{Abort, HdcDevice, Host, UNAUTHORIZED_STATUS};
 use js_sys::Promise;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use usb::{WebUsb, claim, clear_halts, find_hdc_interface};
 use wasm_bindgen::prelude::*;
@@ -33,6 +33,19 @@ const USB_RECOVERY_WINDOW_MS: f64 = 10_000.0;
 /// drops its pending transfers on a CLEAR_FEATURE(HALT) and resets its USB function, so clearing a healthy pipe
 /// breaks the very first write (seen on a real phone: 5 of 5 handshakes failed with clearHalt on every claim).
 const CLEAR_HALT_AFTER_TRANSFER_ERRORS: u32 = 2;
+
+/// The live screen: at most this often (frames come as fast as the phone captures them, ~1–3 per second), at
+/// least this long apart, and it stops after this many failed frames in a row.
+const LIVE_MIN_FRAME_MS: f64 = 250.0;
+const LIVE_GAP_MS: f64 = 60.0;
+const LIVE_FAILURES: u32 = 3;
+
+async fn sleep_ms(ms: f64) {
+    let promise = Promise::new(&mut |resolve, _| {
+        let _ = global_call("setTimeout", &[resolve.into(), ms.into()]);
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
 
 /// The user never allowed it; the last attempt's error tells when it was something else (USB, driver).
 fn unauthorized_timeout(last: &str) -> String {
@@ -88,6 +101,8 @@ pub struct HarmonyDevice {
     /// The page's `onClose`, armed once the handshake succeeded: a pipe that breaks during the handshake is
     /// handled by `open` (reopen, retry), not reported as an unplugged phone.
     on_close: Rc<RefCell<JsValue>>,
+    /// The live screen's generation: a loop draws while it is the current one
+    live: Rc<Cell<u32>>,
 }
 
 /// An `Abort` that follows a JS `AbortSignal`; returns the listener to remove afterwards.
@@ -176,12 +191,19 @@ impl HarmonyDevice {
                             usb.clone(),
                             host.clone(),
                         );
-                        let this = HarmonyDevice { device, usb, on_close: Rc::new(RefCell::new(JsValue::UNDEFINED)) };
+                        let this = HarmonyDevice {
+                            device,
+                            usb,
+                            on_close: Rc::new(RefCell::new(JsValue::UNDEFINED)),
+                            live: Rc::new(Cell::new(0)),
+                        };
                         this.spawn_reader();
                         let remaining = (deadline - now()).max(1.0) as u64;
                         match this.device.connect(remaining, &abort).await {
                             Ok(()) => {
                                 *this.on_close.borrow_mut() = get(&options, "onClose");
+                                // the handshake may only name it "localhost": ask for its marketing name
+                                this.device.load_product_name(&abort).await;
                                 break Ok(this);
                             }
                             Err(e) => {
@@ -275,9 +297,57 @@ impl HarmonyDevice {
         self.device.is_closed()
     }
 
+    /// Draw the phone's screen on `canvas` continuously (as Android's video): frames captured back to back,
+    /// scaled on the phone to the screenshot size, so the canvas is in the coordinates requests use. Resolves once
+    /// the first frame is drawn. `on_size(width, height)` runs when the canvas size changes, `on_end()` when the
+    /// frames stop by themselves (not by `stopLive`).
+    #[wasm_bindgen(js_name = startLive)]
+    pub fn start_live(&self, canvas: JsValue, on_size: JsValue, on_end: JsValue) -> Promise {
+        let this = self.clone();
+        let generation = this.live.get().wrapping_add(1);
+        this.live.set(generation);
+        future_to_promise(async move {
+            let ctx = call(&canvas, "getContext", &["2d".into()])?;
+            let abort = Abort::new();
+            let mut size = (0u32, 0u32);
+            // the first frame decides: an error rejects (the page stays on screenshots)
+            this.live_draw(&canvas, &ctx, &on_size, &mut size, &abort).await.map_err(error)?;
+            spawn_local(async move {
+                let mut failures = 0;
+                while this.live.get() == generation && !this.device.is_closed() {
+                    let started = now();
+                    match this.live_draw(&canvas, &ctx, &on_size, &mut size, &abort).await {
+                        Ok(()) => failures = 0,
+                        Err(e) => {
+                            failures += 1;
+                            this.device.host().log(&format!("HarmonyOS live frame failed: {e}"));
+                            if failures >= LIVE_FAILURES {
+                                break;
+                            }
+                        }
+                    }
+                    // a short breath between frames: commands share the phone
+                    let rest = (LIVE_MIN_FRAME_MS - (now() - started)).max(LIVE_GAP_MS);
+                    sleep_ms(rest).await;
+                }
+                if this.live.get() == generation && on_end.is_function() {
+                    let _ = apply(&on_end, &JsValue::NULL, &[]);
+                }
+            });
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
+    #[wasm_bindgen(js_name = stopLive)]
+    pub fn stop_live(&self) -> Promise {
+        self.live.set(self.live.get().wrapping_add(1));
+        Promise::resolve(&JsValue::UNDEFINED)
+    }
+
     /// Fail pending commands, release the interface and close the `USBDevice`.
     pub fn close(&self) -> Promise {
         let this = self.clone();
+        this.live.set(this.live.get().wrapping_add(1));
         future_to_promise(async move {
             this.shutdown("HarmonyOS session closed").await;
             Ok(JsValue::UNDEFINED)
@@ -286,6 +356,36 @@ impl HarmonyDevice {
 }
 
 impl HarmonyDevice {
+    /// Capture one frame and draw it on `canvas`, sized to the view.
+    async fn live_draw(
+        &self,
+        canvas: &JsValue,
+        ctx: &JsValue,
+        on_size: &JsValue,
+        size: &mut (u32, u32),
+        abort: &Abort,
+    ) -> Result<(), String> {
+        let view = self.device.live_view(abort).await.map_err(|e| format!("{e:#}"))?;
+        let jpeg = self.device.live_frame(&view, abort).await.map_err(|e| format!("{e:#}"))?;
+        let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(jpeg.as_slice()));
+        let blob = ctor("Blob", &[parts.into(), obj(&[("type", "image/jpeg".into())])]).map_err(|e| message(&e))?;
+        let bitmap = resolved(global_call("createImageBitmap", &[blob]).map_err(|e| message(&e))?)
+            .await
+            .map_err(|e| message(&e))?;
+        let (w, h) = (view.width as u32, view.height as u32);
+        if *size != (w, h) {
+            *size = (w, h);
+            set(canvas, "width", &w.into());
+            set(canvas, "height", &h.into());
+            if on_size.is_function() {
+                let _ = apply(on_size, &JsValue::NULL, &[w.into(), h.into()]);
+            }
+        }
+        let _ = call(ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+        let _ = call(&bitmap, "close", &[]);
+        Ok(())
+    }
+
     async fn shutdown(&self, reason: &str) {
         self.device.fail(reason);
         self.usb.release().await;

@@ -427,13 +427,19 @@ impl ServerHandler for GatewayMcp {
     fn get_info(&self) -> InitializeResult {
         let extra = match &self.target {
             Target::Pool { .. } => {
-                "\n\nRemote Gateway Mode: connected phones (iOS or Android) are bridged from a browser session. \
+                "\n\nRemote Gateway Mode: connected phones (iOS, Android or HarmonyOS NEXT) are bridged from a browser session. \
                  Use iphone_list_devices to inspect connected sessions and iphone_select_device (by deviceId, session ID, or 'auto') to switch. \
-                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover."
+                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover. \
+                 The iphone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
+                 iphone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
+                 typing needs a focused input and is read back; text inside an input doesn't satisfy iphone_wait_for."
             }
             Target::Pinned(_) => {
-                "\n\nRemote Gateway Mode (Pinned Session): scoped to a single browser-connected phone (iOS or Android). \
-                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover."
+                "\n\nRemote Gateway Mode (Pinned Session): scoped to a single browser-connected phone (iOS, Android or HarmonyOS NEXT). \
+                 When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover. \
+                 The iphone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
+                 iphone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
+                 typing needs a focused input and is read back; text inside an input doesn't satisfy iphone_wait_for."
             }
         };
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())

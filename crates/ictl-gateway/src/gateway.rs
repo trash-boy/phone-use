@@ -173,6 +173,8 @@ pub struct Session {
     pub tasks: TaskManager,
     /// MCP tool calls on this session, for their log lines
     pub(crate) tool_calls: std::sync::Mutex<crate::mcp::ToolCalls>,
+    /// The name the device's own hello gave (a HarmonyOS phone's USB descriptor only says "localhost")
+    hello_name: std::sync::Mutex<Option<String>>,
 }
 
 fn id() -> String {
@@ -380,6 +382,7 @@ impl Gateway {
             mcp_activity: crate::mcp_activity::McpActivity::default(),
             tasks: TaskManager::new(),
             tool_calls: Default::default(),
+            hello_name: Default::default(),
         });
         registry.owners.insert(namespace, sid.clone());
         registry.sessions.insert(sid, session.clone());
@@ -928,7 +931,7 @@ impl Session {
             "id": self.id,
             "deviceId": self.device.serial_number,
             "platform": self.device.platform,
-            "productName": self.device.product_name,
+            "productName": self.product_name(),
             "state": summary.state,
             "ready": summary.ready,
             "busy": summary.busy,
@@ -936,6 +939,10 @@ impl Session {
             "mcpActivity": mcp,
             "frameAgeMs": frame.map(|at| at.elapsed().as_millis() as u64),
         })
+    }
+    /// The device's name: from its hello when that named it, else from its USB descriptor.
+    pub fn product_name(&self) -> Option<String> {
+        self.hello_name.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| self.device.product_name.clone())
     }
     /// The latest captured frame, without asking the phone for a new one.
     async fn cached_frame(&self) -> Option<Arc<[u8]>> {
@@ -973,6 +980,9 @@ impl Session {
             "DeviceHello identity mismatch"
         );
         anyhow::ensure!(device.platform == self.device.platform, "Device platform mismatch");
+        if device.product_name.is_some() && device.product_name != self.device.product_name {
+            *self.hello_name.lock().unwrap_or_else(|e| e.into_inner()) = device.product_name.clone();
+        }
         // which page build drives the device: an old tab left open keeps its old device code
         let client_build: String = hello_json["build"]
             .as_str()
@@ -1718,7 +1728,8 @@ mod boundary_tests {
         // each device answers on its own: the connected one starts (or, without an AI model, refuses), an unknown
         // session is reported missing
         let (status, out) =
-            task(json!({"sessions":[session.id, "00000000-0000-0000-0000-000000000000"], "instruction":"打开设置"})).await;
+            task(json!({"sessions":[session.id, "00000000-0000-0000-0000-000000000000"], "instruction":"打开设置"}))
+                .await;
         assert_eq!(status, 200, "{out}");
         let results = out["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
