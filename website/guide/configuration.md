@@ -26,7 +26,7 @@ phone-use service restart
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | 直连 | 访问苹果、anisette、开发者镜像、推送通知用的代理 |
 | `PHONE_USE_LANG` | `zh` | 界面语言：`zh` 或 `en`。工具说明和结果、命令行输出、日志、通知都按它。MCP 和命令行各自按自己的设置请求，守护进程按请求的语言回答；日志和通知按守护进程自己的设置。见下方说明 |
-| `PHONE_USE_DEV_TOOLS` | 关 | 设为 `1` 时 MCP 服务多出[开发者工具](./tools#开发者工具-显式开启)：日志、崩溃报告、安装和卸载 App、Web Inspector（在网页和 WebView 里执行 JavaScript）。风险见[安全与隐私](./security)。见下方说明 |
+| `PHONE_USE_DEV_TOOLS` | 关 | 设为 `1` 时 MCP 服务多出仅限 iPhone/iPad 的[开发者工具](./tools#开发者工具-显式开启)：日志、崩溃报告、安装和卸载 App、Web Inspector（在网页和 WebView 里执行 JavaScript）。风险见[安全与隐私](./security)。见下方说明 |
 | `PHONE_USE_INSTANCE` | 空 | 同 `--instance`：命令行和 MCP 服务用哪个命名实例（`instance add` 登记的，一台设备一个守护进程）；不设就是默认实例。`daemon`、`viewer` 不看它，只认命令行上的 `--instance`（默认实例的服务也会读到共用设置里的这一项） |
 
 ### 控制台与远程访问
@@ -49,7 +49,7 @@ phone-use service restart
 
 | 变量 | 默认 | 含义 |
 |---|---|---|
-| `IPHONE_UDID` | 自动选 | 固定控制哪台设备：iOS 用 UDID，Android 用 `android:<adb serial>`（命名实例也使用此 ID）。不设时自动选：正在控制的那台一直用到它断开；运行中可以用 `select` 命令或 `iphone_select_device` 工具切换。设了就不能切换 |
+| `IPHONE_UDID` | 自动选 | 固定控制哪台设备：iOS 用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`（命名实例也使用此 ID）。不设时自动选：正在控制的那台一直用到它断开；运行中可以用 `select` 命令或 `iphone_select_device` 工具切换。设了就不能切换 |
 | `RESIGN_MIN_DAYS` | `2` | 描述文件剩余不到几天时重签（仅 WDA 设备） |
 | `RESIGN_CHECK_HOURS` | `6` | 每隔几小时检查一次；手机重新连上或切换设备后 1 分钟内也查一次（仅 WDA 设备） |
 | `OFFLINE_ALERT_MIN` | `10` | 手机离线超过几分钟推送提醒，`0` 不提醒 |
@@ -89,3 +89,11 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 `ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native phone-use executable used by the browser gateway. Native installations continue to use the system usbmuxd service.
 
 Android: `adb start-server`；本地 ADB server 地址为 `127.0.0.1:5037`，端口可用 `ANDROID_ADB_SERVER_PORT` 修改。
+
+## 本机平台设置
+
+`phone-use devices` / `iphone_list_devices` 列出全部平台。可在本设置文件中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>` 后重启服务，固定控制一台。安卓需安装 Android platform-tools、运行 `adb start-server`、打开 USB 调试并接受 RSA 提示；本地 ADB server 与其他 adb 工具共用。
+
+HarmonyOS NEXT 不用安装 `hdc` 或 DevEco；打开 USB 调试并在首次连接时点「允许 USB 调试」。本机密钥在数据目录的 `hdc/` 中，与浏览器的密钥分开。Linux 需 `70-phone-use-hdc.rules`（Debian 包安装，签名安装器打印手动安装命令；源码安装方法见[快速开始](./getting-started)）。本机守护进程占用 HDC 接口期间，浏览器路线、hdc 和 DevEco 不能用同一台手机。
+
+签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App 仅支持 iPhone/iPad。

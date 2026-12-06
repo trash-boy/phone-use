@@ -1,16 +1,16 @@
 # Getting Started
 
-Install the program, plug in the phone, run `phone-use` and follow the guide. It takes about 15 minutes. The steps are the same on Linux and a Mac; Mac details are in [macOS](../deploy/macos).
+The local route supports iPhone/iPad, Android and HarmonyOS NEXT. For iPhone/iPad, install the program, plug in the phone, run `phone-use` and follow the guide (about 15 minutes). For Android and HarmonyOS, start the daemon directly as below. The steps are the same on Linux and a Mac; Mac details are in [macOS](../deploy/macos).
 
 ## You need
 
 - A host: a Mac with Apple silicon or Intel, or Linux (x86_64, aarch64)
-- An iPhone or iPad and a cable that carries data. **iOS 27 or later is recommended**: native control, nothing installed on the phone, no Apple ID. iOS 17–26 work too, through WebDriverAgent
+- A data cable and an iPhone/iPad, Android or HarmonyOS NEXT phone. For iPhone/iPad: **iOS 27 or later is recommended**: native control, nothing installed on the phone, no Apple ID. iOS 17–26 work too, through WebDriverAgent
 - On iOS 26 and earlier, a free Apple ID (a dedicated one is recommended) to sign WebDriverAgent
-- Internet access to Apple and GitHub from the host (the guide asks for a proxy if you need one)
+- For iPhone/iPad preparation and signing, internet access to Apple and GitHub from the host (the guide asks for a proxy if you need one)
 
 ::: warning One phone, one owner
-Don't run two copies of phone-use, or other usbmuxd-based tools (go-ios, pymobiledevice3, …), against the same phone.
+Don't run two copies of phone-use against the same phone. Avoid competing usbmuxd tools for iPhone/iPad; HarmonyOS HDC has one exclusive controller. Android shares the local ADB server and coexists with adb tools.
 :::
 
 ## 1. Install {#install}
@@ -23,9 +23,45 @@ cargo install --path apps/phone-use --locked
 
 This repository currently publishes no releases. A publisher can generate signed installers, Homebrew formulae and Debian packages from `packaging/`; use those only for releases that provide `phone-use`.
 
-On Linux, install the system usbmuxd (`sudo apt install usbmuxd`, or your distribution's package manager). Optionally install ffmpeg for H.264 control-page video; macOS supports H.264 without it. See [the control page's picture](./cli#viewer-picture).
+For iPhone/iPad on Linux, install the system usbmuxd (`sudo apt install usbmuxd`, or your distribution's package manager). Optionally install ffmpeg for H.264 control-page video; macOS supports H.264 without it. See [the control page's picture](./cli#viewer-picture).
 
-## 2. Plug in the phone and run phone-use {#first-run}
+### Platform requirements
+
+Use a data cable and a Linux machine or Mac (macOS 11+, Apple Silicon or Intel).
+
+- **iPhone / iPad:** iOS 17+; iOS 27+ is recommended for native control without an Apple ID or signing. Trust the computer and enable Developer Mode. iOS 17–26 needs a free Apple ID to sign WebDriverAgent. On Linux, install the system `usbmuxd`.
+- **Android:** install Android platform-tools (`adb`), run `adb start-server`, enable USB debugging and accept the RSA prompt on the phone. The daemon uses the local ADB server, so it coexists with other adb tools.
+- **HarmonyOS NEXT:** nothing to install on the computer: native USB HDC, no `hdc` or DevEco Studio. Enable USB debugging and tap 「允许 USB 调试」 the first time. The local route has its own key, separate from the browser route, stored under `~/.local/share/phone-use/hdc`. On Linux, the Debian package installs `70-phone-use-hdc.rules`; the signed installer stages it and prints the privileged install command. From a source checkout, install it once, reload the rules and replug the phone:
+
+```bash
+sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
+sudo udevadm control --reload-rules
+```
+
+**One controller per phone:** while the local daemon holds a HarmonyOS phone's HDC interface, the browser route, `hdc` and DevEco on that computer cannot use it. Stop the daemon (`phone-use service stop`, or Ctrl-C for a foreground daemon) before handing the phone to them; close those connections before starting the daemon again. Android shares the ADB server instead.
+
+### Selecting a device
+
+`phone-use devices` and the MCP tool `iphone_list_devices` list all three platforms. iPhone/iPad IDs remain their UDIDs; Android uses `android:<serial>` and HarmonyOS NEXT uses `harmony:<serial>`. Select with `phone-use select android:<serial>` or `phone-use select harmony:<serial>` (or `iphone_select_device`). Pin one in `~/.config/phone-use/env`, for example `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>`, then restart the service. The variable keeps its name for all platforms; pinning disables switching.
+
+Signing/WDA, automatic unlock, Web Inspector, app logs, crash reports, and app install/uninstall are **iPhone/iPad only**. Android and HarmonyOS use the same `iphone_*` MCP tool names for the shared screen, input and app operations.
+
+## 2. Start and connect {#first-run}
+
+### Android / HarmonyOS NEXT
+
+The device setup wizard currently handles iPhone/iPad only. Prepare and connect Android or HarmonyOS as above, then run:
+
+```bash
+phone-use service install   # installs and starts it; or run phone-use daemon in another terminal
+phone-use devices
+phone-use select android:<serial>   # harmony:<serial> for HarmonyOS; replace with the actual ID
+phone-use mcp-config        # use the output to register MCP with your AI client
+```
+
+Use `phone-use status` and `phone-use doctor` to check authorization. MCP tool names remain `iphone_*`. You can use `phone-use setup --reconfigure` to configure language, proxy, notifications or MCP registration individually; skip the iPhone/iPad device setup and auto-unlock sections.
+
+### iPhone / iPad: setup wizard
 
 ![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-light.svg){.light-only}
 ![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-dark.svg){.dark-only}
@@ -84,7 +120,7 @@ The page needs a login, on this machine too; a browser stays logged in for 30 da
 ## Checking on it
 
 ```bash
-phone-use status   # state, native or WDA, recent log
+phone-use status   # state, control method, recent log
 phone-use doctor   # layer-by-layer checks with a fix for each failure
 ```
 
@@ -100,4 +136,4 @@ For a source install, run `phone-use service uninstall`, then `cargo uninstall p
 | Homebrew | `brew services stop phone-use`, then `brew uninstall phone-use` |
 | .deb | `systemctl --user disable --now phone-use`, then `sudo apt remove phone-use` |
 
-The data directory `~/.local/share/phone-use` (Apple ID session, signing, auto-unlock passcodes) stays; delete it if you no longer need it, and if WDA was used, remove WebDriverAgent on the phone.
+The data directory `~/.local/share/phone-use` (Apple ID session, signing, local HDC key, auto-unlock passcodes) stays; delete it if you no longer need it, and if WDA was used, remove WebDriverAgent on the phone.

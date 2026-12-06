@@ -4,6 +4,8 @@ Every command is `phone-use <command>`. `--help` shows help, `--version` the ver
 
 `phone-use` with no command runs the [first-run guide](./getting-started#first-run) the first time; once set up, it shows the status (and starts the daemon first if it isn't running).
 
+The device wizard's pairing, Developer Mode, signing/WDA and auto-unlock steps are iPhone/iPad only. For Android/HarmonyOS NEXT run `phone-use service install` or `phone-use daemon` directly, use `devices` / `select android:<serial>` (`harmony:<serial>` for HarmonyOS), then `mcp-config` to register. Platform requirements: [Getting Started](./getting-started).
+
 ## Global options
 
 These go before the command, for example `phone-use --socket /path/ctl.sock mcp`.

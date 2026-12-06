@@ -1,6 +1,6 @@
 # Several Devices
 
-A host can have several iPhones and iPads connected, but it controls one at a time: every tool and command acts on that one. With a single device you can skip this page. For two agents to control a device each at the same time, see [Several Devices at Once](./instances).
+A host can have iPhones/iPads, Android and HarmonyOS NEXT phones connected, but it controls one at a time: every tool and command acts on that one. With a single device you can skip this page. For two agents to control a device each at the same time, see [Several Devices at Once](./instances).
 
 Don't run two copies of phone-use, or other usbmuxd-based tools, against the same device.
 
@@ -12,7 +12,9 @@ phone-use select <UDID or name>    # control this one
 phone-use select auto              # back to automatic choice
 ```
 
-Agents use `iphone_list_devices` and `iphone_select_device`, which do the same.
+Agents use `iphone_list_devices` and `iphone_select_device`, which do the same and list all platforms. iPhone/iPad use UDIDs, Android uses `android:<serial>`, and HarmonyOS uses `harmony:<serial>`, e.g. `phone-use select harmony:<serial>`. Pin with `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>` in the settings file and restart the service.
+
+Android needs `adb start-server`, USB debugging and RSA authorization, and shares its server with adb tools. HarmonyOS needs USB debugging and 「允许 USB 调试」, using a local key separate from the browser. While the daemon holds its exclusive HDC interface, the browser route, hdc and DevEco cannot use it; stop the daemon before handing it over. Linux udev rule installation: [Getting Started](./getting-started). Signing/WDA, auto-unlock, Web Inspector, logs, crash reports and app install/uninstall are iPhone/iPad only.
 
 - Only devices connected over USB can be selected. It tries the UDID, then the device name, then a part of the name that matches exactly one device. If it matches several, you get an error and need the UDID.
 - After switching, wait for the device to be ready: a few seconds with native control (iOS 27 and later) or when re-attaching to a device whose WDA is still running in the background, and 10–60 seconds for a WDA cold start. Check with `status` (or `iphone_status`). A device on iOS 26 or earlier that has never had WDA needs [installing](#install-on-a-new-device) first.
@@ -46,7 +48,7 @@ The device picker at the top of the `phone-use viewer` page switches the control
 
 **With automatic choice**, if the controlled device changes during an `iphone_batch` (for example it was unplugged and another took over), the batch stops with an error.
 
-## Install on a new device
+## Install on a new iPhone/iPad {#install-on-a-new-device}
 
 ```bash
 phone-use select <new device>
@@ -55,13 +57,13 @@ phone-use setup --reconfigure     # pick Phone: pairing, Developer Mode, signing
 
 Setup only acts on the controlled device, so `select` first. Signing registers the device with your Apple ID, which uses up one of the account's device slots. Automatic re-signing doesn't register a device that has never had WDA; `doctor` tells you to run `setup` in that case. You can also switch to the new device on the control page and click *Sign and install WDA* (the device must already be paired, with Developer Mode on).
 
-## Re-signing
+## Re-signing (iPhone/iPad only)
 
 Automatic re-signing only covers the controlled device. An idle device's profile expires after 7 days. Within a minute of switching back, it is checked and re-signed if it has expired or is about to; you can also run `resign --force`.
 
 Every device is re-signed with the same certificate, so re-signing one doesn't break another. But if an idle device's WDA was signed on another machine (or from an old data directory), that certificate may have been revoked: when WDA won't start after you switch to it, the daemon re-signs it automatically, see the [FAQ](../troubleshoot/faq#cert).
 
-## Auto-unlock
+## Auto-unlock (iPhone/iPad only)
 
 Passcodes are kept per device:
 

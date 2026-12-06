@@ -45,7 +45,7 @@ mod viewer;
 mod viewer_cmd;
 
 #[derive(Parser)]
-#[command(name = "phone-use", version, about = ictl_l10n::tr!("在 Linux 或 macOS 上控制 iPhone，并提供 MCP 工具", "Control an iPhone from Linux or macOS, with MCP tools"))]
+#[command(name = "phone-use", version, about = ictl_l10n::tr!("在 Linux 或 macOS 上控制 iPhone/iPad、安卓和 HarmonyOS NEXT，并提供 MCP 工具", "Control iPhone/iPad, Android and HarmonyOS NEXT from Linux or macOS, with MCP tools"))]
 struct Cli {
     #[arg(help = ictl_l10n::tr!("数据根目录（账号、描述文件、日志等）。默认：root 是 /var/lib/phone-use，普通用户是 ~/.local/share/phone-use", "Data directory (account, provisioning profiles, logs, ...). Default: /var/lib/phone-use for root, ~/.local/share/phone-use for a regular user"))]
     #[arg(long, env = ictl_daemon::protocol::env::DATA_DIR, default_value_os_t = protocol::default_data_dir())]
@@ -109,7 +109,7 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("逐层诊断，每项失败都给出修复办法", "Layer-by-layer health check with a fix for each failure"))]
     Doctor,
-    #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、配对、开发者模式、Apple ID、安装 WDA、自动解锁、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, pairing, Developer Mode, Apple ID, WDA, auto-unlock, notifications, MCP registration (safe to re-run; done steps are skipped)"))]
+    #[command(about = ictl_l10n::tr!("设置引导：语言、代理、后台服务、iPhone/iPad 配对与开发者模式、Apple ID、WDA、自动解锁（仅 iPhone/iPad）、通知、注册 MCP（可重复运行，做过的步骤跳过）", "Guided setup: language, proxy, background service, iPhone/iPad pairing and Developer Mode, Apple ID, WDA, auto-unlock (iPhone/iPad only), notifications, MCP registration (safe to re-run; done steps are skipped)"))]
     Setup {
         #[arg(help = ictl_l10n::tr!("重新设置：全部重走，或只改其中一项", "Set up again: all of it, or one part"))]
         #[arg(long)]
@@ -120,7 +120,7 @@ enum Command {
         #[command(subcommand)]
         action: ServiceAction,
     },
-    #[command(about = ictl_l10n::tr!("登录 Apple ID（密码和双重认证验证码只在这里输入）", "Sign in to the Apple ID (the password and two-factor code are only entered here)"))]
+    #[command(about = ictl_l10n::tr!("登录 Apple ID（仅 iPhone/iPad 的 WDA；密码和双重认证验证码只在这里输入）", "Sign in to the Apple ID for iPhone/iPad WDA (the password and two-factor code are only entered here)"))]
     Login {
         #[arg(help = ictl_l10n::tr!("Apple ID 邮箱；不给就交互输入", "Apple ID email; asked for interactively if not given"))]
         email: Option<String>,
@@ -129,29 +129,29 @@ enum Command {
         #[arg(long, conflicts_with = "email", help = ictl_l10n::tr!("不登录：确认现在的 anisette 状态就是用现在配置的地址生成的，记下来（只在确知时用；拿不准就用 --reprovision-anisette）", "Don't sign in: confirm the anisette state was made with the address configured now, and record it (only if you know; otherwise use --reprovision-anisette)"))]
         confirm_anisette_origin: bool,
     },
-    #[command(about = ictl_l10n::tr!("立即签名并安装 WDA", "Sign and install WDA now"))]
+    #[command(about = ictl_l10n::tr!("立即签名并安装 WDA（仅 iPhone/iPad）", "Sign and install WDA now (iPhone/iPad only)"))]
     Sign,
-    #[command(about = ictl_l10n::tr!("检查描述文件，快过期就重签；--force 立即重签", "Check the provisioning profile and re-sign if it expires soon; --force re-signs now"))]
+    #[command(about = ictl_l10n::tr!("检查 iPhone/iPad 的 WDA 描述文件，快过期就重签；--force 立即重签", "Check the iPhone/iPad WDA provisioning profile and re-sign if it expires soon; --force re-signs now"))]
     Resign {
         #[arg(long)]
         force: bool,
     },
-    #[command(about = ictl_l10n::tr!("设置/删除锁屏密码（自动解锁，默认关闭）", "Set or remove the passcode (auto-unlock, off by default)"))]
+    #[command(about = ictl_l10n::tr!("设置/删除 iPhone/iPad 锁屏密码（自动解锁，默认关闭）", "Set or remove the iPhone/iPad passcode (auto-unlock, off by default)"))]
     Passcode {
         #[command(subcommand)]
         action: PasscodeAction,
     },
-    #[command(about = ictl_l10n::tr!("解除一台设备的自动解锁停用（输错或中途出错后停用，只停用出错的那台）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock for one device after it was disabled there (by a wrong passcode or an error midway; only that device is disabled). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
+    #[command(about = ictl_l10n::tr!("解除一台 iPhone/iPad 的自动解锁停用（输错或中途出错后停用，只停用出错的那台）。只删停用标记，不核对密码：先确认保存的密码对，必要时 passcode set 重设", "Re-enable auto-unlock for one iPhone/iPad after it was disabled there (by a wrong passcode or an error midway; only that device is disabled). Only removes the flag, doesn't check the passcode: make sure the saved one is right first, or set it again with passcode set"))]
     UnlockReset {
         #[arg(help = ictl_l10n::tr!("哪台设备的 UDID（phone-use devices 列出；只收 UDID，不收设备名：名字会变）；不给就是守护进程正在控制的那台", "The UDID of the device (listed by phone-use devices; a UDID only, not a name: names change); defaults to the one the daemon controls"))]
         #[arg(long, value_name = "UDID")]
         device: Option<String>,
     },
-    #[command(about = ictl_l10n::tr!("列出 USB 上接着的设备，标出正在控制哪台", "List devices connected over USB and mark the one being controlled"))]
+    #[command(about = ictl_l10n::tr!("列出 USB 上接着的 iPhone/iPad、安卓、HarmonyOS NEXT，标出正在控制哪台", "List iPhone/iPad, Android and HarmonyOS NEXT devices over USB and mark the one being controlled"))]
     Devices,
     #[command(about = ictl_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
     Select {
-        #[arg(help = ictl_l10n::tr!("UDID、设备名或 auto", "UDID, device name or auto"))]
+        #[arg(help = ictl_l10n::tr!("iOS UDID、android:<serial>、harmony:<serial>、设备名或 auto", "iOS UDID, android:<serial>, harmony:<serial>, device name or auto"))]
         device: String,
     },
     #[command(about = ictl_l10n::tr!("显式把 WDA 桥接到 127.0.0.1 供外部工具使用（默认不监听任何端口）", "Explicitly expose WDA on 127.0.0.1 for other tools (by default no port is opened)"))]

@@ -3,15 +3,15 @@ use super::*;
 /// 服务说明（发给客户端的 instructions）：toolkit 的那段，加上自动解锁范围、多设备的说明
 pub fn instructions() -> &'static str {
     ictl_l10n::tr!(
-        "本地路线控制 iPhone/iPad 和 Android（HarmonyOS NEXT 即将支持）；Android 通过本地 ADB server。坐标与最近一次 iphone_screenshot 图像像素一致（iOS 为点 pt）。\
+        "本地路线控制 iPhone/iPad、Android 和 HarmonyOS NEXT；Android 通过本地 ADB server，鸿蒙通过原生 USB HDC。签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App 仅限 iPhone/iPad。坐标与最近一次 iphone_screenshot 图像像素一致（iOS 为点 pt）。\
 操作前先用 iphone_screenshot 或 iphone_list_elements 看清屏幕;能按名字点就优先用 iphone_tap_element。\
 游戏、地图等界面没有元素树,只能看截图按坐标操作;小图标、小字看不清时用 iphone_screenshot 的区域放大。\
 iPhone 配置了锁屏密码时,截图、读元素和操作类工具会先自动解锁(iphone_status、列 App、列设备、切换设备和开发者工具不会,按 lock 键也不会)。每次操作后再截图确认结果。\
 涉及付款、删除、发送消息、修改账号或隐私设置的操作,先向用户确认。\
 省时间:操作类工具可带 then=elements 或 then=screenshot,等界面稳定后顺带返回操作后的界面,不用再单独调一次;\
 几步确定的连续操作(按键、逐级点菜单、填表)用 iphone_batch 一次发完;等页面加载用 iphone_wait_for,不要反复截图。\
-接着多台 iPhone/iPad 或 Android 时同一时间只控制一台:用 iphone_list_devices 查看,iphone_select_device 切换。",
-        "The local route controls iPhone/iPad and Android (HarmonyOS NEXT coming); Android uses the local ADB server. Coordinates match the latest iphone_screenshot image pixels (points on iOS). Before acting, look at the screen with iphone_screenshot or iphone_list_elements; prefer iphone_tap_element whenever the target has text. Games, maps and similar screens have no element tree: work from screenshots and coordinates, and zoom into small icons or text with an iphone_screenshot region. On iPhone, if a passcode is configured, screenshots, reading elements and the action tools unlock the phone first (iphone_status, listing apps or devices, switching devices and the developer tools don't, nor does pressing lock). Check the result with a screenshot after each action. Ask the user before anything that pays, deletes, sends a message, or changes account or privacy settings. Save time: action tools accept then=elements or then=screenshot to return the screen once it has settled, without a separate call; send a few predictable steps in a row (keys, menu levels, forms) as one iphone_batch; wait for a page with iphone_wait_for instead of repeated screenshots. With several iPhones/iPads or Android phones connected only one is controlled at a time: see them with iphone_list_devices, switch with iphone_select_device."
+接着多台 iPhone/iPad、Android 或 HarmonyOS NEXT 时同一时间只控制一台:用 iphone_list_devices 查看,iphone_select_device 切换。",
+        "The local route controls iPhone/iPad, Android and HarmonyOS NEXT; Android uses the local ADB server and HarmonyOS uses native USB HDC. Signing/WDA, auto-unlock, Web Inspector, app logs, crash reports and app install/uninstall are iPhone/iPad only. Coordinates match the latest iphone_screenshot image pixels (points on iOS). Before acting, look at the screen with iphone_screenshot or iphone_list_elements; prefer iphone_tap_element whenever the target has text. Games, maps and similar screens have no element tree: work from screenshots and coordinates, and zoom into small icons or text with an iphone_screenshot region. On iPhone, if a passcode is configured, screenshots, reading elements and the action tools unlock the phone first (iphone_status, listing apps or devices, switching devices and the developer tools don't, nor does pressing lock). Check the result with a screenshot after each action. Ask the user before anything that pays, deletes, sends a message, or changes account or privacy settings. Save time: action tools accept then=elements or then=screenshot to return the screen once it has settled, without a separate call; send a few predictable steps in a row (keys, menu levels, forms) as one iphone_batch; wait for a page with iphone_wait_for instead of repeated screenshots. With several iPhones/iPads, Android or HarmonyOS NEXT phones connected only one is controlled at a time: see them with iphone_list_devices, switch with iphone_select_device."
     )
 }
 
@@ -258,14 +258,14 @@ pub(crate) fn standard_tools() -> Vec<Tool> {
     };
     let app = || {
         json!({"app": {"type": "string",
-            "description": ictl_l10n::tr!("iPhone Bundle ID 或显示名；Android 包名（用 iphone_list_apps 查看）", "iPhone bundle ID or display name; Android package name (see iphone_list_apps)")}})
+            "description": ictl_l10n::tr!("iPhone Bundle ID 或显示名；Android / HarmonyOS 包名（用 iphone_list_apps 查看）", "iPhone bundle ID or display name; Android / HarmonyOS package name (see iphone_list_apps)")}})
     };
     vec![
         t(
             "iphone_status",
-            ictl_l10n::tr!("查看本地 iPhone/iPad 或 Android 的状态（HarmonyOS NEXT 即将支持）。Android 显示 ADB、系统、设备和前台包名；iPhone 显示 WDA(WebDriverAgent)是否就绪、是否锁屏、能否自动解锁、当前前台 App 的 Bundle ID、\
+            ictl_l10n::tr!("查看本地 iPhone/iPad、Android 或 HarmonyOS NEXT 的状态。Android 显示 ADB、系统、设备和前台包名；鸿蒙显示 HDC、设备、屏幕和前台包名；iPhone 显示 WDA(WebDriverAgent)是否就绪、是否锁屏、能否自动解锁、当前前台 App 的 Bundle ID、\
 屏幕尺寸(点)、守护进程状态。\n\n何时用:开始操作前确认手机可用;操作报错、怀疑 WDA 掉线或手机锁屏时排查。\
-WDA 不可用时会说明哪些功能受影响(读元素、按名字点击、启动 App)。只读,不改变手机状态。", "Show local iPhone/iPad or Android status (HarmonyOS NEXT coming). Android reports ADB, system, device and foreground package; iPhone reports whether WDA (WebDriverAgent) is ready, whether the phone is locked and can be auto-unlocked, the bundle ID of the foreground app, the screen size (points) and the daemon state.\n\nWhen to use: to check that the phone is usable before starting; to investigate when actions fail or WDA or the lock screen seem to be in the way. If WDA is unavailable it says which features are affected (reading elements, tapping by text, launching apps). Read-only, doesn't change the phone.")
+WDA 不可用时会说明哪些功能受影响(读元素、按名字点击、启动 App)。只读,不改变手机状态。", "Show local iPhone/iPad, Android or HarmonyOS NEXT status. Android reports ADB, system, device and foreground package; HarmonyOS reports HDC, device, screen and foreground package; iPhone reports whether WDA (WebDriverAgent) is ready, whether the phone is locked and can be auto-unlocked, the bundle ID of the foreground app, the screen size (points) and the daemon state.\n\nWhen to use: to check that the phone is usable before starting; to investigate when actions fail or WDA or the lock screen seem to be in the way. If WDA is unavailable it says which features are affected (reading elements, tapping by text, launching apps). Read-only, doesn't change the phone.")
                 .into(),
             schema(json!({}), &[]),
             looking(ictl_l10n::tr!("查看状态", "Show status")),
@@ -290,8 +290,8 @@ WDA 不可用时会说明哪些功能受影响(读元素、按名字点击、启
             ictl_l10n::tr!("列出屏幕上带文字的界面元素,每行一个:类型、标签、名字、值、中心点坐标、尺寸(点)。\n\n\
 何时用:找按钮、输入框、列表项的文字和位置,比截图快、省上下文;找到后用 iphone_tap_element 按文字点。\
 游戏、地图等没有元素树的界面这里是空的,改用 iphone_screenshot。\n\n\
-注意:按坐标判断是否在屏幕内,被弹窗遮住的元素也可能列出来,不确定时截图核对。需要 WDA。\
-只读:不改变界面,但配置了锁屏密码时会先解锁。", "List the UI elements on screen that carry text, one per line: type, label, name, value, center point and size (points).\n\nWhen to use: to find buttons, text fields and list items with their text and position; faster than a screenshot and uses less context. Then tap one by its text with iphone_tap_element. Games, maps and other screens without an element tree return nothing here; use iphone_screenshot.\n\nNote: visibility is judged by position, so elements hidden behind an alert can still be listed; check with a screenshot when in doubt. Needs WDA. Read-only: doesn't change the screen, but unlocks the phone first if a passcode is configured.")
+注意:按坐标判断是否在屏幕内,被弹窗遮住的元素也可能列出来,不确定时截图核对。iOS 17–26 需要 WDA。\
+只读:不改变界面,但配置了锁屏密码时会先解锁。", "List the UI elements on screen that carry text, one per line: type, label, name, value, center point and size (points).\n\nWhen to use: to find buttons, text fields and list items with their text and position; faster than a screenshot and uses less context. Then tap one by its text with iphone_tap_element. Games, maps and other screens without an element tree return nothing here; use iphone_screenshot.\n\nNote: visibility is judged by position, so elements hidden behind an alert can still be listed; check with a screenshot when in doubt. On iOS 17–26, requires WDA. Read-only: doesn't change the screen, but unlocks the phone first if a passcode is configured.")
                 .into(),
             schema(
                 json!({
@@ -347,7 +347,7 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
 中心被悬浮栏、键盘等盖住时改点没被盖住的部分,整个被盖住就不点。\n\n\
 何时用:按钮、列表项、标签页等带文字的元素,优先用它而不是按坐标点。不确定文字怎么写时先 iphone_list_elements。\
 没有文字的图标、游戏、地图用 iphone_tap。\n\n\
-行为:没找到、index 超出匹配个数或整个被盖住时不点,返回原因(不算出错;在 iphone_batch 里会让批量停下)。需要 WDA。", "Tap a UI element by its text: first an exact match of label or name with text, otherwise one that contains text. If its center is covered by a floating bar, the keyboard or similar, it taps an uncovered part; if it is completely covered, it doesn't tap.\n\nWhen to use: buttons, list items, tabs and other elements with text; prefer this over coordinates. If unsure how the text is written, use iphone_list_elements first. For icons without text, games and maps use iphone_tap.\n\nBehavior: when nothing matches, index is beyond the number of matches, or the element is completely covered, it doesn't tap and says why (not an error; inside iphone_batch it stops the batch). Needs WDA."),
+行为:没找到、index 超出匹配个数或整个被盖住时不点,返回原因(不算出错;在 iphone_batch 里会让批量停下)。iOS 17–26 需要 WDA。", "Tap a UI element by its text: first an exact match of label or name with text, otherwise one that contains text. If its center is covered by a floating bar, the keyboard or similar, it taps an uncovered part; if it is completely covered, it doesn't tap.\n\nWhen to use: buttons, list items, tabs and other elements with text; prefer this over coordinates. If unsure how the text is written, use iphone_list_elements first. For icons without text, games and maps use iphone_tap.\n\nBehavior: when nothing matches, index is beyond the number of matches, or the element is completely covered, it doesn't tap and says why (not an error; inside iphone_batch it stops the batch). On iOS 17–26, requires WDA."),
                 ictl_l10n::tr!("已点击 Button \"通用\"", "Tapped Button \"General\""),
                 true,
             ),
@@ -376,7 +376,7 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
 何时用:要长按才出现的操作,例如主屏图标的快捷菜单、消息或图片的上下文菜单、选中文字。\
 普通点击用 iphone_tap 或 iphone_tap_element;要移动手指(滚动、拖滑块)用 iphone_swipe。\n\n\
 行为:只按一次。按得太短(不到约 0.5 秒)系统可能当成普通点击。长按弹出的菜单不会自己消失,\
-下一步先看屏幕(或直接带 then=screenshot)。需要 WDA。", "Hold one finger still at a screen point (points) for seconds, then lift.\n\nWhen to use: actions that need a long press, such as home-screen quick actions, context menus on messages or images, or selecting text. For normal taps use iphone_tap or iphone_tap_element; to move the finger (scroll, drag a slider) use iphone_swipe.\n\nBehavior: a single press. Too short a press (under about 0.5 s) may count as a normal tap. Menus opened by a long press stay open, so look at the screen next (or pass then=screenshot). Needs WDA."),
+下一步先看屏幕(或直接带 then=screenshot)。iOS 17–26 需要 WDA。", "Hold one finger still at a screen point (points) for seconds, then lift.\n\nWhen to use: actions that need a long press, such as home-screen quick actions, context menus on messages or images, or selecting text. For normal taps use iphone_tap or iphone_tap_element; to move the finger (scroll, drag a slider) use iphone_swipe.\n\nBehavior: a single press. Too short a press (under about 0.5 s) may count as a normal tap. Menus opened by a long press stay open, so look at the screen next (or pass then=screenshot). On iOS 17–26, requires WDA."),
                 ictl_l10n::tr!("已长按 (200,400) 1 秒", "Long-pressed (200,400) for 1 s"),
                 true,
             ),
@@ -454,9 +454,9 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
         ),
         t(
             "iphone_list_apps",
-            ictl_l10n::tr!("列出已安装的 App：iPhone 每行显示名称和 Bundle ID；Android 每行显示包名。\n\n\
+            ictl_l10n::tr!("列出已安装的 App：iPhone 每行显示名称和 Bundle ID；Android / HarmonyOS 每行显示包名。\n\n\
 何时用:iphone_launch_app、iphone_terminate_app 报「找不到名为…的 App」时,查准确的名字或 Bundle ID。\
-默认只列用户装的 App;设置、相机等系统 App 要 include_system=true(要多花几秒)。结果有缓存。只读。", "List installed apps: iPhone gives display names and bundle IDs; Android gives package names.\n\nWhen to use: when iphone_launch_app or iphone_terminate_app report “No app named …”, to look up the exact name or bundle ID. By default only user-installed apps; system apps such as Settings or Camera need include_system=true (takes a few seconds longer). Results are cached. Read-only.")
+默认只列用户装的 App;设置、相机等系统 App 要 include_system=true(要多花几秒)。结果有缓存。只读。", "List installed apps: iPhone gives display names and bundle IDs; Android / HarmonyOS give package names.\n\nWhen to use: when iphone_launch_app or iphone_terminate_app report “No app named …”, to look up the exact name or bundle ID. By default only user-installed apps; system apps such as Settings or Camera need include_system=true (takes a few seconds longer). Results are cached. Read-only.")
                 .into(),
             schema(
                 json!({"include_system": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("同时列出系统 App", "also list system apps")}}),
@@ -467,11 +467,11 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
         t(
             "iphone_launch_app",
             action_desc(
-                ictl_l10n::tr!("启动 App 并切到前台。Android 的 app 必须是包名，走本地 ADB server。iPhone 的 app 是显示名时按已安装的 App 查找,找不到会报错,提示用 iphone_list_apps 查看。\n\n\
+                ictl_l10n::tr!("启动 App 并切到前台。Android / HarmonyOS 的 app 必须是包名（Android 经本地 ADB server；鸿蒙经原生 USB HDC）。iPhone 的 app 是显示名时按已安装的 App 查找,找不到会报错,提示用 iphone_list_apps 查看。\n\n\
 何时用:打开某个 App。要直接进网页或 App 里的某个页面用 iphone_open_url。\
 想从首页重新开始(而不是回到上次的页面),先用 iphone_terminate_app 结束它再启动。\n\n\
 行为:App 已在后台运行时只切回前台,停在上次的页面;没在运行就冷启动。等 App 真的到前台才返回(最多约 8 秒);\
-被系统弹窗(如权限请求)挡住或启动慢时,结果里会说明。需要 WDA。", "Launch an app and bring it to the foreground. On Android, app must be a package name and uses the local ADB server. On iPhone, a display name is looked up among the installed apps; if not found it fails and suggests iphone_list_apps.\n\nWhen to use: to open an app. To go straight to a web page or a screen inside an app, use iphone_open_url. To start from the app's first screen (instead of where it was), quit it with iphone_terminate_app first.\n\nBehavior: an app already running in the background is only brought back to the front, on the screen it was on; otherwise it cold-starts. It returns once the app is really in front (up to about 8 s); if a system alert (such as a permission prompt) blocks it or it starts slowly, the result says so. Needs WDA."),
+被系统弹窗(如权限请求)挡住或启动慢时,结果里会说明。iOS 17–26 需要 WDA。", "Launch an app and bring it to the foreground. On Android / HarmonyOS, app must be a package name (Android uses the local ADB server; HarmonyOS uses native USB HDC). On iPhone, a display name is looked up among the installed apps; if not found it fails and suggests iphone_list_apps.\n\nWhen to use: to open an app. To go straight to a web page or a screen inside an app, use iphone_open_url. To start from the app's first screen (instead of where it was), quit it with iphone_terminate_app first.\n\nBehavior: an app already running in the background is only brought back to the front, on the screen it was on; otherwise it cold-starts. It returns once the app is really in front (up to about 8 s); if a system alert (such as a permission prompt) blocks it or it starts slowly, the result says so. On iOS 17–26, requires WDA."),
                 ictl_l10n::tr!("已启动 com.apple.Preferences", "Launched com.apple.Preferences"),
                 true,
             ),
@@ -481,9 +481,9 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
         t(
             "iphone_terminate_app",
             action_desc(
-                ictl_l10n::tr!("强制结束 App 进程。Android 的 app 使用包名；iPhone 的 app 是显示名时按已安装的 App 查找,找不到会报错。\n\n\
+                ictl_l10n::tr!("强制结束 App 进程。Android / HarmonyOS 的 app 使用包名；iPhone 的 app 是显示名时按已安装的 App 查找,找不到会报错。\n\n\
 何时用:App 卡住或状态不对,或者想让下次 iphone_launch_app 从首页冷启动。只想离开 App 用 iphone_press_button 按 home,App 留在后台。\n\n\
-行为:App 里没保存的输入、正在播放的内容会丢失。App 本来没在运行也不报错。结束的是前台 App 时会回到主屏幕。需要 WDA。", "Force-quit an app, like swiping it away in the app switcher. A display name is looked up among the installed apps; if not found it fails.\n\nWhen to use: the app is stuck or in a wrong state, or the next iphone_launch_app should cold-start it on its first screen. To just leave the app, press home with iphone_press_button; the app stays in the background.\n\nBehavior: unsaved input and anything playing is lost. No error if the app wasn't running. Quitting the foreground app returns to the home screen. Needs WDA."),
+行为:App 里没保存的输入、正在播放的内容会丢失。App 本来没在运行也不报错。结束的是前台 App 时会回到主屏幕。iOS 17–26 需要 WDA。", "Force-quit an app. On Android / HarmonyOS, use a package name. On iPhone/iPad, a display name is looked up among the installed apps; if not found it fails.\n\nWhen to use: the app is stuck or in a wrong state, or the next iphone_launch_app should cold-start it on its first screen. To just leave the app, press home with iphone_press_button; the app stays in the background.\n\nBehavior: unsaved input and anything playing is lost. No error if the app wasn't running. Quitting the foreground app returns to the home screen. On iOS 17–26, requires WDA."),
                 ictl_l10n::tr!("已结束 com.apple.Preferences", "Terminated com.apple.Preferences"),
                 false,
             ),
@@ -495,7 +495,7 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
             action_desc(
                 ictl_l10n::tr!("用系统默认方式打开网址或 URL Scheme:http/https 网页在 Safari 打开,URL Scheme 打开对应的 App。\n\n\
 何时用:直接进入某个网页或 App 里的某个页面,比启动 App 再一级级点快。只想打开 App 用 iphone_launch_app。\n\n\
-行为:有的 URL Scheme 系统会先弹窗问要不要打开,带 then=screenshot 确认。需要 WDA。", "Open a web address or URL scheme the way the system does: http/https pages open in the default browser, URL schemes open their app.\n\nWhen to use: to go straight to a web page or a screen inside an app, faster than launching the app and tapping through. To just open an app use iphone_launch_app.\n\nBehavior: for some URL schemes the system first asks whether to open them; check with then=screenshot. Needs WDA."),
+行为:有的 URL Scheme 系统会先弹窗问要不要打开,带 then=screenshot 确认。iOS 17–26 需要 WDA。", "Open a web address or URL scheme the way the system does: http/https pages open in the default browser, URL schemes open their app.\n\nWhen to use: to go straight to a web page or a screen inside an app, faster than launching the app and tapping through. To just open an app use iphone_launch_app.\n\nBehavior: for some URL schemes the system first asks whether to open them; check with then=screenshot. On iOS 17–26, requires WDA."),
                 ictl_l10n::tr!("已打开 https://example.com", "Opened https://example.com"),
                 true,
             ),
@@ -527,24 +527,24 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
         ),
         t(
             "iphone_list_devices",
-            ictl_l10n::tr!("列出本地连接的 iPhone/iPad 和 Android，每行显示平台、设备名、型号和 ID（iOS UDID 或 android:<serial>）；标出正在控制哪台。Android 未授权时提示接受手机上的 RSA 授权。HarmonyOS NEXT 即将支持。\n\n\
-何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List locally connected iPhones/iPads and Android phones with platform, name, model and ID (iOS UDID or android:<serial>); marks the controlled device. Unauthorized Android devices include a hint to accept the RSA prompt on the phone. HarmonyOS NEXT coming.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
+            ictl_l10n::tr!("列出本地连接的 iPhone/iPad、Android 和 HarmonyOS NEXT，每行显示平台、设备名、型号和 ID（iOS UDID、android:<serial> 或 harmony:<serial>）；标出正在控制哪台。Android 未授权时提示接受手机上的 RSA 授权；鸿蒙需点「允许 USB 调试」，本机密钥与浏览器分开。\n\n\
+何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List locally connected iPhones/iPads, Android and HarmonyOS NEXT phones with platform, name, model and ID (iOS UDID, android:<serial> or harmony:<serial>); marks the controlled device. Unauthorized Android devices include a hint to accept the RSA prompt on the phone. HarmonyOS needs 「允许 USB 调试」 for a local key separate from the browser.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
                 .into(),
             schema(json!({}), &[]),
             looking(ictl_l10n::tr!("列出设备", "List devices")),
         ),
         t(
             "iphone_select_device",
-            ictl_l10n::tr!("改为控制另一台设备,之后所有工具都作用在它上面,守护进程重启后还记得。device 是 UDID、Android ID/序列号或设备名(设备名包含这段文字且只有一台也行),\
+            ictl_l10n::tr!("改为控制另一台设备,之后所有工具都作用在它上面,守护进程重启后还记得。device 是 iOS UDID、android:<serial>、harmony:<serial>或设备名(设备名包含这段文字且只有一台也行),\
 auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\n\n\
 何时用:接着多台设备、要操作的不是正在控制的那台。先用 iphone_list_devices 看有哪几台。\n\n\
-行为:Android 接受 USB 调试授权后即可控制。iPhone 切换后可能需要拉起 WDA(10~60 秒),期间读界面、按名字点击等用不了,先用 iphone_status 确认就绪;\
+行为:Android / HarmonyOS NEXT 接受 USB 调试授权后即可控制。iPhone 切换后可能需要拉起 WDA(10~60 秒),期间读界面、按名字点击等用不了,先用 iphone_status 确认就绪;\
 这台从没装过 WDA 时起不来,要请用户运行 phone-use setup。\
-自动解锁按设备分开存密码,新设备没设就不会自动解锁。设了 IPHONE_UDID 时不能切换。\n\n\
-返回:一行结果文字,例如「已切换到 Derrors 的 iPad(iPad11,1 iOS 26.6.1,00008020-…)」。", "Control another device from now on: all tools act on it, and the daemon remembers it across restarts. device is a UDID, Android ID/serial or device name (part of the name works if only one device matches); auto clears the selection and goes back to automatic (switches only when the controlled device disconnects).\n\nWhen to use: with several devices connected, when the one to operate isn't the one being controlled. Look at them with iphone_list_devices first.\n\nBehavior: Android is ready after USB debugging authorization. On iPhone, WDA may need to start (10-60 s); until then reading the screen, tapping by text etc. don't work, so check readiness with iphone_status. If WDA was never installed on that device it won't start; ask the user to run phone-use setup. Auto-unlock passcodes are stored per device, so a new device without one isn't auto-unlocked. Not possible while IPHONE_UDID is set.\n\nReturns: one line of result text, e.g. “Switched to Derrors's iPad (iPad11,1 iOS 26.6.1, 00008020-…)”.")
+自动解锁仅限 iPhone/iPad，按设备分开存密码,新设备没设就不会自动解锁。设了 IPHONE_UDID 时不能切换。\n\n\
+返回:一行结果文字,例如「已切换到 Derrors 的 iPad(iPad11,1 iOS 26.6.1,00008020-…)」。", "Control another device from now on: all tools act on it, and the daemon remembers it across restarts. device is an iOS UDID, android:<serial>, harmony:<serial> or device name (part of the name works if only one device matches); auto clears the selection and goes back to automatic (switches only when the controlled device disconnects).\n\nWhen to use: with several devices connected, when the one to operate isn't the one being controlled. Look at them with iphone_list_devices first.\n\nBehavior: Android / HarmonyOS NEXT is ready after USB debugging authorization. On iPhone, WDA may need to start (10-60 s); until then reading the screen, tapping by text etc. don't work, so check readiness with iphone_status. If WDA was never installed on that device it won't start; ask the user to run phone-use setup. Auto-unlock is iPhone/iPad only; passcodes are stored per device, so a new device without one isn't auto-unlocked. Not possible while IPHONE_UDID is set.\n\nReturns: one line of result text, e.g. “Switched to Derrors's iPad (iPad11,1 iOS 26.6.1, 00008020-…)”.")
                 .into(),
             schema(
-                json!({"device": {"type": "string", "description": ictl_l10n::tr!("UDID、Android ID/序列号、设备名,或 auto(改回自动选)", "UDID, Android ID/serial, device name, or auto (back to automatic)")}}),
+                json!({"device": {"type": "string", "description": ictl_l10n::tr!("iOS UDID、android:<serial>、harmony:<serial>、设备名,或 auto(改回自动选)", "iOS UDID, android:<serial>, harmony:<serial>, device name, or auto (back to automatic)")}}),
                 &["device"],
             ),
             ToolAnnotations::with_title(ictl_l10n::tr!("切换设备", "Switch device")).read_only(false).destructive(false).idempotent(true).open_world(false),

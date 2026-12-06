@@ -336,7 +336,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             None => "",
         };
         Ok(Response::text(format!(
-            "系统: HarmonyOS NEXT (浏览器 WebUSB HDC)\n设备: {name} ({})\n前台 App: {fg}\n{lock}屏幕: {screen}\n守护进程: 就绪",
+            "系统: HarmonyOS NEXT (HDC)\n设备: {name} ({})\n前台 App: {fg}\n{lock}屏幕: {screen}\n守护进程: 就绪",
             self.0.device_id
         )))
     }

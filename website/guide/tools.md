@@ -1,6 +1,8 @@
 # 工具一览
 
-MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式开启)后 24 个。坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
+MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式开启)后 24 个。共享的屏幕、输入和 App 操作支持 iPhone/iPad、安卓、HarmonyOS NEXT，工具名仍为 `iphone_*`；签名/WDA、自动解锁及下方六个开发者工具仅限 iPhone/iPad。iPhone/iPad 的坐标单位是**点**，和整屏截图的像素一一对应（iPhone 15 Pro Max 是 430×932），agent 从截图上读到的位置可以直接点。坐标随屏幕方向变化：转屏后同一个位置的坐标不同，要重新截图。不同设备屏幕尺寸不同，iPad mini 5 竖放是 768×1024。
+
+安卓/鸿蒙使用截图的坐标空间，以实际截图和返回的几何信息为准。安卓需本地 ADB server；鸿蒙用原生 USB HDC，不需 hdc/DevEco，且与浏览器路线互斥；准备方法见[快速开始](./getting-started)。
 
 ## 看屏幕
 
@@ -12,7 +14,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_wait_for` | 默认等文字出现。`state: "disappeared"` 等当前界面不再匹配。输入框里正在编辑的字不计入匹配。`timeout` 默认 5 秒，最多 30 秒 |
 | `iphone_list_apps` | 已安装的 App；只读，没有 `then` |
 
-开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_list_apps` 不会解锁。
+iPhone/iPad 开启[自动解锁](./auto-unlock)时，手机锁着的话，`iphone_screenshot`、`iphone_list_elements`、`iphone_wait_for` 也会先解锁。这些工具标为「只读」，指的是不改界面内容。`iphone_status`、`iphone_list_apps` 不会解锁。
 
 ## 操作
 
@@ -25,7 +27,7 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 | `iphone_swipe` | 滑动；列表停稳后才返回。`seconds` 默认 0.3，最多 10。`hold` 先在起点按住几秒再移动，用来拖动要先长按才拿得起来的东西（主屏幕图标、可排序的列表项），0.6 左右即可 |
 | `iphone_type_text` | 在当前输入框输入文字（支持中文），输完读回核对，丢字会补上；`submit` 时按回车。`replace: true` 替换当前普通输入框的全文（`text` 为空时清空），核对全文后才会按回车；原生控制下先选中原文再粘贴覆盖，失败时原文还在，经 WDA 时先清空输入框，清空后失败原文就没了 |
 | `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
-| `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App，可以用名字（如「设置」）或 Bundle ID |
+| `iphone_launch_app` / `iphone_terminate_app` | 启动 / 结束 App；iPhone/iPad 用名字（如「设置」）或 Bundle ID，安卓/鸿蒙用包名 |
 | `iphone_open_url` | 打开链接或 URL Scheme |
 | `iphone_batch` | 一次执行最多 20 步，出错就停。步骤全是坐标点击时，`one_gesture` 把它们放进一个手势里依次点完，适合在同一个键盘上连按。MCP 客户端取消调用时，剩下的步骤不再执行；没选定设备时，执行中控制的设备变了也会停下报错 |
 
@@ -43,14 +45,14 @@ MCP 服务提供 18 个工具，开启[开发者工具](#开发者工具-显式�
 
 | 工具 | 作用 |
 |---|---|
-| `iphone_list_devices` | 列出 USB 上接着的 iPhone/iPad：名字、型号、iOS 版本、UDID，标出正在控制哪台、有没有设自动解锁密码 |
-| `iphone_select_device` | 改为控制另一台（UDID 或设备名），重启后还记得；`auto` 改回自动选。切过去后，原生控制几秒就绪，WDA 要 10~60 秒。设了 `IPHONE_UDID` 时不能切换 |
+| `iphone_list_devices` | 列出 USB 上全部平台的设备：平台、名字、型号、ID（iOS UDID、`android:<serial>`、`harmony:<serial>`），标出正在控制哪台；自动解锁密码仅限 iPhone/iPad |
+| `iphone_select_device` | 改为控制另一台（iOS UDID、`android:<serial>`、`harmony:<serial>` 或设备名），重启后还记得；`auto` 改回自动选。切过去后，原生控制几秒就绪，WDA 要 10~60 秒。设了 `IPHONE_UDID` 时不能切换 |
 
 详见[多台设备](./multi-device)。
 
 ## 开发者工具（显式开启）
 
-给 MCP 服务设 `PHONE_USE_DEV_TOOLS=1` 后多出六个工具。默认关闭，用不到的 agent 不必多读这些工具说明。
+给 MCP 服务设 `PHONE_USE_DEV_TOOLS=1` 后多出六个仅支持 iPhone/iPad 的工具。默认关闭，用不到的 agent 不必多读这些工具说明。
 
 | 工具 | 作用 |
 |---|---|

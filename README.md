@@ -43,7 +43,7 @@ There are two routes to a phone:
 | Route | Where the device code runs | Phones | Good for |
 | --- | --- | --- | --- |
 | **Browser route** | In a Chrome tab, compiled from Rust to WebAssembly; the phone is on the tab's USB (WebUSB) | iPhone / iPad, Android, HarmonyOS NEXT | A phone on any computer, nothing installed on it; remote AI agents through the gateway's MCP |
-| **Local route** (`phone-use`) | A daemon on the Linux or Mac machine the phone is plugged into | iPhone / iPad (Android and HarmonyOS NEXT: in progress) | One machine, unattended, local AI clients over stdio |
+| **Local route** (`phone-use`) | A daemon on the Linux or Mac machine the phones are plugged into | iPhone / iPad, Android, HarmonyOS NEXT | One machine, unattended, local AI clients over stdio |
 
 ## Browser route
 
@@ -81,7 +81,7 @@ Requirements: Chrome or Edge (Safari and Firefox have no WebUSB) and a data cabl
 
 ## Local route: phone-use
 
-Settings live under `~/.config/phone-use` and data under `~/.local/share/phone-use`.
+Settings live under `~/.config/phone-use` and data under `~/.local/share/phone-use`. Existing `iphone-control` installs are not migrated automatically: follow the [manual upgrade notes](CHANGELOG.md#unreleased) to disable old services and move settings/data first.
 
 The local route has three layers, and device control is the core:
 
@@ -91,7 +91,7 @@ The local route has three layers, and device control is the core:
 | **Access** | AI clients on this machine connect over stdio; other machines over HTTP MCP (`/mcp`) or `mcp --url` | Locally no; remotely the viewer service must run |
 | **Control page** (optional) | Watch the live screen in a browser, act on it, hand out AI tasks | It is the control page |
 
-Device control has two routes, picked by iOS version:
+iPhone/iPad control has two routes, picked by iOS version:
 
 - **iOS 27 and later: native control (default).** The screen is read through the system's accessibility service, taps, swipes and buttons go through HID, and apps launch through CoreDevice. Nothing is installed on the phone: no Apple ID, no signing, ready in seconds.
 - **iOS 17–26: WebDriverAgent.** Signed with a free Apple ID, installed on the phone and re-signed before the 7-day profile expires. This route stays maintained.
@@ -119,8 +119,8 @@ Device control has two routes, picked by iOS version:
 - **Fewer round trips**: any action can return the resulting screen once it has settled, say whether it changed, and flag pages still loading and blocking alerts; `iphone_batch` runs up to 20 steps in one call
 - **Runs unattended**: recovers from replugging, phone reboots and lost connections, and keeps serving with the control page closed; a stuck WebDriverAgent is restarted and re-signed before it expires
 - **A person stays in charge**: AI tasks can be paused, taken over or stopped at any time; paying, deleting or sending waits for your OK, and an agent can't approve its own task
-- **Several devices**: connect several iPhones and iPads and switch which one is controlled
-- **Optional auto-unlock**: every passcode digit is verified, and a wrong passcode disables auto-unlock after one attempt
+- **Several devices**: connect iPhones/iPads, Android and HarmonyOS NEXT phones and switch which one is controlled
+- **Optional auto-unlock (iPhone/iPad only)**: every passcode digit is verified, and a wrong passcode disables auto-unlock after one attempt
 - **Alerts**: Telegram or Bark notifications when the phone goes offline, a passcode is needed after a reboot, re-signing fails, or the daemon restarts unexpectedly
 - **Diagnostics**: `doctor` checks every layer from USB up and tells you how to fix each failure
 
@@ -131,16 +131,35 @@ Device control has two routes, picked by iOS version:
 
 **Control page (optional)**
 
-- **Live screen**: on iOS 27 and later the phone's own video (about 60 fps), otherwise H.264; a low-bandwidth mode
+- **iPhone/iPad live screen**: on iOS 27 and later the phone's own video (about 60 fps), otherwise H.264; a low-bandwidth mode
 - **Act on it**: the mouse taps and drags like a finger; system alerts missing from the video are drawn on it and can be tapped
 - **Hand out tasks**: give a task to a local Claude Code or Codex, watch it work and take over at any time
 
+### Platform requirements
+
+Use a data cable and a Linux machine or Mac (macOS 11+, Apple Silicon or Intel).
+
+- **iPhone / iPad:** iOS 17+; iOS 27+ is recommended for native control without an Apple ID or signing. Trust the computer and enable Developer Mode. iOS 17–26 needs a free Apple ID to sign WebDriverAgent. On Linux, install the system `usbmuxd`.
+- **Android:** install Android platform-tools (`adb`), run `adb start-server`, enable USB debugging and accept the RSA prompt on the phone. The daemon uses the local ADB server, so it coexists with other adb tools.
+- **HarmonyOS NEXT:** nothing to install on the computer: native USB HDC, no `hdc` or DevEco Studio. Enable USB debugging and tap 「允许 USB 调试」 the first time. The local route has its own key, separate from the browser route, stored under `~/.local/share/phone-use/hdc`. On Linux, the Debian package installs `70-phone-use-hdc.rules`; the signed installer stages it and prints the privileged install command. From a source checkout, install it once, reload the rules and replug the phone:
+
+```bash
+sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
+sudo udevadm control --reload-rules
+```
+
+**One controller per phone:** while the local daemon holds a HarmonyOS phone's HDC interface, the browser route, `hdc` and DevEco on that computer cannot use it. Stop the daemon (`phone-use service stop`, or Ctrl-C for a foreground daemon) before handing the phone to them; close those connections before starting the daemon again. Android shares the ADB server instead.
+
+### Selecting a device
+
+`phone-use devices` and the MCP tool `iphone_list_devices` list all three platforms. iPhone/iPad IDs remain their UDIDs; Android uses `android:<serial>` and HarmonyOS NEXT uses `harmony:<serial>`. Select with `phone-use select android:<serial>` or `phone-use select harmony:<serial>` (or `iphone_select_device`). Pin one in `~/.config/phone-use/env`, for example `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>`, then restart the service. The variable keeps its name for all platforms; pinning disables switching.
+
+Signing/WDA, automatic unlock, Web Inspector, app logs, crash reports, and app install/uninstall are **iPhone/iPad only**. Android and HarmonyOS use the same `iphone_*` MCP tool names for the shared screen, input and app operations.
+
 ### Quick Start
 
-You need an iPhone or iPad (iOS 27+ recommended, iOS 17+ supported) connected by a **data** cable, and a Mac (macOS 11+, Apple Silicon or Intel) or a Linux machine. On iOS 26 and earlier you also need a free Apple ID (use a dedicated one) to sign WebDriverAgent.
 
-
-**Build the local command from this repository** (Rust 1.89+ and a C compiler; on Linux also install the system usbmuxd):
+**Build the local command from this repository** (Rust 1.89+ and a C compiler; for iPhone/iPad on Linux also install the system usbmuxd):
 
 ```bash
 cargo install --path apps/phone-use --locked
@@ -148,7 +167,7 @@ cargo install --path apps/phone-use --locked
 
 This repository currently publishes no releases. See [build from source](website/en/deploy/source.md).
 
-**Then, on every system**
+**iPhone/iPad: first-run guide**
 
 Connect the phone with the cable and run:
 
@@ -162,6 +181,19 @@ Then open a new Claude Code or Codex session and ask, for example, *“Open Cloc
 
 More: [step-by-step guide](website/en/guide/getting-started.md) · [build from source](website/en/deploy/source.md) · [macOS guide](website/en/deploy/macos.md) · [other MCP clients](website/en/guide/mcp-clients.md).
 
+**Android / HarmonyOS NEXT: start the daemon directly**
+
+The device setup wizard currently handles iPhone/iPad only. For Android and HarmonyOS, prepare and connect the phone as above, then run:
+
+```bash
+phone-use service install   # installs and starts the service; or run phone-use daemon in another terminal
+phone-use devices
+phone-use select android:<serial>   # harmony:<serial> for HarmonyOS; replace with the actual ID
+phone-use mcp-config        # prints the MCP registration command; use it to register your AI client
+```
+
+Check the device with `phone-use status` and `phone-use doctor`.
+
 ### MCP Tools
 
 | Tool | Description |
@@ -173,15 +205,15 @@ More: [step-by-step guide](website/en/guide/getting-started.md) · [build from s
 | `iphone_swipe` / `iphone_long_press` | Swipe (returns once the list stops), long-press |
 | `iphone_type_text` | Type into the focused field; reads it back and fixes dropped characters |
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
-| `iphone_list_apps` / `iphone_launch_app` / `iphone_terminate_app` | Manage apps by name or bundle ID |
+| `iphone_list_apps` / `iphone_launch_app` / `iphone_terminate_app` | Manage apps: iPhone/iPad by name or bundle ID; Android/HarmonyOS by package name |
 | `iphone_open_url` | Open a URL or URL scheme |
 | `iphone_wait_for` | Wait until some text appears (or, with `state: "disappeared"`, goes) instead of polling with screenshots |
 | `iphone_scroll_collect` | Scroll through a list and collect its rows in one call, or stop where some text shows up |
 | `iphone_batch` | Run up to 20 steps in one call, stopping at the first error |
-| `iphone_list_devices` | Every iPhone/iPad on USB; marks the one being controlled |
+| `iphone_list_devices` | Every iPhone/iPad, Android and HarmonyOS NEXT phone on USB; marks the one being controlled |
 | `iphone_select_device` | Switch to another device, or back to automatic choice |
 
-`PHONE_USE_DEV_TOOLS=1` adds six opt-in [developer tools](docs/tools.md#developer-tools-opt-in): logs, crash reports, installing and removing apps, and two for Web Inspector (list web pages, run JavaScript in them). They are off by default; read the [security notes](SECURITY.md#developer-tools) before turning them on.
+`PHONE_USE_DEV_TOOLS=1` adds six iPhone/iPad-only opt-in [developer tools](docs/tools.md#developer-tools-opt-in): logs, crash reports, installing and removing apps, and two for Web Inspector (list web pages, run JavaScript in them). They are off by default; read the [security notes](SECURITY.md#developer-tools) before turning them on.
 
 Action tools accept `then: "elements" | "screenshot"` to return the screen after the action. Screenshot pixels are tap coordinates, so the agent can tap what it sees. Games, maps and video players draw their own UI and have no element tree — use screenshots and coordinates there. Full parameters: [docs/tools.md](docs/tools.md).
 
@@ -201,8 +233,8 @@ Tool texts, results, CLI output and logs are in Simplified Chinese by default; s
 | `login` | Sign in to the Apple ID again when the session expires (WebDriverAgent devices only) |
 | `sign` | Sign and install WebDriverAgent now (likewise) |
 | `resign [--force]` | Re-sign WebDriverAgent if it expires soon (or now) (likewise) |
-| `passcode set\|clear` | Turn auto-unlock on or off for a device (passcodes are kept per device) |
-| `unlock-reset` | Turn auto-unlock back on after it was disabled |
+| `passcode set\|clear` | Turn auto-unlock on or off for an iPhone/iPad (passcodes are kept per device) |
+| `unlock-reset` | Turn auto-unlock back on after it was disabled (iPhone/iPad only) |
 | `devices` / `select <UDID\|name\|auto>` | List connected devices / switch which one is controlled |
 | `notify-test [event]` | Send test notifications |
 | `mcp-config` | Print the command that registers the MCP server |
@@ -220,7 +252,7 @@ Run `phone-use update` to check for a stable release. When an upgrade is availab
 
 To check versions, open **About & updates** in Viewer or run `phone-use update check --json`. Managed services can opt in to signed patches while idle with `phone-use update policy auto-patch`. Use `phone-use update policy notify` to return to checks only. Read the [upgrade notes](CHANGELOG.md) before upgrading.
 
-For a source install, uninstall with `phone-use service uninstall` followed by `cargo uninstall phone-use`; your data stays. Settings live in `~/.config/phone-use/env`: the guide writes it, and after editing it by hand run `phone-use service restart` — see [configuration](website/en/guide/configuration.md). All state lives in `~/.local/share/phone-use`: the Apple ID session and signing key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
+For a source install, uninstall with `phone-use service uninstall` followed by `cargo uninstall phone-use`; your data stays. Settings live in `~/.config/phone-use/env`: the guide writes it, and after editing it by hand run `phone-use service restart` — see [configuration](website/en/guide/configuration.md). All state lives in `~/.local/share/phone-use`: the Apple ID session and signing key, the local HDC key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
 
 ## Documentation
 

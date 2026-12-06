@@ -1,6 +1,8 @@
 # Tools
 
-The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Shared screen, input and app operations support iPhone/iPad, Android and HarmonyOS NEXT with the same `iphone_*` names; signing/WDA, auto-unlock and the six developer tools below are iPhone/iPad only. On iPhone/iPad, coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+
+Android/HarmonyOS use the screenshot coordinate space; follow the actual screenshot and returned geometry. Android needs the local ADB server; HarmonyOS uses native USB HDC without hdc/DevEco and cannot share its interface with the browser route. Preparation: [Getting Started](./getting-started).
 
 ## Looking at the screen
 
@@ -12,7 +14,7 @@ The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools
 | `iphone_wait_for` | Wait for text to appear by default. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
 | `iphone_list_apps` | Installed apps; read-only, no `then` |
 
-With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status` and `iphone_list_apps` don't unlock it.
+On iPhone/iPad with [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status` and `iphone_list_apps` don't unlock it.
 
 ## Acting
 
@@ -25,7 +27,7 @@ With [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements
 | `iphone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works |
 | `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there, while through WDA the field is cleared first and after a failure the old text is gone |
 | `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
-| `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app by name (e.g. `设置`) or bundle id |
+| `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app; iPhone/iPad use a name (e.g. `设置`) or bundle ID, Android/HarmonyOS use a package name |
 | `iphone_open_url` | Open a link or URL scheme |
 | `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
 
@@ -43,14 +45,14 @@ Only one device is controlled at a time; every other tool acts on it. With one d
 
 | Tool | What it does |
 |---|---|
-| `iphone_list_devices` | Every iPhone/iPad on USB: name, model, iOS version, UDID; marks the one being controlled and whether it has an auto-unlock passcode |
-| `iphone_select_device` | Switch to another device (UDID or name), remembered across restarts; `auto` goes back to automatic choice. The new device is ready in seconds with native control, 10–60 s with WDA. Not possible when `IPHONE_UDID` is set |
+| `iphone_list_devices` | All platforms on USB: platform, name, model, ID (iOS UDID, `android:<serial>`, `harmony:<serial>`); marks the controlled device; auto-unlock passcodes are iPhone/iPad only |
+| `iphone_select_device` | Switch to another device (iOS UDID, `android:<serial>`, `harmony:<serial>` or name), remembered across restarts; `auto` goes back to automatic choice. The new device is ready in seconds with native control, 10–60 s with WDA. Not possible when `IPHONE_UDID` is set |
 
 Details: [Several devices](./multi-device).
 
 ## Developer tools (opt-in)
 
-Set `PHONE_USE_DEV_TOOLS=1` for the MCP server to get six more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
+Set `PHONE_USE_DEV_TOOLS=1` for the MCP server to get six more iPhone/iPad-only tools. They are off by default, so agents that don't need them don't pay for their descriptions.
 
 | Tool | What it does |
 |---|---|

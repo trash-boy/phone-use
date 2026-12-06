@@ -7,7 +7,26 @@ phone-use status    # 守护进程和设备的状态、最近日志
 phone-use doctor    # 逐层检查，每项失败都给出修复办法
 ```
 
-## 状态说明
+## 安卓：缺少 adb、连不上 ADB server、未授权
+
+安装 Android platform-tools（`adb`），以普通用户运行 `adb start-server`。守护进程连接 `127.0.0.1:5037` 的本地 server（`ANDROID_ADB_SERVER_PORT` 可改端口），不会自带或启动 adb。服务和终端应使用相同端口。打开 USB 调试、解锁手机并接受 RSA 提示；先检查 `adb devices -l`，再看 `phone-use devices`（`android:<serial>`）。其他 adb 工具可共用这个 server。
+
+## HarmonyOS NEXT：未授权、permission denied、接口被占用
+
+- **未授权 / 「允许 USB 调试」：** 打开 USB 调试，在手机上点允许。本机守护进程的密钥在数据目录的 `hdc/` 中，与浏览器密钥分开，授权过浏览器不代表已授权守护进程。拒绝或授权超时后，重新插拔手机（或重启守护进程），在新一轮连接时允许。
+- **USB permission denied（Linux）：** 安装 `70-phone-use-hdc.rules`，重载 udev 规则并重新插拔。Debian 包会安装规则；签名安装器会放好一份并打印 `sudo install` 命令。从源码安装时在仓库根目录运行：
+
+  ```bash
+  sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
+  sudo udevadm control --reload-rules
+  ```
+
+  macOS 不需要这条规则。
+- **接口被占用 / 无法独占鸿蒙 USB 调试接口：** 关闭浏览器路线的设备连接、停止本机 `hdc` server 并退出 DevEco Studio。同一台电脑上只能有一个控制方占用手机的 HDC 接口。要交给浏览器、hdc 或 DevEco，先运行 `phone-use service stop`（前台运行时按 Ctrl-C）停止本机守护进程。本机路线不需要安装 hdc 或 DevEco。
+
+用 `phone-use devices`（`harmony:<serial>`）、`phone-use status` 和 `phone-use doctor` 检查。安卓/鸿蒙约每两秒轮询发现；下文配对、WDA、usbmuxd 的说明仅适用于 iPhone/iPad。签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App 仅支持 iPhone/iPad。
+
+## iPhone/iPad 状态说明
 
 | `status` 显示 | 含义 | 怎么办 |
 |---|---|---|
@@ -25,7 +44,7 @@ phone-use doctor    # 逐层检查，每项失败都给出修复办法
 | 这台设备由实例 X 控制 | 另一个实例（[多实例](../guide/instances)）拿着这台设备的租约 | 让那个实例放开它（`--instance X select` 另一台，或 `instance remove X`），本实例会自动接手；或者给本实例选另一台 |
 | 有命名实例时默认实例只控制选定的那台，还没选 | 有命名实例时默认实例不自动选设备 | `phone-use select <UDID>` 给它选一台（别的实例的设备除外） |
 
-## 手机连不上
+## 检测不到 iPhone/iPad
 
 - **Linux 上没有 usbmuxd：** 守护进程用系统的 usbmuxd，不会自己启动。`sudo apt install usbmuxd`（deb 包会自动装）。以前为 Docker 部署做过 `sudo systemctl mask usbmuxd` 的，先 `sudo systemctl unmask usbmuxd`。
 - **守护进程没在运行：** `phone-use service status` 看看，`phone-use service start` 启动。直接运行 `phone-use` 也会在服务没运行时启动它。

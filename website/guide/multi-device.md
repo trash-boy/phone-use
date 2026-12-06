@@ -1,6 +1,6 @@
 # 多台设备
 
-一台主机可以接多台 iPhone/iPad，但一个守护进程同一时间只控制一台：所有工具和命令都作用在它上面。只接一台时不用管这一页。要让两个 agent 各控制一台、同时进行，见[同时控制多台（多实例）](./instances)。
+一台主机可以接多台 iPhone/iPad、安卓、HarmonyOS NEXT，但一个守护进程同一时间只控制一台：所有工具和命令都作用在它上面。只接一台时不用管这一页。要让两个 agent 各控制一台、同时进行，见[同时控制多台（多实例）](./instances)。
 
 不要让两份 phone-use 或其他基于 usbmuxd 的工具连同一台设备。
 
@@ -12,7 +12,9 @@ phone-use select <UDID 或设备名>       # 改为控制这一台
 phone-use select auto                 # 改回自动选
 ```
 
-agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样。
+agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样，列出全部平台。iPhone/iPad 用 UDID，安卓用 `android:<serial>`，鸿蒙用 `harmony:<serial>`；例如 `phone-use select harmony:<serial>`。固定设备可在设置文件中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>` 并重启服务。
+
+安卓需要 `adb start-server`、USB 调试和 RSA 授权，与 adb 工具共用 server；鸿蒙需要 USB 调试并点「允许 USB 调试」，使用独立于浏览器的本机密钥。鸿蒙 HDC 接口由本机守护进程独占时，浏览器路线、hdc、DevEco 不能使用；切换控制方前先停止守护进程。Linux 的 udev 规则安装见[快速开始](./getting-started)。签名/WDA、自动解锁、Web Inspector、日志、崩溃报告、安装/卸载 App 仅限 iPhone/iPad。
 
 - 只能选 USB 上接着的设备。先比 UDID，再比设备名；设备名包含这段文字且只有一台时也行，对上多台就报错，要用 UDID 指定。
 - 切换后要等新设备就绪：原生控制（iOS 27 及以上）或切回仍在后台运行的 WDA 设备只需几秒，WDA 首次冷启动要 10~60 秒。先用 `status`（或 `iphone_status`）确认。iOS 26 及以下没装过 WDA 的设备要先[安装](#给新设备安装)。
@@ -46,7 +48,7 @@ agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样。
 
 **自动选时**，如果 `iphone_batch` 执行到一半控制的设备变了（比如拔线后换到另一台），批处理会停下报错。
 
-## 给新设备安装
+## 给新 iPhone/iPad 安装 {#给新设备安装}
 
 ```bash
 phone-use select <新设备>
@@ -55,13 +57,13 @@ phone-use setup --reconfigure     # 选「手机」：配对、开发者模式�
 
 设置只作用于正在控制的那台，所以要先 `select`。签名会把设备注册到你的 Apple ID，占用账号的设备名额。自动重签不会替没装过 WDA 的设备注册，这时 `doctor` 会提示运行 `setup`。也可以在控制台里切到新设备，点「签名并安装 WDA」（设备要已经配对、开了开发者模式）。
 
-## 重签
+## 重签（仅 iPhone/iPad）
 
 自动重签只管正在控制的那台。闲置设备的描述文件 7 天后过期，切回去后 1 分钟内会自动检查，快过期或已过期就重签；也可以运行 `resign --force`。
 
 给哪台设备重签都用同一张签名证书，不会让另一台失效。但如果闲置设备上的 WDA 是在别的机器（或旧的数据目录）签的，签它的证书可能已被吊销：切过去后 WDA 起不来时，守护进程会自动重签它，见[常见问题](../troubleshoot/faq#cert)。
 
-## 自动解锁
+## 自动解锁（仅 iPhone/iPad）
 
 密码按设备分开存：
 

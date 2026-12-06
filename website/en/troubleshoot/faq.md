@@ -7,7 +7,26 @@ phone-use status    # daemon and device state, recent log
 phone-use doctor    # checks each layer and prints a fix for every failure
 ```
 
-## States
+## Android: adb missing, unavailable or unauthorized
+
+Install Android platform-tools (`adb`) and run `adb start-server` as your regular user. The daemon talks to the local server at `127.0.0.1:5037` (`ANDROID_ADB_SERVER_PORT` overrides the port); it does not bundle or start adb. Make sure the service and your shell use the same port. Enable USB debugging, unlock the phone and accept its RSA prompt. Check `adb devices -l`, then `phone-use devices` (`android:<serial>`). Other adb tools can share this server.
+
+## HarmonyOS NEXT: unauthorized, permission denied or interface busy
+
+- **Unauthorized / 「允许 USB 调试」:** enable USB debugging and accept the prompt on the phone. The local daemon uses its own key in the data directory's `hdc/`, separate from the browser's key, so authorizing the browser does not authorize the daemon. After a refusal or authorization timeout, replug the phone (or restart the daemon) and allow the new attempt.
+- **USB permission denied (Linux):** install `70-phone-use-hdc.rules`, reload udev rules and replug. Debian packages install the rule; the signed installer stages a copy and prints the `sudo install` command. From a source checkout:
+
+  ```bash
+  sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
+  sudo udevadm control --reload-rules
+  ```
+
+  macOS does not need this rule.
+- **Interface busy / 无法独占鸿蒙 USB 调试接口:** close the browser route's connection, stop the local `hdc` server and exit DevEco Studio. Only one controller on this computer can hold the phone's HDC interface. To give it to the browser, hdc or DevEco, stop the local daemon with `phone-use service stop` (Ctrl-C if it runs in the foreground). No hdc or DevEco installation is needed for the local route.
+
+Check `phone-use devices` (`harmony:<serial>`), `phone-use status` and `phone-use doctor`. Android/HarmonyOS discovery is polled about every two seconds; iPhone pairing, WDA and usbmuxd advice below applies only to iPhone/iPad. Signing/WDA, auto-unlock, Web Inspector, app logs, crash reports, and app install/uninstall are iPhone/iPad only.
+
+## iPhone/iPad states
 
 Messages are in Simplified Chinese by default, and in English with `PHONE_USE_LANG=en`. The table lists both wordings. The daemon re-checks every 10 seconds and moves on by itself once the cause is fixed.
 
@@ -27,7 +46,7 @@ Messages are in Simplified Chinese by default, and in English with `PHONE_USE_LA
 | 这台设备由实例 X 控制<br>This device is controlled by the instance X | Another instance ([Instances](../guide/instances)) holds the device's lease | Have that instance let go of it (`--instance X select` another device, or `instance remove X`) and this one takes over by itself; or select another device for this one |
 | 有命名实例时默认实例只控制选定的那台，还没选<br>With named instances the default instance only controls the device selected for it | Beside named instances the default one doesn't choose a device by itself | `phone-use select <UDID>` (not another instance's device) |
 
-## The phone isn't detected
+## The iPhone/iPad isn't detected
 
 - **No usbmuxd on Linux:** the daemon uses the system usbmuxd and doesn't start one itself. `sudo apt install usbmuxd` (the .deb pulls it in). If you ran `sudo systemctl mask usbmuxd` for the Docker deployment, run `sudo systemctl unmask usbmuxd` first.
 - **The daemon isn't running:** check with `phone-use service status` and start it with `phone-use service start`. Running `phone-use` also starts the service when it isn't running.

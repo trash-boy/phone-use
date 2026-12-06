@@ -6,6 +6,31 @@
 
 ## [Unreleased]
 
+### 不兼容变更与手动升级
+
+- **BREAKING：** 本机命令由 `iphone-control` 硬改名为 `phone-use`，没有旧命令别名，也不自动迁移。默认配置/数据目录改为 `~/.config/phone-use`、`~/.local/share/phone-use`（root：`/var/lib/phone-use`；运行目录：`/run/phone-use` 或 `$XDG_RUNTIME_DIR/phone-use`）。软件包、shell 补全、skill 也改为 `phone-use`；MCP 工具名保留 `iphone_*`。
+- 服务改名：systemd 的 `iphone-control.service` / `iphone-control-viewer.service` → `phone-use.service` / `phone-use-viewer.service`（命名实例：`iphone-control@<name>` / `iphone-control-viewer@<name>` → `phone-use@<name>` / `phone-use-viewer@<name>`）；launchd 的 `io.github.derrors.iphone-control[.viewer]` → `io.github.derrors.phone-use[.viewer]`（实例标签也更换相同前缀）。
+- `IPHONE_CONTROL_` 前缀的环境变量改为 `PHONE_USE_`，包括 `LANG`、`DEV_TOOLS`、`INSTANCE`、`VIEWER_*`、`URL`、`CA`、任务变量；不再读取旧名。已有 `ICTL_*` 和 `IPHONE_UDID` 等无此前缀的变量名保留，其中的路径值需手动更新。
+
+替换旧二进制前，先停止并禁用旧服务：装过控制台服务的先运行 `iphone-control service viewer uninstall`，再运行 `iphone-control service uninstall`。systemd 软件包安装用 `systemctl --user disable --now iphone-control-viewer.service iphone-control.service`（省略没装过的单元）；Homebrew 用 `brew services stop iphone-control`。macOS 的旧 CLI 会移除自己的 launchd agent；手动处理时需 bootout 旧标签并移除 `~/Library/LaunchAgents` 里的旧 plist，避免下次登录又启动。命名实例先记录设备/端口设置，再用 `iphone-control instance remove <name>` 移除。旧版更新任务也应禁用。新命令不会替你停掉旧服务。
+
+先备份旧配置和数据。普通用户使用默认路径，且**新路径尚无配置/数据**时，手动移动：
+
+```bash
+mkdir -p ~/.config/phone-use ~/.local/share
+mv ~/.config/iphone-control/env ~/.config/phone-use/env
+mv ~/.local/share/iphone-control ~/.local/share/phone-use
+chmod 600 ~/.config/phone-use/env
+```
+
+将移动后的 env 文件中的 `IPHONE_CONTROL_` 键改成 `PHONE_USE_`，并更新旧路径。使用 XDG 覆盖、root 安装或自定义数据目录时，移动对应的实际目录。命名实例用新 CLI 重建，不要复用含旧路径的注册文件。然后 `phone-use service install` 安装并启动新服务，用 `phone-use mcp-config` 重新注册 MCP，更新脚本和补全中的命令名。
+
+### 新功能
+
+- 本机路线支持 **安卓**，通过本地 ADB server 控制：安装 Android platform-tools、运行 `adb start-server`、打开 USB 调试并接受 RSA 提示；其他 adb 工具共用同一 server。
+- 本机路线支持 **HarmonyOS NEXT**，原生 USB HDC，无需 hdc 或 DevEco。打开 USB 调试，为本机路线独立于浏览器的密钥点「允许 USB 调试」。Linux 需 `70-phone-use-hdc.rules`，软件包和源码安装方法见[快速开始](website/guide/getting-started.md)。守护进程独占 HDC 接口，同一台电脑上的浏览器路线、hdc、DevEco 不能同时使用这台手机。
+- `phone-use devices` / `iphone_list_devices` 列出全部平台；用 `select`、`iphone_select_device` 或 `IPHONE_UDID` 选择或固定 `android:<serial>` / `harmony:<serial>`。共享的设备操作、租约和任务控制跨平台生效；签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App 仍仅限 iPhone/iPad。设备设置引导仍仅限 iPhone/iPad；安卓/鸿蒙可用 `phone-use service install` 或 `phone-use daemon` 启动。
+
 ## [0.3.3] - 2026-11-29
 
 同时控制多台设备：每台设备一个实例，两个 agent 可以各控制一台手机，互不影响。

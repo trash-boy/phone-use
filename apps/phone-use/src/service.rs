@@ -385,7 +385,7 @@ pub fn install() -> anyhow::Result<Service> {
         &unit,
         format!(
             "# Written by phone-use. Settings: ~/.config/phone-use/env\n[Unit]\n\
-             Description=phone-use daemon (iPhone over USB, MCP)\nAfter=network-online.target\n\n[Service]\n\
+             Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB, MCP)\nAfter=network-online.target\n\n[Service]\n\
              ExecStart={} daemon\nEnvironmentFile=-%h/.config/phone-use/env\nEnvironment=MALLOC_ARENA_MAX=2\n\
              Restart=on-failure\nRestartSec=10\nTimeoutStopSec=30\n\n[Install]\nWantedBy=default.target\n",
             exec_path(&exe)

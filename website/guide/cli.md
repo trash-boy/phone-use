@@ -4,6 +4,8 @@
 
 不带命令只运行 `phone-use`：第一次是[首次运行引导](./getting-started#first-run)，设置好以后显示状态（守护进程没在运行时先启动它）。
 
+设备设置引导的配对、开发者模式、签名/WDA 和自动解锁步骤仅适用于 iPhone/iPad。安卓/HarmonyOS NEXT 请直接运行 `phone-use service install` 或 `phone-use daemon`，用 `devices` / `select android:<serial>`（鸿蒙用 `harmony:<serial>`）选择设备，再用 `mcp-config` 注册。平台要求见[快速开始](./getting-started)。
+
 ## 全局选项
 
 写在命令前面，例如 `phone-use --socket /path/ctl.sock mcp`。

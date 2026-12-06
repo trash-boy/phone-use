@@ -26,7 +26,7 @@ phone-use service restart
 |---|---|---|
 | `HTTP_PROXY` / `HTTPS_PROXY` | direct | Proxy for Apple, anisette, Developer Disk Image and notification traffic |
 | `PHONE_USE_LANG` | `zh` | Language: `zh` or `en`. Applies to tool descriptions and results, CLI output, logs and notifications. The MCP server and the CLI each send their own setting and the daemon answers in it; logs and notifications follow the daemon's own setting. See the note below the table |
-| `PHONE_USE_DEV_TOOLS` | off | `1` adds the [developer tools](./tools#developer-tools-opt-in) to the MCP server: logs, crash reports, installing and removing apps, and Web Inspector (JavaScript in web pages and WebViews). See [Security](./security) for the risks. See the note below the table |
+| `PHONE_USE_DEV_TOOLS` | off | `1` adds the iPhone/iPad-only [developer tools](./tools#developer-tools-opt-in) to the MCP server: logs, crash reports, installing and removing apps, and Web Inspector (JavaScript in web pages and WebViews). See [Security](./security) for the risks. See the note below the table |
 | `PHONE_USE_INSTANCE` | empty | Like `--instance`: the named instance (one daemon per device, registered by `instance add`) the CLI and the MCP server use; without it the default instance. `daemon` and `viewer` don't take it, only `--instance` on their command line (the default instance's services read the shared settings too) |
 
 ### Control page and remote access
@@ -49,7 +49,7 @@ phone-use service restart
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `IPHONE_UDID` | automatic | Pin the device to control: an iOS UDID or `android:<adb serial>` (also used by named instances). Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
+| `IPHONE_UDID` | automatic | Pin the device to control: an iOS UDID, `android:<serial>` or `harmony:<serial>` (also used by named instances). Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
 | `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain (WDA devices only) |
 | `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
 | `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
@@ -89,3 +89,11 @@ You normally leave these alone. If you do change them, put them in the [settings
 `ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native phone-use executable used by the browser gateway. Native installations continue to use the system usbmuxd service.
 
 Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; override its port with `ANDROID_ADB_SERVER_PORT`.
+
+## Local platform settings
+
+`phone-use devices` / `iphone_list_devices` list all platforms. Set `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>` in this settings file and restart the service to pin a device. Android needs Android platform-tools, `adb start-server`, USB debugging and acceptance of the RSA prompt; the local ADB server is shared with other adb tools.
+
+HarmonyOS NEXT needs no `hdc` or DevEco installation. Enable USB debugging and tap 「允许 USB 调试」 on the first connection. The local key lives in `hdc/` under the data directory, separately from the browser key. Linux needs `70-phone-use-hdc.rules` (installed by Debian packages; the signed installer prints a manual install command; for source installs see [Getting Started](./getting-started)). While the daemon holds the HDC interface, the browser route, hdc and DevEco cannot use that phone.
+
+Signing/WDA, auto-unlock, Web Inspector, app logs, crash reports, and app install/uninstall are iPhone/iPad only.

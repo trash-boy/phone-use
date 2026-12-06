@@ -6,6 +6,31 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Breaking changes and manual upgrade
+
+- **BREAKING:** the local command is renamed from `iphone-control` to `phone-use`, with no old-command alias and no automatic migration. Default config/data directories are now `~/.config/phone-use` and `~/.local/share/phone-use` (root: `/var/lib/phone-use`; runtime: `/run/phone-use` or `$XDG_RUNTIME_DIR/phone-use`). Packages, shell completions and the skill also use `phone-use`. MCP tool names remain `iphone_*`.
+- Services are renamed: systemd `iphone-control.service` / `iphone-control-viewer.service` → `phone-use.service` / `phone-use-viewer.service` (named instances: `iphone-control@<name>` / `iphone-control-viewer@<name>` → `phone-use@<name>` / `phone-use-viewer@<name>`); launchd `io.github.derrors.iphone-control[.viewer]` → `io.github.derrors.phone-use[.viewer]` (instance labels use the same prefix change).
+- Environment variables with the `IPHONE_CONTROL_` prefix now use `PHONE_USE_`, including `LANG`, `DEV_TOOLS`, `INSTANCE`, `VIEWER_*`, `URL`, `CA` and task variables. Old names are not read. Existing `ICTL_*` and unprefixed names such as `IPHONE_UDID` keep their names; update any paths in their values manually.
+
+Before replacing the old binary, stop and disable its services: use `iphone-control service viewer uninstall` if installed, then `iphone-control service uninstall`. For systemd-managed packages use `systemctl --user disable --now iphone-control-viewer.service iphone-control.service` (omit units you did not install); for Homebrew use `brew services stop iphone-control`. On macOS the old CLI removes its launchd agents; if doing it by hand, boot out the old labels and remove their plists from `~/Library/LaunchAgents` so they do not return at login. Remove old named instances with `iphone-control instance remove <name>` first, recording their device/port settings for re-creation. Disable any old update jobs too. The new command does not disable old services for you.
+
+Back up the old settings and data. For a regular-user install using the default paths, **with no new settings/data already present**, move them by hand:
+
+```bash
+mkdir -p ~/.config/phone-use ~/.local/share
+mv ~/.config/iphone-control/env ~/.config/phone-use/env
+mv ~/.local/share/iphone-control ~/.local/share/phone-use
+chmod 600 ~/.config/phone-use/env
+```
+
+In the moved env file, change `IPHONE_CONTROL_` keys to `PHONE_USE_` and update old paths. With XDG overrides, root installs or custom data paths, move the corresponding actual directories instead. Re-create named instances with the new CLI rather than reusing registry files containing old paths. Install/start the new service with `phone-use service install`, register MCP again using `phone-use mcp-config`, and update scripts and completions to call `phone-use`.
+
+### New
+
+- The local route now drives **Android** through the local ADB server: install Android platform-tools, run `adb start-server`, enable USB debugging and accept the RSA prompt. Other adb tools share the same server.
+- The local route now drives **HarmonyOS NEXT** through native USB HDC, without hdc or DevEco. Enable USB debugging and tap 「允许 USB 调试」 for the local route's own key (separate from the browser). Linux needs `70-phone-use-hdc.rules`; see [Getting Started](website/en/guide/getting-started.md) for package and source-install instructions. The daemon holds the HDC interface exclusively, so the browser route, hdc and DevEco on that computer cannot use the phone at the same time.
+- `phone-use devices` / `iphone_list_devices` list all platforms; select or pin `android:<serial>` / `harmony:<serial>` with `select`, `iphone_select_device` or `IPHONE_UDID`. Shared device operations, leases and task controls apply across platforms; signing/WDA, auto-unlock, Web Inspector, app logs, crash reports and app install/uninstall remain iPhone/iPad only. The device setup wizard remains iPhone/iPad only; Android/HarmonyOS can start with `phone-use service install` or `phone-use daemon`.
+
 ## [0.3.3] - 2026-11-29
 
 Several devices at once: give each device its own instance, so two agents can each drive their own phone without affecting each other.

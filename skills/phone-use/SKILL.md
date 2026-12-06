@@ -1,17 +1,21 @@
 ---
 name: phone-use
-description: Control a real USB-connected iPhone or iPad through the phone-use MCP server. Use whenever automating iOS/iPadOS UI, inspecting elements or screenshots, scrolling lists, typing text, handling alerts, debugging app logs/crashes, or inspecting WKWebView/Safari pages on a real device.
+description: Control real USB-connected iPhone/iPad, Android and HarmonyOS NEXT devices through the local phone-use MCP server. Use for screen/UI automation across these platforms; app logs, crashes and Safari/WKWebView inspection are iPhone/iPad only.
 ---
 
-# Driving a Real iPhone / iPad with `phone-use`
+# Driving a Real Phone with `phone-use`
 
-`phone-use` controls a physical iPhone or iPad via a single daemon (`phone-use daemon`) over USB. Coordinates are always in **screen points (pt)**, matching the pixel coordinates of a full-screen `iphone_screenshot` image and rotating automatically with the device.
+`phone-use` controls physical iPhone/iPad, Android and HarmonyOS NEXT devices via a local daemon (`phone-use daemon`). All platforms keep the `iphone_*` MCP tool names. Use the screenshot and its geometry for coordinates: iPhone/iPad use screen points (pt); Android/HarmonyOS use their screenshot coordinate space.
+
+`iphone_list_devices` lists every platform. Select with `iphone_select_device`: iPhone/iPad UDID, `android:<serial>` or `harmony:<serial>`. `IPHONE_UDID` can pin any of these IDs. Android needs platform-tools and a running local ADB server (`adb start-server`), USB debugging and RSA authorization; it coexists with adb tools. HarmonyOS needs USB debugging and 「允许 USB 调试」 for a local key separate from the browser, with no hdc/DevEco installation; Linux needs `70-phone-use-hdc.rules`. Its HDC USB interface is exclusive: stop the daemon before the browser route, hdc or DevEco uses that phone.
+
+Signing/WDA, auto-unlock, Web Inspector, app logs, crash reports, and app install/uninstall are **iPhone/iPad only**. The device setup wizard is also iPhone/iPad only; Android/HarmonyOS start with `phone-use service install` or `phone-use daemon`, then `phone-use mcp-config` for client registration.
 
 ## Core Loop
 
 1. **Inspect before acting.** Start with `iphone_status` (if device state is unknown) or `iphone_list_elements` / `iphone_screenshot`.
 2. **Choose the right observation tool:**
-   - Standard iOS UI (Settings, lists, forms, dialogs): `iphone_list_elements` — faster and uses far fewer tokens than screenshots.
+   - Standard app UI (Settings, lists, forms, dialogs): `iphone_list_elements` — faster and uses far fewer tokens than screenshots.
    - Games, maps, video, custom canvases, icons without text, or whenever `iphone_list_elements` reports an **incomplete** tree: `iphone_screenshot` (and zoom into small targets with `x`, `y`, `width`, `height`).
 3. **Prefer semantic targeting over coordinates.** Use `iphone_tap_element` with `text`, and disambiguate duplicate labels with `kind`, `id`, or `match` (`exact` / `contains`). Fall back to `iphone_tap` only for textless icons or canvas views.
 4. **Combine readback with `then`.** Pass `then: "elements"` or `then: "screenshot"` on action tools so the daemon waits for the screen to settle and returns the post-action state in one round trip.

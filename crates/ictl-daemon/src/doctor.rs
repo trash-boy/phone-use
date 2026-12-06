@@ -29,7 +29,13 @@ impl Daemon {
             out.push(format!("{} {} {} {}", d.identity.platform, d.identity.id, d.identity.model, d.identity.hint()));
         }
 
-        out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
+        out.push(
+            ictl_l10n::tr!(
+                "== iPhone/iPad 连接（usbmuxd；安卓用本地 ADB server，鸿蒙用原生 USB HDC）",
+                "== iPhone/iPad connection (usbmuxd; Android uses the local ADB server, HarmonyOS uses native USB HDC)"
+            )
+            .into(),
+        );
         match host.usbmuxd {
             Ok(()) => out.push(ictl_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
             Err(e) => {
@@ -114,9 +120,9 @@ impl Daemon {
             (None, _) => {
                 out.push(
                     if cfg!(target_os = "macos") {
-                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo launchctl kickstart -k system/com.apple.usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo launchctl kickstart -k system/com.apple.usbmuxd")
+                        ictl_l10n::tr!("❌ 守护进程看不到 iPhone/iPad\n     → 重新插拔数据线;仍不行就 sudo launchctl kickstart -k system/com.apple.usbmuxd", "❌ The daemon can't see an iPhone/iPad\n     → replug the cable; if that doesn't help, sudo launchctl kickstart -k system/com.apple.usbmuxd")
                     } else {
-                        ictl_l10n::tr!("❌ 守护进程看不到手机\n     → 重新插拔数据线;仍不行就 sudo systemctl restart usbmuxd", "❌ The daemon can't see the phone\n     → replug the cable; if that doesn't help, sudo systemctl restart usbmuxd")
+                        ictl_l10n::tr!("❌ 守护进程看不到 iPhone/iPad\n     → 重新插拔数据线;仍不行就 sudo systemctl restart usbmuxd", "❌ The daemon can't see an iPhone/iPad\n     → replug the cable; if that doesn't help, sudo systemctl restart usbmuxd")
                     }
                     .into(),
                 );
@@ -352,8 +358,11 @@ impl Daemon {
             out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:phone-use passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: phone-use passcode set)").into());
         } else {
             out.push(
-                ictl_l10n::tr!("⚠️  没接设备,看不了自动解锁", "⚠️  No device connected, can't check auto-unlock")
-                    .into(),
+                ictl_l10n::tr!(
+                    "⚠️  没接 iPhone/iPad,看不了自动解锁（仅 iPhone/iPad 支持）",
+                    "⚠️  No iPhone/iPad connected, can't check auto-unlock (iPhone/iPad only)"
+                )
+                .into(),
             );
         }
         let store = self.cfg.unlock_disabled();

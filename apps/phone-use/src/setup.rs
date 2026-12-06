@@ -35,7 +35,13 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
     use ictl_device::Device;
     let socket = &cli.socket;
 
-    println!("{}", ictl_l10n::tr!("[1/6] 等待手机连接", "[1/6] Waiting for the phone"));
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "[1/6] 等待 iPhone/iPad 连接（安卓/鸿蒙请直接运行 phone-use daemon 或 phone-use service install）",
+            "[1/6] Waiting for iPhone/iPad (for Android/HarmonyOS run phone-use daemon or phone-use service install directly)"
+        )
+    );
     let found = wait_until(Duration::from_secs(600), Duration::from_secs(5), || async {
         ictl_device::list_devices().await.map(|d| !d.is_empty()).unwrap_or(false)
     })
@@ -44,8 +50,8 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
         bail!(
             "{}",
             ictl_l10n::tr!(
-                "10 分钟内没检测到手机：用数据线接好并解锁手机",
-                "No phone detected within 10 minutes: plug it in with a data cable and unlock it"
+                "10 分钟内没检测到 iPhone/iPad：用数据线接好并解锁；安卓/鸿蒙请用 phone-use devices 查看",
+                "No iPhone/iPad detected within 10 minutes: connect a data cable and unlock it; for Android/HarmonyOS use phone-use devices"
             )
         );
     }

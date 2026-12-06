@@ -1,5 +1,13 @@
 # Troubleshooting, Native vs WDA, and Developer Tools
 
+## Android and HarmonyOS NEXT
+
+- Android missing/unavailable: install platform-tools, run `adb start-server`, check `adb devices -l`, enable USB debugging and accept the RSA prompt. The daemon shares the local ADB server with other tools.
+- HarmonyOS unauthorized: enable USB debugging and tap 「允许 USB 调试」 for the local daemon's key, separate from the browser key. After refusal/timeout, replug or restart the daemon before trying again.
+- HarmonyOS permission denied on Linux: install `packaging/70-phone-use-hdc.rules` into `/etc/udev/rules.d/`, run `sudo udevadm control --reload-rules`, and replug.
+- HarmonyOS interface busy: close browser-route connections and stop hdc/DevEco. The daemon holds HDC exclusively; stop it before another controller uses the phone.
+- Android/HarmonyOS have no automatic passcode unlock: ask the user to unlock by hand when needed.
+
 ## iOS 27 Native Control vs WDA (iOS 17–26)
 
 | Aspect | Native (iOS 27+ default) | WDA (iOS 17–26 or `ICTL_IOS_BACKEND=wda`) |
@@ -12,10 +20,10 @@
 ## Alerts, Lock Screen, and Stuck Screens
 
 - **System alerts:** If a tool reports a system alert covering the screen, handle the alert first with `iphone_tap_element` (e.g. `kind: "Button"`) before tapping behind it.
-- **Lock screen:** When an auto-unlock passcode is configured, reading elements, taking screenshots, and acting unlock automatically (`iphone_status`, `iphone_list_apps`, `iphone_list_devices`, `iphone_select_device`, developer tools, and pressing `lock` do not). If auto-unlock is disabled after a failure or no passcode is configured, stop and ask the user to unlock manually.
+- **iPhone/iPad lock screen:** When an auto-unlock passcode is configured, reading elements, taking screenshots, and acting unlock automatically (`iphone_status`, `iphone_list_apps`, `iphone_list_devices`, `iphone_select_device`, developer tools, and pressing `lock` do not). If auto-unlock is disabled after a failure or no passcode is configured, stop and ask the user to unlock manually.
 - **Incomplete element tree:** When a read reports `incomplete: true` (for instance `element_limit` or `timeout` on a complex screen), avoid assuming a target does not exist; verify with `iphone_screenshot` or scroll/filter.
 
-## Developer Tools (`PHONE_USE_DEV_TOOLS=1`)
+## Developer Tools (`PHONE_USE_DEV_TOOLS=1`, iPhone/iPad only)
 
 - **`iphone_app_logs` (two-call pattern):** `os_trace_relay` streams live logs only from the first call onward (Default/Error/Fault levels). Call once to start capture, reproduce the issue, then call again with `process`, `grep`, `since`, or `errors_only: true`. Capture stops automatically after 15 minutes idle.
 - **`iphone_crash_reports`:** Call with no `name` to list recent crash reports (optionally filtered by app), then pass the exact `name` to read the report contents.

@@ -89,8 +89,8 @@ async fn first_run_inner(cli: &Cli) -> anyhow::Result<()> {
     println!(
         "{}",
         ictl_l10n::tr!(
-            "欢迎使用 phone-use。接下来一步步完成设置，已经做好的步骤会自动跳过，中途退出后再运行 phone-use 会接着做。",
-            "Welcome to phone-use. Setup goes step by step; steps already done are skipped, and if you stop halfway, running phone-use again picks up where you left."
+            "欢迎使用 phone-use。接下来一步步完成设置，已经做好的步骤会自动跳过，中途退出后再运行 phone-use 会接着做。设备引导仅限 iPhone/iPad；安卓/鸿蒙请用 phone-use service install（或 phone-use daemon）启动、phone-use devices 查看、phone-use mcp-config 注册 MCP。",
+            "Welcome to phone-use. Setup goes step by step; steps already done are skipped, and if you stop halfway, running phone-use again picks up where you left. The device wizard is iPhone/iPad only; for Android/HarmonyOS use phone-use service install (or phone-use daemon), phone-use devices, then phone-use mcp-config to register MCP."
         )
     );
     full(cli).await
@@ -112,8 +112,11 @@ async fn setup_inner(cli: &Cli, reconfigure: bool) -> anyhow::Result<()> {
         ictl_l10n::tr!("代理", "Proxy"),
         ictl_l10n::tr!("后台服务", "Background service"),
         ictl_l10n::tr!("Apple ID（重新登录并重签 WDA）", "Apple ID (sign in again and re-sign WDA)"),
-        ictl_l10n::tr!("手机（配对、开发者模式、安装 WDA）", "Phone (pairing, Developer Mode, WDA)"),
-        ictl_l10n::tr!("自动解锁密码", "Auto-unlock passcode"),
+        ictl_l10n::tr!(
+            "手机（仅 iPhone/iPad：配对、开发者模式、安装 WDA）",
+            "Phone (iPhone/iPad only: pairing, Developer Mode, WDA)"
+        ),
+        ictl_l10n::tr!("自动解锁密码（仅 iPhone/iPad）", "Auto-unlock passcode (iPhone/iPad only)"),
         ictl_l10n::tr!("通知", "Notifications"),
         ictl_l10n::tr!("注册 MCP（Claude Code、Codex）", "MCP registration (Claude Code, Codex)"),
     ];
@@ -178,10 +181,10 @@ async fn full_with(cli: &Cli, force: bool) -> anyhow::Result<()> {
     heading("后台服务", "Background service");
     daemon(cli, changed).await?;
 
-    heading("手机", "Phone");
+    heading("iPhone/iPad 设置", "iPhone/iPad setup");
     crate::device_setup(cli).await?;
 
-    heading("自动解锁（可选）", "Auto-unlock (optional)");
+    heading("自动解锁（可选，仅 iPhone/iPad）", "Auto-unlock (optional, iPhone/iPad only)");
     passcode(cli, force).await?;
 
     heading("通知（可选）", "Notifications (optional)");
@@ -337,8 +340,8 @@ async fn daemon(cli: &Cli, restart: bool) -> anyhow::Result<()> {
             println!(
                 "{}",
                 ictl_l10n::tr!(
-                    "  守护进程负责和手机保持连接，并在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
-                    "  The daemon keeps the connection to the phone and re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
+                    "  守护进程负责和手机保持连接；iPhone/iPad 用 WDA 时还会在签名过期前自动重签。建议装成后台服务：登录后自动启动，崩溃后自动重启。",
+                    "  The daemon keeps the connection to the phone; for iPhone/iPad on WDA it also re-signs before the signature expires. A background service is recommended: it starts at login and restarts after a crash."
                 )
             );
             if ask_yes(ictl_l10n::tr!("  装成后台服务？", "  Set it up as a service?"), true)? {
@@ -390,8 +393,8 @@ async fn passcode(cli: &Cli, force: bool) -> anyhow::Result<()> {
     println!(
         "{}",
         ictl_l10n::tr!(
-            "  手机锁屏时，操作前用锁屏密码自动解锁。不设的话，锁屏后要有人手动解锁。",
-            "  When the phone is locked, actions unlock it with the passcode first. Without it, someone has to unlock it by hand."
+            "  iPhone/iPad 锁屏时，操作前用锁屏密码自动解锁（安卓/鸿蒙不支持）。不设的话，锁屏后要有人手动解锁。",
+            "  On iPhone/iPad, actions unlock the phone with its passcode first (not supported on Android/HarmonyOS). Without it, someone has to unlock it by hand."
         )
     );
     if set && !force {

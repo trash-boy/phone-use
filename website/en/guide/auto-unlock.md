@@ -1,5 +1,8 @@
 # Auto-unlock
 
+This page applies to iPhone/iPad only. Android and HarmonyOS NEXT do not support automatic passcode unlock; unlock by hand when needed.
+
+
 Off by default. When enabled, MCP actions unlock the phone with your saved passcode if it is locked, and so do the read-only screenshot, element-list and `iphone_wait_for` tools. Native control (iOS 27 and later) follows the same rules as WDA; a device on WDA isn't unlocked while WDA is unavailable.
 
 ::: danger Understand the risk first
