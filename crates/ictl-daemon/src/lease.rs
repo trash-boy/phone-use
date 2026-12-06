@@ -132,6 +132,18 @@ fn valid_udid(udid: &str) -> bool {
 }
 
 fn path(dir: &Path, udid: &str) -> io::Result<PathBuf> {
+    if let Some((platform, serial)) = udid.split_once(':')
+        && !platform.is_empty()
+        && platform.bytes().all(|b| b.is_ascii_alphabetic())
+        && !serial.is_empty()
+        && udid.len() <= 1024
+        && !serial.chars().any(char::is_control)
+    {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(udid.to_ascii_uppercase().as_bytes());
+        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        return Ok(dir.join(format!("foreign-{hash}.lock")));
+    }
     if !valid_udid(udid) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a device UDID: {udid:?}")));
     }

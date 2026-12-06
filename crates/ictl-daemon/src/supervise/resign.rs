@@ -224,6 +224,9 @@ impl Daemon {
         let (device, name, pass) = {
             let mut g = self.inner.lock().await;
             let g = &mut *g;
+            if g.foreign_selected.is_some() {
+                return Err(crate::foreign::iphone_only_error());
+            }
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(g).await;

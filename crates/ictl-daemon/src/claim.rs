@@ -29,6 +29,7 @@ const PROBE_RETRY: Duration = Duration::from_millis(200);
 pub(crate) enum Round {
     /// This device, its lease held
     Device(UsbDevice),
+    Foreign(String),
     /// None connected that it may take: offline
     Offline,
     /// None, and the state says why ([`DeviceState::ClaimedElsewhere`], [`DeviceState::NeedsSelection`]), or a probe
@@ -77,6 +78,7 @@ impl Daemon {
         // whatever is waited for in the background is for the device chosen, or for none any more
         match &r {
             Round::Device(d) => self.cancel_claim_unless(Some(&d.udid)),
+            Round::Foreign(id) => self.cancel_claim_unless(Some(id)),
             Round::Offline => self.cancel_claim_unless(None),
             Round::Held => {}
         }
@@ -88,10 +90,10 @@ impl Daemon {
         if pinned.is_none() && self.restricted() {
             // the device controlled now is kept, as if selected (`instance add` is about to pin it): none other is
             // chosen, and none a named instance has or is getting
-            let keep =
-                g.device.as_ref().map(|d| d.udid.clone()).filter(|u| {
-                    crate::instance::scan(&self.cfg.registry_dir()).is_ok_and(|s| s.reserved_by(u).is_none())
-                });
+            let keep = g
+                .current_id()
+                .map(str::to_owned)
+                .filter(|u| crate::instance::scan(&self.cfg.registry_dir()).is_ok_and(|s| s.reserved_by(u).is_none()));
             match keep {
                 Some(u) => pinned = Some(u),
                 None => {
@@ -102,22 +104,27 @@ impl Daemon {
                 }
             }
         }
-        let udids: Vec<&str> = g.connected.iter().map(|d| d.udid.as_str()).collect();
+        let infos = self.connected_infos(g);
+        let udids: Vec<&str> = infos.iter().map(|d| d.udid.as_str()).collect();
         // just started, nothing controlled yet: in automatic mode go on with the last device that was ready (kept in
         // state.json), not whichever usbmuxd happens to list first
-        let current = g.device.as_ref().map(|d| d.udid.as_str()).or(g.persisted.screen_udid.as_deref());
+        let current = g.current_id().or(g.persisted.screen_udid.as_deref());
         let first = crate::machine::pick_device(&udids, pinned.as_deref(), current);
         // automatic: the others in turn, when the first is someone else's
         let order: Vec<usize> = match (first, &pinned) {
             (None, _) => Vec::new(),
             (Some(i), Some(_)) => vec![i],
-            (Some(i), None) => std::iter::once(i).chain((0..g.connected.len()).filter(|&j| j != i)).collect(),
+            (Some(i), None) => std::iter::once(i).chain((0..infos.len()).filter(|&j| j != i)).collect(),
         };
         let (mut elsewhere, mut not_now) = (None, false);
         for i in order {
-            let d = g.connected[i].clone();
-            match self.lease_for(g, &d.udid).await {
+            let id = &infos[i].udid;
+            match self.lease_for(g, id).await {
                 Leased::Yes => {
+                    if g.foreign.contains_key(id) {
+                        return Round::Foreign(id.clone());
+                    }
+                    let d = g.connected.iter().find(|d| &d.udid == id).cloned().expect("connected iOS device");
                     self.read_leased(g, &d).await;
                     return Round::Device(d);
                 }
@@ -244,7 +251,8 @@ impl Daemon {
     /// current. For a device gone or not to be controlled; a switch to another one goes through
     /// `Daemon::select` (`crate::switch`), which waits for that work
     pub(crate) async fn let_go(&self, g: &mut Inner) {
-        if g.device.is_some() {
+        if g.current_id().is_some() {
+            g.foreign_selected = None;
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             g.device = None;
             g.info = None;

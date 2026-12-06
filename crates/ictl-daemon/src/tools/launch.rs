@@ -14,6 +14,16 @@ impl Daemon {
     }
 
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
+        if g.foreign_selected.is_some() {
+            if ictl_adb::text::loose_package(app) {
+                return Ok(app.to_owned());
+            }
+            return Err(ictl_l10n::tr!(
+                "Android App 请使用包名（iphone_list_apps）",
+                "Use an Android package name (iphone_list_apps)"
+            )
+            .into());
+        }
         if apps::looks_like_bundle_id(app) {
             return Ok(app.to_owned());
         }

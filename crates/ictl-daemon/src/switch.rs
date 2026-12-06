@@ -100,7 +100,7 @@ impl Daemon {
         self.may_take(&target.udid)?;
         let label = device_label(&target);
         let same = g.lease.as_ref().is_some_and(|l| l.is_for(&target.udid))
-            || g.device.as_ref().is_some_and(|d| d.udid.eq_ignore_ascii_case(&target.udid));
+            || g.current_id().is_some_and(|id| id.eq_ignore_ascii_case(&target.udid));
         if same {
             if left(gone) {
                 return Err(cancelled());
@@ -114,28 +114,23 @@ impl Daemon {
         if let Some(by) = self.controlled_elsewhere(&g, &target.udid) {
             return Err(held_by(&label, &by).into());
         }
-        let usb = g
-            .connected
-            .iter()
-            .find(|d| d.udid == target.udid)
-            .cloned()
-            .ok_or(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected"))?;
+        let target_id = target.udid.clone();
         // 1. the new lease, without the device lock (a probe may hold it for a moment)
         let holder = self.holder(&g).with_device(Some(&target));
         drop(g);
-        let lease = self.claim_for_switch(&usb.udid, holder, &label).await?;
+        let lease = self.claim_for_switch(&target_id, holder, &label).await?;
         let g = lock_or_gone(&self.inner, gone).await?;
-        if !g.connected.iter().any(|d| d.udid == usb.udid) {
+        if !self.connected_infos(&g).iter().any(|d| d.udid == target_id) {
             return Err(ictl_l10n::tr!("设备刚刚断开了", "the device just disconnected").into());
         }
-        let g = if g.device.is_some() { self.drain_old(g).await? } else { g };
+        let g = if g.current_id().is_some() { self.drain_old(g).await? } else { g };
         let mut g = g;
         // 7. the caller still there, the registry again, then the selection on disk: otherwise back to the old device
         //    (prepared again by the next round, its lease still held)
         let committed = if left(gone) {
             Err(cancelled())
         } else {
-            self.may_take(&usb.udid).and_then(|()| self.persist_selection(&mut g, &usb.udid))
+            self.may_take(&target_id).and_then(|()| self.persist_selection(&mut g, &target_id))
         };
         if let Err(e) = committed {
             self.publish(&g);
@@ -145,7 +140,11 @@ impl Daemon {
         // 8. the old lease goes with the new one taken; the snapshot says the new device before anything is let in
         //    again (a task opened, or a stream, right after this answer goes by it)
         self.took(&mut g, lease);
-        self.online(&mut g, &usb).await;
+        if g.foreign.contains_key(&target_id) {
+            self.online_foreign(&mut g, &target_id).await;
+        } else if let Some(usb) = g.connected.iter().find(|d| d.udid == target_id).cloned() {
+            self.online(&mut g, &usb).await;
+        }
         self.describe_lease(&mut g);
         self.publish(&g);
         self.gate.reopen();
@@ -175,7 +174,7 @@ impl Daemon {
             )
             .into());
         }
-        let current = g.device.as_ref().map(|d| d.udid.clone()).or_else(|| self.pinned(&g));
+        let current = g.current_id().map(str::to_owned).or_else(|| self.pinned(&g));
         if !current.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(udid)) {
             return Err(ictl_l10n::trf!(
                 "默认实例现在控制的不是 {udid}，没有固定",
@@ -217,7 +216,7 @@ impl Daemon {
             return Err(not_saved(&e).into());
         }
         self.selection_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
+        Ok(match g.info.as_ref().filter(|_| g.current_id().is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
             None if g.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
             None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 phone-use status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with phone-use status or iphone_status first").into(),
@@ -345,7 +344,8 @@ impl Daemon {
         }
         // 6. the old device's session closes
         let mut g = self.inner.lock().await;
-        if g.device.is_some() {
+        if g.current_id().is_some() {
+            g.foreign_selected = None;
             g.offline_target = None;
             g.device = None;
             g.info = None;
@@ -355,6 +355,13 @@ impl Daemon {
     }
 
     fn switched(&self, g: &Inner, target: &ictl_device::DeviceInfo, label: &str) -> String {
+        if let Some(d) = g.foreign.get(&target.udid) {
+            return ictl_l10n::trf!(
+                "已切换到 {label}，之后固定控制这台。{}",
+                "Switched to {label}; it stays selected. {}",
+                d.identity.hint()
+            );
+        }
         let pin = if self.cfg.passcode_file_for(&target.udid).is_file() {
             ""
         } else {

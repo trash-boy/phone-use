@@ -2404,6 +2404,7 @@ version = "0.3.3"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "ictl-adb",
  "ictl-ax",
  "ictl-device",
  "ictl-l10n",

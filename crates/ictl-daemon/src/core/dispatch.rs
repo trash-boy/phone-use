@@ -26,7 +26,12 @@ impl Daemon {
             s.no_switch = sw.no_switch;
             return Response::text(serde_json::to_string_pretty(&s).unwrap_or_default());
         }
-        if let Err(e) = check_request(&req) {
+        let checked = if self.controlled_udid().is_some_and(|id| id.contains(':')) {
+            req.validate(crate::protocol::ArgPolicy::Compatible).map_err(|e| e.to_string())
+        } else {
+            check_request(&req)
+        };
+        if let Err(e) = checked {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         let reset = matches!(req, Request::UnlockReset | Request::UnlockResetDevice { .. });
@@ -173,6 +178,19 @@ impl Daemon {
                 "Can't tell which app is in front ({why}); this task is limited to some apps, so nothing was done. Take a screenshot and try again shortly"
             ))
         };
+        if let Some(actor) = g.foreign_selected.as_ref().and_then(|id| g.foreign.get(id)).and_then(|d| d.actor.clone())
+        {
+            let pass = self
+                .gate
+                .admit(None)
+                .map_err(|e| Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight))?;
+            let response = actor.foreground(pass).await;
+            return match response {
+                Response::Text { text, .. } => Ok(text),
+                Response::Error { message, .. } => Err(unknown(message)),
+                _ => Err(unknown("unknown foreground app".into())),
+            };
+        }
         match self.route(g) {
             Route::Wda(w) => w.active_app().await.map_err(|e| unknown(e.to_string())),
             Route::Native => Box::pin(self.native_foreground(g)).await.map_err(|e| unknown(e.to_string())),
@@ -250,8 +268,28 @@ impl Daemon {
         unknown_approved: bool,
     ) -> Response {
         let text = |r: crate::error::Result<String>| {
-            r.map(|t| Response::text_with(t, crate::protocol::Outcome::default())).unwrap_or_else(Response::error)
+            r.map(|t| Response::text_with(t, crate::protocol::Outcome::default()))
+                .unwrap_or_else(crate::error::Error::response)
         };
+        // Platform-specific lanes also take the common admission path before they are refused.
+        if !matches!(lane(&req), Lane::Device | Lane::Select | Lane::Doctor | Lane::Task)
+            && (self.controlled_udid().is_some_and(|id| id.contains(':'))
+                || matches!(&req, Request::SetupStep { udid, .. } if udid.contains(':')))
+        {
+            let g = match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
+                Ok(g) => g,
+                Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+            };
+            if g.foreign_selected.is_some() || matches!(&req, Request::SetupStep { udid, .. } if udid.contains(':')) {
+                if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
+                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                if let Err(e) = self.gate.check_open() {
+                    return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                return crate::foreign::iphone_only();
+            }
+        }
         match lane(&req) {
             Lane::Snapshot => unreachable!("handled above"),
             Lane::Task => {
@@ -278,7 +316,7 @@ impl Daemon {
             }
             Lane::Select => {
                 let Request::SelectDevice { device } = &req else { unreachable!("lane") };
-                let controlled = self.inner.lock().await.device.as_ref().map(|d| d.udid.clone());
+                let controlled = self.inner.lock().await.current_id().map(str::to_owned);
                 if let Err(r) = admit(&req, queued_at, &ctx, controlled.as_deref()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
@@ -291,7 +329,7 @@ impl Daemon {
                     .resign_now(force, ctx.expect_udid.as_deref())
                     .await
                     .map(Response::text)
-                    .unwrap_or_else(Response::error);
+                    .unwrap_or_else(crate::error::Error::response);
             }
             // Web Inspector talks to the page, not to WDA: its own lock, the device lock only to look up the device
             Lane::Web => {
@@ -312,8 +350,11 @@ impl Daemon {
                     };
                     let (device, _pass) = {
                         let g = self.inner.lock().await;
-                        if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+                        if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                             return r;
+                        }
+                        if g.foreign_selected.is_some() {
+                            return crate::foreign::iphone_only();
                         }
                         let Some(device) = g.device.clone() else {
                             return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -372,8 +413,11 @@ impl Daemon {
                 }
                 let (device, pass) = {
                     let g = self.inner.lock().await;
-                    if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+                    if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                         return r;
+                    }
+                    if g.foreign_selected.is_some() {
+                        return crate::foreign::iphone_only();
                     }
                     let Some(device) = g.device.clone() else {
                         return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -390,6 +434,28 @@ impl Daemon {
             }
             // the checks of this machine first, without the device lock; then the phone's, with it
             Lane::Doctor => {
+                if self.controlled_udid().is_some_and(|id| id.contains(':')) {
+                    let g = match self
+                        .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
+                    };
+                    if g.foreign_selected.is_some() {
+                        if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
+                            return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                        }
+                        if let Err(e) = self.gate.check_open() {
+                            return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
+                        }
+                        let mut text = self.list_devices_text(&g);
+                        if !g.adb_available {
+                            text.push_str(&format!("\n{}", crate::foreign::adb_hint()));
+                        }
+                        return Response::text(text);
+                    }
+                }
                 let host = self.doctor_host().await;
                 let mut g =
                     match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
@@ -397,7 +463,7 @@ impl Daemon {
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
                 let g = &mut *g;
-                if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+                if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
                 if let Err(e) = self.gate.check_open() {
@@ -424,8 +490,11 @@ impl Daemon {
                     }
                 }
                 let mut g = self.inner.lock().await;
-                if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+                if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                if g.foreign_selected.is_some() {
+                    return crate::foreign::iphone_only();
                 }
                 let Some(device) = g.device.clone() else {
                     return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -489,8 +558,14 @@ impl Daemon {
             }
         };
         let g = &mut *g;
-        if let Err(r) = admit(&req, queued_at, &ctx, g.device.as_ref().map(|d| d.udid.as_str())) {
+        if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        // A platform can have changed since the early argument check. iOS still rejects Android-only buttons.
+        if g.foreign_selected.is_none()
+            && let Err(e) = check_request(&req)
+        {
+            return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         // a switch let go of the device lock to wait: nothing reaches the old device meanwhile (listing doesn't)
         if !matches!(req, Request::ListDevices)
@@ -568,6 +643,41 @@ impl Daemon {
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
     ) -> Response {
+        if !matches!(req, Request::ListDevices)
+            && let Some(id) = &g.foreign_selected
+        {
+            if !crate::foreign::supported(&req) {
+                return crate::foreign::iphone_only();
+            }
+            let Some(device) = g.foreign.get(id) else {
+                return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            };
+            let Some(actor) = device.actor.clone() else {
+                return Response::error(device.identity.hint())
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            };
+            let pass = match self.gate.admit(None) {
+                Ok(p) => p,
+                Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
+            };
+            let check = req.clone();
+            let request = actor.handle_leased(req, Some(pass));
+            tokio::pin!(request);
+            let mut ticks = tokio::time::interval(Duration::from_millis(50));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = ticks.tick() => {
+                        if !may_continue(&check) {
+                            return Response::error(ictl_l10n::tr!("请求已中断，请重新查看屏幕后继续", "Request interrupted; inspect the screen before continuing"))
+                                .with_failure(Delivery::Unknown, FailureStage::Reply);
+                        }
+                    }
+                    response = &mut request => return response,
+                }
+            }
+        }
         // what the text reports, for clients that act on it (Response::Text.outcome)
         let mut outcome = crate::protocol::Outcome::default();
         // the same facts as data, for programs (Response::Text.data)
@@ -582,7 +692,10 @@ impl Daemon {
                     .unwrap_or_else(crate::error::Error::response);
             }
             Request::Status => {
-                let (text, status) = self.status(g).await;
+                let (mut text, status) = self.status(g).await;
+                if !g.adb_available {
+                    text.push_str(&format!("\n{}", crate::foreign::adb_hint()));
+                }
                 data = Some(crate::protocol::Data::Status(status));
                 Ok(text)
             }
@@ -939,7 +1052,7 @@ pub(super) fn admit(
     Ok(())
 }
 
-/// 参数检查（与设备无关，不必拿锁）：[`Request::validate`] 的通用检查，加上这台 iPhone 有哪些键。
+/// iOS preflight: common argument checks plus the buttons an iPhone has. Foreign executors check their own keys.
 /// Checked before the device lock is taken and the element cache dropped: a request that can't run doesn't cost
 /// the next one its cached tree
 pub(super) fn check_request(req: &Request) -> Result<(), String> {

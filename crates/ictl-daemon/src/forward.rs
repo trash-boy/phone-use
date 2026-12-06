@@ -117,6 +117,10 @@ pub(crate) async fn relay(
 impl Daemon {
     /// Serves one [`crate::protocol::Request::WdaForward`] connection until either side closes it
     pub(crate) async fn wda_forward(&self, reader: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, udid: &str) {
+        if udid.contains(':') || self.controlled_udid().is_some_and(|id| id.contains(':')) {
+            answer(&mut w, crate::foreign::iphone_only()).await;
+            return;
+        }
         let (phone, pass, open) = match self.open_forward(udid).await {
             Ok(o) => o,
             Err(e) => {

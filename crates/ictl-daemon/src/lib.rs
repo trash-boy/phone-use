@@ -20,6 +20,7 @@ mod doctor;
 pub mod envfmt;
 pub mod error;
 pub mod eventlog;
+pub mod foreign;
 mod forward;
 mod hidmark;
 pub mod imaging;
@@ -217,6 +218,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let watcher = watch::spawn(daemon.wake.clone());
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
+    let android = daemon.spawn_discovery();
 
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -288,6 +290,8 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
+    android.abort();
+    let _ = android.await;
     let _ = sessions.await;
     conns.abort_all();
     while conns.join_next().await.is_some() {}

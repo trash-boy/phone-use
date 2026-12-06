@@ -11,16 +11,7 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     let s = snapshot(socket).await?;
     println!("{}", ictl_l10n::trf!("状态      {}", "State     {}", s.state.describe()));
     if let Some(d) = &s.device {
-        println!(
-            "{}",
-            ictl_l10n::trf!(
-                "手机      {} {} iOS {}",
-                "Phone     {} {} iOS {}",
-                d.udid,
-                d.product_type,
-                d.product_version
-            )
-        );
+        println!("{}", ictl_l10n::trf!("手机      {}", "Phone     {}", ictl_daemon::core::device_label(d)));
     }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
     let others: Vec<String> = s
@@ -107,7 +98,19 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         (None, _) => {}
     }
     let p = &s.persisted;
-    if s.native {
+    let foreign = s.device.as_ref().is_some_and(|d| d.udid.contains(':'));
+    if !s.adb_available {
+        println!("{}", ictl_daemon::foreign::adb_hint());
+    }
+    for d in &s.foreign_devices {
+        let hint = d.hint();
+        if !hint.is_empty() {
+            println!("{}: {hint}", d.id);
+        }
+    }
+    if foreign {
+        println!("{}", ictl_l10n::tr!("控制方式  本地 ADB server", "Control   local ADB server"));
+    } else if s.native {
         // 原生控制用不到 WDA 和签名：不提示装 WDA（签名详情见 doctor）
         println!(
             "{}",
@@ -158,7 +161,9 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         (true, false) => ictl_l10n::tr!("已启用", "enabled"),
         (false, false) => ictl_l10n::tr!("未启用", "off"),
     };
-    println!("{}", ictl_l10n::trf!("自动解锁  {unlock}", "Unlock    {unlock}"));
+    if !foreign {
+        println!("{}", ictl_l10n::trf!("自动解锁  {unlock}", "Unlock    {unlock}"));
+    }
     println!(
         "{}",
         ictl_l10n::trf!(

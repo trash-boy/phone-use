@@ -375,7 +375,8 @@ async fn add(
     if !force {
         let connected = ictl_device::list_devices().await.unwrap_or_default();
         ensure!(
-            connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&udid)),
+            connected.iter().any(|d| d.udid.eq_ignore_ascii_case(&udid))
+                || ictl_daemon::foreign::android_ids().await.iter().any(|id| id.eq_ignore_ascii_case(&udid)),
             "{}",
             ictl_l10n::trf!(
                 "{udid} 没接在 USB 上（phone-use devices 列出接着的）；设备现在不在也要登记就加 --force",

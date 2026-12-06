@@ -22,6 +22,12 @@ impl Daemon {
     pub(crate) async fn doctor(&self, g: &mut Inner, host: DoctorHost) -> String {
         let mut out: Vec<String> = Vec::new();
         let mut fails = 0;
+        if !g.adb_available {
+            out.push(crate::foreign::adb_hint().into());
+        }
+        for d in g.foreign.values() {
+            out.push(format!("Android {} {} {}", d.identity.id, d.identity.model, d.identity.hint()));
+        }
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());
         match host.usbmuxd {

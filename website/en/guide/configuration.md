@@ -49,7 +49,7 @@ phone-use service restart
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `IPHONE_UDID` | automatic | Pin the device to control. Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
+| `IPHONE_UDID` | automatic | Pin the device to control: an iOS UDID or `android:<adb serial>` (also used by named instances). Unset: the controlled device is kept until it disconnects, and you can switch with the `select` command or the `iphone_select_device` tool. When set, switching is refused |
 | `RESIGN_MIN_DAYS` | `2` | Re-sign when fewer days than this remain (WDA devices only) |
 | `RESIGN_CHECK_HOURS` | `6` | How often to check; it is also checked within a minute after the phone reconnects or you switch devices (WDA devices only) |
 | `OFFLINE_ALERT_MIN` | `10` | Notify after the phone has been offline this many minutes; `0` disables |
@@ -87,3 +87,5 @@ You normally leave these alone. If you do change them, put them in the [settings
 ### Fork gateway and container settings
 
 `ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native phone-use executable used by the browser gateway. Native installations continue to use the system usbmuxd service.
+
+Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; override its port with `ANDROID_ADB_SERVER_PORT`.

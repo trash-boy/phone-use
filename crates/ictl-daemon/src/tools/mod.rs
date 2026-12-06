@@ -237,7 +237,7 @@ impl Daemon {
     /// 接着多台、或选定的那台没接时，说明在控制哪台、怎么切换；只接着一台时为空（输出和原来一样）
     pub(crate) fn devices_line(&self, g: &Inner) -> Option<String> {
         let pinned = self.pinned(g);
-        let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let current = g.current_id();
         // one select refuses (another instance has it, or it is registered to one) is said so, as `devices` does
         let infos: Vec<_> = self.connected_infos(g).into_iter().filter(|i| Some(i.udid.as_str()) != current).collect();
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));

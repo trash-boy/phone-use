@@ -111,6 +111,10 @@ pub struct Snapshot {
     #[serde(default)]
     pub devices: Vec<DeviceInfo>,
     #[serde(default)]
+    pub foreign_devices: Vec<crate::foreign::Identity>,
+    #[serde(default)]
+    pub adb_available: bool,
+    #[serde(default)]
     pub display: Option<DisplayGeometry>,
     /// 选定的设备：`IPHONE_UDID` 或运行中选的；None 是自动选
     #[serde(default)]
@@ -328,6 +332,9 @@ pub(crate) struct Inner {
     pub info: Option<DeviceInfo>,
     /// 最近一轮巡检时 USB 上接着的全部设备
     pub connected: Vec<UsbDevice>,
+    pub foreign: std::collections::BTreeMap<String, crate::foreign::Device>,
+    pub foreign_selected: Option<String>,
+    pub adb_available: bool,
     /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
     pub lease: Option<crate::lease::Lease>,
     /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
@@ -474,6 +481,9 @@ pub(crate) async fn drop_tunnel(g: &mut Inner) {
 
 /// 一台设备的简短说明：`名字(型号 iOS 版本,UDID)`，英文是 `name (model iOS version, UDID)`；读不到名字时只有 UDID
 pub fn device_label(i: &DeviceInfo) -> String {
+    if let Some((platform, _)) = i.udid.split_once(':') {
+        return format!("{} ({platform}, {})", i.name, i.udid);
+    }
     if i.name.is_empty() && i.product_type.is_empty() {
         i.udid.clone()
     } else {
@@ -571,6 +581,9 @@ impl Daemon {
             device: None,
             info: None,
             connected: Vec::new(),
+            foreign: Default::default(),
+            foreign_selected: None,
+            adb_available: false,
             lease: None,
             infos: HashMap::new(),
             tunnel: None,
@@ -607,6 +620,8 @@ impl Daemon {
             state: DeviceState::Absent,
             device: None,
             devices: Vec::new(),
+            foreign_devices: Vec::new(),
+            adb_available: false,
             display: None,
             pinned: cfg.udid.clone().or_else(|| inner.persisted.selected_udid.clone()),
             pinned_by_env: cfg.udid.is_some(),
@@ -686,6 +701,7 @@ impl Daemon {
                     .and_then(|entry| entry.value.clone())
                     .unwrap_or_else(|| DeviceInfo { udid: d.udid.clone(), ..Default::default() })
             })
+            .chain(g.foreign.values().map(|d| d.identity.info()))
             .collect()
     }
 
@@ -855,17 +871,17 @@ impl Daemon {
     /// 发布快照给不拿锁的读者（`status`）。日志尾巴在读的时候再取
     pub(crate) fn publish(&self, g: &Inner) {
         self.heartbeat.beat();
-        self.tasks.device_is(g.device.as_ref().map(|d| d.udid.as_str()));
+        self.tasks.device_is(g.current_id());
         let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
         let pinned = self.pinned(g);
         let devices = self.connected_infos(g);
         // USB identity is available even when lockdown refuses the metadata connection.
-        let device = g.device.as_ref().map(|selected| {
+        let device = g.current_id().map(|selected| {
             g.info
                 .as_ref()
-                .or_else(|| devices.iter().find(|info| info.udid == selected.udid))
+                .or_else(|| devices.iter().find(|info| info.udid == selected))
                 .cloned()
-                .unwrap_or_else(|| DeviceInfo { udid: selected.udid.clone(), ..Default::default() })
+                .unwrap_or_else(|| DeviceInfo { udid: selected.to_owned(), ..Default::default() })
         });
         self.snap.send_replace(Snapshot {
             diagnostics: None,
@@ -875,6 +891,8 @@ impl Daemon {
             state: g.state.clone(),
             device,
             devices,
+            foreign_devices: g.foreign.values().map(|d| d.identity.clone()).collect(),
+            adb_available: g.adb_available,
             display: g.dev.display.clone(),
             pinned,
             pinned_by_env: self.cfg.udid.is_some(),

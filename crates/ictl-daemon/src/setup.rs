@@ -20,6 +20,9 @@ impl Daemon {
         }
         self.gate.check_open()?;
         let g = self.inner.lock().await;
+        if g.foreign_selected.is_some() || udid.contains(':') {
+            return Err(crate::foreign::iphone_only_error());
+        }
         if !g.lease.as_ref().is_some_and(|l| l.is_for(udid)) {
             return Err(ictl_l10n::trf!(
                 "这个实例没有在控制 {udid}，不能替它做设置",

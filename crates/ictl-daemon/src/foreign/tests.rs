@@ -1,0 +1,412 @@
+use super::*;
+use crate::core::CallCtx;
+use std::sync::Mutex;
+use std::time::Instant;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+struct FakeAdb {
+    server: AdbServer,
+    list: Arc<Mutex<String>>,
+    commands: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeAdb {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn request(s: &mut tokio::net::TcpStream) -> String {
+    let mut len = [0; 4];
+    s.read_exact(&mut len).await.unwrap();
+    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
+    let mut bytes = vec![0; n];
+    s.read_exact(&mut bytes).await.unwrap();
+    String::from_utf8(bytes).unwrap()
+}
+
+impl FakeAdb {
+    async fn new() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = AdbServer::at("127.0.0.1", listener.local_addr().unwrap().port());
+        let list = Arc::new(Mutex::new(String::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let (listed, ran) = (list.clone(), commands.clone());
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(120, 240).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let first = request(&mut s).await;
+                s.write_all(b"OKAY").await.unwrap();
+                if first == "host:devices-l" {
+                    let list = listed.lock().unwrap().clone();
+                    s.write_all(format!("{:04x}{list}", list.len()).as_bytes()).await.unwrap();
+                } else {
+                    assert_eq!(first, "host:transport:SERIAL");
+                    let cmd = request(&mut s).await;
+                    ran.lock().unwrap().push(cmd.clone());
+                    s.write_all(b"OKAY").await.unwrap();
+                    let bytes = if cmd.contains("screencap") {
+                        png.get_ref().clone()
+                    } else if cmd.contains("wm size") {
+                        b"Physical size: 120x240\n".to_vec()
+                    } else if cmd.contains("mCurrentFocus") {
+                        b"mCurrentFocus=Window{a com.example/.Main}".to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    s.write_all(&bytes).await.unwrap();
+                }
+            }
+        });
+        Self { server, list, commands, task }
+    }
+}
+
+async fn scan(d: &Daemon, adb: &FakeAdb) {
+    let found = discover(&adb.server).await;
+    let mut g = d.inner.lock().await;
+    d.note_android(&mut g, &adb.server, found);
+    d.publish(&g);
+}
+
+async fn call(d: &Arc<Daemon>, req: Request) -> Response {
+    ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req, Instant::now(), CallCtx::default())).await
+}
+
+fn text(r: Response) -> String {
+    match r {
+        Response::Text { text, .. } => text,
+        r => panic!("{r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn discovery_selection_and_dispatch_use_the_local_server() {
+    tokio::task::LocalSet::new().run_until(async {
+        let (d, dir) = crate::core::tests::test_daemon("android-dispatch");
+        let adb = FakeAdb::new().await;
+        *adb.list.lock().unwrap() = "SERIAL unauthorized model:Pixel_9\n".into();
+        scan(&d, &adb).await;
+        let listed = text(call(&d, Request::ListDevices).await);
+        assert!(listed.contains("Android") && listed.contains("android:SERIAL") && listed.contains("RSA"), "{listed}");
+        assert!(adb.commands.lock().unwrap().is_empty());
+        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into() }).await).contains("RSA"));
+        assert!(matches!(call(&d, Request::Tap { x: 10., y: 20., count: 1 }).await,
+            Response::Error { failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. }));
+
+        *adb.list.lock().unwrap() = "SERIAL device model:Pixel_9\n".into();
+        scan(&d, &adb).await;
+        {
+            let mut g = d.inner.lock().await;
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(id) if id == "android:SERIAL"));
+            d.online_foreign(&mut g, "android:SERIAL").await;
+            d.publish(&g);
+        }
+        assert!(matches!(call(&d, Request::Screenshot { region: None }).await, Response::Image { .. }));
+        assert!(text(call(&d, Request::Tap { x: 10., y: 20., count: 1 }).await).contains("Tapped"));
+        assert!(adb.commands.lock().unwrap().iter().any(|c| c.contains("input tap 10 20")));
+        let count = adb.commands.lock().unwrap().len();
+        for req in [Request::Resign { force: true }, Request::InstallApp { path: "/tmp/a.ipa".into() },
+            Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
+            Request::CrashReports { filter: String::new(), name: String::new() }] {
+            let r = call(&d, req).await;
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("iPhone only")), "{r:?}");
+        }
+        assert_eq!(adb.commands.lock().unwrap().len(), count);
+        let snapshot = text(call(&d, Request::Daemon).await);
+        let snapshot: crate::Snapshot = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snapshot.device.unwrap().udid, "android:SERIAL");
+        assert_eq!(snapshot.foreign_devices[0].platform, "Android");
+        assert!(snapshot.adb_available);
+        assert!(text(call(&d, Request::Doctor).await).contains("Android"));
+        assert!(text(call(&d, Request::SelectDevice { device: "Pixel 9".into() }).await).contains("selected"));
+        // PinCurrent uses the same identity and lease as instance registration.
+        d.pin_current("android:SERIAL", &d.selection_token()).await.unwrap();
+        assert!(matches!(crate::lease::try_claim(&d.cfg.devices_dir(), "android:SERIAL", crate::lease::Holder::instance("other")).unwrap(), crate::lease::Claim::Held(_)));
+        // A caller bound to an iPhone cannot act on this Android phone.
+        let r = d.handle(Request::Tap { x: 10., y: 20., count: 1 }, Instant::now(), CallCtx { expect_udid: Some("ios-udid".into()), ..Default::default() }).await;
+        assert!(matches!(r, Response::Error { .. }));
+        // Closing the switch gate prevents actions on Android too.
+        d.gate.close();
+        assert!(matches!(call(&d, Request::Tap { x: 10., y: 20., count: 1 }).await, Response::Error { .. }));
+        d.gate.reopen();
+        assert_eq!(adb.commands.lock().unwrap().len(), count);
+        *adb.list.lock().unwrap() = String::new();
+        scan(&d, &adb).await;
+        assert!(d.inner.lock().await.foreign.is_empty());
+        let mut g = d.inner.lock().await;
+        assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn stalled_discovery_is_bounded_and_missing_server_is_quiet() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = AdbServer::at("127.0.0.1", listener.local_addr().unwrap().port());
+    let began = Instant::now();
+    assert!(discover(&server).await.is_err()); // TCP accepts but never answers OKAY
+    assert!(began.elapsed() < Duration::from_secs(2));
+    drop(listener);
+    assert!(discover(&server).await.is_err());
+    let (d, dir) = crate::core::tests::test_daemon("android-missing");
+    let mut g = d.inner.lock().await;
+    d.note_android(&mut g, &server, Err(()));
+    assert!(!g.adb_available && g.foreign.is_empty());
+    assert!(adb_hint().contains("adb start-server"));
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn non_send_executors_stay_on_their_actor_thread_and_keep_language() {
+    struct LocalShell(std::rc::Rc<std::cell::Cell<u32>>, std::thread::ThreadId);
+    impl ictl_adb::Shell for LocalShell {
+        async fn exec(&self, command: &str, _: Duration) -> anyhow::Result<Vec<u8>> {
+            assert_eq!(std::thread::current().id(), self.1);
+            self.0.set(self.0.get() + 1);
+            assert!(command.contains("keyevent"));
+            Ok(Vec::new())
+        }
+    }
+    let caller = std::thread::current().id();
+    let actor = Actor::spawn(move || {
+        assert_ne!(std::thread::current().id(), caller);
+        ictl_adb::AndroidExecutor::new(
+            "LOCAL",
+            LocalShell(Default::default(), std::thread::current().id()),
+            ictl_adb::NativeImages,
+        )
+    })
+    .unwrap();
+    let r = ictl_l10n::scope(
+        ictl_l10n::Lang::En,
+        actor.handle_leased(Request::PressButton { button: "home".into() }, None),
+    )
+    .await;
+    assert_eq!(text(r), "Pressed home");
+}
+
+/// No listening sockets required: the real AndroidExecutor + NativeImages, with an Rc-bearing shell.
+#[tokio::test]
+async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
+    tokio::task::LocalSet::new().run_until(async {
+        struct Shell {
+            _local: std::rc::Rc<()>,
+            commands: Arc<Mutex<Vec<String>>>,
+            png: Vec<u8>,
+        }
+        impl ictl_adb::Shell for Shell {
+            async fn exec(&self, command: &str, _: Duration) -> anyhow::Result<Vec<u8>> {
+                self.commands.lock().unwrap().push(command.into());
+                Ok(if command.contains("screencap") { self.png.clone() }
+                    else if command.contains("wm size") { b"Physical size: 120x240\n".to_vec() }
+                    else if command.contains("mCurrentFocus") { b"mCurrentFocus=Window{a com.example/.Main}".to_vec() }
+                    else { Vec::new() })
+            }
+        }
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let ran = commands.clone();
+        let actor = Actor::spawn(move || {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(120, 240).write_to(&mut png, image::ImageFormat::Png).unwrap();
+            ictl_adb::AndroidExecutor::new("SERIAL", Shell { _local: Default::default(), commands: ran, png: png.into_inner() }, ictl_adb::NativeImages)
+        }).unwrap();
+        let (d, dir) = crate::core::tests::test_daemon("android-fake-shell");
+        let server = AdbServer::at("127.0.0.1", 1);
+        let entry = |state: &str| DeviceEntry { serial: "SERIAL".into(), state: state.into(), model: "Pixel".into(), product: "pixel".into() };
+        {
+            let mut g = d.inner.lock().await;
+            d.note_android(&mut g, &server, Ok(vec![entry("unauthorized")]));
+        }
+        assert!(text(call(&d, Request::ListDevices).await).contains("RSA"));
+        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into() }).await).contains("RSA"));
+        {
+            let mut g = d.inner.lock().await;
+            d.note_android(&mut g, &server, Ok(vec![entry("device")]));
+            g.foreign.get_mut("android:SERIAL").unwrap().actor = Some(actor);
+            d.online_foreign(&mut g, "android:SERIAL").await;
+            d.publish(&g);
+        }
+        assert!(matches!(call(&d, Request::Screenshot { region: None }).await, Response::Image { .. }));
+        assert!(text(call(&d, Request::Tap { x: 10., y: 20., count: 1 }).await).contains("Tapped"));
+        assert_eq!(text(call(&d, Request::PressButton { button: "back".into() }).await), "Pressed back");
+        assert_eq!(text(call(&d, Request::PressButton { button: "power".into() }).await), "Pressed power");
+        let count = commands.lock().unwrap().len();
+        for req in [Request::Resign { force: true }, Request::InstallApp { path: "/tmp/a.ipa".into() },
+            Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
+            Request::CrashReports { filter: String::new(), name: String::new() }] {
+            let r = call(&d, req).await;
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("iPhone only")), "{r:?}");
+        }
+        assert_eq!(commands.lock().unwrap().len(), count);
+        let snapshot: crate::Snapshot = serde_json::from_str(&text(call(&d, Request::Daemon).await)).unwrap();
+        assert_eq!(snapshot.device.unwrap().udid, "android:SERIAL");
+        assert_eq!(snapshot.foreign_devices[0].platform, "Android");
+        assert!(text(call(&d, Request::Doctor).await).contains("Android"));
+        assert!(text(call(&d, Request::SelectDevice { device: "Pixel".into() }).await).contains("selected"));
+        d.pin_current("android:SERIAL", &d.selection_token()).await.unwrap();
+        assert!(matches!(crate::lease::try_claim(&d.cfg.devices_dir(), "android:SERIAL", crate::lease::Holder::instance("other")).unwrap(), crate::lease::Claim::Held(_)));
+        let tap = Request::Tap { x: 10., y: 20., count: 1 };
+        let r = d.handle(tap.clone(), Instant::now(), CallCtx { expect_udid: Some("ios-udid".into()), ..Default::default() }).await;
+        assert!(matches!(r, Response::Error { .. }));
+        d.gate.close();
+        assert!(matches!(call(&d, tap.clone()).await, Response::Error { .. }));
+        d.gate.reopen();
+        assert_eq!(commands.lock().unwrap().len(), count);
+        // App scopes use the actor's foreground package, under the same task gates.
+        let task = d.tasks.open("test", "test", Some("android:SERIAL"), vec!["com.example".into()], None).unwrap();
+        let ctx = || CallCtx { task: Some(crate::tasks::Tasks::token_of(&task).to_owned()), ..Default::default() };
+        task.control_as_user("pause").unwrap();
+        let pending = d.handle(tap.clone(), Instant::now(), ctx());
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut pending).await.is_err());
+        assert_eq!(commands.lock().unwrap().len(), count, "pause sends nothing");
+        task.control_as_user("resume").unwrap();
+        assert!(matches!(pending.await, Response::Text { .. }));
+        task.control_as_user("takeover").unwrap();
+        assert!(text(call(&d, tap.clone()).await).contains("Tapped"));
+        task.control_as_user("handback").unwrap();
+        assert!(matches!(d.handle(tap.clone(), Instant::now(), ctx()).await, Response::Error { .. }), "must observe after handback");
+        assert!(matches!(d.handle(Request::Screenshot { region: None }, Instant::now(), ctx()).await, Response::Image { .. }));
+        assert!(matches!(d.handle(tap, Instant::now(), ctx()).await, Response::Text { .. }));
+        let before_confirm = commands.lock().unwrap().len();
+        let confirmation = d.handle(Request::TaskConfirm { action: "test".into(), detail: "test".into() }, Instant::now(), ctx());
+        tokio::pin!(confirmation);
+        assert!(tokio::time::timeout(Duration::from_millis(30), &mut confirmation).await.is_err());
+        assert_eq!(commands.lock().unwrap().len(), before_confirm);
+        assert!(matches!(call(&d, Request::TaskControl {
+            id: task.id.clone(), action: "confirm".into(), step: None, approve: true, by: None, for_pid: None,
+        }).await, Response::Text { .. }));
+        assert!(matches!(confirmation.await, Response::Text { .. }));
+        task.end(crate::tasks::End::Completed, "done");
+        {
+            let mut g = d.inner.lock().await;
+            d.note_android(&mut g, &server, Ok(Vec::new()));
+            assert!(g.foreign.is_empty());
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
+            d.let_go(&mut g).await;
+            d.publish(&g);
+        }
+        assert_eq!(d.controlled_udid(), None);
+        // The same selection algorithm continues to choose an iOS device, with the original transport type.
+        {
+            let mut g = d.inner.lock().await;
+            g.persisted.selected_udid = None;
+            g.connected.push(ictl_device::UsbDevice { udid: "IOS".into(), device_id: 1 });
+            let mut info = crate::devices::CachedInfo::default();
+            info.value = Some(ictl_device::DeviceInfo { udid: "IOS".into(), product_version: "27.0".into(), ..Default::default() });
+            g.infos.insert("IOS".into(), info);
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(usb) if usb.udid == "IOS"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn cancelling_an_actor_request_releases_its_pass_before_the_next_request() {
+    struct Local {
+        _rc: std::rc::Rc<()>,
+        started: Arc<tokio::sync::Notify>,
+        stopped: Arc<tokio::sync::Notify>,
+    }
+    struct Dropped(Arc<tokio::sync::Notify>);
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    impl Executor for Local {
+        async fn handle(&mut self, request: Request) -> Response {
+            if matches!(request, Request::Status) {
+                let _guard = Dropped(self.stopped.clone());
+                self.started.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Response::text("next")
+        }
+        fn take_timing(&self) -> String {
+            "fake=1x1".into()
+        }
+    }
+    let (started, stopped) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let (a, b) = (started.clone(), stopped.clone());
+    let actor = Actor::spawn(move || Local { _rc: Default::default(), started: a, stopped: b }).unwrap();
+    let gate = Arc::new(crate::admission::Gate::default());
+    let pass = gate.admit(None).unwrap();
+    let copy = actor.clone();
+    let pending = tokio::spawn(async move { copy.handle_leased(Request::Status, Some(pass)).await });
+    started.notified().await;
+    gate.close();
+    assert_eq!(gate.in_progress(), 1);
+    pending.abort();
+    let _ = pending.await;
+    tokio::time::timeout(Duration::from_secs(1), stopped.notified()).await.unwrap();
+    gate.drain(Duration::from_secs(1)).await.unwrap();
+    assert_eq!(text(actor.handle_leased(Request::PressButton { button: "home".into() }, None).await), "next");
+}
+
+#[tokio::test]
+async fn automatic_and_named_instances_choose_from_both_platforms() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let server = AdbServer::at("127.0.0.1", 1);
+            let entry = || DeviceEntry {
+                serial: "SERIAL".into(),
+                state: "unauthorized".into(),
+                model: "Pixel".into(),
+                product: String::new(),
+            };
+            let ios = || ictl_device::UsbDevice { udid: "IOS".into(), device_id: 1 };
+            let (d, dir) = crate::core::tests::test_daemon("android-auto");
+            {
+                let mut g = d.inner.lock().await;
+                d.note_android(&mut g, &server, Ok(vec![entry()]));
+                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)));
+                d.online_foreign(&mut g, "android:SERIAL").await;
+                g.connected.push(ios());
+                assert!(
+                    matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)),
+                    "keeps the Android device when iOS appears"
+                );
+                d.note_android(&mut g, &server, Ok(Vec::new()));
+                let mut cached = crate::devices::CachedInfo::default();
+                cached.value = Some(ictl_device::DeviceInfo {
+                    udid: "IOS".into(),
+                    product_version: "27.0".into(),
+                    ..Default::default()
+                });
+                g.infos.insert("IOS".into(), cached);
+                assert!(
+                    matches!(d.round_target(&mut g).await, crate::claim::Round::Device(usb) if usb.udid == "IOS"),
+                    "automatic falls back to iOS after Android disconnects"
+                );
+            }
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+            let dir = std::env::temp_dir().join(format!("phone-use-named-android-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut cfg = crate::Config::from_env(&dir);
+            cfg.instance = Some("pixel".into());
+            cfg.udid = Some("android:SERIAL".into());
+            let d = Daemon::new(cfg);
+            {
+                let mut g = d.inner.lock().await;
+                g.connected.push(ios());
+                d.note_android(&mut g, &server, Ok(vec![entry()]));
+                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)));
+                d.online_foreign(&mut g, "android:SERIAL").await;
+                d.publish(&g);
+            }
+            assert!(d.select("IOS", &mut None).await.is_err(), "named instance stays pinned to Android");
+            assert!(d.select("auto", &mut None).await.is_err());
+            assert_eq!(d.controlled_udid().as_deref(), Some("android:SERIAL"));
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+}

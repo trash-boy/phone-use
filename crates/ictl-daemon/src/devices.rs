@@ -17,7 +17,9 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
     if devices.is_empty() {
         return Err(ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into());
     }
-    if let Some(i) = devices.iter().position(|d| d.udid.eq_ignore_ascii_case(q)) {
+    if let Some(i) = devices.iter().position(|d| {
+        d.udid.eq_ignore_ascii_case(q) || d.udid.strip_prefix("android:").is_some_and(|serial| serial == q)
+    }) {
         return Ok(i);
     }
     let by_name: Vec<usize> = (0..devices.len()).filter(|&i| devices[i].name == q).collect();
@@ -248,7 +250,7 @@ impl Daemon {
                 None => ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into(),
             };
         }
-        let current = g.device.as_ref().map(|d| d.udid.as_str());
+        let current = g.current_id();
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
         let mode = match (&self.cfg.udid, self.pinned(g)) {
             (Some(u), _) => ictl_l10n::trf!("IPHONE_UDID 固定为 {u}", "IPHONE_UDID pins {u}"),
@@ -272,6 +274,11 @@ impl Daemon {
             } else {
                 "  "
             };
+            if let Some(d) = g.foreign.get(&i.udid) {
+                let by = sw.elsewhere.get(&i.udid).map(|e| e.describe()).unwrap_or_default();
+                lines.push(format!("{mark}{} [{}] {} {by}", device_label(i), d.identity.platform, d.identity.hint()));
+                continue;
+            }
             let pin = if self.cfg.passcode_file_for(&i.udid).is_file() {
                 ictl_l10n::tr!("已设", "set")
             } else {
@@ -280,8 +287,8 @@ impl Daemon {
             let by =
                 sw.elsewhere.get(&i.udid).map(|e| ictl_l10n::trf!("（{}）", " ({})", e.describe())).unwrap_or_default();
             lines.push(ictl_l10n::trf!(
-                "{mark}{} 自动解锁密码{pin}{by}",
-                "{mark}{} auto-unlock passcode {pin}{by}",
+                "{mark}{} [iOS] 自动解锁密码{pin}{by}",
+                "{mark}{} [iOS] auto-unlock passcode {pin}{by}",
                 device_label(i)
             ));
         }
