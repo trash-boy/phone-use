@@ -72,16 +72,8 @@ impl<S: ictl_adb::Shell + 'static, I: ictl_adb::Images + 'static> Executor for i
         self.take_timing()
     }
     async fn foreground(&mut self) -> Response {
-        match self.shell().exec("dumpsys window | grep -m1 mCurrentFocus", Duration::from_secs(15)).await {
-            Ok(bytes) => {
-                let text = String::from_utf8_lossy(&bytes);
-                let package = text
-                    .split_whitespace()
-                    .find(|w| w.contains('/'))
-                    .and_then(|w| w.trim_end_matches('}').split('/').next())
-                    .unwrap_or_default();
-                Response::text(package)
-            }
+        match self.foreground_package().await {
+            Ok(package) => Response::text(package),
             Err(e) => Response::error(e.to_string()),
         }
     }

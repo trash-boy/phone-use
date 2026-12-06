@@ -1,6 +1,7 @@
 //! `ictl_protocol::Request` → Android shell commands → `ictl_protocol::Response`, as the HarmonyOS executor does
 //! (`ictl-hdc/src/executor.rs`): the same operations, texts of the same shape, the same coordinate rule.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
@@ -139,6 +140,8 @@ pub struct AndroidExecutor<S, I> {
     images: I,
     serial: String,
     pub(crate) view: Option<View>,
+    /// Try all windows until this device demonstrates that it only supports the plain dump.
+    windows_dump: AtomicBool,
     /// Where the current request's time went: (stage, times, ms)
     timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
 }
@@ -148,7 +151,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub fn new(serial: impl Into<String>, shell: S, images: I) -> Self {
         let serial: String = serial.into();
         let serial = serial.strip_prefix("android:").map(str::to_owned).unwrap_or(serial);
-        Self { shell, images, serial, view: None, timings: Default::default() }
+        Self { shell, images, serial, view: None, windows_dump: AtomicBool::new(true), timings: Default::default() }
     }
 
     pub fn serial(&self) -> &str {
@@ -170,6 +173,18 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     pub fn images(&self) -> &I {
         &self.images
+    }
+
+    /// Foreground package for status and app-scope checks; empty when Android reports none.
+    pub async fn foreground_package(&self) -> Result<String> {
+        let window = self.exec_text("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", SHELL).await;
+        if let Ok(output) = &window
+            && let Some(package) = text::foreground_package(output)
+        {
+            return Ok(package.to_owned());
+        }
+        let activity = self.exec_text("dumpsys activity activities | grep -m1 topResumedActivity", SHELL).await?;
+        Ok(text::foreground_package(&activity).unwrap_or_default().to_owned())
     }
 
     /// Where the last requests' time went, stage by stage (`screencap=1x1800 jpeg=1x60`), and starts over: the host
@@ -474,12 +489,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     async fn status(&mut self) -> Result<Response> {
         let model = self.prop("ro.product.model").await;
         let release = self.prop("ro.build.version.release").await;
-        let focus = self.exec_text("dumpsys window | grep -m1 mCurrentFocus", SHELL).await.unwrap_or_default();
-        let foreground = focus
-            .split_whitespace()
-            .find(|w| w.contains('/'))
-            .map(|w| w.trim_end_matches('}').split('/').next().unwrap_or_default().to_owned())
-            .unwrap_or_default();
+        let foreground = self.foreground_package().await.unwrap_or_default();
         let screen = match self.view {
             Some(v) => format!("{}x{} ({}x{} px)", v.width, v.height, v.native_width, v.native_height),
             None => ictl_l10n::tr!("未知（截图后获取）", "unknown (known after a screenshot)").into(),
@@ -559,7 +569,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         self.view = Some(shot.view);
         let (elements_text, elements_error) = match xml {
             None => (String::new(), Value::Null),
-            Some(xml) => match xml.and_then(|xml| self.elements_from(&xml, "", limit)) {
+            Some(xml) => match async { self.elements_from(&xml?, "", limit).await }.await {
                 Ok((t, _, _)) => (t, Value::Null),
                 Err(e) => {
                     (String::new(), json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e:#})")))
@@ -591,6 +601,22 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     /// `uiautomator dump`'s XML
     async fn dump(&self, timeout: Duration) -> Result<String> {
         let path = UI_DUMP;
+        if self.windows_dump.load(Ordering::Relaxed) {
+            let result = self
+                .exec_text(
+                    &format!("uiautomator dump --windows --compressed {path} 2>&1 && cat {path}; rm -f {path}"),
+                    timeout,
+                )
+                .await;
+            if let Ok(xml) = result
+                && let Some((diagnostics, _)) = xml.split_once("<displays>")
+                && !text::reports_error(diagnostics)
+                && !diagnostics.to_ascii_lowercase().contains("usage")
+            {
+                return Ok(xml);
+            }
+            self.windows_dump.store(false, Ordering::Relaxed);
+        }
         self.exec_text(
             &format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}"),
             timeout,
@@ -598,9 +624,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         .await
     }
 
-    /// The visible nodes in display pixels, and the view they map through: the screenshot's (the hierarchy's root
-    /// is only the display's size when no dialog or popup is in front), the root's before any screenshot
-    fn nodes_from(&mut self, xml: &str) -> Result<(Vec<UiNode>, View)> {
+    /// The visible nodes in display pixels and the view they map through: the latest screenshot's, otherwise
+    /// the plain hierarchy's root bounds or the actual display geometry for a multi-window dump.
+    async fn nodes_from(&mut self, xml: &str) -> Result<(Vec<UiNode>, View)> {
         let (nodes, screen) = text::ui_nodes(xml).ok_or_else(|| {
             anyhow!(
                 "{}",
@@ -613,7 +639,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let view = match (self.view, screen) {
             (Some(v), _) => v,
             (None, Some((w, h))) if w > 0.0 && h > 0.0 => View::for_native(w, h),
-            (None, _) => bail!("{}", ictl_l10n::tr!("请先截图", "Take a screenshot first")),
+            (None, _) => match self.display().await {
+                Some(display) => View::for_display(display),
+                None => self.capture().await?.view,
+            },
         };
         self.view = Some(view);
         Ok((nodes, view))
@@ -621,12 +650,17 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     async fn nodes(&mut self, timeout: Duration) -> Result<(Vec<UiNode>, View)> {
         let xml = self.dump(timeout).await?;
-        self.nodes_from(&xml)
+        self.nodes_from(&xml).await
     }
 
     /// (text, elements in screenshot coordinates up to `limit`, how many matched)
-    fn elements_from(&mut self, xml: &str, filter: &str, limit: usize) -> Result<(String, Vec<ElementData>, usize)> {
-        let (nodes, view) = self.nodes_from(xml)?;
+    async fn elements_from(
+        &mut self,
+        xml: &str,
+        filter: &str,
+        limit: usize,
+    ) -> Result<(String, Vec<ElementData>, usize)> {
+        let (nodes, view) = self.nodes_from(xml).await?;
         let needle = filter.trim().to_lowercase();
         let matched: Vec<ElementData> = nodes
             .iter()
@@ -654,7 +688,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     async fn list_elements(&mut self, filter: &str, limit: usize) -> Result<Response> {
         let xml = self.dump(LAYOUT).await?;
-        let (lines, elements, count) = self.elements_from(&xml, filter, limit)?;
+        let (lines, elements, count) = self.elements_from(&xml, filter, limit).await?;
         let truncated = elements.len() < count;
         Ok(Response::Text {
             text: if lines.is_empty() {

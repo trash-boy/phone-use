@@ -14,6 +14,7 @@ use crate::{AndroidExecutor, Images, Rect, Shell, View};
 #[derive(Default)]
 struct FakeShell {
     rules: Vec<(&'static str, Vec<u8>)>,
+    failures: Vec<&'static str>,
     ran: RefCell<Vec<String>>,
     scrcpy: bool,
 }
@@ -28,6 +29,9 @@ impl FakeShell {
 impl Shell for FakeShell {
     async fn exec(&self, command: &str, _timeout: Duration) -> Result<Vec<u8>> {
         self.ran.borrow_mut().push(command.to_owned());
+        if self.failures.iter().any(|needle| command.contains(needle)) {
+            anyhow::bail!("shell failed");
+        }
         Ok(self.rules.iter().find(|(n, _)| command.contains(n)).map(|(_, o)| o.clone()).unwrap_or_default())
     }
 
@@ -91,6 +95,25 @@ const XML: &str = r#"<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hi
 
 const PORTRAIT: &str = "  Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 1080, 2400]";
 
+const MULTI_WINDOW: &str = r#"<?xml version="1.0"?><displays><display id="0">
+    <window index="0" title="" bounds="[0,0][3048,86]" active="false" focused="false" layer="3" type="TYPE_SYSTEM">
+        <hierarchy rotation="1"><node text="Status bar" bounds="[1000,0][1100,86]" /></hierarchy>
+    </window>
+    <window index="1" title="" bounds="[1447,0][1602,101]" layer="2" type="TYPE_APPLICATION" />
+    <window index="2" title="WLAN" bounds="[866,0][3048,2032]" active="true" focused="true" layer="1" type="TYPE_APPLICATION">
+        <hierarchy rotation="1"><node text="WLAN" bounds="[1000,200][1200,300]" />
+            <node text="Under empty application" bounds="[1450,10][1550,90]" /></hierarchy>
+    </window>
+    <window index="3" title="设置" bounds="[0,0][3048,2032]" active="false" focused="false" layer="0" type="TYPE_APPLICATION">
+        <hierarchy rotation="1"><node text="我的设备" clickable="true" bounds="[100,200][600,300]" />
+            <node text="Occluded" bounds="[1000,400][1200,500]" />
+            <node text="WLAN" clickable="true" bounds="[100,400][600,500]" />
+        </hierarchy>
+    </window>
+</display><display id="1"><window layer="99" bounds="[0,0][3048,2032]" type="TYPE_APPLICATION">
+    <hierarchy><node text="Other display" bounds="[0,0][3048,2032]" /></hierarchy>
+</window></display></displays>"#;
+
 fn phone() -> FakeShell {
     FakeShell::default().on("screencap -p", png(1080, 2400)).on("uiautomator dump", XML).on("dumpsys input", PORTRAIT)
 }
@@ -133,6 +156,132 @@ fn parses_the_hierarchy_and_image_sizes() {
     assert_eq!(image_size(&png(30, 20)), Some((30, 20)));
     assert_eq!(image_size(b"error: no display"), None);
     assert_eq!(quote("it's"), r"'it'\''s'");
+}
+
+#[test]
+fn merges_display_zero_topmost_first_and_removes_occluded_nodes() {
+    let (nodes, screen) = ui_nodes(MULTI_WINDOW).unwrap();
+    assert_eq!(screen, None, "a window root does not determine the display size");
+    let labels: Vec<_> = nodes.iter().map(UiNode::label).collect();
+    assert_eq!(labels, ["Status bar", "WLAN", "我的设备", "WLAN"]);
+    let (reversed, _) = ui_nodes(&MULTI_WINDOW.replace("layer=\"3\"", "layer=\"-1\"")).unwrap();
+    assert!(reversed.iter().any(|n| n.label() == "Status bar"), "system nodes survive application overlap");
+
+    let extra = r#"<window layer="5" type="TYPE_SYSTEM" bounds="[0,0][800,2032]" />"#;
+    let empty_system = MULTI_WINDOW.replacen("<display id=\"0\">", &format!("<display id=\"0\">{extra}"), 1);
+    assert!(ui_nodes(&empty_system).unwrap().0.iter().any(|n| n.label() == "我的设备"));
+    for kind in ["TYPE_APPLICATION", "TYPE_APPLICATION_ATTACHED_DIALOG", "TYPE_SYSTEM"] {
+        let content = if kind == "TYPE_SYSTEM" {
+            r#"><hierarchy><node text="Overlay" bounds="[0,0][800,2032]" /></hierarchy></window>"#
+        } else {
+            " />"
+        };
+        let extra = format!(r#"<window layer="5" type="{kind}" bounds="[0,0][800,2032]"{content}"#);
+        let overlay = MULTI_WINDOW.replacen("<display id=\"0\">", &format!("<display id=\"0\">{extra}"), 1);
+        assert!(!ui_nodes(&overlay).unwrap().0.iter().any(|n| n.label() == "我的设备"), "{kind}");
+    }
+}
+
+#[test]
+fn plain_and_multi_window_dumps_keep_the_node_cap() {
+    let node = r#"<node text="Item" bounds="[0,100][100,200]" />"#;
+    let plain = format!("<hierarchy>{}</hierarchy>", node.repeat(5001));
+    assert_eq!(ui_nodes(&plain).unwrap().0.len(), 5000);
+    let multi = format!(
+        r#"<displays><display id="0"><window layer="0">{plain}</window>
+        <window layer="1"><hierarchy><node text="On top" bounds="[200,100][300,200]" /></hierarchy></window>
+        </display></displays>"#
+    );
+    let (nodes, _) = ui_nodes(&multi).unwrap();
+    assert_eq!(nodes.len(), 5000);
+    assert_eq!(nodes[0].label(), "On top");
+    // Occluded nodes do not consume the merged cap or hide later, visible nodes in the same window.
+    let multi = format!(
+        r#"<displays><display id="0"><window layer="0"><hierarchy>{}
+            <node text="Still visible" bounds="[200,100][300,200]" /></hierarchy></window>
+        <window layer="1" type="TYPE_APPLICATION" bounds="[0,0][100,300]" />
+        </display></displays>"#,
+        node.repeat(5001)
+    );
+    let (nodes, _) = ui_nodes(&multi).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].label(), "Still visible");
+}
+
+#[test]
+fn foreground_executor_shares_status_parser_and_activity_fallback() {
+    run(async {
+        let focus = "      mCurrentFocusedWindow = com.android.settings\n\
+            mCurrentFocus=Window{82298d6 u0 com.android.settings/com.android.settings.Settings$WifiSettingsActivity}\n\
+            mFocusedApp=ActivityRecord{aaead1c u0 com.android.settings/.Settings$WifiSettingsActivity t990}";
+        let shell = FakeShell::default().on("dumpsys window", focus);
+        let mut ex = AndroidExecutor::new("pad", shell, FakeImages::default());
+        assert_eq!(ex.foreground_package().await.unwrap(), "com.android.settings");
+        let status = ex.handle_json(json!({"op": "status"})).await;
+        assert!(text_of(&status).contains("com.android.settings"), "{status:?}");
+        assert!(!ran(&ex).iter().any(|c| c.contains("topResumedActivity")));
+
+        for focus in ["mCurrentFocus=null", "mCurrentFocusedWindow = com.android.settings"] {
+            let shell = FakeShell::default()
+                .on("dumpsys window", focus)
+                .on("dumpsys activity activities", "topResumedActivity=ActivityRecord{42 u0 com.resumed/.Main t1}");
+            let ex = AndroidExecutor::new("pad", shell, FakeImages::default());
+            assert_eq!(ex.foreground_package().await.unwrap(), "com.resumed");
+            assert_eq!(ran(&ex).len(), 2);
+        }
+        let ex = AndroidExecutor::new("pad", FakeShell::default(), FakeImages::default());
+        assert_eq!(ex.foreground_package().await.unwrap(), "");
+    });
+}
+
+#[test]
+fn unsupported_windows_dump_falls_back_once_per_executor() {
+    run(async {
+        for output in ["Usage: uiautomator dump [--compressed] [file]", XML, "", "Error: dump failed"] {
+            let shell = FakeShell::default().on("--windows", output).on("uiautomator dump --compressed", XML);
+            let mut ex = AndroidExecutor::new("old", shell, FakeImages::default());
+            for _ in 0..2 {
+                let r = ex.handle_json(json!({"op": "list_elements", "filter": "Network", "limit": 5})).await;
+                assert!(text_of(&r).contains("Network & internet"), "{r:?}");
+            }
+            let commands = ran(&ex);
+            assert_eq!(commands.iter().filter(|c| c.contains("--windows")).count(), 1, "{output}");
+            assert_eq!(commands.iter().filter(|c| c.contains("uiautomator dump --compressed")).count(), 2);
+        }
+        let shell = FakeShell { failures: vec!["--windows"], ..phone() };
+        let mut ex = AndroidExecutor::new("old", shell, FakeImages::default());
+        for _ in 0..2 {
+            let r = ex.handle_json(json!({"op": "list_elements", "filter": "Network", "limit": 5})).await;
+            assert!(text_of(&r).contains("Network & internet"), "{r:?}");
+        }
+        assert_eq!(ran(&ex).iter().filter(|c| c.contains("--windows")).count(), 1);
+    });
+}
+
+#[test]
+fn merged_windows_feed_element_actions_and_use_display_geometry() {
+    run(async {
+        let shell = FakeShell::default()
+            .on("--windows", MULTI_WINDOW)
+            .on("dumpsys input", "Viewport INTERNAL: displayId=0 orientation=1 logicalFrame=[0, 0, 3048, 2032]");
+        let mut ex = AndroidExecutor::new("pad", shell, FakeImages::default());
+        let r = ex.handle_json(json!({"op": "list_elements", "filter": "", "limit": 10})).await;
+        let Response::Text { data: Some(Data::Elements { elements, .. }), .. } = &r else { panic!("{r:?}") };
+        assert_eq!(elements.len(), 4);
+        assert_eq!(elements[0].label, "Status bar");
+        assert_eq!((ex.view().unwrap().native_width, ex.view().unwrap().native_height), (3048.0, 2032.0));
+        let r = ex.handle_json(json!({"op": "tap_element", "text": "我的设备", "index": 0})).await;
+        assert!(text_of(&r).contains("我的设备"), "{r:?}");
+        assert!(ran(&ex).iter().any(|c| c.starts_with("input tap 350 250")));
+        let r = ex.handle_json(json!({"op": "tap_element", "text": "WLAN", "index": 0})).await;
+        assert!(text_of(&r).contains("WLAN"), "{r:?}");
+        assert!(ran(&ex).iter().any(|c| c.starts_with("input tap 1100 250")), "topmost match wins");
+        let r = ex.handle_json(json!({"op": "wait_for", "text": "我的设备", "timeout_ms": 1000})).await;
+        assert!(text_of(&r).contains("我的设备"), "{r:?}");
+        let commands = ran(&ex);
+        assert!(!commands.iter().any(|c| c.contains("uiautomator dump --compressed") || c.contains("screencap")));
+        assert_eq!(commands.iter().filter(|c| c.contains("dumpsys input")).count(), 1);
+    });
 }
 
 #[test]
@@ -379,7 +528,9 @@ fn each_request_says_where_its_time_went() {
         }
         assert_eq!(ex.take_timing(), "", "taken once");
         ex.handle_json(json!({"op": "list_elements", "filter": "", "limit": 5})).await;
-        assert!(ex.take_timing().starts_with("uiautomator=1x"));
+        assert!(ex.take_timing().starts_with("uiautomator=2x"), "first plain dump probes --windows");
+        ex.handle_json(json!({"op": "list_elements", "filter": "", "limit": 5})).await;
+        assert!(ex.take_timing().starts_with("uiautomator=1x"), "the plain format is cached");
     });
 }
 

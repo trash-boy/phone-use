@@ -185,6 +185,26 @@ pub fn component(value: &str) -> bool {
 pub fn loose_package(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|c| word(c) || c == '.')
 }
+
+/// Foreground package from `dumpsys window` or `dumpsys activity activities`.
+/// Match exact field names: HyperOS also prints `mCurrentFocusedWindow`, without a component.
+pub fn foreground_package(output: &str) -> Option<&str> {
+    for (field, record) in
+        [("mCurrentFocus", "Window{"), ("mFocusedApp", "ActivityRecord{"), ("topResumedActivity", "ActivityRecord{")]
+    {
+        if let Some(package) = output.lines().find_map(|line| {
+            let (name, value) = line.trim().split_once('=')?;
+            if name.trim() != field {
+                return None;
+            }
+            let value = value.trim().strip_prefix(record)?.split('}').next()?;
+            value.split_whitespace().find(|token| component(token))?.split_once('/').map(|(package, _)| package)
+        }) {
+            return Some(package);
+        }
+    }
+    None
+}
 /// `(?i)Error:|Exception`
 pub fn reports_error(output: &str) -> bool {
     let lower = output.to_lowercase();
@@ -263,44 +283,116 @@ impl UiNode {
 /// A dump's visible nodes and the screen size it was taken at
 pub type UiDump = (Vec<UiNode>, Option<(f64, f64)>);
 
-/// The visible nodes of a `uiautomator dump` (at most 5000), and the hierarchy's screen size (the first node's
-/// bounds: the root covers the display as turned now). `None` when it isn't a hierarchy
+/// The visible nodes of a `uiautomator dump` (at most 5000). Plain dumps use the first node's bounds as the
+/// screen size; multi-window dumps need the actual display geometry, since each root covers only its window.
+/// Multi-window nodes are from display 0, topmost first, with occluded lower-window nodes removed.
 pub fn ui_nodes(xml: &str) -> Option<UiDump> {
+    if let Some((_, displays)) = sections(xml, "displays").next() {
+        let (_, display) = sections(displays, "display").find(|(body, _)| attribute(body, "id") == Some("0"))?;
+        let mut windows: Vec<_> = sections(display, "window")
+            .map(|(body, content)| {
+                let layer = attribute(body, "layer").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
+                let kind = attribute(body, "type").unwrap_or_default();
+                let area = attribute(body, "bounds").and_then(bounds);
+                (layer, kind, area, content)
+            })
+            .collect();
+        windows.sort_by_key(|window| std::cmp::Reverse(window.0));
+        let mut nodes = Vec::new();
+        let mut occluders: Vec<(i32, [f64; 4])> = Vec::new();
+        for (layer, kind, area, content) in windows {
+            let mut window_nodes = node_bodies(content).filter_map(ui_node).peekable();
+            let has_content = window_nodes.peek().is_some();
+            for node in window_nodes {
+                let cx = (node.x + node.right) / 2.0;
+                let cy = (node.y + node.bottom) / 2.0;
+                // System bars stay available even when an application window overlaps their bounds.
+                if kind != "TYPE_SYSTEM"
+                    && occluders.iter().any(|&(higher, [x, y, right, bottom])| {
+                        higher > layer && cx >= x && cx < right && cy >= y && cy < bottom
+                    })
+                {
+                    continue;
+                }
+                nodes.push(node);
+                if nodes.len() == 5000 {
+                    return Some((nodes, None));
+                }
+            }
+            if let Some(area) = area
+                && (has_content || kind == "TYPE_APPLICATION" || kind.contains("DIALOG"))
+            {
+                occluders.push((layer, area));
+            }
+        }
+        return Some((nodes, None));
+    }
+    hierarchy_nodes(xml)
+}
+
+/// Non-nested XML containers, including empty windows (`<window ... />`).
+fn sections<'a>(xml: &'a str, tag: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut rest = xml;
+    let opening = format!("<{tag}");
+    let closing = format!("</{tag}>");
+    std::iter::from_fn(move || {
+        loop {
+            let at = rest.find(&opening)?;
+            rest = &rest[at + opening.len()..];
+            if !rest.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+                continue;
+            }
+            let end = rest.find('>')?;
+            let body = &rest[..end];
+            rest = &rest[end + 1..];
+            if body.trim_end().ends_with('/') {
+                return Some((body, ""));
+            }
+            let end = rest.find(&closing)?;
+            let content = &rest[..end];
+            rest = &rest[end + closing.len()..];
+            return Some((body, content));
+        }
+    })
+}
+
+fn attribute<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+    attributes(body).into_iter().find(|(key, _)| *key == name).map(|(_, value)| value)
+}
+
+fn hierarchy_nodes(xml: &str) -> Option<UiDump> {
     if !xml.contains("<hierarchy") || !xml.contains("</hierarchy>") {
         return None;
     }
-    let mut nodes = Vec::new();
-    let mut screen = None;
-    for body in node_bodies(xml) {
-        let attrs = attributes(body);
-        let get = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| decode_xml(v)).unwrap_or_default();
-        let Some([x, y, right, bottom]) = bounds(&get("bounds")) else { continue };
-        if screen.is_none() {
-            screen = Some((right, bottom));
-        }
-        if get("visible-to-user") == "false" || right <= x || bottom <= y {
-            continue;
-        }
-        let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
-        let class = get("class");
-        nodes.push(UiNode {
-            text: short(get("text"), 1024),
-            desc: short(get("content-desc"), 1024),
-            id: short(get("resource-id"), 512),
-            kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
-            x,
-            y,
-            right,
-            bottom,
-            enabled: get("enabled") != "false",
-            clickable: get("clickable") == "true",
-            focusable: get("focusable") == "true",
-        });
-        if nodes.len() >= 5000 {
-            break;
-        }
-    }
+    let screen = node_bodies(xml)
+        .find_map(|body| bounds(&decode_xml(attribute(body, "bounds")?)))
+        .map(|[_, _, right, bottom]| (right, bottom));
+    let nodes = node_bodies(xml).filter_map(ui_node).take(5000).collect();
     Some((nodes, screen))
+}
+
+fn ui_node(body: &str) -> Option<UiNode> {
+    let attrs = attributes(body);
+    let get = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| decode_xml(v)).unwrap_or_default();
+    let [x, y, right, bottom] = bounds(&get("bounds"))?;
+    if get("visible-to-user") == "false" || right <= x || bottom <= y {
+        return None;
+    }
+    let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
+    let class = get("class");
+    Some(UiNode {
+        text: short(get("text"), 1024),
+        desc: short(get("content-desc"), 1024),
+        id: short(get("resource-id"), 512),
+        kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
+        x,
+        y,
+        right,
+        bottom,
+        enabled: get("enabled") != "false",
+        clickable: get("clickable") == "true",
+        focusable: get("focusable") == "true",
+    })
 }
 
 #[cfg(test)]
@@ -361,5 +453,33 @@ mod tests {
         assert!(reports_error("ERROR: no activity"));
         assert!(reports_error("java.lang.SecurityException"));
         assert!(!reports_error("Status: ok"));
+    }
+
+    #[test]
+    fn foreground_from_hyperos_and_aosp() {
+        let hyperos = "      mCurrentFocusedWindow = com.android.settings\n\
+          mCurrentFocus=Window{82298d6 u0 com.android.settings/com.android.settings.Settings$WifiSettingsActivity}\n\
+          mFocusedApp=ActivityRecord{aaead1c u0 com.android.settings/.Settings$WifiSettingsActivity t990}";
+        assert_eq!(foreground_package(hyperos), Some("com.android.settings"));
+        assert_eq!(foreground_package("      mCurrentFocusedWindow = com.android.settings"), None);
+        assert_eq!(foreground_package("  mCurrentFocus=Window{42 u0 com.example/.MainActivity}"), Some("com.example"));
+        assert_eq!(foreground_package("  mCurrentFocus=null"), None);
+        assert_eq!(
+            foreground_package("mCurrentFocus=null\nmFocusedApp=ActivityRecord{42 u0 com.example/.Main t1}"),
+            Some("com.example")
+        );
+        assert_eq!(
+            foreground_package("topResumedActivity=ActivityRecord{42 u0 com.resumed/.Main t1}"),
+            Some("com.resumed")
+        );
+        // Field priority, independent of the order of lines.
+        assert_eq!(
+            foreground_package(
+                "mFocusedApp=ActivityRecord{42 u0 com.other/.Main t1}\n\
+                mCurrentFocus=Window{42 u0 com.focused/.Main}"
+            ),
+            Some("com.focused")
+        );
+        assert_eq!(foreground_package("mCurrentFocus=Window{42 u0 invalid/}"), None);
     }
 }

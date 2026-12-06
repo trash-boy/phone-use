@@ -528,7 +528,7 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
         t(
             "iphone_list_devices",
             ictl_l10n::tr!("列出本地连接的 iPhone/iPad、Android 和 HarmonyOS NEXT，每行显示平台、设备名、型号和 ID（iOS UDID、android:<serial> 或 harmony:<serial>）；标出正在控制哪台。Android 未授权时提示接受手机上的 RSA 授权；鸿蒙需点「允许 USB 调试」，本机密钥与浏览器分开。\n\n\
-何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List locally connected iPhones/iPads, Android and HarmonyOS NEXT phones with platform, name, model and ID (iOS UDID, android:<serial> or harmony:<serial>); marks the controlled device. Unauthorized Android devices include a hint to accept the RSA prompt on the phone. HarmonyOS needs 「允许 USB 调试」 for a local key separate from the browser.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
+何时用:接着多台设备、要确认操作落在哪台,或切换前查设备名和 UDID。同一时间只控制一台,其他工具都作用在正在控制的那台上。只读。", "List locally connected iPhones/iPads, Android and HarmonyOS NEXT phones with platform, name, model and ID (iOS UDID, android:<serial> or harmony:<serial>); marks the controlled device. Unauthorized Android devices include a hint to accept the RSA prompt on the phone. HarmonyOS asks once to 'Allow USB debugging' for this computer's own key, separate from the browser's.\n\nWhen to use: with several devices connected, to check which one actions go to, or to look up names and UDIDs before switching. Only one device is controlled at a time; all other tools act on it. Read-only.")
                 .into(),
             schema(json!({}), &[]),
             looking(ictl_l10n::tr!("列出设备", "List devices")),
