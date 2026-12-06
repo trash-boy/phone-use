@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="iphone-control 多进程架构：MCP、控制台、task run 与命令行客户端经 Unix socket 汇入单线程 LocalSet 守护进程，守护进程经系统 usbmuxd 与 CoreDeviceProxy 用户态隧道独占管理 iPhone/iPad">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="phone-use 多进程架构：MCP、控制台、task run 与命令行客户端经 Unix socket 汇入单线程 LocalSet 守护进程，守护进程经系统 usbmuxd 与 CoreDeviceProxy 用户态隧道独占管理 iPhone/iPad">
   <title>系统进程模型与通信架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -38,14 +38,14 @@
   <rect x="20" y="80" width="888" height="620" rx="20" fill="none" stroke="#d0d7de" stroke-width="2" stroke-dasharray="8 6"/>
   <text x="40" y="108" style="font-size:14px;font-weight:700;fill:#59636e">Linux / macOS 主机（普通用户权限，无需 root）</text>
   <rect x="38" y="128" width="250" height="114" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
-  <text x="54" y="157" style="font-size:15px;font-weight:700;fill:#1f2328">iphone-control mcp</text>
+  <text x="54" y="157" style="font-size:15px;font-weight:700;fill:#1f2328">phone-use mcp</text>
   <rect x="202" y="138" width="72" height="24" rx="12.0" fill="#d0d7de"/>
   <text x="238.0" y="154.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#1f2328">ictl-mcp</text>
   <text x="54" y="182" style="font-size:12px;fill:#59636e">每会话一个，stdio JSON-RPC</text>
   <text x="54" y="201" style="font-size:12px;fill:#59636e">18 核心工具 + 6 开发者工具</text>
   <text x="54" y="220" style="font-size:12px;fill:#59636e">--url 模式桥接远端 /mcp</text>
   <rect x="38" y="258" width="250" height="140" rx="14" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
-  <text x="54" y="287" style="font-size:15px;font-weight:700;fill:#6d28d9">iphone-control viewer</text>
+  <text x="54" y="287" style="font-size:15px;font-weight:700;fill:#6d28d9">phone-use viewer</text>
   <rect x="228" y="268" width="46" height="24" rx="12.0" fill="#7c3aed"/>
   <text x="251.0" y="284.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">可选</text>
   <text x="54" y="312" style="font-size:12px;fill:#59636e">hyper HTTP/1.1 + 首字节 TLS 分流</text>
@@ -53,7 +53,7 @@
   <text x="54" y="350" style="font-size:12px;fill:#59636e">实时视频编码/转码 · SSE 任务流</text>
   <text x="54" y="369" style="font-size:12px;fill:#59636e">同端口提供 Streamable HTTP /mcp</text>
   <rect x="38" y="414" width="250" height="102" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
-  <text x="54" y="443" style="font-size:15px;font-weight:700;fill:#1f2328">iphone-control task run</text>
+  <text x="54" y="443" style="font-size:15px;font-weight:700;fill:#1f2328">phone-use task run</text>
   <text x="54" y="468" style="font-size:12px;fill:#59636e">开任务并持有连接租约</text>
   <text x="54" y="487" style="font-size:12px;fill:#59636e">独立进程组（停止时整组回收）</text>
   <text x="54" y="506" style="font-size:12px;fill:#59636e">外部 Agent 平台接入入口</text>
@@ -61,7 +61,7 @@
   <text x="54" y="561" style="font-size:15px;font-weight:700;fill:#1f2328">CLI 运维命令</text>
   <text x="54" y="586" style="font-size:12px;fill:#59636e">setup / doctor / status / select</text>
   <text x="54" y="605" style="font-size:12px;fill:#59636e">sign / resign / passcode / update</text>
-  <text x="54" y="624" style="font-size:12px;fill:#59636e">读取 ~/.config/iphone-control/env</text>
+  <text x="54" y="624" style="font-size:12px;fill:#59636e">读取 ~/.config/phone-use/env</text>
   <text x="38" y="656" style="font-size:12px;font-weight:600;fill:#6d28d9">↑ 浏览器 / 远端 Agent / 外部平台</text>
   <text x="38" y="676" style="font-size:12px;fill:#59636e">  经 127.0.0.1 或 --lan (HTTPS) 访问 viewer</text>
   <rect x="318" y="152" width="48" height="456" rx="10" fill="#f6f8fa" stroke="#0891b2" stroke-width="1.5"/>
@@ -73,7 +73,7 @@
   <line x1="366" y1="260" x2="404" y2="260" stroke="#0891b2" stroke-width="2.5" marker-end="url(#arrow)"/>
   <line x1="366" y1="460" x2="404" y2="460" stroke="#0891b2" stroke-width="2.5" marker-end="url(#arrow)"/>
   <rect x="408" y="128" width="480" height="552" rx="18" fill="#ecfeff" stroke="#0891b2" stroke-width="2"/>
-  <text x="430" y="160" style="font-size:21px;font-weight:700;fill:#0e7490">iphone-control daemon</text>
+  <text x="430" y="160" style="font-size:21px;font-weight:700;fill:#0e7490">phone-use daemon</text>
   <rect x="718" y="139" width="150" height="26" rx="13.0" fill="#0e7490"/>
   <text x="793.0" y="156.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">唯一设备持有者</text>
   <text x="430" y="184" style="font-size:12px;fill:#59636e">主循环：单线程 LocalSet 协作调度 + 阻塞/签名任务 spawn_blocking</text>
@@ -102,7 +102,7 @@
   <text x="444" y="550" style="font-size:12px;fill:#59636e">• 600s 独立 Watchdog 线程 + run-state.json 异常重启自感知防风暴告警</text>
   <text x="444" y="568" style="font-size:12px;fill:#59636e">• 自动解锁（ictl-unlock）· 7天自动重签 · 证书自愈 · Anisette 瞬断重试</text>
   <rect x="428" y="600" width="440" height="62" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.2"/>
-  <text x="444" y="624" style="font-size:13px;font-weight:700">持久化目录 ~/.local/share/iphone-control (0700)</text>
+  <text x="444" y="624" style="font-size:13px;font-weight:700">持久化目录 ~/.local/share/phone-use (0700)</text>
   <text x="444" y="646" style="font-size:11px;fill:#59636e">state.json · run-state.json · tasks/ · account/ · secrets/ · ddi/ · logs/</text>
   <rect x="936" y="128" width="244" height="114" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="952" y="157" style="font-size:15px;font-weight:700;fill:#1f2328">系统 usbmuxd</text>

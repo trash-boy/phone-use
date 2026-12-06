@@ -4,10 +4,10 @@ set -e
 if [ "$1" = configure ]; then
   cat <<'MSG'
 
-iphone-control is installed. As your regular user (not root), connect the iPhone and run
-  iphone-control
+phone-use is installed. As your regular user (not root), connect the iPhone and run
+  phone-use
 It starts the daemon as a user service and walks you through setup.
-安装完成。以普通用户（不是 root）接好 iPhone 后运行 iphone-control，它会启动后台服务并一步步带你完成设置。
+安装完成。以普通用户（不是 root）接好 iPhone 后运行 phone-use，它会启动后台服务并一步步带你完成设置。
 
 MSG
 fi

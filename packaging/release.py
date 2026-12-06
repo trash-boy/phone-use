@@ -19,7 +19,7 @@ TARGETS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "macos-x86_64")
 DEB_ARCH = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 # 0.2.2's updater refuses a manifest without these two fields and installs only when `rollback_from` is its own
 # version (rollback was removed after it). Written into archive manifests so 0.2.2 can still upgrade with
-# `iphone-control update apply`; later versions ignore them. Drop once 0.2.2 is no longer supported.
+# `phone-use update apply`; later versions ignore them. Drop once 0.2.2 is no longer supported.
 LEGACY_UPDATER = dict(rollback_compatible=True, rollback_from="0.2.2")
 
 
@@ -46,7 +46,7 @@ def main():
         cmd = sub.add_parser(action)
         cmd.add_argument("directory", type=Path)
         cmd.add_argument("target", choices=TARGETS)
-    # The Debian package: `iphone-control update` installs it as root through APT only after this signature
+    # The Debian package: `phone-use update` installs it as root through APT only after this signature
     cmd = sub.add_parser("sign-deb")
     cmd.add_argument("directory", type=Path)
     cmd.add_argument("target", choices=tuple(DEB_ARCH))
@@ -55,9 +55,9 @@ def main():
     tag = os.environ["GITHUB_REF_NAME"]
     if args.command == "validate":
         cargo = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version=1"], cwd=ROOT))
-        version = next(p["version"] for p in cargo["packages"] if p["name"] == "iphone-control")
+        version = next(p["version"] for p in cargo["packages"] if p["name"] == "phone-use")
         if tag != f"v{version}":
-            raise ValueError("release tag must match the iphone-control Cargo version")
+            raise ValueError("release tag must match the phone-use Cargo version")
         return
     if args.command == "upload":
         # Re-running a partial job must never replace already published bytes.
@@ -83,14 +83,14 @@ def main():
         return
     if not re.fullmatch(STABLE, tag):
         raise ValueError("only stable release manifests may be signed")
-    name = f"iphone-control-{tag}-{args.target}"
+    name = f"phone-use-{tag}-{args.target}"
     manifest = args.directory / f"{name}.manifest.json"
     if args.command == "sha":
         data = verify_manifest(args.directory, manifest, Path(str(manifest) + ".sig"), repo, keys, tag[1:], args.target)
         print(data["sha256"])
         return
     if args.command == "sign-deb":
-        asset = args.directory / f"iphone-control_{tag[1:]}_{DEB_ARCH[args.target]}.deb"
+        asset = args.directory / f"phone-use_{tag[1:]}_{DEB_ARCH[args.target]}.deb"
         sign(args.directory / f"{asset.name}.manifest.json", manifest_data(repo, tag, args.target, asset, False), keys)
         return
     archive = args.directory / f"{name}.tar.gz"

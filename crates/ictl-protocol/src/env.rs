@@ -2,9 +2,8 @@
 //! tests below keep the list, the code and the documentation in step (a name only in the code, or a setting the
 //! configuration page doesn't mention, fails them).
 //!
-//! The names stay as they are, whatever their prefix: they are in people's settings files
-//! (`~/.config/iphone-control/env`), service units and scripts. `IPHONE_CONTROL_*` is for new ones; the unprefixed
-//! ones (`IPHONE_UDID`, `SCREEN_W`, `BARK_KEY`…) and `ICTL_*` come from earlier versions.
+//! `PHONE_USE_*` names are used in settings files (`~/.config/phone-use/env`), services and scripts.
+//! The unprefixed ones (`IPHONE_UDID`, `SCREEN_W`, `BARK_KEY`…) and `ICTL_*` come from earlier versions.
 //! System and other programs' variables (`HOME`, `PATH`, `XDG_*`, `CODEX_HOME`…) aren't listed.
 
 /// What a variable is for, which says where it is documented
@@ -17,7 +16,7 @@ pub enum Kind {
     /// An experiment that is off by default: in docs/architecture.md
     Experiment,
     /// Set by this program for a command it starts (`task run`, the control page's agent), read by
-    /// `iphone-control` inside it
+    /// `phone-use` inside it
     Given,
     /// Read when building (`option_env!`): who publishes releases and their signing keys
     /// (docs/dev/release-updates.md)
@@ -85,7 +84,7 @@ pub const FIXTURE_WDA_SIGN: &str = "ICTL_FIXTURE_WDA_SIGN";
 pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
-pub const DEV_TOOLS: &str = "IPHONE_CONTROL_DEV_TOOLS";
+pub const DEV_TOOLS: &str = "PHONE_USE_DEV_TOOLS";
 
 // notifications
 pub const TG_BOT_TOKEN: &str = "TG_BOT_TOKEN";
@@ -94,30 +93,30 @@ pub const BARK_SERVER: &str = "BARK_SERVER";
 pub const BARK_KEY: &str = "BARK_KEY";
 
 // the control page
-pub const VIEWER_PORT: &str = "IPHONE_CONTROL_VIEWER_PORT";
-pub const VIEWER_LAN: &str = "IPHONE_CONTROL_VIEWER_LAN";
-pub const VIEWER_LAN_HOSTS: &str = "IPHONE_CONTROL_VIEWER_LAN_HOSTS";
-pub const VIEWER_MCP: &str = "IPHONE_CONTROL_VIEWER_MCP";
-pub const VIEWER_TLS: &str = "IPHONE_CONTROL_VIEWER_TLS";
-pub const VIEWER_TLS_CERT: &str = "IPHONE_CONTROL_VIEWER_TLS_CERT";
-pub const VIEWER_TLS_KEY: &str = "IPHONE_CONTROL_VIEWER_TLS_KEY";
-pub const VIEWER_CODEC: &str = "IPHONE_CONTROL_VIEWER_CODEC";
-pub const VIEWER_QP: &str = "IPHONE_CONTROL_VIEWER_QP";
+pub const VIEWER_PORT: &str = "PHONE_USE_VIEWER_PORT";
+pub const VIEWER_LAN: &str = "PHONE_USE_VIEWER_LAN";
+pub const VIEWER_LAN_HOSTS: &str = "PHONE_USE_VIEWER_LAN_HOSTS";
+pub const VIEWER_MCP: &str = "PHONE_USE_VIEWER_MCP";
+pub const VIEWER_TLS: &str = "PHONE_USE_VIEWER_TLS";
+pub const VIEWER_TLS_CERT: &str = "PHONE_USE_VIEWER_TLS_CERT";
+pub const VIEWER_TLS_KEY: &str = "PHONE_USE_VIEWER_TLS_KEY";
+pub const VIEWER_CODEC: &str = "PHONE_USE_VIEWER_CODEC";
+pub const VIEWER_QP: &str = "PHONE_USE_VIEWER_QP";
 
 // instances (docs/dev/multi-instance-plan.md): which one a command, service or MCP server is for, and the id
 // `instance add` gives it (in its registry file, `instances/<name>.env`)
-pub const INSTANCE: &str = "IPHONE_CONTROL_INSTANCE";
-pub const INSTANCE_ID: &str = "IPHONE_CONTROL_INSTANCE_ID";
+pub const INSTANCE: &str = "PHONE_USE_INSTANCE";
+pub const INSTANCE_ID: &str = "PHONE_USE_INSTANCE_ID";
 
 // another machine's control page (`--url`)
-pub const URL: &str = "IPHONE_CONTROL_URL";
-pub const CA: &str = "IPHONE_CONTROL_CA";
-pub const VIEWER_TOKEN: &str = "IPHONE_CONTROL_VIEWER_TOKEN";
+pub const URL: &str = "PHONE_USE_URL";
+pub const CA: &str = "PHONE_USE_CA";
+pub const VIEWER_TOKEN: &str = "PHONE_USE_VIEWER_TOKEN";
 
 // given to a task's command
-pub const TASK_TOKEN: &str = "IPHONE_CONTROL_TASK_TOKEN";
-pub const TASK_ID: &str = "IPHONE_CONTROL_TASK_ID";
-pub const MCP_URL: &str = "IPHONE_CONTROL_MCP_URL";
+pub const TASK_TOKEN: &str = "PHONE_USE_TASK_TOKEN";
+pub const TASK_ID: &str = "PHONE_USE_TASK_ID";
+pub const MCP_URL: &str = "PHONE_USE_MCP_URL";
 
 // diagnostics (`cargo test … -- --ignored`)
 pub const RECORDING: &str = "ICTL_RECORDING";
@@ -190,7 +189,7 @@ pub const ALL: &[Var] = &[
 ];
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a
-/// non-empty value set in `~/.config/iphone-control/env` or their shell.
+/// non-empty value set in `~/.config/phone-use/env` or their shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RemovedVar {
     pub name: &'static str,
@@ -215,13 +214,13 @@ pub const REMOVED: &[RemovedVar] = &[
     },
     RemovedVar {
         name: "ICTL_AGENT_GATE",
-        reason_zh: "已由任务口令机制（IPHONE_CONTROL_TASK_TOKEN）取代，该项不再起作用",
-        reason_en: "replaced by the task token mechanism (IPHONE_CONTROL_TASK_TOKEN); this setting no longer has any effect",
+        reason_zh: "已由任务口令机制（PHONE_USE_TASK_TOKEN）取代，该项不再起作用",
+        reason_en: "replaced by the task token mechanism (PHONE_USE_TASK_TOKEN); this setting no longer has any effect",
     },
     RemovedVar {
         name: "ICTL_AGENT_TOKEN",
-        reason_zh: "已由 IPHONE_CONTROL_TASK_TOKEN 取代，该项不再起作用",
-        reason_en: "replaced by IPHONE_CONTROL_TASK_TOKEN; this setting no longer has any effect",
+        reason_zh: "已由 PHONE_USE_TASK_TOKEN 取代，该项不再起作用",
+        reason_en: "replaced by PHONE_USE_TASK_TOKEN; this setting no longer has any effect",
     },
 ];
 
@@ -259,18 +258,15 @@ mod tests {
         ALL.iter().map(|v| v.name).collect()
     }
 
-    /// Every name a text mentions that looks like one of ours (`IPHONE_CONTROL_…`, `ICTL_…` and the earlier
+    /// Every name a text mentions that looks like one of ours (`PHONE_USE_…`, `ICTL_…` and the earlier
     /// unprefixed ones)
     fn mentioned(text: &str) -> BTreeSet<String> {
-        let unprefixed: BTreeSet<&str> = ALL
-            .iter()
-            .map(|v| v.name)
-            .filter(|n| !n.starts_with("IPHONE_CONTROL_") && !n.starts_with("ICTL_"))
-            .collect();
+        let unprefixed: BTreeSet<&str> =
+            ALL.iter().map(|v| v.name).filter(|n| !n.starts_with("PHONE_USE_") && !n.starts_with("ICTL_")).collect();
         let mut out = BTreeSet::new();
         for word in text.split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')) {
             let word = word.trim_matches('_');
-            if ((word.starts_with("IPHONE_CONTROL_") || word.starts_with("ICTL_")) && !word.ends_with('_'))
+            if ((word.starts_with("PHONE_USE_") || word.starts_with("ICTL_")) && !word.ends_with('_'))
                 || unprefixed.contains(word)
             {
                 out.insert(word.to_owned());
@@ -364,10 +360,12 @@ mod tests {
         let mut found = Vec::new();
         for f in files {
             let rel = f.strip_prefix(root()).unwrap().display().to_string();
-            // ictl-l10n is below this crate: it keeps the language's name itself, and LANG is that one
+            // ictl-l10n is below this crate: it keeps the language's name itself, and LANG is that one.
+            // The browser node has its own gateway connection settings, outside the local daemon registry.
             if f.file_name() == Some(this) && rel.contains("ictl-protocol")
                 || rel.contains("/tests/")
                 || rel.contains("ictl-l10n")
+                || rel.starts_with("apps/phone-use-node/")
             {
                 continue;
             }
@@ -378,7 +376,7 @@ mod tests {
                 }
                 for quoted in l.split('"').skip(1).step_by(2) {
                     let ours = known().contains(quoted)
-                        || (quoted.starts_with("IPHONE_CONTROL_") || quoted.starts_with("ICTL_"))
+                        || (quoted.starts_with("PHONE_USE_") || quoted.starts_with("ICTL_"))
                             && quoted.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                             && !quoted.starts_with("ICTL_TEST_");
                     if ours {

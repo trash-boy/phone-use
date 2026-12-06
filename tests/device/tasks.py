@@ -3,21 +3,21 @@
     pip install -r tests/device/requirements.txt
     python tests/device/tasks.py                  # every scenario except `restart`
     python tests/device/tasks.py pause scope      # only these
-    python tests/device/tasks.py restart --restart 'systemctl --user restart iphone-control'
+    python tests/device/tasks.py restart --restart 'systemctl --user restart phone-use'
 
 It plays an agent platform: opens tasks on the daemon's control socket (holding the lease the way `task run` does),
 starts one MCP server with the task's token (the agent) and one without (anyone else), steers the task with the
-`iphone-control task …` commands and checks what the daemon lets through. Every check prints a PASS / FAIL line with
+`phone-use task …` commands and checks what the daemon lets through. Every check prints a PASS / FAIL line with
 what came back; the last line sums up, and the exit code is 1 if anything failed. Paste the output into the pull
 request (CONTRIBUTING.md, "Required tests", part 4).
 
 Harmless by design: it presses Home, opens Settings and Clock, takes screenshots, and refuses the two links it tries
 to open (one of them a scheme no app handles). Nothing is sent, bought, deleted or changed.
 
-Environment: ICTL_BIN (default `iphone-control`; your branch's build for a pull request), MCP_CMD (default
-`$ICTL_BIN mcp`; or MCP_URL for MCP over HTTP, see mcp_http.py), ICTL_SOCKET (default `$XDG_RUNTIME_DIR/iphone-control/ctl.sock`), ICTL_VIEWER (the control page of
+Environment: ICTL_BIN (default `phone-use`; your branch's build for a pull request), MCP_CMD (default
+`$ICTL_BIN mcp`; or MCP_URL for MCP over HTTP, see mcp_http.py), ICTL_SOCKET (default `$XDG_RUNTIME_DIR/phone-use/ctl.sock`), ICTL_VIEWER (the control page of
 the same build, such as `http://127.0.0.1:8202`; the `self` scenario then also tries the page's API from inside a
-task), ICTL_VIEWER_TOKEN (its login token, `iphone-control viewer token`; also sent to MCP_URL).
+task), ICTL_VIEWER_TOKEN (its login token, `phone-use viewer token`; also sent to MCP_URL).
 """
 
 import argparse
@@ -36,12 +36,12 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 import mcp_http
 
-BIN = shlex.split(os.environ.get("ICTL_BIN", "iphone-control"))
+BIN = shlex.split(os.environ.get("ICTL_BIN", "phone-use"))
 MCP_CMD = shlex.split(os.environ.get("MCP_CMD", "")) or [*BIN, "mcp"]
 SOCKET = os.environ.get("ICTL_SOCKET") or os.path.join(
-    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "iphone-control", "ctl.sock"
+    os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "phone-use", "ctl.sock"
 )
-TOKEN_ENV = "IPHONE_CONTROL_TASK_TOKEN"
+TOKEN_ENV = "PHONE_USE_TASK_TOKEN"
 OWNER = "device-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
 VIEWER = os.environ.get("ICTL_VIEWER", "").rstrip("/")
@@ -49,7 +49,7 @@ VIEWER = os.environ.get("ICTL_VIEWER", "").rstrip("/")
 # Run under `task run`: asks the control page to pause the task it runs in, prints the answer
 PAGE_PAUSE = """
 import json, os, sys, urllib.error, urllib.request
-v, task = sys.argv[1], os.environ["IPHONE_CONTROL_TASK_ID"]
+v, task = sys.argv[1], os.environ["PHONE_USE_TASK_ID"]
 headers = {"Content-Type": "application/json", "Origin": v}
 if os.environ.get("ICTL_VIEWER_TOKEN"):
     headers["Authorization"] = "Bearer " + os.environ["ICTL_VIEWER_TOKEN"]
@@ -206,7 +206,7 @@ async def call(s: ClientSession, name: str, args: dict | None = None, timeout: f
 
 
 async def cli(*args: str, timeout: float = 30, token: str | None = None):
-    """`iphone-control task …`: (exit code, output). `token`: run it inside that task (the agent's environment)"""
+    """`phone-use task …`: (exit code, output). `token`: run it inside that task (the agent's environment)"""
     env = dict(os.environ)
     env.pop(TOKEN_ENV, None)
     if token:
@@ -357,7 +357,7 @@ async def self_control(stack):
 
     # under `task run`, the command drops the token and tries anyway: it was started by the task, so no
     title = f"真机回归：task run 里自己暂停 {int(time.time())}"
-    script = 'env -u IPHONE_CONTROL_TASK_TOKEN "$@" task pause "$IPHONE_CONTROL_TASK_ID"'
+    script = 'env -u PHONE_USE_TASK_TOKEN "$@" task pause "$PHONE_USE_TASK_ID"'
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", "--title", title, "--owner", OWNER, "--", "sh", "-c", script, "sh", *BIN,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -530,7 +530,7 @@ async def remote(stack):
     url = ["--url", VIEWER] + (["--ca", ca] if ca else [])
     # the platform's command line (the login) and the agent's shell (the task's token and the address, no login)
     platform_env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "ICTL_VIEWER_TOKEN")}
-    platform_env["IPHONE_CONTROL_VIEWER_TOKEN"] = login
+    platform_env["PHONE_USE_VIEWER_TOKEN"] = login
 
     async def rcli(*args, env=None):
         p = await asyncio.create_subprocess_exec(*BIN, "task", *args, *url, env=env or platform_env,
@@ -562,7 +562,7 @@ async def remote(stack):
         os.environ["ICTL_VIEWER_TOKEN"] = saved
     err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
     check(c, "the agent acts through /mcp with the task's token alone", not err, text)
-    hdr = {"Iphone-Control-Task-Token": token}
+    hdr = {"Phone-Use-Task-Token": token}
     for action, body in (("resume", {}), ("confirm", {"approve": True}), ("stop", {})):
         r = await nobody.post(f"/api/agent/tasks/{task_id}/{action}", json=body, headers=hdr)
         check(c, f"the agent can't {action} its task with that token", r.status_code == 401, f"{r.status_code} {r.text[:80]}")
@@ -576,8 +576,8 @@ async def remote(stack):
     check(c, "`task pause --url` pauses it", code == 0 and await state_is(task_id, "paused"), out)
     code, out = await rcli("resume", task_id)
     check(c, "`task resume --url` resumes it", code == 0 and await state_is(task_id, "running"), out)
-    agent_env = {k: v for k, v in os.environ.items() if k not in ("ICTL_VIEWER_TOKEN", "IPHONE_CONTROL_VIEWER_TOKEN")}
-    agent_env.update({TOKEN_ENV: token, "IPHONE_CONTROL_URL": VIEWER, **({"IPHONE_CONTROL_CA": ca} if ca else {})})
+    agent_env = {k: v for k, v in os.environ.items() if k not in ("ICTL_VIEWER_TOKEN", "PHONE_USE_VIEWER_TOKEN")}
+    agent_env.update({TOKEN_ENV: token, "PHONE_USE_URL": VIEWER, **({"PHONE_USE_CA": ca} if ca else {})})
     code, out = await rcli("pause", task_id, env=agent_env)
     check(c, "in the agent's shell (no login) `task pause` is refused",
           code != 0 and await state_is(task_id, "running"), out)
@@ -624,7 +624,7 @@ async def remote(stack):
 
     # `task run --url`: run.py under it, through the viewer only (no daemon socket here)
     env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "MCP_URL", "MCP_CA", "ICTL_VIEWER_TOKEN")}
-    env.update({"IPHONE_CONTROL_VIEWER_TOKEN": login, "ICTL_SOCKET": "/nonexistent/ctl.sock",
+    env.update({"PHONE_USE_VIEWER_TOKEN": login, "ICTL_SOCKET": "/nonexistent/ctl.sock",
                 "SHOTS_DIR": tempfile.mkdtemp(prefix="ictl-shots-")})
     steps = [["iphone_status", {}], ["iphone_press_button", {"button": "home"}], ["iphone_list_elements", {"limit": 3}]]
     title = f"真机回归：task run --url {int(time.time())}"
@@ -641,24 +641,24 @@ async def remote(stack):
     check(c, "its task completed with every call as a step",
           t.get("state") == "completed" and t.get("steps", 0) >= len(steps), json.dumps(t, ensure_ascii=False))
 
-    # an agent that only starts a command: plain `iphone-control mcp`, which bridges to the viewer by itself
+    # an agent that only starts a command: plain `phone-use mcp`, which bridges to the viewer by itself
     title = f"真机回归：task run --url，stdio 转接 {int(time.time())}"
     stdio_env = {**env, "MCP_CMD": shlex.join([*BIN, "mcp"])}
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", *url, "--title", title, "--owner", OWNER, "--",
-        "env", "-u", "IPHONE_CONTROL_MCP_URL", sys.executable, os.path.join(HERE, "run.py"), json.dumps(steps),
+        "env", "-u", "PHONE_USE_MCP_URL", sys.executable, os.path.join(HERE, "run.py"), json.dumps(steps),
         env=stdio_env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
     out, _ = await asyncio.wait_for(p.communicate(), 300)
     out = out.decode(errors="replace")
     last = [line for line in out.splitlines() if line.startswith("---")]
     t = next((t for t in reversed(await tasks()) if t["title"] == title), {})
-    check(c, "a stdio MCP client under `task run --url` works through `iphone-control mcp` (the bridge)",
+    check(c, "a stdio MCP client under `task run --url` works through `phone-use mcp` (the bridge)",
           p.returncode == 0 and t.get("state") == "completed" and t.get("steps", 0) >= len(steps),
           (last[-1] if last else out[-300:]) + f" / {t.get('state')}, {t.get('steps')} steps")
 
     title = f"真机回归：task run --url finish {int(time.time())}"
-    script = '[ -z "$IPHONE_CONTROL_VIEWER_TOKEN" ] || exit 9; "$@" task finish 远端完成'
+    script = '[ -z "$PHONE_USE_VIEWER_TOKEN" ] || exit 9; "$@" task finish 远端完成'
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", *url, "--title", title, "--owner", OWNER, "--", "sh", "-c", script, "sh", *BIN, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,

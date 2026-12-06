@@ -1,71 +1,71 @@
 # 命令行
 
-所有命令都是 `iphone-control <命令>`。`--help` 看帮助，`--version` 看版本。
+所有命令都是 `phone-use <命令>`。`--help` 看帮助，`--version` 看版本。
 
-不带命令只运行 `iphone-control`：第一次是[首次运行引导](./getting-started#first-run)，设置好以后显示状态（守护进程没在运行时先启动它）。
+不带命令只运行 `phone-use`：第一次是[首次运行引导](./getting-started#first-run)，设置好以后显示状态（守护进程没在运行时先启动它）。
 
 ## 全局选项
 
-写在命令前面，例如 `iphone-control --socket /path/ctl.sock mcp`。
+写在命令前面，例如 `phone-use --socket /path/ctl.sock mcp`。
 
 | 选项 | 环境变量 | 含义 |
 |---|---|---|
 | `--data-dir <目录>` | `ICTL_DATA_DIR` | 数据目录，默认值见[配置](./configuration#目录和控制接口) |
 | `--socket <路径>` | `ICTL_SOCKET` | 守护进程的控制接口，默认值同上 |
-| `--instance <名字>` | `IPHONE_CONTROL_INSTANCE` | 对这个命名实例运行，见[多实例](./instances)；命令行上的 `--socket` 优先于环境和设置文件里的实例名 |
+| `--instance <名字>` | `PHONE_USE_INSTANCE` | 对这个命名实例运行，见[多实例](./instances)；命令行上的 `--socket` 优先于环境和设置文件里的实例名 |
 
 ## 运行
 
 | 命令 | 作用 |
 |---|---|
 | `daemon` | 常驻守护进程。一般由后台服务启动，也可以在终端里手动运行 |
-| `mcp [--url <控制台> [--ca <PEM>]]` | MCP stdio 服务，由 AI 客户端拉起。加 `--url`（或设了 `IPHONE_CONTROL_URL`）时转接另一台机器控制台的 `/mcp`：手机接在那台机器上、客户端又只能填命令时用。有任务口令（`IPHONE_CONTROL_TASK_TOKEN`）就只带它，否则用 `IPHONE_CONTROL_VIEWER_TOKEN` 登录；`task run --url` 启动的命令已经设好这些，照常配置 `iphone-control mcp` 就行 |
+| `mcp [--url <控制台> [--ca <PEM>]]` | MCP stdio 服务，由 AI 客户端拉起。加 `--url`（或设了 `PHONE_USE_URL`）时转接另一台机器控制台的 `/mcp`：手机接在那台机器上、客户端又只能填命令时用。有任务口令（`PHONE_USE_TASK_TOKEN`）就只带它，否则用 `PHONE_USE_VIEWER_TOKEN` 登录；`task run --url` 启动的命令已经设好这些，照常配置 `phone-use mcp` 就行 |
 | `mcp-config` | 打印把 MCP 注册到 Claude Code 的命令（`--socket <绝对路径> mcp --local`，命名实例的服务名是 `iphone-<名字>`）。程序路径用升级后不变的那个（Homebrew 用 `opt` 下的链接） |
-| `mcp --local` | 只连 `--socket`：不管设置文件和环境里的 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_CA`、`IPHONE_CONTROL_INSTANCE` |
+| `mcp --local` | 只连 `--socket`：不管设置文件和环境里的 `PHONE_USE_URL`、`PHONE_USE_CA`、`PHONE_USE_INSTANCE` |
 
 ## Shell 补全
 
-`iphone-control completions <bash|zsh|fish>` 将补全脚本写到标准输出，包含当前构建的子命令、选项和枚举值。它不读取设置文件、不申请设备维护锁，也不连接守护进程或手机。生成的帮助文字默认中文；需要英文时，在命令前设置 `IPHONE_CONTROL_LANG=en`。
+`phone-use completions <bash|zsh|fish>` 将补全脚本写到标准输出，包含当前构建的子命令、选项和枚举值。它不读取设置文件、不申请设备维护锁，也不连接守护进程或手机。生成的帮助文字默认中文；需要英文时，在命令前设置 `PHONE_USE_LANG=en`。
 
 ```bash
 # Bash：当前会话启用
-mkdir -p ~/.config/iphone-control
-iphone-control completions bash > ~/.config/iphone-control/completion.bash
-source ~/.config/iphone-control/completion.bash
+mkdir -p ~/.config/phone-use
+phone-use completions bash > ~/.config/phone-use/completion.bash
+source ~/.config/phone-use/completion.bash
 
 # Zsh：保存到自定义补全目录
 mkdir -p ~/.zsh/completions
-iphone-control completions zsh > ~/.zsh/completions/_iphone-control
+phone-use completions zsh > ~/.zsh/completions/_phone-use
 
 # Fish：自动加载目录
 mkdir -p ~/.config/fish/completions
-iphone-control completions fish > ~/.config/fish/completions/iphone-control.fish
+phone-use completions fish > ~/.config/fish/completions/phone-use.fish
 ```
 
 Zsh 在 `~/.zshrc` 的 `compinit` 之前添加 `fpath=(~/.zsh/completions $fpath)`，并确保有 `autoload -Uz compinit; compinit`。Bash 若要每次启动生效，可将上面的 `source` 行放进 `~/.bashrc`。升级程序后，重新生成所用 shell 的补全文件。自定义 Fish 配置目录时使用对应的 `completions` 子目录。
 
 ## 主机软件更新
 
-运行 `iphone-control update` 检查发布者的最新稳定版。已是最新时，命令会显示结果并退出。有新版时，它先说明要做什么（从哪个版本升到哪个版本、会不会重启后台服务），问你是否继续，再按当前程序的安装方式升级。脚本里或没有终端时加 `--yes`，不询问直接升级。
+运行 `phone-use update` 检查发布者的最新稳定版。已是最新时，命令会显示结果并退出。有新版时，它先说明要做什么（从哪个版本升到哪个版本、会不会重启后台服务），问你是否继续，再按当前程序的安装方式升级。脚本里或没有终端时加 `--yes`，不询问直接升级。
 
-| 安装方式 | 运行 `iphone-control update` 后 |
+| 安装方式 | 运行 `phone-use update` 后 |
 | --- | --- |
-| 签名安装脚本部署的受管用户服务 | 验证发布者签名后安装，重启服务并检查健康状态；新版本 60 秒内起不来就自动换回旧版本。先等 AI 任务做完，关掉在终端里手动开的 `viewer`、`wda-bridge` 等直连设备的客户端；作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动；MCP 服务只在工具调用期间占用，空闲时不用关，升级后下一次调用自动连上新的守护进程。通过 `--version` 固定版本的安装，须先显式运行 `iphone-control update unpin` 才能升级。 |
+| 签名安装脚本部署的受管用户服务 | 验证发布者签名后安装，重启服务并检查健康状态；新版本 60 秒内起不来就自动换回旧版本。先等 AI 任务做完，关掉在终端里手动开的 `viewer`、`wda-bridge` 等直连设备的客户端；作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动；MCP 服务只在工具调用期间占用，空闲时不用关，升级后下一次调用自动连上新的守护进程。通过 `--version` 固定版本的安装，须先显式运行 `phone-use update unpin` 才能升级。 |
 | Homebrew | 通过该安装绑定的 tap 运行 Homebrew 升级，以 tap 提供的版本为准。`brew services` 在运行的话，升级后重启它。 |
-| Debian / Ubuntu 软件包 | 下载同一发布者提供的、匹配目标版本和主机架构的 `.deb`，验证发布者对它的签名后，用 `sudo` 交给 apt 安装（会询问密码）。deb 带的 systemd 用户服务在运行的话，升级后重启它。用 `apt-mark hold` 锁定了的不会升级，先 `sudo apt-mark unhold iphone-control`。 |
+| Debian / Ubuntu 软件包 | 下载同一发布者提供的、匹配目标版本和主机架构的 `.deb`，验证发布者对它的签名后，用 `sudo` 交给 apt 安装（会询问密码）。deb 带的 systemd 用户服务在运行的话，升级后重启它。用 `apt-mark hold` 锁定了的不会升级，先 `sudo apt-mark unhold phone-use`。 |
 | 源码安装、没有受管服务的脚本安装或无法识别的安装 | 显示适用的手动升级指引。未绑定发布者的开发构建在本地给出说明。 |
 
 重启后台服务会中断正在执行的 AI 任务和控制台画面。Homebrew 和 apt 升级后，命令会确认后台服务已经在运行新版本；没能确认时，它会写出要手动运行的重启命令。重新打开 Viewer、重连 MCP 客户端后，这些进程也会使用新版。
 
-只想查看版本可运行 `iphone-control update check`，脚本可用 `iphone-control update check --json` 读取结果。该检查与 Viewer「关于与更新」共用本地缓存，网络失败时保留上次成功的记录。Viewer 在「设置」旁的 ⓘ 上用红点提示新版本。打开面板可查看发行说明，并复制针对当前程序路径的更新命令，在本机终端执行。
+只想查看版本可运行 `phone-use update check`，脚本可用 `phone-use update check --json` 读取结果。该检查与 Viewer「关于与更新」共用本地缓存，网络失败时保留上次成功的记录。Viewer 在「设置」旁的 ⓘ 上用红点提示新版本。打开面板可查看发行说明，并复制针对当前程序路径的更新命令，在本机终端执行。
 
 Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只读令牌也一样）能查看安装信息、触发版本检查；安装和更改策略只能在本机终端里执行。
 
-受管服务默认只做后台检查。`update apply` 不询问直接安装（受管服务），替换意外中断后用 `update recover`。没有回退到上一版的命令：要换回旧版本，先用发行页的安装脚本加 `--uninstall` 卸载（设置和设备数据保留），再加 `--version vX.Y.Z` 安装那个版本。如果正在使用 0.2.2 的 CLI，先运行 `iphone-control update check` 并按该版本显示的命令升级。新版 CLI 才支持直接运行 `iphone-control update`。
+受管服务默认只做后台检查。`update apply` 不询问直接安装（受管服务），替换意外中断后用 `update recover`。没有回退到上一版的命令：要换回旧版本，先用发行页的安装脚本加 `--uninstall` 卸载（设置和设备数据保留），再加 `--version vX.Y.Z` 安装那个版本。如果正在使用 0.2.2 的 CLI，先运行 `phone-use update check` 并按该版本显示的命令升级。新版 CLI 才支持直接运行 `phone-use update`。
 
-主动运行 `iphone-control update policy auto-patch` 后，服务只在空闲时自动安装兼容补丁。有 AI 任务在进行时（暂停的也算）不升级，手动开着的 `viewer`、`wda-bridge` 等直连设备的客户端也要先退出；作为后台服务运行的 Viewer 会被自动停下、升级后再启动；空闲的 MCP 服务不挡升级，正在执行的工具调用结束后才会升级。新 daemon 健康检查失败会恢复旧程序，失败版本须手动重试。`update policy notify` 改回仅检查，`update policy manual` 移除定时任务。
+主动运行 `phone-use update policy auto-patch` 后，服务只在空闲时自动安装兼容补丁。有 AI 任务在进行时（暂停的也算）不升级，手动开着的 `viewer`、`wda-bridge` 等直连设备的客户端也要先退出；作为后台服务运行的 Viewer 会被自动停下、升级后再启动；空闲的 MCP 服务不挡升级，正在执行的工具调用结束后才会升级。新 daemon 健康检查失败会恢复旧程序，失败版本须手动重试。`update policy notify` 改回仅检查，`update policy manual` 移除定时任务。
 
-如果新程序无法启动，直接用安装目录中的备份：`<prefix>/bin/.iphone-control-update/recovery update recover`。自定义 socket 时，在 `update` 之前加 `--socket <路径>`。
+如果新程序无法启动，直接用安装目录中的备份：`<prefix>/bin/.phone-use-update/recovery update recover`。自定义 socket 时，在 `update` 之前加 `--socket <路径>`。
 
 ## 后台服务
 
@@ -76,12 +76,12 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `service install` | 装成后台服务并启动；已经有服务时直接启动 |
 | `service uninstall` | 停止并移除本程序装的服务，数据保留。Homebrew 或 deb 包带的服务不删，只停用或提示怎么停 |
 | `service start` / `stop` | 启动、停止 |
-| `service restart` | 重启，改过 `~/.config/iphone-control/env` 后用 |
+| `service restart` | 重启，改过 `~/.config/phone-use/env` 后用 |
 | `service status` | 装的是哪个服务、守护进程在不在运行，控制台服务装了没有、在不在运行 |
-| `service viewer install` | 把控制台（`viewer`）也装成登录后自动启动的服务并启动。端口、是否对局域网开放读设置文件里的 `IPHONE_CONTROL_VIEWER_PORT`、`IPHONE_CONTROL_VIEWER_LAN`、`IPHONE_CONTROL_VIEWER_LAN_HOSTS`。会记下当前终端的 `PATH`，好让控制台找到 `claude` 和 `codex`；PATH 变了再装一次 |
+| `service viewer install` | 把控制台（`viewer`）也装成登录后自动启动的服务并启动。端口、是否对局域网开放读设置文件里的 `PHONE_USE_VIEWER_PORT`、`PHONE_USE_VIEWER_LAN`、`PHONE_USE_VIEWER_LAN_HOSTS`。会记下当前终端的 `PATH`，好让控制台找到 `claude` 和 `codex`；PATH 变了再装一次 |
 | `service viewer uninstall` / `start` / `stop` / `restart` | 移除、启动、停止控制台服务；改过上面几项设置后 `restart`。升级时它会先停下，升级完再启动（有 AI 任务在跑时自动升级会推迟） |
 
-这些命令认得一行命令安装、`iphone-control service install`、`brew services` 和 deb 包装的服务，哪个在就作用于哪个。
+这些命令认得一行命令安装、`phone-use service install`、`brew services` 和 deb 包装的服务，哪个在就作用于哪个。
 
 ## 设置与签名 {#setup}
 
@@ -136,20 +136,20 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 |---|---|
 | `notify-test [事件]` | 发测试通知：每类事件各一条，或只发一类（`resign`、`session`、`pin`、`pin-recovered`、`unlock`、`offline`、`online`、`cert`、`daemon`） |
 | `wda-bridge [--port <端口>]` | 把 WDA 桥接到 `127.0.0.1`（只有用 WDA 的设备），端口默认 8100，给别的工具用。WDA 没有认证，本机任何用户都能连上，用完就停 |
-| `viewer [--port <端口>] [--lan] [--lan-host <名字>…] [--tls auto\|on\|off] [--tls-cert <PEM> --tls-key <PEM>] [--mcp on\|off]` | 浏览器里的控制台，**要先登录**：所有经 HTTP 的访问（本机也一样，经 frp 等反向代理转发进来的访问看起来就是本机）都要令牌，`viewer token` 显示令牌和点开就能登录的链接；浏览器登录一次后记住 30 天，程序和 MCP 客户端用 `Authorization: Bearer <令牌>`。同一个端口的 `/mcp` 还提供 MCP over HTTP（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)，`--mcp off` 关掉），地址 `http://127.0.0.1:8200/`（默认端口）；加 `--lan` 时局域网里也能用 `https://<这台机器的 IP>:8200/` 打开（同一个端口；局域网来的 `http://` 会跳到 `https://`）。证书默认是本机生成的自签证书（存在数据目录的 `viewer-tls/`，一直沿用），浏览器第一次打开会提示不受信任：核对启动时或 `service status` 显示的 SHA-256 指纹一致后继续。用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert` 等）就没有这个提示。`--tls off` 时局域网里是 HTTP，画面退回 MJPEG（浏览器只在 localhost 或 HTTPS 上提供 WebCodecs）。页面有中英文两种（默认跟着 `IPHONE_CONTROL_LANG`，页面上可切换）。**画面：** 实时画面像触摸屏一样用：点一下是点击，拖动是滑动，按住是长按，滚动鼠标滚轮或触控板也能滚动页面，另有输入框和硬件键。iOS 27 起手指跟着鼠标实时移动（经 CoreDevice HID，最后一次触摸后 30 秒内手机保持亮屏）；更低的版本在松开后发整段手势。操作都和 MCP 调用一样经守护进程，和 agent 的操作排队，并先自动解锁。iOS 27 及以上画面直接用手机自己的视频；其余来自 WDA（WDA 没就绪时没有画面），是 H.264 或 MJPEG，见下面的[画面编码](#viewer-picture)。画面与设备实测的尺寸、方向一致时可以点按。转屏或换机后，请在新画面上重新操作。侧栏底部的「设置」可调整主题和字号，画面缩放用画面上方的加减号调整（双指捏合不缩放，免得拖动时误触）。**设备面板：** 状态和就绪检查、已安装的 App、屏幕上的元素。页面跟着守护进程控制的设备走，在页面上或别处切换设备，画面和面板都会跟过去，见[多台设备](./multi-device#control-page)。**AI 任务：** 写下任务，交给本机的 agent 执行（PATH 里有的 Claude Code 或 Codex，在页面上选）。开任务前可以用 Agent 旁边的 App 按钮限定范围，到了别的 App 每一步都先等你确认。可以暂停、接管后交还、停止；付款、删除、发消息之前它会在页面上请你确认。令牌就是钥匙，别外传。详见[控制台与远程使用](./remote) |
+| `viewer [--port <端口>] [--lan] [--lan-host <名字>…] [--tls auto\|on\|off] [--tls-cert <PEM> --tls-key <PEM>] [--mcp on\|off]` | 浏览器里的控制台，**要先登录**：所有经 HTTP 的访问（本机也一样，经 frp 等反向代理转发进来的访问看起来就是本机）都要令牌，`viewer token` 显示令牌和点开就能登录的链接；浏览器登录一次后记住 30 天，程序和 MCP 客户端用 `Authorization: Bearer <令牌>`。同一个端口的 `/mcp` 还提供 MCP over HTTP（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)，`--mcp off` 关掉），地址 `http://127.0.0.1:8200/`（默认端口）；加 `--lan` 时局域网里也能用 `https://<这台机器的 IP>:8200/` 打开（同一个端口；局域网来的 `http://` 会跳到 `https://`）。证书默认是本机生成的自签证书（存在数据目录的 `viewer-tls/`，一直沿用），浏览器第一次打开会提示不受信任：核对启动时或 `service status` 显示的 SHA-256 指纹一致后继续。用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert` 等）就没有这个提示。`--tls off` 时局域网里是 HTTP，画面退回 MJPEG（浏览器只在 localhost 或 HTTPS 上提供 WebCodecs）。页面有中英文两种（默认跟着 `PHONE_USE_LANG`，页面上可切换）。**画面：** 实时画面像触摸屏一样用：点一下是点击，拖动是滑动，按住是长按，滚动鼠标滚轮或触控板也能滚动页面，另有输入框和硬件键。iOS 27 起手指跟着鼠标实时移动（经 CoreDevice HID，最后一次触摸后 30 秒内手机保持亮屏）；更低的版本在松开后发整段手势。操作都和 MCP 调用一样经守护进程，和 agent 的操作排队，并先自动解锁。iOS 27 及以上画面直接用手机自己的视频；其余来自 WDA（WDA 没就绪时没有画面），是 H.264 或 MJPEG，见下面的[画面编码](#viewer-picture)。画面与设备实测的尺寸、方向一致时可以点按。转屏或换机后，请在新画面上重新操作。侧栏底部的「设置」可调整主题和字号，画面缩放用画面上方的加减号调整（双指捏合不缩放，免得拖动时误触）。**设备面板：** 状态和就绪检查、已安装的 App、屏幕上的元素。页面跟着守护进程控制的设备走，在页面上或别处切换设备，画面和面板都会跟过去，见[多台设备](./multi-device#control-page)。**AI 任务：** 写下任务，交给本机的 agent 执行（PATH 里有的 Claude Code 或 Codex，在页面上选）。开任务前可以用 Agent 旁边的 App 按钮限定范围，到了别的 App 每一步都先等你确认。可以暂停、接管后交还、停止；付款、删除、发消息之前它会在页面上请你确认。令牌就是钥匙，别外传。详见[控制台与远程使用](./remote) |
 | `viewer token [--new]` | 显示控制台的 `owner` 登录令牌、本机和局域网的登录链接，以及接入 HTTP MCP 的命令；`--new` 换一个新的，用旧令牌登录的浏览器和 MCP 客户端都要用新的。令牌存在数据目录的 `viewer-tokens.json`（0600），改动马上生效，不用重启控制台 |
 | `viewer token add <名字> [--read-only]`、`list`、`show <名字> [--new]`、`remove <名字>` | 有名字的令牌，比如每人一个、每台设备一个；控制台的任务记录里记下是哪个令牌暂停、接管、确认的。`--read-only` 的令牌只能看画面、设备状态和任务，所有操作都被拒绝，页面上也不显示操作入口。`list` 不显示令牌本身；最后一个能操作的令牌不能删 |
-| `task run [--title <标题>] [--owner <名字>] [--app <App>…] -- <命令>` | 给别的 agent 平台用的 AI 任务：在当前控制的设备上开一个任务，再运行这条命令。命令启动的 `iphone-control mcp` 自动加入任务（经环境变量 `IPHONE_CONTROL_TASK_TOKEN`），控制台上能看到每一步，可以暂停、接管、停止，付款、发消息之前会等你确认。命令结束，任务就结束，结果取命令的退出码；命令想自己写总结，就在里面运行 `task finish [--failed] <总结>`。任务在别处被停止，命令也会被停止；按 Ctrl-C 等于停止任务。`--owner` 是控制台上显示的执行方（默认 `external`）。任务进行中，其他客户端只能看，不能操作手机。`--app`（可写多次，App 名或 Bundle ID）把任务限定在这些 App 里：到了别的 App、或者要打开网页以外的链接，每一步都先等你确认。**手机接在另一台机器上**时加 `--url https://<那台机器>:8200`（自签证书再加 `--ca cert.pem`），登录令牌放在环境变量 `IPHONE_CONTROL_VIEWER_TOKEN` 里：任务经那台机器的控制台开，命令拿到的是任务口令和 `IPHONE_CONTROL_MCP_URL`，它的 agent 用 HTTP 方式的 MCP 接入（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)）。登录令牌不会传给命令，所以 agent 不能暂停、确认自己的任务；命令里的 `task finish` 照样能用 |
+| `task run [--title <标题>] [--owner <名字>] [--app <App>…] -- <命令>` | 给别的 agent 平台用的 AI 任务：在当前控制的设备上开一个任务，再运行这条命令。命令启动的 `phone-use mcp` 自动加入任务（经环境变量 `PHONE_USE_TASK_TOKEN`），控制台上能看到每一步，可以暂停、接管、停止，付款、发消息之前会等你确认。命令结束，任务就结束，结果取命令的退出码；命令想自己写总结，就在里面运行 `task finish [--failed] <总结>`。任务在别处被停止，命令也会被停止；按 Ctrl-C 等于停止任务。`--owner` 是控制台上显示的执行方（默认 `external`）。任务进行中，其他客户端只能看，不能操作手机。`--app`（可写多次，App 名或 Bundle ID）把任务限定在这些 App 里：到了别的 App、或者要打开网页以外的链接，每一步都先等你确认。**手机接在另一台机器上**时加 `--url https://<那台机器>:8200`（自签证书再加 `--ca cert.pem`），登录令牌放在环境变量 `PHONE_USE_VIEWER_TOKEN` 里：任务经那台机器的控制台开，命令拿到的是任务口令和 `PHONE_USE_MCP_URL`，它的 agent 用 HTTP 方式的 MCP 接入（见[接入 AI 客户端](./mcp-clients#通过-url-接入-http)）。登录令牌不会传给命令，所以 agent 不能暂停、确认自己的任务；命令里的 `task finish` 照样能用 |
 | `task list` / `task events <id>` | 最近的任务（`--json` 给程序读）；跟着一个任务的事件，每行一个 JSON |
-| `task pause\|resume\|takeover\|handback\|stop <id>`、`task approve\|reject <id> [--step <n>]` | 在命令行里控制任务，和控制台上的按钮一样；`--step` 只回答这一步的确认。只能由人来做：在任务里面（Agent 的环境或它启动的进程）执行会被拒绝，`stop` 除外。`task` 的所有子命令（`list`、`events` 也是）都可以加 `--url <控制台> [--ca <PEM>]`（或设 `IPHONE_CONTROL_URL`），经另一台机器的控制台操作那里的手机，登录令牌放在 `IPHONE_CONTROL_VIEWER_TOKEN`；`task run --url` 启动的命令没有登录令牌，所以 Agent 在里面执行这些也会被拒绝 |
+| `task pause\|resume\|takeover\|handback\|stop <id>`、`task approve\|reject <id> [--step <n>]` | 在命令行里控制任务，和控制台上的按钮一样；`--step` 只回答这一步的确认。只能由人来做：在任务里面（Agent 的环境或它启动的进程）执行会被拒绝，`stop` 除外。`task` 的所有子命令（`list`、`events` 也是）都可以加 `--url <控制台> [--ca <PEM>]`（或设 `PHONE_USE_URL`），经另一台机器的控制台操作那里的手机，登录令牌放在 `PHONE_USE_VIEWER_TOKEN`；`task run --url` 启动的命令没有登录令牌，所以 Agent 在里面执行这些也会被拒绝 |
 
 调试用的 `debug` 子命令默认不编译，见[贡献指南](https://github.com/Derrors/iphone-control/blob/main/CONTRIBUTING.md#testing-on-a-real-phone)。
 
 ## 使用说明
 
 - **要守护进程在运行的：** `setup` 的手机部分、`status`、`doctor`、`sign`、`resign`、`devices`、`select`、`unlock-reset`、`wda-bridge`、`viewer`、`task`，以及 MCP 工具调用。
-- **要在终端里交互运行的：** 不带命令的 `iphone-control`（首次运行时）、`setup`、`login`、`passcode set`。
-- **设置：** 除 `completions` 外，每个命令启动时都会读 `~/.config/iphone-control/env`，环境里已经有的变量优先，见[配置](./configuration#settings-file)。
+- **要在终端里交互运行的：** 不带命令的 `phone-use`（首次运行时）、`setup`、`login`、`passcode set`。
+- **设置：** 除 `completions` 外，每个命令启动时都会读 `~/.config/phone-use/env`，环境里已经有的变量优先，见[配置](./configuration#settings-file)。
 
 ## 控制台的画面 {#viewer-picture}
 
@@ -166,4 +166,4 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 - **编码器探测顺序（H.264）：** `viewer` 启动时按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 也交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
 - **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
 - **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面 30 秒后自动恢复。
-- **配置项：** `IPHONE_CONTROL_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`IPHONE_CONTROL_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。
+- **配置项：** `PHONE_USE_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`PHONE_USE_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。

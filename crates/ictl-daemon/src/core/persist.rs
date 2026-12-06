@@ -23,7 +23,7 @@ pub struct Persisted {
     /// 上次重签的结果，按看的人的语言显示（[`Self::last_resign_text`]）。旧版本写的 state.json 没有它
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resign_result: Option<ResignRecord>,
-    /// 运行中选定要控制的设备（`iphone-control select`、`iphone_select_device`）；None 是自动选。
+    /// 运行中选定要控制的设备（`phone-use select`、`iphone_select_device`）；None 是自动选。
     /// 设了 `IPHONE_UDID` 时以它为准，这个不起作用
     pub selected_udid: Option<String>,
     /// 后台启动的 WDA：最近记下的那个后台启动的 WDA（哪台设备上的哪个进程）。只留给旧版本读

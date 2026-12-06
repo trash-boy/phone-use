@@ -52,7 +52,7 @@ pub enum WdaError {
     /// 手机重启后首次启用 UI 自动化，需要用户在手机上输入锁屏密码
     #[error("{}", ictl_l10n::tr!("WDA 卡在「Enable UI Automation」密码框，请在手机上输入锁屏密码", "WDA is stuck at the “Enable UI Automation” passcode prompt; enter the passcode on the phone"))]
     NeedsAutomationPin,
-    #[error("{}", ictl_l10n::trf!("手机上没有安装 WDA（{0}），先运行 iphone-control sign", "WDA is not installed on the phone ({0}); run iphone-control sign first", .0))]
+    #[error("{}", ictl_l10n::trf!("手机上没有安装 WDA（{0}），先运行 phone-use sign", "WDA is not installed on the phone ({0}); run phone-use sign first", .0))]
     NotInstalled(String),
     #[error("{}", ictl_l10n::trf!("WDA 启动失败：{0}", "WDA failed to start: {0}", .0))]
     StartFailed(ictl_l10n::Text),

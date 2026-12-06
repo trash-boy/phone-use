@@ -52,7 +52,7 @@
   <rect x="372" y="313" width="58" height="24" rx="12.0" fill="#d0d7de"/>
   <text x="401.0" y="329.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#1f2328">Bearer</text>
   <text x="40" y="358" style="font-size:12px;fill:#59636e">Direct HTTPS /mcp (Bearer token)</text>
-  <text x="40" y="378" style="font-size:12px;fill:#59636e">Or iphone-control mcp --url for stdio clients</text>
+  <text x="40" y="378" style="font-size:12px;fill:#59636e">Or phone-use mcp --url for stdio clients</text>
   <rect x="24" y="412" width="420" height="92" rx="12" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.5"/>
   <text x="40" y="440" style="font-size:14px;font-weight:700;fill:#6d28d9">4. External Platform (task run --url)</text>
   <rect x="382" y="421" width="48" height="24" rx="12.0" fill="#7c3aed"/>
@@ -68,7 +68,7 @@
   <text x="482" y="334" class="label" text-anchor="middle" style="font-size:11px">/mcp</text>
   <text x="482" y="442" text-anchor="middle" style="font-size:11px;font-weight:600;fill:#6d28d9">2 tokens</text>
   <rect x="522" y="88" width="316" height="416" rx="16" fill="#ecfeff" stroke="#0891b2" stroke-width="2"/>
-  <text x="542" y="122" style="font-size:18px;font-weight:700;fill:#0e7490">iphone-control viewer</text>
+  <text x="542" y="122" style="font-size:18px;font-weight:700;fill:#0e7490">phone-use viewer</text>
   <text x="542" y="146" class="label" style="font-size:12px">127.0.0.1:8200 / --lan HTTPS</text>
   <rect x="538" y="164" width="284" height="116" rx="10" fill="#ffffff" stroke="#a5f3fc" stroke-width="1.5"/>
   <text x="550" y="188" style="font-size:13px;font-weight:700;fill:#1f2328">Auth &amp; Security Checks</text>
@@ -89,7 +89,7 @@
   <text x="867" y="282" class="label" text-anchor="middle" style="font-size:11px">Unix</text>
   <text x="867" y="316" class="label" text-anchor="middle" style="font-size:11px">0600</text>
   <rect x="898" y="126" width="278" height="174" rx="14" fill="#f6f8fa" stroke="#0891b2" stroke-width="1.5"/>
-  <text x="914" y="156" style="font-size:15px;font-weight:700;fill:#0e7490">iphone-control daemon</text>
+  <text x="914" y="156" style="font-size:15px;font-weight:700;fill:#0e7490">phone-use daemon</text>
   <text x="914" y="184" style="font-size:12px;fill:#59636e">• Sole owner of the USB phone</text>
   <text x="914" y="205" style="font-size:12px;fill:#59636e">• Task admission, app scope &amp; logs</text>
   <text x="914" y="226" style="font-size:12px;fill:#59636e">• Local PID check (/proc · libproc)</text>

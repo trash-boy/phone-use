@@ -110,7 +110,7 @@ pub const DEV_TOOLS: [&str; 6] = [
     "iphone_web_eval",
 ];
 
-/// `IPHONE_CONTROL_DEV_TOOLS=1` (or true/yes/on) adds the developer tools; off by default, so agents that don't
+/// `PHONE_USE_DEV_TOOLS=1` (or true/yes/on) adds the developer tools; off by default, so agents that don't
 /// need them don't pay for their descriptions
 pub fn dev_tools_enabled() -> bool {
     std::env::var(ictl_protocol::env::DEV_TOOLS)
@@ -209,8 +209,8 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
         t(
             "iphone_uninstall_app",
             ictl_l10n::tr!(
-                "卸载 App,连同它的数据。不会卸载 WebDriverAgent(iphone-control 靠它控制手机)。卸载前先问用户。",
-                "Uninstall an app, together with its data. Refuses to remove WebDriverAgent, which iphone-control needs to control the phone. Ask the user before uninstalling."
+                "卸载 App,连同它的数据。不会卸载 WebDriverAgent(phone-use 靠它控制手机)。卸载前先问用户。",
+                "Uninstall an app, together with its data. Refuses to remove WebDriverAgent, which phone-use needs to control the phone. Ask the user before uninstalling."
             ),
             schema(
                 json!({"app": {"type": "string", "description": ictl_l10n::tr!("Bundle ID 或显示名", "bundle ID or display name")}}),
@@ -539,9 +539,9 @@ WDA 不可用时改用 HID(iOS 27 起):美式键盘上的英文和符号直接�
 auto 表示取消选定、改回自动选(正在控制的那台断开才换)。\n\n\
 何时用:接着多台设备、要操作的不是正在控制的那台。先用 iphone_list_devices 看有哪几台。\n\n\
 行为:切换后要在新设备上拉起 WDA(10~60 秒),期间读界面、按名字点击等用不了,先用 iphone_status 确认就绪;\
-这台从没装过 WDA 时起不来,要请用户运行 iphone-control setup。\
+这台从没装过 WDA 时起不来,要请用户运行 phone-use setup。\
 自动解锁按设备分开存密码,新设备没设就不会自动解锁。设了 IPHONE_UDID 时不能切换。\n\n\
-返回:一行结果文字,例如「已切换到 Derrors 的 iPad(iPad11,1 iOS 26.6.1,00008020-…)」。", "Control another device from now on: all tools act on it, and the daemon remembers it across restarts. device is a UDID or device name (part of the name works if only one device matches); auto clears the selection and goes back to automatic (switches only when the controlled device disconnects).\n\nWhen to use: with several devices connected, when the one to operate isn't the one being controlled. Look at them with iphone_list_devices first.\n\nBehavior: after switching, WDA has to start on the new device (10-60 s); until then reading the screen, tapping by text etc. don't work, so check readiness with iphone_status. If WDA was never installed on that device it won't start; ask the user to run iphone-control setup. Auto-unlock passcodes are stored per device, so a new device without one isn't auto-unlocked. Not possible while IPHONE_UDID is set.\n\nReturns: one line of result text, e.g. “Switched to Derrors's iPad (iPad11,1 iOS 26.6.1, 00008020-…)”.")
+返回:一行结果文字,例如「已切换到 Derrors 的 iPad(iPad11,1 iOS 26.6.1,00008020-…)」。", "Control another device from now on: all tools act on it, and the daemon remembers it across restarts. device is a UDID or device name (part of the name works if only one device matches); auto clears the selection and goes back to automatic (switches only when the controlled device disconnects).\n\nWhen to use: with several devices connected, when the one to operate isn't the one being controlled. Look at them with iphone_list_devices first.\n\nBehavior: after switching, WDA has to start on the new device (10-60 s); until then reading the screen, tapping by text etc. don't work, so check readiness with iphone_status. If WDA was never installed on that device it won't start; ask the user to run phone-use setup. Auto-unlock passcodes are stored per device, so a new device without one isn't auto-unlocked. Not possible while IPHONE_UDID is set.\n\nReturns: one line of result text, e.g. “Switched to Derrors's iPad (iPad11,1 iOS 26.6.1, 00008020-…)”.")
                 .into(),
             schema(
                 json!({"device": {"type": "string", "description": ictl_l10n::tr!("UDID、设备名,或 auto(改回自动选)", "UDID, device name, or auto (back to automatic)")}}),

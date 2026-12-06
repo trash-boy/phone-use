@@ -2,35 +2,35 @@
 
 A host can have several iPhones and iPads connected, but it controls one at a time: every tool and command acts on that one. With a single device you can skip this page. For two agents to control a device each at the same time, see [Several Devices at Once](./instances).
 
-Don't run two copies of iphone-control, or other usbmuxd-based tools, against the same device.
+Don't run two copies of phone-use, or other usbmuxd-based tools, against the same device.
 
 ## List and switch
 
 ```bash
-iphone-control devices                  # connected devices; marks the controlled one and whether it has an auto-unlock passcode
-iphone-control select <UDID or name>    # control this one
-iphone-control select auto              # back to automatic choice
+phone-use devices                  # connected devices; marks the controlled one and whether it has an auto-unlock passcode
+phone-use select <UDID or name>    # control this one
+phone-use select auto              # back to automatic choice
 ```
 
 Agents use `iphone_list_devices` and `iphone_select_device`, which do the same.
 
 - Only devices connected over USB can be selected. It tries the UDID, then the device name, then a part of the name that matches exactly one device. If it matches several, you get an error and need the UDID.
 - After switching, wait for the device to be ready: a few seconds with native control (iOS 27 and later) or when re-attaching to a device whose WDA is still running in the background, and 10–60 seconds for a WDA cold start. Check with `status` (or `iphone_status`). A device on iOS 26 or earlier that has never had WDA needs [installing](#install-on-a-new-device) first.
-- The control page, `iphone-control viewer`, can switch too; see [Switching on the control page](#control-page).
+- The control page, `phone-use viewer`, can switch too; see [Switching on the control page](#control-page).
 
 ## Switching on the control page {#control-page}
 
-The device picker at the top of the `iphone-control viewer` page switches the controlled device.
+The device picker at the top of the `phone-use viewer` page switches the controlled device.
 
-- **The page follows the daemon.** When the device is switched elsewhere (another tab, `iphone-control select`, the `iphone_select_device` tool, or automatically after an unplug), the page notices within about 10 seconds, says so, and moves its live picture and panels (apps, elements) to the new device.
+- **The page follows the daemon.** When the device is switched elsewhere (another tab, `phone-use select`, the `iphone_select_device` tool, or automatically after an unplug), the page notices within about 10 seconds, says so, and moves its live picture and panels (apps, elements) to the new device.
 - **Actions only go to the device the page shows.** Every action the page sends carries that device; if the daemon no longer controls it, the action is refused, never sent to another phone.
 - **When the new device isn't ready**, the picture area says why:
   - Not connected: plug it in with a cable that carries data.
-  - Not paired or Developer Mode off: run `iphone-control setup --reconfigure` in a terminal and pick Phone.
+  - Not paired or Developer Mode off: run `phone-use setup --reconfigure` in a terminal and pick Phone.
   - Preparing the phone (native control): mounting the disk image and connecting to the accessibility service, usually a few seconds to half a minute.
   - WDA starting: usually 10–60 seconds.
   - Not unlocked since a restart: unlock it by hand once; the first time UI automation is enabled after a restart, enter the passcode on the device.
-- **A device without WDA** (iOS 26 and earlier): with an Apple ID signed in, the picture area has a *Sign and install WDA* button. It takes about 1–2 minutes; keep the phone unlocked. Without an Apple ID, it tells you to run `iphone-control setup --reconfigure` and pick Apple ID.
+- **A device without WDA** (iOS 26 and earlier): with an Apple ID signed in, the picture area has a *Sign and install WDA* button. It takes about 1–2 minutes; keep the phone unlocked. Without an Apple ID, it tells you to run `phone-use setup --reconfigure` and pick Apple ID.
 - Only one device is controlled at a time; you can't watch two phones side by side.
 - Switching is refused while an AI task runs, and when `IPHONE_UDID` pins a device.
 
@@ -49,8 +49,8 @@ The device picker at the top of the `iphone-control viewer` page switches the co
 ## Install on a new device
 
 ```bash
-iphone-control select <new device>
-iphone-control setup --reconfigure     # pick Phone: pairing, Developer Mode, signing and installing WDA
+phone-use select <new device>
+phone-use setup --reconfigure     # pick Phone: pairing, Developer Mode, signing and installing WDA
 ```
 
 Setup only acts on the controlled device, so `select` first. Signing registers the device with your Apple ID, which uses up one of the account's device slots. Automatic re-signing doesn't register a device that has never had WDA; `doctor` tells you to run `setup` in that case. You can also switch to the new device on the control page and click *Sign and install WDA* (the device must already be paired, with Developer Mode on).
@@ -66,7 +66,7 @@ Every device is re-signed with the same certificate, so re-signing one doesn't b
 Passcodes are kept per device:
 
 ```bash
-iphone-control passcode set --device <UDID or name>     # the device must be connected
+phone-use passcode set --device <UDID or name>     # the device must be connected
 ```
 
 Stopping is per device too: if auto-unlock fails on one device, it stops on that one only, until you run `unlock-reset` for it (`--device <UDID>` for another one). See [Auto-unlock](./auto-unlock).

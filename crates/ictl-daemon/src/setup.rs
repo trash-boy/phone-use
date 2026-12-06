@@ -35,7 +35,7 @@ impl Daemon {
         // the device lock held throughout: each step takes a moment
         Ok(match step {
             SetupStepKind::PairStatus => if device.paired().await? { "paired" } else { "unpaired" }.into(),
-            SetupStepKind::Pair => match device.pair("iphone-control").await {
+            SetupStepKind::Pair => match device.pair("phone-use").await {
                 Ok(()) => "paired".into(),
                 Err(ictl_device::DeviceError::PairingPending | ictl_device::DeviceError::PasswordProtected) => {
                     "pending".into()

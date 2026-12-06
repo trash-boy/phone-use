@@ -1,6 +1,6 @@
 # MCP tools
 
-The MCP server (`iphone-control mcp`) exposes 18 tools (24 with the [developer tools](#developer-tools-opt-in)). The tool descriptions the agent sees, and every result text, are in Simplified Chinese by default, or in English with `IPHONE_CONTROL_LANG=en` (see [configuration](https://derrors.github.io/iphone-control/en/guide/configuration)); this page is the English reference. The definitions live in [`crates/ictl-mcp/src/schema.rs`](../crates/ictl-mcp/src/schema.rs).
+The MCP server (`phone-use mcp`) exposes 18 tools (24 with the [developer tools](#developer-tools-opt-in)). The tool descriptions the agent sees, and every result text, are in Simplified Chinese by default, or in English with `PHONE_USE_LANG=en` (see [configuration](https://trash-boy.github.io/phone-use/en/guide/configuration)); this page is the English reference. The definitions live in [`crates/ictl-mcp/src/schema.rs`](../crates/ictl-mcp/src/schema.rs).
 
 Coordinates are in **points**, the same unit as the pixels of a full-screen `iphone_screenshot` (for example 430×932 on an iPhone 15 Pro Max), so an agent can read a position off a screenshot and tap it directly. Coordinates follow the current screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device (an iPad mini 5 is 768×1024 in portrait); don't assume 430×932.
 
@@ -42,7 +42,7 @@ Only one device is controlled at a time; every other tool acts on it. With one d
 
 ## Developer tools (opt-in)
 
-With `IPHONE_CONTROL_DEV_TOOLS=1` in the MCP server's environment, six more tools are listed. They are off by default, so agents that don't need them don't pay for their descriptions.
+With `PHONE_USE_DEV_TOOLS=1` in the MCP server's environment, six more tools are listed. They are off by default, so agents that don't need them don't pay for their descriptions.
 
 | Tool | Parameters | Notes |
 |---|---|---|
@@ -64,11 +64,11 @@ See [SECURITY.md](../SECURITY.md#developer-tools) before turning these tools on.
 
 ## Tasks
 
-An AI task (docs/task-control.md) is kept by the daemon. While one runs, only requests carrying its token act on the phone; anyone else may look (screenshots, elements, status) but is refused for actions until the user takes over. `iphone-control viewer` starts its agents in a task, and `iphone-control task run -- <command>` does the same for any other agent platform. Both hand the token to this MCP server in `IPHONE_CONTROL_TASK_TOKEN`. A task can be limited to some apps (`task run --app …`): outside them, each action waits for the user to confirm, the same way as `iphone_confirm`; a rejection refuses that step and tells the agent to go back. With the token set, every tool call is first announced to the daemon, which records it as a step for the control page, holds it while the task is paused, taken over or waiting for a confirmation, and refuses it once the task ended; the result is reported back afterwards. One more tool is listed:
+An AI task (docs/task-control.md) is kept by the daemon. While one runs, only requests carrying its token act on the phone; anyone else may look (screenshots, elements, status) but is refused for actions until the user takes over. `phone-use viewer` starts its agents in a task, and `phone-use task run -- <command>` does the same for any other agent platform. Both hand the token to this MCP server in `PHONE_USE_TASK_TOKEN`. A task can be limited to some apps (`task run --app …`): outside them, each action waits for the user to confirm, the same way as `iphone_confirm`; a rejection refuses that step and tells the agent to go back. With the token set, every tool call is first announced to the daemon, which records it as a step for the control page, holds it while the task is paused, taken over or waiting for a confirmation, and refuses it once the task ended; the result is reported back afterwards. One more tool is listed:
 
 | Tool | Parameters | Notes |
 |---|---|---|
-| `iphone_confirm` | `action`, `detail` | Asks the user to confirm one step (paying, deleting, sending a message, changing account settings…) and waits for the answer, given on the control page or with `iphone-control task approve` / `reject`. A normal result means approved; an error means rejected or the task ended, and the agent must not do the step |
+| `iphone_confirm` | `action`, `detail` | Asks the user to confirm one step (paying, deleting, sending a message, changing account settings…) and waits for the answer, given on the control page or with `phone-use task approve` / `reject`. A normal result means approved; an error means rejected or the task ended, and the agent must not do the step |
 
 Without the variable, the tool list and every call are unchanged; while a task runs, a plain MCP server's actions are refused with a message that says which task holds the phone.
 
@@ -126,7 +126,7 @@ iOS 27 and later are controlled natively by default; `ICTL_IOS_BACKEND=wda` goes
 
 ## HID fallback
 
-When WDA can't be reached, screenshots, taps, swipes and buttons fall back to CoreDevice HID (iOS 27 or later). The limits on landscape, screen size and redoing an action are in the [Tools guide](https://derrors.github.io/iphone-control/en/guide/tools#when-wda-is-down-the-hid-fallback).
+When WDA can't be reached, screenshots, taps, swipes and buttons fall back to CoreDevice HID (iOS 27 or later). The limits on landscape, screen size and redoing an action are in the [Tools guide](https://trash-boy.github.io/phone-use/en/guide/tools#when-wda-is-down-the-hid-fallback).
 
 ## Tips for agents
 

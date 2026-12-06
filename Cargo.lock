@@ -2895,50 +2895,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71dd52191aae121e8611f1e8dc3e324dd0dd1dee1e6dd91d10ee07a3cfb4d9d8"
 
 [[package]]
-name = "iphone-control"
-version = "0.3.3"
-dependencies = [
- "anyhow",
- "bytes",
- "chrono",
- "clap",
- "clap_complete",
- "console",
- "flate2",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ictl-ax",
- "ictl-daemon",
- "ictl-device",
- "ictl-l10n",
- "ictl-mcp",
- "ictl-sign",
- "ictl-wda",
- "libc",
- "plist",
- "rcgen",
- "reqwest 0.13.5",
- "ring",
- "rustls",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tar",
- "tempfile",
- "termion",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3987,6 +3943,50 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "phone-use"
+version = "0.3.3"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "chrono",
+ "clap",
+ "clap_complete",
+ "console",
+ "flate2",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ictl-ax",
+ "ictl-daemon",
+ "ictl-device",
+ "ictl-l10n",
+ "ictl-mcp",
+ "ictl-sign",
+ "ictl-wda",
+ "libc",
+ "plist",
+ "rcgen",
+ "reqwest 0.13.5",
+ "ring",
+ "rustls",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "termion",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
 
 [[package]]
 name = "phone-use-node"

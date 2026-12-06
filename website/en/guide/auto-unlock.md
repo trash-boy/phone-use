@@ -8,17 +8,17 @@ The passcode is stored **in plain text** in the data directory. Anyone who can l
 
 ## Enable
 
-The first-run guide of `iphone-control` offers it as an optional step; later, run `iphone-control setup --reconfigure` and pick Auto-unlock passcode. Or use the command directly:
+The first-run guide of `phone-use` offers it as an optional step; later, run `phone-use setup --reconfigure` and pick Auto-unlock passcode. Or use the command directly:
 
 ```bash
-iphone-control passcode set
+phone-use passcode set
 ```
 
 The passcode is saved for the device the daemon is controlling; for another one add `--device <UDID or name>`. Numeric passcodes of 4 or more digits only. To disable:
 
 ```bash
-iphone-control passcode clear           # the controlled device; --device for another
-iphone-control passcode clear --all     # all devices
+phone-use passcode clear           # the controlled device; --device for another
+phone-use passcode clear --all     # all devices
 ```
 
 ## Several devices
@@ -44,13 +44,13 @@ Older versions kept a single passcode (`secrets/passcode`) without knowing which
 Unlock the phone by hand first. If the passcode was wrong (for example, you changed it), save the new one and reset:
 
 ```bash
-iphone-control passcode set
-iphone-control unlock-reset
+phone-use passcode set
+phone-use unlock-reset
 ```
 
 If it stopped because of an error during entry or a killed process, the passcode may be fine; once you've checked, `unlock-reset` alone is enough. `unlock-reset` doesn't check the passcode, and `passcode set` and `passcode clear` don't lift the stop. Don't delete files in the data directory to get going again: that removes this safeguard.
 
-`unlock-reset` re-enables the device the daemon controls; for another one add `--device <UDID>` (it must be connected; a UDID only, not a name, since names change: see `iphone-control devices`). It is refused while the daemon is busy with the device (it may be entering the passcode): run it again in a moment. AI tasks can't run it. A daemon of 0.3.2 or earlier refuses the new `unlock-reset`: upgrade the daemon first.
+`unlock-reset` re-enables the device the daemon controls; for another one add `--device <UDID>` (it must be connected; a UDID only, not a name, since names change: see `phone-use devices`). It is refused while the daemon is busy with the device (it may be entering the passcode): run it again in a moment. AI tasks can't run it. A daemon of 0.3.2 or earlier refuses the new `unlock-reset`: upgrade the daemon first.
 
 When you upgrade from 0.3.2 or earlier and the old version had disabled auto-unlock, it didn't record which device failed, so after the upgrade **every device stays disabled**: check each one's passcode and run `unlock-reset` for each (`doctor` says so). Once every device with a saved passcode is re-enabled, the old version's flag is removed, and devices connected later aren't affected.
 

@@ -88,7 +88,7 @@ impl Event {
         }
     }
 
-    /// 每类事件一个样例（`iphone-control notify-test` 用），顺序与枚举一致
+    /// 每类事件一个样例（`phone-use notify-test` 用），顺序与枚举一致
     pub fn samples() -> Vec<Event> {
         vec![
             Self::ResignFailed(
@@ -116,11 +116,11 @@ impl Event {
         match self {
             Self::ResignFailed(why) => (
                 ictl_l10n::trf!("{name} WDA 重签失败", "{name}: re-signing WDA failed"),
-                ictl_l10n::trf!("{why}\n描述文件过期后 WDA 将无法启动(截图/点击的 HID 路线不受影响)。\n排查: iphone-control doctor", "{why}\nOnce the provisioning profile expires WDA can't start (the HID path for screenshots/taps is not affected).\nTroubleshoot: iphone-control doctor"),
+                ictl_l10n::trf!("{why}\n描述文件过期后 WDA 将无法启动(截图/点击的 HID 路线不受影响)。\n排查: phone-use doctor", "{why}\nOnce the provisioning profile expires WDA can't start (the HID path for screenshots/taps is not affected).\nTroubleshoot: phone-use doctor"),
             ),
             Self::SessionExpired(why) => (
                 ictl_l10n::tr!("Apple ID 会话已失效", "Apple ID session expired").into(),
-                ictl_l10n::trf!("{why}\n下次重签前需要重新登录: iphone-control login", "{why}\nSign in again before the next re-sign: iphone-control login"),
+                ictl_l10n::trf!("{why}\n下次重签前需要重新登录: phone-use login", "{why}\nSign in again before the next re-sign: phone-use login"),
             ),
             Self::NeedsAutomationPin => (
                 ictl_l10n::trf!("{name} 需要输入锁屏密码", "{name} needs the passcode"),
@@ -129,7 +129,7 @@ impl Event {
             Self::WdaRecovered => (ictl_l10n::trf!("{name} WDA 已恢复", "{name}: WDA is back"), ictl_l10n::tr!("已输入密码,WDA 重新就绪,可以正常操作了。", "Passcode entered, WDA is ready again and everything works.").into()),
             Self::UnlockDisabled => (
                 ictl_l10n::trf!("{name} 自动解锁失败,已停用", "{name}: auto-unlock failed and was disabled"),
-                ictl_l10n::tr!("整串密码输完手机仍锁着(可能密码配置不对),或输入途中出错、无法确认密码是否已提交。为免累计输错,自动解锁已停用。\n请人工解锁手机、核对密码(iphone-control passcode set),再运行 iphone-control unlock-reset。", "The phone stayed locked after entering the whole passcode (the configured passcode may be wrong), or an error happened while entering it so it's unclear whether it was submitted. Auto-unlock is now disabled so wrong attempts don't pile up.\nUnlock the phone by hand, check the passcode (iphone-control passcode set), then run iphone-control unlock-reset.").into(),
+                ictl_l10n::tr!("整串密码输完手机仍锁着(可能密码配置不对),或输入途中出错、无法确认密码是否已提交。为免累计输错,自动解锁已停用。\n请人工解锁手机、核对密码(phone-use passcode set),再运行 phone-use unlock-reset。", "The phone stayed locked after entering the whole passcode (the configured passcode may be wrong), or an error happened while entering it so it's unclear whether it was submitted. Auto-unlock is now disabled so wrong attempts don't pile up.\nUnlock the phone by hand, check the passcode (phone-use passcode set), then run phone-use unlock-reset.").into(),
             ),
             Self::DeviceOffline { minutes } => (
                 ictl_l10n::trf!("{name} 已离线 {minutes} 分钟", "{name} offline for {minutes} minutes"),
@@ -138,11 +138,11 @@ impl Event {
             Self::DeviceOnline { minutes } => (ictl_l10n::trf!("{name} 已重新连上", "{name} reconnected"), ictl_l10n::trf!("离线约 {minutes} 分钟,正在自动恢复。", "Offline for about {minutes} minutes, recovering automatically.")),
             Self::CertificateChanged { revoked: true } => (
                 ictl_l10n::tr!("签名证书换了,旧证书已被吊销", "Signing certificate replaced, an old one was revoked").into(),
-                ictl_l10n::tr!("这次签名新建了证书;免费 Apple ID 最多两张,满了就吊销了一张旧的。用旧证书签的 WDA(可能在别的设备,或用同一个 Apple ID 的其他机器、其他侧载工具上)起不来了:这里控制的设备切过去时会自动重签,也可以运行 iphone-control sign。", "This signing created a new certificate; a free Apple ID holds at most two, so an old one was revoked. WDA signed with it (maybe on other devices, or on other machines or sideloading tools using the same Apple ID) won't start any more: devices controlled here are re-signed automatically when you switch to them, or run iphone-control sign.").into(),
+                ictl_l10n::tr!("这次签名新建了证书;免费 Apple ID 最多两张,满了就吊销了一张旧的。用旧证书签的 WDA(可能在别的设备,或用同一个 Apple ID 的其他机器、其他侧载工具上)起不来了:这里控制的设备切过去时会自动重签,也可以运行 phone-use sign。", "This signing created a new certificate; a free Apple ID holds at most two, so an old one was revoked. WDA signed with it (maybe on other devices, or on other machines or sideloading tools using the same Apple ID) won't start any more: devices controlled here are re-signed automatically when you switch to them, or run phone-use sign.").into(),
             ),
             Self::CertificateChanged { revoked: false } => (
                 ictl_l10n::tr!("签名证书换了", "Signing certificate replaced").into(),
-                ictl_l10n::tr!("这次签名新建了证书(第一次在这台机器上签名,或原来的证书已被别处吊销)。之前用别的证书签的设备,WDA 起不来时会自动重签,也可以运行 iphone-control sign。", "This signing created a new certificate (the first signing on this machine, or the previous one was revoked elsewhere). Devices signed with another certificate are re-signed automatically when their WDA won't start, or run iphone-control sign.").into(),
+                ictl_l10n::tr!("这次签名新建了证书(第一次在这台机器上签名,或原来的证书已被别处吊销)。之前用别的证书签的设备,WDA 起不来时会自动重签,也可以运行 phone-use sign。", "This signing created a new certificate (the first signing on this machine, or the previous one was revoked elsewhere). Devices signed with another certificate are re-signed automatically when their WDA won't start, or run phone-use sign.").into(),
             ),
             Self::DaemonRestarted { reason, recent, suppressed } => {
                 let extra = if *suppressed > 0 && *recent > *suppressed {
@@ -167,15 +167,15 @@ impl Event {
                     RestartReason::Watchdog { silent_secs } => (
                         ictl_l10n::tr!("守护进程卡死，已由看门狗重启", "Daemon stuck, restarted by watchdog").into(),
                         ictl_l10n::trf!(
-                            "上一个守护进程已 {silent_secs} 秒没有进展，看门狗退出后已由后台服务重新拉起。{extra}\n排查：iphone-control status（或查看 logs/daemon.log）",
-                            "The previous daemon made no progress for {silent_secs} s; the watchdog exited and the service restarted it.{extra}\nCheck: iphone-control status (or logs/daemon.log)"
+                            "上一个守护进程已 {silent_secs} 秒没有进展，看门狗退出后已由后台服务重新拉起。{extra}\n排查：phone-use status（或查看 logs/daemon.log）",
+                            "The previous daemon made no progress for {silent_secs} s; the watchdog exited and the service restarted it.{extra}\nCheck: phone-use status (or logs/daemon.log)"
                         ),
                     ),
                     RestartReason::Unexpected => (
                         ictl_l10n::tr!("守护进程异常退出后已重启", "Daemon restarted after unexpected exit").into(),
                         ictl_l10n::trf!(
-                            "上一个守护进程未正常关闭就退出了（可能是崩溃、被系统终止或主机断电），现已重新启动。{extra}\n排查：iphone-control status（或查看 logs/daemon.log）",
-                            "The previous daemon exited without shutting down cleanly (crash, killed by the OS, or power loss) and has been restarted.{extra}\nCheck: iphone-control status (or logs/daemon.log)"
+                            "上一个守护进程未正常关闭就退出了（可能是崩溃、被系统终止或主机断电），现已重新启动。{extra}\n排查：phone-use status（或查看 logs/daemon.log）",
+                            "The previous daemon exited without shutting down cleanly (crash, killed by the OS, or power loss) and has been restarted.{extra}\nCheck: phone-use status (or logs/daemon.log)"
                         ),
                     ),
                 }

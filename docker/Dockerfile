@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-# iphone-control 镜像：一个 Rust 二进制 + Debian 的 usbmuxd。
+# phone-use 镜像：一个 Rust 二进制 + Debian 的 usbmuxd。
 # 所有版本锁在 ARG 里；Rust 依赖由 Cargo.lock 锁定（--locked）。
 
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
@@ -17,8 +17,8 @@ COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p iphone-control \
- && cp target/release/iphone-control /iphone-control
+    cargo build --release --locked -p phone-use \
+ && cp target/release/phone-use /phone-use
 
 # ---- 第三方许可证清单（cargo-about，按 Cargo.lock 生成，含 MIT/Apache 等要求随附的许可证全文）----
 FROM ${RUST_IMAGE} AS notices
@@ -29,7 +29,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo about generate --locked -m apps/iphone-control/Cargo.toml -c docker/about.toml docker/about.hbs \
+    cargo about generate --locked -m apps/phone-use/Cargo.toml -c docker/about.toml docker/about.hbs \
       -o /THIRD_PARTY_LICENSES.html
 
 # ---- WebDriverAgent：Appium 官方构建的未签名真机包，重新打成 IPA ----
@@ -54,24 +54,24 @@ FROM ${DEBIAN_IMAGE}
 RUN apt-get update \
  && apt-get install -y --no-install-recommends usbmuxd ca-certificates \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=build /iphone-control /usr/local/bin/iphone-control
-COPY --from=wda /out/WDA-unsigned.ipa /usr/share/iphone-control/WDA-unsigned.ipa
+COPY --from=build /phone-use /usr/local/bin/phone-use
+COPY --from=wda /out/WDA-unsigned.ipa /usr/share/phone-use/WDA-unsigned.ipa
 COPY --from=wda /out/licenses/ /usr/share/licenses/
-COPY LICENSE THIRD_PARTY.md /usr/share/doc/iphone-control/
-COPY --from=notices /THIRD_PARTY_LICENSES.html /usr/share/doc/iphone-control/THIRD_PARTY_LICENSES.html
+COPY LICENSE THIRD_PARTY.md /usr/share/doc/phone-use/
+COPY --from=notices /THIRD_PARTY_LICENSES.html /usr/share/doc/phone-use/THIRD_PARTY_LICENSES.html
 COPY vendor/plume_core/LICENSE /usr/share/licenses/plume_core/LICENSE
 COPY vendor/plume_store/LICENSE-MIT-Impactor /usr/share/licenses/plume_store/LICENSE
 COPY vendor/omnisette/LICENSE /usr/share/licenses/omnisette/LICENSE
 COPY vendor/apple-codesign/LICENSE /usr/share/licenses/apple-codesign/LICENSE
 # usbmuxd 把配对记录写在 /var/lib/lockdown，指到数据目录里，删掉重建容器也不丢
-RUN rm -rf /var/lib/lockdown && ln -s /var/lib/iphone-control/lockdown /var/lib/lockdown
+RUN rm -rf /var/lib/lockdown && ln -s /var/lib/phone-use/lockdown /var/lib/lockdown
 ENV ICTL_MANAGE_USBMUXD=1
-ENV ICTL_DATA_DIR=/var/lib/iphone-control
+ENV ICTL_DATA_DIR=/var/lib/phone-use
 # 截图处理时临时分配几十 MB；glibc 默认按线程开很多 arena，释放后也不还给系统，看起来像内存涨了不回落
 ENV MALLOC_ARENA_MAX=2
-LABEL org.opencontainers.image.title="iphone-control" \
+LABEL org.opencontainers.image.title="phone-use" \
       org.opencontainers.image.description="Drive a real iPhone from Linux: WebDriverAgent + CoreDevice HID + MCP, single Rust binary" \
       org.opencontainers.image.licenses="MIT AND MPL-2.0" \
       org.opencontainers.image.source="https://github.com/Derrors/iphone-control"
-ENTRYPOINT ["iphone-control"]
+ENTRYPOINT ["phone-use"]
 CMD ["daemon"]

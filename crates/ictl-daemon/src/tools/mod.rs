@@ -83,7 +83,7 @@ impl Daemon {
             }
             Err(UnlockError::NoPasscode) if self.cfg.legacy_passcode_file().is_file() => {
                 Err(ictl_l10n::tr!("手机已锁屏,需要人工解锁:旧版本保存的锁屏密码没记是哪台设备的,同时接着几台时不会用它;\
-在这台设备连着时运行 iphone-control passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run iphone-control passcode set while this device is connected to set it again")
+在这台设备连着时运行 phone-use passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run phone-use passcode set while this device is connected to set it again")
                     .into())
             }
             Err(e) => Err(e.into()),
@@ -107,7 +107,7 @@ impl Daemon {
         g.persisted
             .screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
             .or(self.cfg.screen_fallback)
-            .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/iphone-control/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/iphone-control/env").into())
+            .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/phone-use/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/phone-use/env").into())
     }
 
     /// 每次 HID 触摸前重新截图核对横竖，不依赖上次截图（转屏、回主屏、解锁都可能改变方向）。
@@ -256,15 +256,15 @@ impl Daemon {
                 " (the instance {n} controls only the device registered for it)"
             ),
             (None, Some(_)) => ictl_l10n::tr!(
-                "(IPHONE_UDID 固定了设备,要换先改 ~/.config/iphone-control/env)",
-                " (IPHONE_UDID pins the device; change ~/.config/iphone-control/env to switch)"
+                "(IPHONE_UDID 固定了设备,要换先改 ~/.config/phone-use/env)",
+                " (IPHONE_UDID pins the device; change ~/.config/phone-use/env to switch)"
             )
             .into(),
             // every other device another instance's (or registered to one): nothing to switch to
             (None, None) if !free => String::new(),
             (None, None) => ictl_l10n::tr!(
-                ";用 iphone-control select 或 iphone_select_device 工具切换",
-                "; switch with iphone-control select or the iphone_select_device tool"
+                ";用 phone-use select 或 iphone_select_device 工具切换",
+                "; switch with phone-use select or the iphone_select_device tool"
             )
             .into(),
         };
@@ -479,7 +479,7 @@ pub(super) fn lock_text(locked: bool, uncertain: bool, unlock: &ictl_unlock::Unl
     } else if !locked {
         ictl_l10n::tr!("未锁屏", "unlocked").to_owned()
     } else if unlock.disabled_by_failure() {
-        ictl_l10n::tr!("已锁屏(自动解锁之前失败过已停用,需要人工解锁,核对密码后运行 iphone-control unlock-reset)", "locked (auto-unlock was disabled after an earlier failure; unlock by hand, check the passcode, then run iphone-control unlock-reset)").to_owned()
+        ictl_l10n::tr!("已锁屏(自动解锁之前失败过已停用,需要人工解锁,核对密码后运行 phone-use unlock-reset)", "locked (auto-unlock was disabled after an earlier failure; unlock by hand, check the passcode, then run phone-use unlock-reset)").to_owned()
     } else if unlock.enabled() {
         ictl_l10n::tr!("已锁屏(操作时会自动解锁)", "locked (actions unlock automatically)").to_owned()
     } else {

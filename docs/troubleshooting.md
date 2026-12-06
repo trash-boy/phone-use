@@ -3,15 +3,15 @@
 Start with these two commands:
 
 ```bash
-iphone-control status    # current state, signing info, last log lines
-iphone-control doctor    # checks each layer in order and prints a fix for every failure
+phone-use status    # current state, signing info, last log lines
+phone-use doctor    # checks each layer in order and prints a fix for every failure
 ```
 
-Messages are in Simplified Chinese by default, and in English with `IPHONE_CONTROL_LANG=en`. The default Chinese wording is quoted below so you can match it.
+Messages are in Simplified Chinese by default, and in English with `PHONE_USE_LANG=en`. The default Chinese wording is quoted below so you can match it.
 
 ## States
 
-`status` shows the state on its first line. What each state means and what to do about it: [FAQ](https://derrors.github.io/iphone-control/en/troubleshoot/faq#states) (English) · [常见问题](https://derrors.github.io/iphone-control/troubleshoot/faq#状态说明) (中文).
+`status` shows the state on its first line. What each state means and what to do about it: [FAQ](https://trash-boy.github.io/phone-use/en/troubleshoot/faq#states) (English) · [常见问题](https://trash-boy.github.io/phone-use/troubleshoot/faq#状态说明) (中文).
 
 ## Phone not detected
 
@@ -24,9 +24,9 @@ Messages are in Simplified Chinese by default, and in English with `IPHONE_CONTR
 
 iOS 27 and later are controlled natively by default, which needs only pairing, Developer Mode, the developer disk image and the accessibility service. When `status` keeps saying 「准备手机失败，稍后重试」:
 
-- **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`iphone-control setup --reconfigure`, pick *Proxy*).
+- **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`phone-use setup --reconfigure`, pick *Proxy*).
 - **The phone is locked:** keep it unlocked while it gets ready.
-- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/Derrors/iphone-control/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/iphone-control/env` and `iphone-control service restart` (needs an Apple ID; see the next section).
+- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/Derrors/iphone-control/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
 
 ## WebDriverAgent won't start
 
@@ -38,18 +38,18 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 ## Login and signing
 
-- **Two-factor code:** `login`, `setup` and the first run of `iphone-control` ask for it in the terminal, so run them in an interactive terminal (not from a script or a pipe).
+- **Two-factor code:** `login`, `setup` and the first run of `phone-use` ask for it in the terminal, so run them in an interactive terminal (not from a script or a pipe).
 - **Anisette errors:** transient glitches or timeouts on the default public anisette server are retried automatically (up to 3 attempts with short backoff), and routine daily session checks log transient glitches and retry in an hour instead of firing a false "session expired" alert. If the public node stays down, retry later or run your own and set `ICTL_ANISETTE_URL` (see [SECURITY.md](../SECURITY.md)).
 - **Account limits:** free accounts can only have a limited number of app IDs and devices. Use a dedicated Apple ID if your main one is already used with other sideloading tools.
 
 ## Abnormal daemon restart alerts and removed settings
 
-- **Daemon restarted unexpectedly (`daemon` alert):** the daemon records a running marker in `run-state.json` and clears it on clean shutdown. If it crashes, gets `SIGKILL`ed, or exits via the 600-second watchdog and is restarted by launchd/systemd, the new process logs the event and sends a `daemon` alert (rate-limited to once every 30 minutes during a crash loop). Inspect `logs/daemon.log` and service logs (`journalctl --user -u iphone-control` or `~/Library/Logs/iphone-control/daemon.log`).
-- **Removed settings warning in `doctor`:** if an older `~/.config/iphone-control/env` still sets removed variables to non-empty values, the daemon logs a gentle notice and `doctor` shows a non-fatal `⚠️` warning. Remove those lines and run `iphone-control service restart`.
+- **Daemon restarted unexpectedly (`daemon` alert):** the daemon records a running marker in `run-state.json` and clears it on clean shutdown. If it crashes, gets `SIGKILL`ed, or exits via the 600-second watchdog and is restarted by launchd/systemd, the new process logs the event and sends a `daemon` alert (rate-limited to once every 30 minutes during a crash loop). Inspect `logs/daemon.log` and service logs (`journalctl --user -u phone-use` or `~/Library/Logs/phone-use/daemon.log`).
+- **Removed settings warning in `doctor`:** if an older `~/.config/phone-use/env` still sets removed variables to non-empty values, the daemon logs a gentle notice and `doctor` shows a non-fatal `⚠️` warning. Remove those lines and run `phone-use service restart`.
 
 ## MCP
 
-- **The client can't connect** ("connection closed", "failed to reconnect"): the MCP process itself ended or couldn't start (restarting the daemon doesn't end it: each call connects anew and waits up to 10 seconds for a daemon that is restarting). Reconnect from the client (in Claude Code, run `/mcp`) and check the registered command with `iphone-control mcp-config`. After an upgrade, reconnect too: a running MCP process keeps the old version's tools.
+- **The client can't connect** ("connection closed", "failed to reconnect"): the MCP process itself ended or couldn't start (restarting the daemon doesn't end it: each call connects anew and waits up to 10 seconds for a daemon that is restarting). Reconnect from the client (in Claude Code, run `/mcp`) and check the registered command with `phone-use mcp-config`. After an upgrade, reconnect too: a running MCP process keeps the old version's tools.
 - **"守护进程正忙…已放弃执行":** an action waited more than 30 seconds for the device, so it was dropped instead of tapping a screen that has changed. Take a screenshot and try again.
 - **An action reports that the WDA connection dropped:** the request was already sent, so it may have happened. It is not redone over HID, to avoid tapping or typing twice. Take a screenshot before trying again.
 - **Taps do nothing:** a system alert may be covering the screen; the tool result says so (「屏幕上有系统弹窗…」). Dismiss it with `iphone_tap_element`. Taps right after launching an app are delayed until the launch animation is over.
@@ -61,20 +61,20 @@ The HID fallback keeps a screen-mirroring session open while it is in use (the D
 
 ## macOS
 
-- **Run it as your regular user** ([macOS guide](https://derrors.github.io/iphone-control/en/deploy/macos)), never with `sudo`: as root it uses Linux system paths.
+- **Run it as your regular user** ([macOS guide](https://trash-boy.github.io/phone-use/en/deploy/macos)), never with `sudo`: as root it uses Linux system paths.
 - **usbmuxd:** it is part of macOS and always running. If `doctor` can't reach it: `sudo launchctl kickstart -k system/com.apple.usbmuxd`.
 - **Finder** can stay open on the phone; macOS's `remoted` doesn't take the connection away. Xcode's *Devices and Simulators* window is untested.
 
 ## Logs
 
-- Event log, every system: `~/.local/share/iphone-control/logs/daemon.log`.
-- Linux service: `journalctl --user -u iphone-control` (Homebrew's unit: `-u homebrew.iphone-control`).
-- macOS service: `~/Library/Logs/iphone-control/daemon.log` (installed by `install.sh` or `iphone-control service install`) or `$(brew --prefix)/var/log/iphone-control.log` (`brew services`).
+- Event log, every system: `~/.local/share/phone-use/logs/daemon.log`.
+- Linux service: `journalctl --user -u phone-use` (Homebrew's unit: `-u homebrew.phone-use`).
+- macOS service: `~/Library/Logs/phone-use/daemon.log` (installed by `install.sh` or `phone-use service install`) or `$(brew --prefix)/var/log/phone-use.log` (`brew services`).
 - A daemon started by hand logs to its terminal.
 - macOS system logs: use `/usr/bin/log` (zsh has a built-in `log`).
-- `iphone-control service status` shows which service is set up and whether the daemon runs.
-- More detail: set `ICTL_LOG=info,ictl_wda::http=debug` in `~/.config/iphone-control/env` and run `iphone-control service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
+- `phone-use service status` shows which service is set up and whether the daemon runs.
+- More detail: set `ICTL_LOG=info,ictl_wda::http=debug` in `~/.config/phone-use/env` and run `phone-use service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
 
 ## Reporting a bug
 
-Please include the iPhone or iPad model, iOS version, how you installed it (install.sh, Homebrew, .deb or source; Linux or macOS), and the output of `iphone-control doctor`. Remove anything private (UDID, Apple ID, notification keys) first.
+Please include the iPhone or iPad model, iOS version, how you installed it (install.sh, Homebrew, .deb or source; Linux or macOS), and the output of `phone-use doctor`. Remove anything private (UDID, Apple ID, notification keys) first.

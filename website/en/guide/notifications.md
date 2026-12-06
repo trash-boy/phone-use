@@ -9,7 +9,7 @@ The notifications below about re-signing, the Apple ID, the signing certificate 
 | Event | Applies to | Dedup / cooldown | Recovery alert | What to do |
 |---|---|---|---|---|
 | **Re-signing failed** (`resign`) | WDA only | Once per 20 h | — | Check the error in `status`; run `login` if the session expired |
-| **Apple ID session expired** (`session`, checked daily; transient network/Anisette glitches retry automatically and recheck in 1 h without alerting) | WDA only | Once per 20 h | — | Run `iphone-control login` |
+| **Apple ID session expired** (`session`, checked daily; transient network/Anisette glitches retry automatically and recheck in 1 h without alerting) | WDA only | Once per 20 h | — | Run `phone-use login` |
 | **Passcode needed after reboot** (`pin`, Enable UI Automation) | WDA only | Once until recovered | ✅ WDA recovered (`pin-recovered`) | Enter the passcode on the phone |
 | **Signing certificate replaced** (`cert`, new cert created or old one revoked) | WDA only | Every time | — | Local devices auto re-sign when WDA refuses to start; re-sign on other machines or sideloading tools ([FAQ](../troubleshoot/faq#cert)) |
 | **Auto-unlock disabled** (`unlock`) | All | Once per device (it isn't tried there again until `unlock-reset`) | — | Unlock manually and verify the passcode ([Auto-unlock](./auto-unlock)) |
@@ -20,9 +20,9 @@ Except for `daemon` (persisted in `run-state.json`), dedup records live in memor
 
 ## Setting up
 
-The easiest way is the guide: the first run of `iphone-control` asks, and later `iphone-control setup --reconfigure` with Notifications. Pick Bark or Telegram and enter the key or token; it sends a test message and restarts the daemon so the settings apply.
+The easiest way is the guide: the first run of `phone-use` asks, and later `phone-use setup --reconfigure` with Notifications. Pick Bark or Telegram and enter the key or token; it sends a test message and restarts the daemon so the settings apply.
 
-You can also put them in the [settings file](./configuration#settings-file), `~/.config/iphone-control/env`, and run `iphone-control service restart`.
+You can also put them in the [settings file](./configuration#settings-file), `~/.config/phone-use/env`, and run `phone-use service restart`.
 
 ## Bark
 
@@ -41,8 +41,8 @@ TG_CHAT_ID=your-chat-id
 ## Test
 
 ```bash
-iphone-control notify-test           # one per event type, titled "[test]" (or "[测试]" in Chinese)
-iphone-control notify-test offline   # one type: resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon
+phone-use notify-test           # one per event type, titled "[test]" (or "[测试]" in Chinese)
+phone-use notify-test offline   # one type: resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon
 ```
 
 ::: info No notification if the daemon isn't restarted or the host is down

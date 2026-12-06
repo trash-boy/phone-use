@@ -4,7 +4,7 @@ screenshots directory and expected device, and run.py (or scenarios.py) runs for
     python tests/device/instances.py default=<UDID> ipad=<UDID>                 # run.py's default steps on both
     python tests/device/instances.py --scenarios default=<UDID> ipad=<UDID>     # scenarios.py's default set
     python tests/device/instances.py --repeat 3 --json-dir out default=<UDID> ipad=<UDID>
-    EXE=target/release/iphone-control python tests/device/instances.py ...      # a build of your branch
+    EXE=target/release/phone-use python tests/device/instances.py ...      # a build of your branch
 
 Each instance's MCP server is `<EXE> [--instance <name>] mcp --local`: its own socket only, whatever the settings
 file says about another viewer or instance. Before any step each run checks it controls the device given for it
@@ -28,7 +28,7 @@ async def one(name: str, udid: str, script: str, extra: list[str], exe: str, sho
     cmd = [exe] + ([] if name == "default" else ["--instance", name]) + ["mcp", "--local"]
     env = dict(os.environ, MCP_CMD=shlex.join(cmd), EXPECT_UDID=udid, SHOTS_DIR=os.path.join(shots, name))
     # the instance is the MCP command's: a stray one from the environment would make every run the same one
-    env.pop("IPHONE_CONTROL_INSTANCE", None)
+    env.pop("PHONE_USE_INSTANCE", None)
     p = await asyncio.create_subprocess_exec(
         sys.executable, os.path.join(HERE, script), *extra, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -54,7 +54,7 @@ async def main() -> int:
         pairs.append((name, udid))
     if len({u.upper() for _, u in pairs}) != len(pairs):
         ap.error("each instance needs a device of its own")
-    exe = os.environ.get("EXE", "iphone-control")
+    exe = os.environ.get("EXE", "phone-use")
     shots = os.environ.get("SHOTS_DIR", "shots")
     runs = []
     for name, udid in pairs:

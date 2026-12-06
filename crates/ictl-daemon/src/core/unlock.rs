@@ -81,8 +81,8 @@ impl Daemon {
                 Some(d) => Some(d.udid.clone()),
                 None => {
                     return Err(ictl_l10n::trf!(
-                        "没有接着 UDID 是 {q} 的设备（--device 只收 UDID，用 iphone-control devices 查看）",
-                        "No device with the UDID {q} is connected (--device takes a UDID only; see iphone-control devices)"
+                        "没有接着 UDID 是 {q} 的设备（--device 只收 UDID，用 phone-use devices 查看）",
+                        "No device with the UDID {q} is connected (--device takes a UDID only; see phone-use devices)"
                     )
                     .into());
                 }
@@ -127,8 +127,8 @@ impl Daemon {
                 Ok(Claim::Held(h)) => {
                     return Err(match h.as_ref().and_then(|h| h.instance_name()) {
                         Some(n) => ictl_l10n::trf!(
-                            "{label} 由实例 {n} 控制：在那个实例上恢复（iphone-control --instance {n} unlock-reset --device {udid}）",
-                            "{label} is controlled by the instance {n}: re-enable it there (iphone-control --instance {n} unlock-reset --device {udid})"
+                            "{label} 由实例 {n} 控制：在那个实例上恢复（phone-use --instance {n} unlock-reset --device {udid}）",
+                            "{label} is controlled by the instance {n}: re-enable it there (phone-use --instance {n} unlock-reset --device {udid})"
                         ),
                         None => ictl_l10n::trf!("{label} 正被另一个进程使用，稍后再试", "{label} is in use by another process; try again shortly"),
                     }

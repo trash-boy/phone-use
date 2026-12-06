@@ -19,14 +19,14 @@ export default defineConfig({
       themeConfig: {
         nav: [
           { text: '首页', link: '/' },
-          { text: '指南', link: '/guide/what-is-iphone-control' },
+          { text: '指南', link: '/guide/what-is-phone-use' },
           { text: '更新日志', link: `${repo}/blob/main/CHANGELOG.zh-CN.md` },
         ],
         sidebar: [
           {
             text: '指南',
             items: [
-              { text: '什么是 Phone Use？', link: '/guide/what-is-iphone-control' },
+              { text: '什么是 Phone Use？', link: '/guide/what-is-phone-use' },
               { text: '快速开始', link: '/guide/getting-started' },
               { text: '接入 AI 客户端', link: '/guide/mcp-clients' },
               { text: '工具一览', link: '/guide/tools' },
@@ -85,14 +85,14 @@ export default defineConfig({
       themeConfig: {
         nav: [
           { text: 'Home', link: '/en/' },
-          { text: 'Guide', link: '/en/guide/what-is-iphone-control' },
+          { text: 'Guide', link: '/en/guide/what-is-phone-use' },
           { text: 'Changelog', link: `${repo}/blob/main/CHANGELOG.md` },
         ],
         sidebar: [
           {
             text: 'Guide',
             items: [
-              { text: 'What is Phone Use?', link: '/en/guide/what-is-iphone-control' },
+              { text: 'What is Phone Use?', link: '/en/guide/what-is-phone-use' },
               { text: 'Getting Started', link: '/en/guide/getting-started' },
               { text: 'Connect an AI Client', link: '/en/guide/mcp-clients' },
               { text: 'Tools', link: '/en/guide/tools' },

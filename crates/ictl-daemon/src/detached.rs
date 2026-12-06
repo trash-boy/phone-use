@@ -1,6 +1,6 @@
 //! The WDA the daemon launches in the background (it holds no XCTest session), once it isn't used. It doesn't end
 //! with the daemon (that is the point: a restart or an update attaches to it again), so it is ended where it is no
-//! longer wanted: preparing a phone for native control, and `iphone-control service stop` / `uninstall`
+//! longer wanted: preparing a phone for native control, and `phone-use service stop` / `uninstall`
 //! ([`end_recorded`], with the daemon stopped). Each phone keeps its own record, shared by every instance
 //! (`crate::adopt`; the default instance also keeps it in `Persisted::detached_wdas`, where 0.3.2 looks): switching
 //! to another device and back, or another instance taking the device over, attaches to it again.

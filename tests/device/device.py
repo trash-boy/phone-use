@@ -1,7 +1,7 @@
 """What run.py and scenarios.py share: reading the device out of the tools' answers, checking an answer against
 what is expected of it, and a few texts in both languages.
 
-The tools answer in Chinese or English (IPHONE_CONTROL_LANG of the daemon and the MCP server), and the phone has
+The tools answer in Chinese or English (PHONE_USE_LANG of the daemon and the MCP server), and the phone has
 its own language, so nothing here depends on either: an expected text is given in both languages (`T`), and app
 names are read from the phone (`iphone_list_apps`)."""
 

@@ -3,8 +3,8 @@
 先运行这两个命令，大多数问题都能看出来：
 
 ```bash
-iphone-control status    # 守护进程和设备的状态、最近日志
-iphone-control doctor    # 逐层检查，每项失败都给出修复办法
+phone-use status    # 守护进程和设备的状态、最近日志
+phone-use doctor    # 逐层检查，每项失败都给出修复办法
 ```
 
 ## 状态说明
@@ -23,12 +23,12 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 | WDA 启动失败，稍后重试：… | 其他原因 | 看冒号后的错误，运行 `doctor`。重试会退避，最长间隔 5 分钟 |
 | 就绪 | 一切正常 | — |
 | 这台设备由实例 X 控制 | 另一个实例（[多实例](../guide/instances)）拿着这台设备的租约 | 让那个实例放开它（`--instance X select` 另一台，或 `instance remove X`），本实例会自动接手；或者给本实例选另一台 |
-| 有命名实例时默认实例只控制选定的那台，还没选 | 有命名实例时默认实例不自动选设备 | `iphone-control select <UDID>` 给它选一台（别的实例的设备除外） |
+| 有命名实例时默认实例只控制选定的那台，还没选 | 有命名实例时默认实例不自动选设备 | `phone-use select <UDID>` 给它选一台（别的实例的设备除外） |
 
 ## 手机连不上
 
 - **Linux 上没有 usbmuxd：** 守护进程用系统的 usbmuxd，不会自己启动。`sudo apt install usbmuxd`（deb 包会自动装）。以前为 Docker 部署做过 `sudo systemctl mask usbmuxd` 的，先 `sudo systemctl unmask usbmuxd`。
-- **守护进程没在运行：** `iphone-control service status` 看看，`iphone-control service start` 启动。直接运行 `iphone-control` 也会在服务没运行时启动它。
+- **守护进程没在运行：** `phone-use service status` 看看，`phone-use service start` 启动。直接运行 `phone-use` 也会在服务没运行时启动它。
 - **别的工具占着手机：** 同时运行 go-ios、pymobiledevice3 等会冲突。
 - **数据线：** 有的线只能充电。`lsusb` 里看不到 Apple 设备（`05ac`）时换根线或换个口。
 - **拔插后：** USB 热插拔由 `usbmuxd Listen` 立即唤醒巡检，原生控制（iOS 27+）和接管后台 WDA 通常几秒恢复，WDA 需重新冷启动时约 10～60 秒。
@@ -39,9 +39,9 @@ iphone-control doctor    # 逐层检查，每项失败都给出修复办法
 
 iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者镜像和无障碍服务。`status` 一直是「准备手机失败」时：
 
-- **开发者镜像下载失败：** 要能访问 GitHub，配好代理（`iphone-control setup --reconfigure` 选「代理」）。
+- **开发者镜像下载失败：** 要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」）。
 - **手机锁着：** 准备时手机要保持解锁。
-- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose)。临时可以在 `~/.config/iphone-control/env` 里设 `ICTL_IOS_BACKEND=wda` 改回 WDA，再 `iphone-control service restart`（要 Apple ID，见下一节）。
+- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose)。临时可以在 `~/.config/phone-use/env` 里设 `ICTL_IOS_BACKEND=wda` 改回 WDA，再 `phone-use service restart`（要 Apple ID，见下一节）。
 
 ## WDA 起不来
 
@@ -51,20 +51,20 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 - <a id="cert"></a>**签名证书被吊销了：**`status` 报 `unexpected response`，描述文件却还有效；在设备上点 WebDriverAgentRunner 图标提示「无法验证 App」。
   - 原因：每个安装（每台机器、每个数据目录）有自己的签名私钥和证书，免费 Apple ID 同时最多两张证书。在新地方第一次签名（换机器、从 Docker 换成本机安装、删了数据目录），或在 AltStore、SideStore 等侧载工具里用同一个 Apple ID 签名，都会新建证书；满了就吊销一张旧的，用它签的 App 在每台设备上都起不来。
   - 守护进程会自己处理：设备拒绝启动 WDA 时，如果设备上的 WDA 不是本机证书签的，或本机的证书已不在 Apple ID 的团队里，就自动重签这台（同一台 6 小时内最多一次），并发通知。`doctor` 会显示这两项检查。
-  - 手动处理：`iphone-control sign` 重签正在控制的设备；控制台里 WDA 启动失败时也有「重新签名并安装 WDA」按钮。
+  - 手动处理：`phone-use sign` 重签正在控制的设备；控制台里 WDA 启动失败时也有「重新签名并安装 WDA」按钮。
   - 别让两处同时用同一个 Apple ID 签名：不用的旧部署停掉，或给它们用不同的 Apple ID。
 - **签名过期：** 免费签名 7 天有效，会自动重签。`status` 能看到还剩多久，`resign --force` 立即重签。
-- **Apple ID 会话失效：** 会收到通知。运行 `iphone-control setup --reconfigure` 选「Apple ID」，重新登录并重签 WDA。
-- **开发者镜像失败：** `status` 第一行显示「WDA 启动失败，稍后重试：开发者镜像：…」，详情在 `logs/daemon.log`；`doctor` 没有单独的镜像检查。下载需要能访问 GitHub，配好代理（`iphone-control setup --reconfigure` 选「代理」），或用 `ICTL_DDI_DIR` 指向从 Xcode 提取的目录，见[配置](../guide/configuration#高级)。
+- **Apple ID 会话失效：** 会收到通知。运行 `phone-use setup --reconfigure` 选「Apple ID」，重新登录并重签 WDA。
+- **开发者镜像失败：** `status` 第一行显示「WDA 启动失败，稍后重试：开发者镜像：…」，详情在 `logs/daemon.log`；`doctor` 没有单独的镜像检查。下载需要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」），或用 `ICTL_DDI_DIR` 指向从 Xcode 提取的目录，见[配置](../guide/configuration#高级)。
 
 ## 登录
 
-- **输不了验证码：** `login`、`setup` 和第一次运行的 `iphone-control` 都要在终端里交互运行，不能放进脚本或管道。
+- **输不了验证码：** `login`、`setup` 和第一次运行的 `phone-use` 都要在终端里交互运行，不能放进脚本或管道。
 - **anisette 报错：** 默认公共 anisette 服务偶发抖动或超时时，程序会自动退避重试（最多 3 次），日常会话检查也不会因此误报「会话已失效」（而是 1 小时后复查）。若长期不可用，稍后重试或自建后设 `ICTL_ANISETTE_URL`。
 
 ## AI 客户端
 
-- **MCP 工具不见了：** 运行 `iphone-control setup --reconfigure` 选「注册 MCP」，或运行 `iphone-control mcp-config` 打印注册命令，然后开一个新会话。
+- **MCP 工具不见了：** 运行 `phone-use setup --reconfigure` 选「注册 MCP」，或运行 `phone-use mcp-config` 打印注册命令，然后开一个新会话。
 - **「守护进程正忙…已放弃执行」：** 一个操作排队超过 30 秒，为免点到已经变了的屏幕而放弃。截图看看再重试。
 - **操作报错说 WDA 连接中途断开：** 请求已经发出，动作可能已经做了，为免点两次、输两遍不会重做。先截图确认。
 - **点了没反应：** 可能有系统弹窗挡着，工具结果里会提示「屏幕上有系统弹窗…」，先点掉它。
@@ -72,26 +72,26 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 
 ## 打开控制台要登录、提示「令牌不对」
 
-所有经 HTTP 的访问都要登录，本机也一样。在接着手机的机器上运行 `iphone-control viewer token`，点开它打印的链接（或者在登录页粘贴令牌）。之前登录过、现在又回到登录页，是令牌被换掉或删掉了（`viewer token show <名字> --new`、`remove`）。一分钟里输错 20 次后，这一分钟内错的令牌一律被拒（提示稍后再试），正确的令牌照样能登录，别人乱试挡不住你。只读令牌能看不能操作，页面上会显示「只读」。见[控制台与远程使用](../guide/remote)。
+所有经 HTTP 的访问都要登录，本机也一样。在接着手机的机器上运行 `phone-use viewer token`，点开它打印的链接（或者在登录页粘贴令牌）。之前登录过、现在又回到登录页，是令牌被换掉或删掉了（`viewer token show <名字> --new`、`remove`）。一分钟里输错 20 次后，这一分钟内错的令牌一律被拒（提示稍后再试），正确的令牌照样能登录，别人乱试挡不住你。只读令牌能看不能操作，页面上会显示「只读」。见[控制台与远程使用](../guide/remote)。
 
 ## 局域网打开控制台时提示证书不受信任
 
-`--lan` 时用的是本机生成的自签证书，第一次打开浏览器会警告。在警告页的证书详情里核对 SHA-256 指纹，和 `iphone-control service status`（或控制台启动时）显示的一致就继续访问。机器换了 IP 会重新生成证书，要再核对一次。不想看到警告，用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert`）。
+`--lan` 时用的是本机生成的自签证书，第一次打开浏览器会警告。在警告页的证书详情里核对 SHA-256 指纹，和 `phone-use service status`（或控制台启动时）显示的一致就继续访问。机器换了 IP 会重新生成证书，要再核对一次。不想看到警告，用 `--tls-cert`/`--tls-key` 换成自己的证书（mkcert、`tailscale cert`）。
 
 ## 从别的机器连不上控制台、`/mcp` 或 `task --url`
 
-- 401：没带登录令牌或令牌不对。命令行和 `mcp --url` 读 `IPHONE_CONTROL_VIEWER_TOKEN`；MCP 客户端要带请求头 `Authorization: Bearer <令牌>`；Agent 只带任务口令时，任务结束后也会是 401。
-- 证书错误：自签证书要信任它。iphone-control 的命令加 `--ca cert.pem`（`IPHONE_CONTROL_CA`），Node 写的客户端用 `NODE_EXTRA_CA_CERTS=cert.pem`；证书在接着手机的那台机器的 `~/.local/share/iphone-control/viewer-tls/cert.pem`。
+- 401：没带登录令牌或令牌不对。命令行和 `mcp --url` 读 `PHONE_USE_VIEWER_TOKEN`；MCP 客户端要带请求头 `Authorization: Bearer <令牌>`；Agent 只带任务口令时，任务结束后也会是 401。
+- 证书错误：自签证书要信任它。phone-use 的命令加 `--ca cert.pem`（`PHONE_USE_CA`），Node 写的客户端用 `NODE_EXTRA_CA_CERTS=cert.pem`；证书在接着手机的那台机器的 `~/.local/share/phone-use/viewer-tls/cert.pem`。
 - 连接被拒绝或超时：控制台要开 `--lan`；只接受局域网地址（含 Tailscale 的 100.64/10）来的连接。这台电脑配了代理时，把那台机器的 IP 加进 `NO_PROXY`。
 - 403：只读令牌不能操作，或者 `Host` 不是那台机器的名字或地址（用 `--lan-host` 加名字）。
 
 ## 控制台切换设备后没有画面
 
-画面区域会写明原因：没连上、还要配对或打开开发者模式（运行 `iphone-control setup --reconfigure` 选「手机」）、WDA 正在启动（通常 10–60 秒）、要先解锁。新设备上还没装 WDA 时，已登录 Apple ID 的可以点「签名并安装 WDA」，大约 1–2 分钟，期间保持手机解锁；没登录的运行 `iphone-control setup --reconfigure` 选「Apple ID」。AI 任务执行中，或设了 `IPHONE_UDID` 时，不能切换设备。见[多台设备](../guide/multi-device)。
+画面区域会写明原因：没连上、还要配对或打开开发者模式（运行 `phone-use setup --reconfigure` 选「手机」）、WDA 正在启动（通常 10–60 秒）、要先解锁。新设备上还没装 WDA 时，已登录 Apple ID 的可以点「签名并安装 WDA」，大约 1–2 分钟，期间保持手机解锁；没登录的运行 `phone-use setup --reconfigure` 选「Apple ID」。AI 任务执行中，或设了 `IPHONE_UDID` 时，不能切换设备。见[多台设备](../guide/multi-device)。
 
 ## 控制台画面卡、流量大
 
-看画面下方写的编码方式。iOS 27 及以上、浏览器能解 HEVC 时是「HEVC iPhone」，约每秒 60 帧；浏览器解不了时换 Mac 上的 Chrome 或 Safari。是 MJPEG 的话，装上 ffmpeg 再重启 `iphone-control viewer`，画面改用 H.264，流量约为原来的 1/15；启动时终端里会写用的是哪个编码器，`doctor` 会检查 ffmpeg 和显卡能不能用。链路很慢时，画面帧率会下降，但不会越来越滞后；可以在控制台「设置」里打开「弱网模式」，流量约减一半（HEVC 和 H.264 都有效），H.264 还可以把 `IPHONE_CONTROL_VIEWER_QP` 调大一些（比如 `24`）。见[控制台的画面](../guide/cli#viewer-picture)。
+看画面下方写的编码方式。iOS 27 及以上、浏览器能解 HEVC 时是「HEVC iPhone」，约每秒 60 帧；浏览器解不了时换 Mac 上的 Chrome 或 Safari。是 MJPEG 的话，装上 ffmpeg 再重启 `phone-use viewer`，画面改用 H.264，流量约为原来的 1/15；启动时终端里会写用的是哪个编码器，`doctor` 会检查 ffmpeg 和显卡能不能用。链路很慢时，画面帧率会下降，但不会越来越滞后；可以在控制台「设置」里打开「弱网模式」，流量约减一半（HEVC 和 H.264 都有效），H.264 还可以把 `PHONE_USE_VIEWER_QP` 调大一些（比如 `24`）。见[控制台的画面](../guide/cli#viewer-picture)。
 
 ## 控制台开着时 WDA 每隔几分钟重启一次
 
@@ -101,15 +101,15 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 
 ## 灵动岛一直显示「配对的电脑」、手机不自动锁屏
 
-HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和按键（它们也经 HID），以及控制台在显示手机自己的视频（iOS 27 及以上）时，会开一个屏幕镜像会话；不再使用（关掉控制台页面）30 秒后自动关闭。图标一直不消失时，重启一下守护进程（`iphone-control service restart`）。
+HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和按键（它们也经 HID），以及控制台在显示手机自己的视频（iOS 27 及以上）时，会开一个屏幕镜像会话；不再使用（关掉控制台页面）30 秒后自动关闭。图标一直不消失时，重启一下守护进程（`phone-use service restart`）。
 
 ## 收到「守护进程异常重启」告警（`daemon`）
 
-守护进程在 `run-state.json` 中记录运行标记，正常退出、`service restart` 或升级时会自动清除。若进程崩溃、被 `SIGKILL` 杀死或因设备调用卡死 10 分钟触发看门狗退出，被 launchd / systemd 重新拉起后新进程会记录事件并发送 `daemon` 告警（崩溃循环时 30 分钟冷却防刷屏）。请查看 `iphone-control status`、`~/.local/share/iphone-control/logs/daemon.log` 以及系统服务日志（Linux 用 `journalctl --user -u iphone-control`，macOS 看 `~/Library/Logs/iphone-control/daemon.log`）。
+守护进程在 `run-state.json` 中记录运行标记，正常退出、`service restart` 或升级时会自动清除。若进程崩溃、被 `SIGKILL` 杀死或因设备调用卡死 10 分钟触发看门狗退出，被 launchd / systemd 重新拉起后新进程会记录事件并发送 `daemon` 告警（崩溃循环时 30 分钟冷却防刷屏）。请查看 `phone-use status`、`~/.local/share/phone-use/logs/daemon.log` 以及系统服务日志（Linux 用 `journalctl --user -u phone-use`，macOS 看 `~/Library/Logs/phone-use/daemon.log`）。
 
 ## `doctor` 提示「已移除的配置项」
 
-若 `~/.config/iphone-control/env` 或环境中仍留有旧版已移除配置项的非空值（如早期版本的实验开关或已废弃变量），守护进程启动日志和 `iphone-control doctor` 会输出温和的 `⚠️` 提示，但不会报错或影响正常使用。从 `~/.config/iphone-control/env` 中删掉对应行后运行 `iphone-control service restart` 即可消除提示。
+若 `~/.config/phone-use/env` 或环境中仍留有旧版已移除配置项的非空值（如早期版本的实验开关或已废弃变量），守护进程启动日志和 `phone-use doctor` 会输出温和的 `⚠️` 提示，但不会报错或影响正常使用。从 `~/.config/phone-use/env` 中删掉对应行后运行 `phone-use service restart` 即可消除提示。
 
 ## 报告问题
 

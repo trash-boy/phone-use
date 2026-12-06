@@ -3,7 +3,7 @@ use super::*;
 #[derive(Debug, Clone)]
 pub struct McpServer {
     pub socket: PathBuf,
-    /// This process works for a task (`IPHONE_CONTROL_TASK_TOKEN`, see [`task`]); over HTTP a request may instead
+    /// This process works for a task (`PHONE_USE_TASK_TOKEN`, see [`task`]); over HTTP a request may instead
     /// carry a task's token in [`protocol::TASK_TOKEN_HEADER`] (`request_token`)
     pub task: bool,
     /// Held for the length of each tool call ([`serve_stdio`]); `None` where the process holds one of its own
@@ -162,8 +162,8 @@ impl McpServer {
         if DEV_TOOLS.contains(&&*request.name) && !dev_tools_enabled() {
             let name = &request.name;
             return Ok(to_result(Response::error(ictl_l10n::trf!(
-                "{name} 是开发者工具,要先设 IPHONE_CONTROL_DEV_TOOLS=1",
-                "{name} is a developer tool; set IPHONE_CONTROL_DEV_TOOLS=1 first"
+                "{name} 是开发者工具,要先设 PHONE_USE_DEV_TOOLS=1",
+                "{name} is a developer tool; set PHONE_USE_DEV_TOOLS=1 first"
             )))
             .into());
         }
@@ -225,8 +225,8 @@ impl McpServer {
             let reason = e.source;
             let message = if e.failure.stage == FailureStage::Connect {
                 ictl_l10n::trf!(
-                    "连不上守护进程({}):{reason};确认守护进程在运行(iphone-control status)",
-                    "Can't reach the daemon ({}): {reason}; make sure the daemon is running (iphone-control status)",
+                    "连不上守护进程({}):{reason};确认守护进程在运行(phone-use status)",
+                    "Can't reach the daemon ({}): {reason}; make sure the daemon is running (phone-use status)",
                     self.socket.display()
                 )
             } else {

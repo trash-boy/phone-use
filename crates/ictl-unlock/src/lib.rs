@@ -90,7 +90,7 @@ pub enum UnlockError {
     NoPasscode,
     #[error("{}", ictl_l10n::tr!("自动解锁只支持至少 4 位的纯数字锁屏密码", "Auto-unlock only supports numeric passcodes of at least 4 digits"))]
     NotDigits,
-    #[error("{}", ictl_l10n::tr!("手机已锁屏；自动解锁之前失败过已停用，请人工解锁、核对密码后运行 iphone-control unlock-reset", "The phone is locked; auto-unlock was disabled after an earlier failure. Unlock it by hand, check the passcode, then run iphone-control unlock-reset"))]
+    #[error("{}", ictl_l10n::tr!("手机已锁屏；自动解锁之前失败过已停用，请人工解锁、核对密码后运行 phone-use unlock-reset", "The phone is locked; auto-unlock was disabled after an earlier failure. Unlock it by hand, check the passcode, then run phone-use unlock-reset"))]
     Disabled,
     #[error(
         "{}", ictl_l10n::tr!("调不出锁屏密码键盘（一位都没输进去），需要人工解锁；iPhone 横放充电时会进入待机显示，那个界面调不出键盘，可在「设置 → 待机显示」里关掉", "Couldn't bring up the passcode keypad (not a single digit was entered); unlock it by hand. An iPhone charging on its side shows StandBy, where the keypad can't be opened; turn it off in Settings → StandBy")

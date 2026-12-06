@@ -21,7 +21,7 @@ fn directory() -> io::Result<PathBuf> {
         return Ok(crate::protocol::default_data_dir());
     }
     Ok(PathBuf::from(std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?)
-        .join(".local/share/iphone-control"))
+        .join(".local/share/phone-use"))
 }
 
 fn lock(dir: &Path, operation: libc::c_int) -> io::Result<File> {
@@ -116,7 +116,7 @@ fn shared_in(dir: &Path) -> io::Result<File> {
     if let Some(journal) = pending(dir)? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            format!("Host update recovery pending ({}); run iphone-control update recover", journal.display()),
+            format!("Host update recovery pending ({}); run phone-use update recover", journal.display()),
         ));
     }
     Ok(lease)

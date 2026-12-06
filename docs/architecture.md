@@ -15,20 +15,20 @@
 
 | 进程 | 生命周期 | 职责 |
 |---|---|---|
-| `iphone-control daemon` | 常驻，作为用户服务运行（macOS 为 launchd，Linux 为 systemd 用户服务；由 `install.sh`、`service install`、`brew services` 或 `.deb` 装好），也可前台运行 | 唯一与设备通信的进程。维护设备状态机，独占隧道与设备会话，提供本地控制接口 |
-| `iphone-control mcp` | 每个 agent 会话一个 | MCP stdio 服务，将工具调用转为守护进程请求；`--url` 时转为把 stdio 桥接到另一台机器控制台的 `/mcp`（`mcp_bridge.rs`） |
-| `iphone-control viewer` | 显式开启，可装为独立后台服务（`service viewer install`） | 基于 `hyper` HTTP/1.1 的控制台网页与同端口 HTTP MCP（`/mcp`）；强制令牌登录，`--lan` 时按首字节分流 HTTPS；负责实时画面编码/转码与内建 AI 任务编排 |
-| `iphone-control task run` | 每个外部 AI 任务一个 | 开任务、以连接持有租约、在独立进程组里运行命令（`task.rs`、`procgroup.rs`）；`--url` 时经远端控制台执行（`remote.rs`） |
+| `phone-use daemon` | 常驻，作为用户服务运行（macOS 为 launchd，Linux 为 systemd 用户服务；由 `install.sh`、`service install`、`brew services` 或 `.deb` 装好），也可前台运行 | 唯一与设备通信的进程。维护设备状态机，独占隧道与设备会话，提供本地控制接口 |
+| `phone-use mcp` | 每个 agent 会话一个 | MCP stdio 服务，将工具调用转为守护进程请求；`--url` 时转为把 stdio 桥接到另一台机器控制台的 `/mcp`（`mcp_bridge.rs`） |
+| `phone-use viewer` | 显式开启，可装为独立后台服务（`service viewer install`） | 基于 `hyper` HTTP/1.1 的控制台网页与同端口 HTTP MCP（`/mcp`）；强制令牌登录，`--lan` 时按首字节分流 HTTPS；负责实时画面编码/转码与内建 AI 任务编排 |
+| `phone-use task run` | 每个外部 AI 任务一个 | 开任务、以连接持有租约、在独立进程组里运行命令（`task.rs`、`procgroup.rs`）；`--url` 时经远端控制台执行（`remote.rs`） |
 | `usbmuxd` | 系统服务（Linux 发行版包由 udev 拉起，macOS 内置）；守护进程不启停它 | GPL-3.0 独立进程，不链接；提供 USB 设备列表、`Listen` 热插拔事件流与端口复用 |
-| `iphone-control`（无子命令）、`setup`、`service`、`doctor`、`sign` 等 | 一次性 | 首次运行引导（`guide.rs`）、服务管理与运维命令。除 `completions` 外启动时自动加载 `~/.config/iphone-control/env`（已有环境变量优先） |
+| `phone-use`（无子命令）、`setup`、`service`、`doctor`、`sign` 等 | 一次性 | 首次运行引导（`guide.rs`）、服务管理与运维命令。除 `completions` 外启动时自动加载 `~/.config/phone-use/env`（已有环境变量优先） |
 
 ### 多实例
 
-一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`IPHONE_CONTROL_INSTANCE` 找到实例（`ictl-daemon/src/instance.rs` 的 `resolve`），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`ictl-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `update/fleet.rs` 一起处理所有实例。
+一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`PHONE_USE_INSTANCE` 找到实例（`ictl-daemon/src/instance.rs` 的 `resolve`），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`ictl-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `update/fleet.rs` 一起处理所有实例。
 
 ### 本地控制接口与网络边界
 
-控制接口使用权限 `0600` 的 Unix socket（普通用户默认 `$XDG_RUNTIME_DIR/iphone-control/ctl.sock`，macOS 等无该变量时在数据目录下；root 为 `/run/iphone-control/ctl.sock`），采用 JSON 行协议（流式画面与任务事件在同一连接上转为二进制帧或行流）。请求/响应类型与客户端在 `ictl-protocol`，供 MCP、CLI 与控制台共用：
+控制接口使用权限 `0600` 的 Unix socket（普通用户默认 `$XDG_RUNTIME_DIR/phone-use/ctl.sock`，macOS 等无该变量时在数据目录下；root 为 `/run/phone-use/ctl.sock`），采用 JSON 行协议（流式画面与任务事件在同一连接上转为二进制帧或行流）。请求/响应类型与客户端在 `ictl-protocol`，供 MCP、CLI 与控制台共用：
 
 - **默认零监听端口**：不对外开放 TCP 端口。WDA 经 `idevice` provider 直连手机端口，且启动时强制带 `USE_IP=127.0.0.1`（`ictl_wda::runner::WDA_BIND_IP`），8100/9100 仅监听手机回环地址，防止手机连 Wi-Fi 时被局域网直接访问。
 - **可选端口均显式开启并加固**：
@@ -60,7 +60,7 @@
 任务由守护进程集中管理（`tasks/`，完整设计见 [task-control.md](task-control.md)、[D17](decisions.md#d17任务和租约放进守护进程2026-11-12)）：
 
 - **租约与准入**：`task_open` 的连接即租约，断连立即转 `abandoned`；`Daemon::handle` 在排队拿锁前先过 `Tasks::admit`，拿锁后再由 `Tasks::still` 二次核对。任务绑定创建时的设备 UDID；非 `Running` 时任务动作挂起等待，其余客户端只读（人接管期间可操作，交还后要求 Agent 重新观察）；限定 App（`apps`）越界时与 `iphone_confirm` 复用同一套人工确认机制。
-- **内建 Runner 与落盘**：控制台 `agent.rs` 在独立进程组中拉起本地 Claude Code（`--tools ""`、`--strict-mcp-config`）或 Codex（只读沙箱，`default_tools_approval_mode="approve"`，由 `iphone_confirm` 把关）并注入 `IPHONE_CONTROL_TASK_TOKEN`。事件追加落盘到 `tasks/<id>.jsonl`（最多 50 个任务，单任务上限 16,384 条或 16 MiB，满额后仍保底写首条 `task` 与终态 `done`）；重放采用「持锁拍快照 + 放锁 `spawn_blocking` 读精确前缀」，不阻塞主循环。
+- **内建 Runner 与落盘**：控制台 `agent.rs` 在独立进程组中拉起本地 Claude Code（`--tools ""`、`--strict-mcp-config`）或 Codex（只读沙箱，`default_tools_approval_mode="approve"`，由 `iphone_confirm` 把关）并注入 `PHONE_USE_TASK_TOKEN`。事件追加落盘到 `tasks/<id>.jsonl`（最多 50 个任务，单任务上限 16,384 条或 16 MiB，满额后仍保底写首条 `task` 与终态 `done`）；重放采用「持锁拍快照 + 放锁 `spawn_blocking` 读精确前缀」，不阻塞主循环。
 
 ### 并发模型与锁隔离
 
@@ -104,11 +104,11 @@
 ```
   usbmuxd 看得到手机？ ──────── 否 ─▶ Absent（离线超过 10 分钟推送通知）
         │ 是
-  有配对记录？ ──────────────── 否 ─▶ NeedsTrust（iphone-control setup，手机上点「信任」）
+  有配对记录？ ──────────────── 否 ─▶ NeedsTrust（phone-use setup，手机上点「信任」）
         │ 是
   开发者模式已开？ ──────────── 否 ─▶ DeveloperModeOff（只在未就绪时检查）
         │ 是
-  WDA 签名安装过？ ──────────── 否 ─▶ NeedsSigning（iphone-control sign）
+  WDA 签名安装过？ ──────────── 否 ─▶ NeedsSigning（phone-use sign）
         │ 是
   本进程 runner 存活且 /status ready？ ── 是 ─▶ Ready
         │ 否（runner 还活着时：连得上但答得不对要连续 3 次、跨 60 秒；连不上持续 150 秒）→ 丢掉 runner、WDA 客户端、隧道
@@ -154,7 +154,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `ictl-unlock` | 锁屏密码键盘定位、逐位输入并核对密码栏、从第 2 位起先写停用标记 | `ictl-wda` |
 | `ictl-daemon` | `core`（共享状态、请求分发、快照）、`supervise`（巡检、usbmuxd 看护、后台启动 WDA、重签、会话检查）、`tools`（工具的实现、HID 后备）、`devices`（列出、选择设备）、`doctor`；通知（Bark/Telegram）、截图缩放/裁剪、控制接口服务端 | 以上全部、`tokio`、`reqwest`、`image` |
 | `ictl-mcp` | MCP stdio 服务，17 个 `iphone_*` 工具：toolkit 的 13 个 + `iphone_wait_for`、`iphone_batch`、`iphone_list_devices`、`iphone_select_device`；操作类工具可带 `then` 顺带返回操作后的界面；经控制接口调用守护进程 | `ictl-protocol`、`rmcp`（`server`、`transport-io`） |
-| `apps/iphone-control` | CLI 入口：`daemon`、`mcp`、`mcp-config`、`status`、`doctor`、`setup`、`login`、`sign`、`resign`、`passcode`、`unlock-reset`、`devices`、`select`、`wda-bridge`、`notify-test`；隐藏的 `debug <ddi\|hid\|screenshot\|soak\|wda\|e2e>` 真机诊断（原第 0 步 spike，不经守护进程；feature `debug-cmds`，默认不编译） | `clap` |
+| `apps/phone-use` | CLI 入口：`daemon`、`mcp`、`mcp-config`、`status`、`doctor`、`setup`、`login`、`sign`、`resign`、`passcode`、`unlock-reset`、`devices`、`select`、`wda-bridge`、`notify-test`；隐藏的 `debug <ddi\|hid\|screenshot\|soak\|wda\|e2e>` 真机诊断（原第 0 步 spike，不经守护进程；feature `debug-cmds`，默认不编译） | `clap` |
 
 | Crate | 职责 | 关键依赖 |
 |---|---|---|
@@ -169,7 +169,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | `ictl-unlock` | 锁屏密码键盘定位、逐位输入核对、第 2 位前落盘这台设备的停用记录（`disable.rs`：按设备、加锁、每次改动先整理旧版本留下的标记，整理不成就不改；没整理好之前所有设备都按停用处理；中途断掉只会多停用）；`durable.rs`：落盘步骤（文件、所在目录、新建目录的上一级都 fsync），停用记录和锁屏密码文件共用；通过 `Screen` trait 抽象，分别由 WDA（`wda.rs`）与原生控制（守护进程）实现 | `ictl-ui`、`ictl-wda`（仅 `wda.rs`） |
 | `ictl-daemon` | `core/{persist,dispatch}`、`supervise/{native,wda,resign}`、`watch`、`watchdog`、`tools/{observe,input/*,keys,launch,scroll,native/*}`、`tasks/{task,scope,store}`、`screen`、`mjpeg`、`hidmark`、`detached`、`maintenance`、`devtools`、`web`、`devices`、`doctor`、`notify` | 以上全部、`tokio`、`reqwest`、`image` |
 | `ictl-mcp` | MCP 服务（18 核心 + 6 可选开发者工具 + 任务内 `iphone_confirm`，支持 `then` 回读），同时提供 stdio 与给控制台复用的 Streamable HTTP（`http_service`）；完全不依赖设备与守护进程 crate | `ictl-protocol`、`ictl-l10n`、`rmcp`、`http` |
-| `apps/iphone-control` | 单一可执行入口：`guide`、`setup`、`service`、`daemon`、`mcp` / `mcp_bridge`、`status`、`doctor`、`account`、`bridge`、`task` / `remote`、`update/`（签名校验与事务式替换）、`completions`、`viewer/`（`hyper` 服务、`head`/`io`/`routes`/`actions`/`stream`/`pipe`/`auth`/`lan`/`tls`/`mcp`/`peer`）、`video/`（`hub`/`mjpeg`/`ffmpeg`/`vt/`/`device`/`transcode`/`flv`/`sps`）、`agent`、`web/`（`build.rs` 构建期拼装前端）及 `debug-cmds` 特性 | `clap`、`hyper`、`ictl-daemon`、`ictl-mcp` 等 |
+| `apps/phone-use` | 单一可执行入口：`guide`、`setup`、`service`、`daemon`、`mcp` / `mcp_bridge`、`status`、`doctor`、`account`、`bridge`、`task` / `remote`、`update/`（签名校验与事务式替换）、`completions`、`viewer/`（`hyper` 服务、`head`/`io`/`routes`/`actions`/`stream`/`pipe`/`auth`/`lan`/`tls`/`mcp`/`peer`）、`video/`（`hub`/`mjpeg`/`ffmpeg`/`vt/`/`device`/`transcode`/`flv`/`sps`）、`agent`、`web/`（`build.rs` 构建期拼装前端）及 `debug-cmds` 特性 | `clap`、`hyper`、`ictl-daemon`、`ictl-mcp` 等 |
 
 ## 5. 截图与坐标
 
@@ -179,7 +179,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 ## 6. 数据与秘密目录
 
-全部数据存放在同一根目录（普通用户默认 `$XDG_DATA_HOME/iphone-control` 或 `~/.local/share/iphone-control`，Linux 与 macOS 一致；root 为 `/var/lib/iphone-control`），根目录权限 `0700`：
+全部数据存放在同一根目录（普通用户默认 `$XDG_DATA_HOME/phone-use` 或 `~/.local/share/phone-use`，Linux 与 macOS 一致；root 为 `/var/lib/phone-use`），根目录权限 `0700`：
 
 | 路径 | 内容 | 权限 | 进 git / 发布包 |
 |---|---|---|---|
@@ -198,7 +198,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 配对记录由系统 `usbmuxd` 保管（Linux 在 `/var/lib/lockdown`，macOS 在 `/var/db/lockdown` 与 Finder 共用），不在数据目录内（旧版容器遗留的 `lockdown/` 不再使用）。
 
-**环境变量治理**：守护进程配置全部来自环境变量（`crates/ictl-daemon/src/config.rs`）。全项目所有环境变量集中登记在 `crates/ictl-protocol/src/env.rs`（含已移除配置项 `REMOVED` 表），单测自动对账代码、`website/guide/configuration.md` 与 `packaging/env.example` 三者一致。设置文件 `~/.config/iphone-control/env`（`0600`）由向导与 `setup --reconfigure` 维护，后台服务和命令行启动时均加载（已有进程环境变量优先）。残留的非空已移除项在守护进程启动日志与 `doctor` 中给出温和提示而不报错。
+**环境变量治理**：守护进程配置全部来自环境变量（`crates/ictl-daemon/src/config.rs`）。全项目所有环境变量集中登记在 `crates/ictl-protocol/src/env.rs`（含已移除配置项 `REMOVED` 表），单测自动对账代码、`website/guide/configuration.md` 与 `packaging/env.example` 三者一致。设置文件 `~/.config/phone-use/env`（`0600`）由向导与 `setup --reconfigure` 维护，后台服务和命令行启动时均加载（已有进程环境变量优先）。残留的非空已移除项在守护进程启动日志与 `doctor` 中给出温和提示而不报错。
 
 ## 7. 重签、瞬断容错与通知
 
@@ -216,4 +216,4 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 网关（v2）不再启动原生守护进程，也不再设置 `ICTL_CAPTURE_POLICY` 或 `ICTL_AX_REQUEST_TIMEOUT_MS`：设备协议栈在用户浏览器里运行，网关只经会话 WebSocket 下发 `ictl_protocol::Request` 并取回结果（帧格式见 `docs/v2-browser-stack.md`）。
 
-这几个实验开关仍对本机运行的原生守护进程（命令行 `iphone-control daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
+这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。

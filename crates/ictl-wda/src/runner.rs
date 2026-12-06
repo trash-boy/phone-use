@@ -109,8 +109,8 @@ pub fn launch_refused(msg: &str) -> bool {
 fn launch_hint(msg: String) -> ictl_l10n::Text {
     if launch_refused(&msg) {
         ictl_l10n::textf!(
-            "{msg}(第一次在这台设备上装 WDA 的:到 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID 开发者,需要联网;已经信任过的,可能是签名证书变了:运行 iphone-control sign 重签这台)",
-            "{msg} (first WDA install on this device: trust your Apple ID developer under Settings → General → VPN & Device Management, which needs internet; already trusted: the signing certificate may have changed, run iphone-control sign to re-sign this device)"
+            "{msg}(第一次在这台设备上装 WDA 的:到 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID 开发者,需要联网;已经信任过的,可能是签名证书变了:运行 phone-use sign 重签这台)",
+            "{msg} (first WDA install on this device: trust your Apple ID developer under Settings → General → VPN & Device Management, which needs internet; already trusted: the signing certificate may have changed, run phone-use sign to re-sign this device)"
         )
     } else {
         msg.into()
@@ -772,9 +772,7 @@ mod tests {
         // both languages carry the hint, whichever is current when it is made
         let (zh, en) = (m.get(ictl_l10n::Lang::Zh), m.get(ictl_l10n::Lang::En));
         assert!(
-            zh.contains("VPN 与设备管理")
-                && en.contains("VPN & Device Management")
-                && zh.contains("iphone-control sign")
+            zh.contains("VPN 与设备管理") && en.contains("VPN & Device Management") && zh.contains("phone-use sign")
         );
         let m = m.to_string();
         assert_eq!(launch_hint("WDA 在限定时间内没有就绪".into()).to_string(), "WDA 在限定时间内没有就绪");

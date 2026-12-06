@@ -1,4 +1,4 @@
-//! `iphone-control doctor`：逐层诊断，每项失败都给出修复办法。
+//! `phone-use doctor`：逐层诊断，每项失败都给出修复办法。
 
 use std::time::Duration;
 
@@ -84,18 +84,18 @@ impl Daemon {
                 let how = match (&self.cfg.instance, &self.cfg.udid) {
                     (Some(_), _) => None,
                     (None, Some(_)) => Some(ictl_l10n::tr!(
-                        "或改 ~/.config/iphone-control/env 里的 IPHONE_UDID",
-                        "or change IPHONE_UDID in ~/.config/iphone-control/env"
+                        "或改 ~/.config/phone-use/env 里的 IPHONE_UDID",
+                        "or change IPHONE_UDID in ~/.config/phone-use/env"
                     )),
                     (None, None) if !sw.free(None, g.connected.iter().map(|d| d.udid.as_str())) => None,
                     // beside named instances the default one can't go back to automatic
                     (None, None) if sw.no_auto => Some(ictl_l10n::tr!(
-                        "或 iphone-control select 换成接着的另一台",
-                        "or switch to another connected device with iphone-control select"
+                        "或 phone-use select 换成接着的另一台",
+                        "or switch to another connected device with phone-use select"
                     )),
                     (None, None) => Some(ictl_l10n::tr!(
-                        "或 iphone-control select 换成接着的另一台(auto 改回自动选)",
-                        "or switch to another connected device with iphone-control select (auto for automatic)"
+                        "或 phone-use select 换成接着的另一台(auto 改回自动选)",
+                        "or switch to another connected device with phone-use select (auto for automatic)"
                     )),
                 };
                 let how = how.map(|h| ictl_l10n::trf!(";{h}", "; {h}")).unwrap_or_default();
@@ -139,8 +139,8 @@ impl Daemon {
             false => {
                 out.push(
                     ictl_l10n::tr!(
-                        "❌ 没有登录 Apple ID\n     → iphone-control login",
-                        "❌ Not signed in to an Apple ID\n     → iphone-control login"
+                        "❌ 没有登录 Apple ID\n     → phone-use login",
+                        "❌ Not signed in to an Apple ID\n     → phone-use login"
                     )
                     .into(),
                 );
@@ -153,15 +153,15 @@ impl Daemon {
                 Ok(OriginCheck::Fresh | OriginCheck::Known) => {}
                 Ok(OriginCheck::Unknown) => out.push(
                     ictl_l10n::tr!(
-                        "⚠️  Anisette 状态是旧版本生成的，没记是用哪个地址生成的（单实例照旧能用；要加命名实例时先处理）\n     → iphone-control login --reprovision-anisette（确知就是现在的地址：--confirm-anisette-origin）",
-                        "⚠️  The anisette state was made by an older version, without recording with which address (fine for a single instance; deal with it before adding a named instance)\n     → iphone-control login --reprovision-anisette (or --confirm-anisette-origin if you know it was the current address)"
+                        "⚠️  Anisette 状态是旧版本生成的，没记是用哪个地址生成的（单实例照旧能用；要加命名实例时先处理）\n     → phone-use login --reprovision-anisette（确知就是现在的地址：--confirm-anisette-origin）",
+                        "⚠️  The anisette state was made by an older version, without recording with which address (fine for a single instance; deal with it before adding a named instance)\n     → phone-use login --reprovision-anisette (or --confirm-anisette-origin if you know it was the current address)"
                     )
                     .into(),
                 ),
                 Ok(OriginCheck::Mismatch { recorded, configured }) => {
                     out.push(ictl_l10n::trf!(
-                        "❌ Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：会话检查和签名都不会用它\n     → 改回原来的地址，或 iphone-control login --reprovision-anisette",
-                        "❌ The anisette state was made with {recorded}, but {configured} is configured: session checks and signing won't use it\n     → set the old address again, or iphone-control login --reprovision-anisette"
+                        "❌ Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：会话检查和签名都不会用它\n     → 改回原来的地址，或 phone-use login --reprovision-anisette",
+                        "❌ The anisette state was made with {recorded}, but {configured} is configured: session checks and signing won't use it\n     → set the old address again, or phone-use login --reprovision-anisette"
                     ));
                     fails += 1;
                 }
@@ -191,15 +191,15 @@ impl Daemon {
                 match g.dev.device_profile.left(&g.persisted) {
                     _ if g.dev.device_profile == DeviceProfile::Missing => {
                         out.push(
-                            ictl_l10n::tr!("❌ 这台手机上没有装当前 Apple ID 签的 WDA\n     → iphone-control setup(会把这台手机注册到 Apple ID 并装上 WDA)", "❌ No WDA signed by the current Apple ID on this phone\n     → iphone-control setup (registers this phone with the Apple ID and installs WDA)")
+                            ictl_l10n::tr!("❌ 这台手机上没有装当前 Apple ID 签的 WDA\n     → phone-use setup(会把这台手机注册到 Apple ID 并装上 WDA)", "❌ No WDA signed by the current Apple ID on this phone\n     → phone-use setup (registers this phone with the Apple ID and installs WDA)")
                                 .into(),
                         );
                         fails += 1;
                     }
                     Some(left) if left.is_zero() => {
                         out.push(ictl_l10n::trf!(
-                            "❌ {whose}已过期\n     → iphone-control resign --force",
-                            "❌ {whose} has expired\n     → iphone-control resign --force"
+                            "❌ {whose}已过期\n     → phone-use resign --force",
+                            "❌ {whose} has expired\n     → phone-use resign --force"
                         ));
                         fails += 1;
                     }
@@ -232,8 +232,8 @@ impl Daemon {
                     ).into()),
                     (true, Some(true)) => {
                         out.push(ictl_l10n::tr!(
-                            "❌ 这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的,签它的证书多半已被吊销)\n     → iphone-control sign",
-                            "❌ The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it, and that certificate was most likely revoked)\n     → iphone-control sign"
+                            "❌ 这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的,签它的证书多半已被吊销)\n     → phone-use sign",
+                            "❌ The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it, and that certificate was most likely revoked)\n     → phone-use sign"
                         ).into());
                         fails += 1;
                     }
@@ -254,8 +254,8 @@ impl Daemon {
                     )),
                     Some((at, false)) => {
                         out.push(ictl_l10n::trf!(
-                            "❌ 本机的签名证书已不在 Apple ID 的团队里({}前查的):别处新建证书时把它吊销了,用它签的 WDA 都起不来\n     → iphone-control sign(新建证书并重签这台;其他设备切过去时会自动重签)",
-                            "❌ This machine's signing certificate is no longer in the Apple ID's team (checked {} ago): it was revoked when a certificate was created elsewhere, so WDA signed with it won't start\n     → iphone-control sign (creates a new certificate and re-signs this device; other devices are re-signed automatically when you switch to them)",
+                            "❌ 本机的签名证书已不在 Apple ID 的团队里({}前查的):别处新建证书时把它吊销了,用它签的 WDA 都起不来\n     → phone-use sign(新建证书并重签这台;其他设备切过去时会自动重签)",
+                            "❌ This machine's signing certificate is no longer in the Apple ID's team (checked {} ago): it was revoked when a certificate was created elsewhere, so WDA signed with it won't start\n     → phone-use sign (creates a new certificate and re-signs this device; other devices are re-signed automatically when you switch to them)",
                             ago(at.elapsed())
                         ));
                         fails += 1;
@@ -267,8 +267,8 @@ impl Daemon {
             None => {
                 out.push(
                     ictl_l10n::tr!(
-                        "❌ WDA 还没签名安装\n     → iphone-control sign",
-                        "❌ WDA not signed and installed yet\n     → iphone-control sign"
+                        "❌ WDA 还没签名安装\n     → phone-use sign",
+                        "❌ WDA not signed and installed yet\n     → phone-use sign"
                     )
                     .into(),
                 );
@@ -331,19 +331,19 @@ impl Daemon {
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
                 ictl_l10n::tr!("⚠️  有一份旧版本保存的锁屏密码,没记是哪台设备的;同时接着几台时不会用它\n     \
-→ 在要用的设备连着时运行 iphone-control passcode set(USB 上只接着一台时会自动归到那台名下)", "⚠️  There is a passcode saved by an older version without a device; it isn't used while several devices are connected\n     → run iphone-control passcode set while the device you want is connected (with only one device on USB it is assigned to it automatically)")
+→ 在要用的设备连着时运行 phone-use passcode set(USB 上只接着一台时会自动归到那台名下)", "⚠️  There is a passcode saved by an older version without a device; it isn't used while several devices are connected\n     → run phone-use passcode set while the device you want is connected (with only one device on USB it is assigned to it automatically)")
                     .into(),
             );
         }
         if unlock.disabled_by_failure() {
             out.push(
-                ictl_l10n::tr!("❌ 自动解锁已停用(之前输错过或输入中途出错)\n     → 核对密码后 iphone-control unlock-reset", "❌ Auto-unlock is disabled (a wrong passcode or an error while entering it)\n     → check the passcode, then iphone-control unlock-reset").into(),
+                ictl_l10n::tr!("❌ 自动解锁已停用(之前输错过或输入中途出错)\n     → 核对密码后 phone-use unlock-reset", "❌ Auto-unlock is disabled (a wrong passcode or an error while entering it)\n     → check the passcode, then phone-use unlock-reset").into(),
             );
             fails += 1;
         } else if unlock.enabled() {
             out.push(ictl_l10n::tr!("✅ 自动解锁已启用(这台设备)", "✅ Auto-unlock enabled (this device)").into());
         } else if g.device.is_some() {
-            out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:iphone-control passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: iphone-control passcode set)").into());
+            out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:phone-use passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: phone-use passcode set)").into());
         } else {
             out.push(
                 ictl_l10n::tr!("⚠️  没接设备,看不了自动解锁", "⚠️  No device connected, can't check auto-unlock")
@@ -429,15 +429,15 @@ impl Daemon {
             && let Some(by) = scan.reserved_by(u)
         {
             out.push(ictl_l10n::trf!(
-                "❌ 共用设置里的 IPHONE_UDID={u} 是实例 {by} 的设备\n     → 从 ~/.config/iphone-control/env 删掉它，用 iphone-control select 给默认实例选另一台",
-                "❌ IPHONE_UDID={u} in the shared settings is the instance {by}'s device\n     → remove it from ~/.config/iphone-control/env and select another device for the default instance with iphone-control select"
+                "❌ 共用设置里的 IPHONE_UDID={u} 是实例 {by} 的设备\n     → 从 ~/.config/phone-use/env 删掉它，用 phone-use select 给默认实例选另一台",
+                "❌ IPHONE_UDID={u} in the shared settings is the instance {by}'s device\n     → remove it from ~/.config/phone-use/env and select another device for the default instance with phone-use select"
             ));
             fails += 1;
         }
         for p in &scan.pending {
             out.push(ictl_l10n::trf!(
-                "⚠️  实例 {} 的添加没做完\n     → iphone-control instance add --resume {} 继续，或 instance remove {} 清掉",
-                "⚠️  Adding the instance {} didn't finish\n     → continue with iphone-control instance add --resume {}, or clear it with instance remove {}",
+                "⚠️  实例 {} 的添加没做完\n     → phone-use instance add --resume {} 继续，或 instance remove {} 清掉",
+                "⚠️  Adding the instance {} didn't finish\n     → continue with phone-use instance add --resume {}, or clear it with instance remove {}",
                 p.name, p.name, p.name
             ));
         }
@@ -453,13 +453,13 @@ impl Daemon {
         if self.cfg.unlock_disabled().legacy() {
             out.push(
                 ictl_l10n::tr!(
-                    "⚠️  有旧版本的自动解锁停用记录，不知道是哪台：所有设备都停用\n     → 核对每台的密码后 iphone-control unlock-reset --device <UDID>",
-                    "⚠️  There is an older version's auto-unlock disabled record, of no known device: every device is disabled\n     → check each device's passcode, then iphone-control unlock-reset --device <UDID>"
+                    "⚠️  有旧版本的自动解锁停用记录，不知道是哪台：所有设备都停用\n     → 核对每台的密码后 phone-use unlock-reset --device <UDID>",
+                    "⚠️  There is an older version's auto-unlock disabled record, of no known device: every device is disabled\n     → check each device's passcode, then phone-use unlock-reset --device <UDID>"
                 )
                 .into(),
             );
         }
-        if !crate::protocol::running_as_root() && std::path::Path::new("/run/iphone-control/ctl.sock").exists() {
+        if !crate::protocol::running_as_root() && std::path::Path::new("/run/phone-use/ctl.sock").exists() {
             out.push(
                 ictl_l10n::tr!(
                     "⚠️  root 的守护进程也在运行：它和本用户的实例会争同一批设备",
@@ -495,8 +495,8 @@ fn format_removed_env_notices(removed: &[&crate::protocol::env::RemovedVar]) -> 
         .iter()
         .map(|v| {
             ictl_l10n::trf!(
-                "⚠️  已移除的配置项 {}（{}），可从 ~/.config/iphone-control/env 或环境中移除，移除后重启守护进程生效",
-                "⚠️  Removed setting {} ({}); you can remove it from ~/.config/iphone-control/env or your environment and restart the daemon",
+                "⚠️  已移除的配置项 {}（{}），可从 ~/.config/phone-use/env 或环境中移除，移除后重启守护进程生效",
+                "⚠️  Removed setting {} ({}); you can remove it from ~/.config/phone-use/env or your environment and restart the daemon",
                 v.name,
                 v.reason()
             )
@@ -504,15 +504,15 @@ fn format_removed_env_notices(removed: &[&crate::protocol::env::RemovedVar]) -> 
         .collect()
 }
 
-/// 控制台（`iphone-control viewer`）的画面能不能用 H.264：macOS 上本程序直接调 VideoToolbox 编 WDA 的 JPEG，不用
+/// 控制台（`phone-use viewer`）的画面能不能用 H.264：macOS 上本程序直接调 VideoToolbox 编 WDA 的 JPEG，不用
 /// ffmpeg，但 iOS 27 起的手机自己的 HEVC 视频要在浏览器解不了 HEVC 时转成 H.264，这得有 ffmpeg（[`mac_picture`]）；
 /// 其他系统要有 ffmpeg，Linux 上用显卡编码还要能打开 `/dev/dri/renderD*`（`render` 组）。只看前提，不试编码：
 /// 用哪个编码器，`viewer` 启动时会说
 async fn viewer_picture() -> String {
     if crate::config::env(crate::protocol::env::VIEWER_CODEC).is_some_and(|v| v.eq_ignore_ascii_case("mjpeg")) {
         return ictl_l10n::tr!(
-            "✅ 控制台画面按设置用 MJPEG(IPHONE_CONTROL_VIEWER_CODEC=mjpeg)",
-            "✅ Viewer picture uses MJPEG as set (IPHONE_CONTROL_VIEWER_CODEC=mjpeg)"
+            "✅ 控制台画面按设置用 MJPEG(PHONE_USE_VIEWER_CODEC=mjpeg)",
+            "✅ Viewer picture uses MJPEG as set (PHONE_USE_VIEWER_CODEC=mjpeg)"
         )
         .into();
     }

@@ -1,7 +1,7 @@
 """Compares the step times of two `run.py --json` runs on the same device: is the branch slower than main?
 
-    MCP_CMD='iphone-control mcp' python tests/device/run.py --repeat 5 --json main.json      # main's daemon running
-    MCP_CMD="$PWD/target/release/iphone-control mcp" python tests/device/run.py --repeat 5 --json branch.json
+    MCP_CMD='phone-use mcp' python tests/device/run.py --repeat 5 --json main.json      # main's daemon running
+    MCP_CMD="$PWD/target/release/phone-use mcp" python tests/device/run.py --repeat 5 --json branch.json
     python tests/device/compare.py main.json branch.json
 
 Per step it takes the median over the runs, without the time an automatic unlock took (the answer says how long:

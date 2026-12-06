@@ -1,6 +1,6 @@
 # macOS
 
-iphone-control 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。
+phone-use 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。
 
 ::: info 验证情况
 已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`iphone_list_devices`、`iphone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
@@ -14,24 +14,7 @@ iphone-control 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需
 
 ## 安装
 
-### 一行命令（推荐）
-
-```bash
-curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
-```
-
-它会下载最新版本，用 Python 3 和 OpenSSL 3 验证发行清单签名和安装包 SHA-256，装到 `~/.local/bin/iphone-control`，再装一个 launchd 用户服务（`~/Library/LaunchAgents/io.github.derrors.iphone-control.plist`）。守护进程在登录后自动启动，崩溃后自动重启，读取 `~/.config/iphone-control/env`，日志在 `~/Library/Logs/iphone-control/daemon.log`。给脚本传入 `--version vX.Y.Z` 可指定带 macOS 签名清单的发行版，`--prefix 目录` 可装到 `目录/bin`，`--no-service` 可只装程序。
-
-上游 v0.2.0 的安装和迁移步骤见[旧版脚本说明](../guide/getting-started#legacy-script)。
-
-### Homebrew
-
-```bash
-brew install derrors/tap/iphone-control
-brew services start iphone-control      # 守护进程常驻，登录后自动启动
-```
-
-服务同样读取 `~/.config/iphone-control/env`，日志在 `$(brew --prefix)/var/log/iphone-control.log`。设置模板在 `$(brew --prefix)/opt/iphone-control/share/iphone-control/env.example`。
+本仓库目前不发布 Release，请从源码编译本机命令 `phone-use`。
 
 ### 从源码编译
 
@@ -40,9 +23,9 @@ brew services start iphone-control      # 守护进程常驻，登录后自动�
 ```bash
 xcode-select --install                                         # 已经装过会提示
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh  # 装好后按提示重开终端
-git clone https://github.com/Derrors/iphone-control && cd iphone-control
-cargo install --path apps/iphone-control --locked              # 装到 ~/.cargo/bin/iphone-control
-iphone-control --version
+git clone https://github.com/trash-boy/phone-use && cd phone-use
+cargo install --path apps/phone-use --locked              # 装到 ~/.cargo/bin/phone-use
+phone-use --version
 ```
 
 后台服务由下面的设置引导装好。
@@ -54,34 +37,34 @@ iphone-control --version
 用数据线接上手机，然后：
 
 ```bash
-iphone-control
+phone-use
 ```
 
-第一次运行会一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名安装 WDA）、自动解锁和通知（可选）、注册到 Claude Code 和 Codex。手机上要做的事见[快速开始](../guide/getting-started#first-run)。如果这部手机已经在 Finder 里信任过这台 Mac，配对这一步会直接显示「已配对」。设置好以后再运行 `iphone-control` 只显示状态。
+第一次运行会一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名安装 WDA）、自动解锁和通知（可选）、注册到 Claude Code 和 Codex。手机上要做的事见[快速开始](../guide/getting-started#first-run)。如果这部手机已经在 Finder 里信任过这台 Mac，配对这一步会直接显示「已配对」。设置好以后再运行 `phone-use` 只显示状态。
 
 ### 手动做
 
 引导做的事都能单独做：
 
 ```bash
-iphone-control daemon        # 在一个终端里前台运行守护进程（不装后台服务时）
-iphone-control setup         # 另开一个终端，重走引导，做过的步骤跳过
-iphone-control mcp-config    # 打印注册 MCP 的命令，复制运行即可
+phone-use daemon        # 在一个终端里前台运行守护进程（不装后台服务时）
+phone-use setup         # 另开一个终端，重走引导，做过的步骤跳过
+phone-use mcp-config    # 打印注册 MCP 的命令，复制运行即可
 ```
 
-`mcp-config` 打印的命令形如 `claude mcp add iphone -s user -- /Users/you/.local/bin/iphone-control --socket /Users/you/.local/share/iphone-control/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/iphone-control/bin/iphone-control`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
+`mcp-config` 打印的命令形如 `claude mcp add iphone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/phone-use/bin/phone-use`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
 
 ### 配置
 
-设置在 `~/.config/iphone-control/env`，引导和 `iphone-control setup --reconfigure` 会写好它。手改之后运行 `iphone-control service restart`。变量说明见[配置](../guide/configuration#settings-file)。
+设置在 `~/.config/phone-use/env`，引导和 `phone-use setup --reconfigure` 会写好它。手改之后运行 `phone-use service restart`。变量说明见[配置](../guide/configuration#settings-file)。
 
 ### 保持运行
 
 一行命令、Homebrew 或引导装的后台服务，登录后自动启动守护进程，不用再管：
 
 ```bash
-iphone-control service status     # 服务和守护进程是否在运行
-iphone-control service restart    # 重启，比如改了设置之后
+phone-use service status     # 服务和守护进程是否在运行
+phone-use service restart    # 重启，比如改了设置之后
 ```
 
 Mac 睡眠时守护进程会暂停。长时间无人值守时，在一个终端里运行 `caffeinate -i` 并让它一直开着，防止睡眠。
@@ -95,8 +78,8 @@ Mac 睡眠时守护进程会暂停。长时间无人值守时，在一个终端�
 ## 日常命令
 
 ```bash
-iphone-control status    # 状态、描述文件还剩多久、最近日志
-iphone-control doctor    # 逐层诊断
+phone-use status    # 状态、描述文件还剩多久、最近日志
+phone-use doctor    # 逐层诊断
 ```
 
 看 macOS 系统服务的日志时要写全路径 `/usr/bin/log`：zsh 有一个同名的内置命令 `log`，直接写 `log stream` 会报 `too many arguments`。
@@ -111,24 +94,24 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 升级前先看[更新日志](https://github.com/Derrors/iphone-control/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
 
-受管脚本安装等 AI 任务做完，再运行 `iphone-control update`：作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动，空闲的 MCP 客户端也不用关（它只在调用工具时占着）；在终端里手动开着的 `viewer`、`wda-bridge`、`task run` 要先关掉。Homebrew 安装也可使用这条命令，它会通过对应的 tap 升级磁盘上的程序。`brew services` 在运行的话，升级后会重启它。在 MCP 客户端里重连一次（Claude Code 里运行 `/mcp`），就能用上新版的工具。
+受管脚本安装等 AI 任务做完，再运行 `phone-use update`：作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动，空闲的 MCP 客户端也不用关（它只在调用工具时占着）；在终端里手动开着的 `viewer`、`wda-bridge`、`task run` 要先关掉。Homebrew 安装也可使用这条命令，它会通过对应的 tap 升级磁盘上的程序。`brew services` 在运行的话，升级后会重启它。在 MCP 客户端里重连一次（Claude Code 里运行 `/mcp`），就能用上新版的工具。
 
 源码安装请运行以下命令。
 
 ```bash
-cd iphone-control && git pull
-cargo install --path apps/iphone-control --locked
-iphone-control service restart
+cd phone-use && git pull
+cargo install --path apps/phone-use --locked
+phone-use service restart
 ```
 
 ## 卸载
 
-签名脚本安装的，运行 `sh iphone-control-install.sh --uninstall`，若安装时指定了前缀，传入相同的前缀。v0.2.0 使用[该版本的卸载脚本](../guide/getting-started#legacy-script)。Homebrew：`brew services stop iphone-control && brew uninstall iphone-control`。从源码编译的：`iphone-control service uninstall && cargo uninstall iphone-control`。
+签名脚本安装的，运行 `sh phone-use-install.sh --uninstall`，若安装时指定了前缀，传入相同的前缀。Homebrew：`brew services stop phone-use && brew uninstall phone-use`。从源码编译的：`phone-use service uninstall && cargo uninstall phone-use`。
 
 都会保留数据目录和设置。要彻底删除：
 
 ```bash
-rm -rf ~/.local/share/iphone-control ~/.config/iphone-control   # 会删掉 Apple ID 会话和签好的 WDA
+rm -rf ~/.local/share/phone-use ~/.config/phone-use   # 会删掉 Apple ID 会话和签好的 WDA
 ```
 
 用过 WDA 的话，在手机上删除 WebDriverAgent 这个 App，「VPN 与设备管理」里的描述文件会随它一起消失。
@@ -140,8 +123,8 @@ rm -rf ~/.local/share/iphone-control ~/.config/iphone-control   # 会删掉 Appl
 | 安装 | 一行命令、Homebrew、deb 或从源码编译 | 一行命令、Homebrew 或从源码编译（Apple Silicon 和 Intel 的包） |
 | 常驻 | systemd 用户服务 | launchd 用户服务 |
 | usbmuxd | 系统包，插上手机时由 udev 拉起 | macOS 自带，一直在运行 |
-| 数据目录 | `~/.local/share/iphone-control` | 同左（不是 Mac 习惯的 `~/Library/Application Support`） |
-| 控制接口 | `$XDG_RUNTIME_DIR/iphone-control/ctl.sock` | `~/.local/share/iphone-control/ctl.sock` |
+| 数据目录 | `~/.local/share/phone-use` | 同左（不是 Mac 习惯的 `~/Library/Application Support`） |
+| 控制接口 | `$XDG_RUNTIME_DIR/phone-use/ctl.sock` | `~/.local/share/phone-use/ctl.sock` |
 | 配对记录 | `/var/lib/lockdown` | `/var/db/lockdown`（和 Finder 共用） |
 | 控制台 H.264 画面 | 需安装 `ffmpeg`（优先显卡硬编） | 本程序直调 VideoToolbox，**无需安装 ffmpeg**（仅 HEVC 转码 H.264 需 ffmpeg） |
 | 本机 HTTP 防自控 | 通过 `/proc` 识别调用方进程 | 通过 `libproc` 识别调用方进程 |

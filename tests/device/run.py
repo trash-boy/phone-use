@@ -6,8 +6,8 @@ it with its wall time, and save screenshots.
     python tests/device/run.py '[["iphone_status", {}], ["sleep", 1], ["iphone_screenshot", {}]]'
     python tests/device/run.py --repeat 5 --json new.json     # timings to compare: see compare.py
 
-The MCP server command comes from MCP_CMD (default: `iphone-control mcp`; for a build of your branch use its
-full path, e.g. `target/release/iphone-control mcp`). With MCP_URL set it connects there over HTTP instead (the
+The MCP server command comes from MCP_CMD (default: `phone-use mcp`; for a build of your branch use its
+full path, e.g. `target/release/phone-use mcp`). With MCP_URL set it connects there over HTTP instead (the
 viewer's `/mcp`; MCP_CA trusts its self-signed certificate), see mcp_http.py. Screenshots go to SHOTS_DIR (default: ./shots).
 
 It first asks which device it controls (model, iOS version, screen, native or WDA: the `###` line, which a pull
@@ -49,7 +49,7 @@ async def connect(params: StdioServerParameters):
     """The MCP session: over stdio (MCP_CMD), or at MCP_URL over HTTP (with the task's token, if any)"""
     async with AsyncExitStack() as stack:
         if mcp_http.URL:
-            r, w = await mcp_http.streams(stack, os.environ.get("IPHONE_CONTROL_TASK_TOKEN"))
+            r, w = await mcp_http.streams(stack, os.environ.get("PHONE_USE_TASK_TOKEN"))
         else:
             r, w = await stack.enter_async_context(stdio_client(params))
         yield await stack.enter_async_context(ClientSession(r, w))
@@ -178,7 +178,7 @@ async def main() -> int:
     ap.add_argument("--json", metavar="FILE", help="write the device and every step's time to FILE, for compare.py")
     a = ap.parse_args()
     steps = json.loads(a.steps) if a.steps else None
-    cmd = shlex.split(os.environ.get("MCP_CMD", "iphone-control mcp"))
+    cmd = shlex.split(os.environ.get("MCP_CMD", "phone-use mcp"))
     shots = os.environ.get("SHOTS_DIR", "shots")
     os.makedirs(shots, exist_ok=True)
     # the whole environment: the MCP SDK passes only a few variables by default, and without XDG_RUNTIME_DIR the
@@ -199,7 +199,7 @@ async def main() -> int:
         if not dev.is_expected(d):
             return 1
         if not steps and not (d.w and d.h):
-            print("--- the screen's size is unknown (is the daemon ready? `iphone-control status`)", flush=True)
+            print("--- the screen's size is unknown (is the daemon ready? `phone-use status`)", flush=True)
             print("--- 准备阶段的原始 iphone_status 响应（0×0 摘要也可能仅表示未取得尺寸字段）：\n" + r.last_status, flush=True)
             return 1
         try:

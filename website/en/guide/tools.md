@@ -50,7 +50,7 @@ Details: [Several devices](./multi-device).
 
 ## Developer tools (opt-in)
 
-Set `IPHONE_CONTROL_DEV_TOOLS=1` for the MCP server to get six more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
+Set `PHONE_USE_DEV_TOOLS=1` for the MCP server to get six more tools. They are off by default, so agents that don't need them don't pay for their descriptions.
 
 | Tool | What it does |
 |---|---|
@@ -97,6 +97,6 @@ For devices on WDA only. When WDA can't be reached, screenshots, taps, swipes an
 
 ## In an AI task: `iphone_confirm`
 
-When the agent works in an [AI task](./remote#for-agent-platforms-ai-tasks) (one the control page gave it, or one `task run` started), its tool list has one more, `iphone_confirm`: before paying, deleting, sending a message or changing account or privacy settings it asks you with it and waits for your answer, on the control page or with `iphone-control task approve`/`reject`; when you reject, it stops and doesn't do the step. A task limited to some apps also stops and asks in any other app. While a task runs, other clients can look but not act on the phone.
+When the agent works in an [AI task](./remote#for-agent-platforms-ai-tasks) (one the control page gave it, or one `task run` started), its tool list has one more, `iphone_confirm`: before paying, deleting, sending a message or changing account or privacy settings it asks you with it and waits for your answer, on the control page or with `phone-use task approve`/`reject`; when you reject, it stops and doesn't do the step. A task limited to some apps also stops and asks in any other app. While a task runs, other clients can look but not act on the phone.
 
 All parameters: [docs/tools.md](https://github.com/Derrors/iphone-control/blob/main/docs/tools.md) in the repository.

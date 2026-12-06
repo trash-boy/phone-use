@@ -1,5 +1,5 @@
 //! 守护进程的事件日志（`logs/daemon.log`）：一行一条，带时间，超过 5MB 轮转成 `.1`。
-//! 相当于 toolkit 的 supervisor.log，`iphone-control status` 显示它的最后几行。
+//! 相当于 toolkit 的 supervisor.log，`phone-use status` 显示它的最后几行。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

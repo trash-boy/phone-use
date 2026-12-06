@@ -8,7 +8,7 @@ Set these GitHub Actions **repository variables** before pushing a release tag.
 
 | Variable | Value |
 | --- | --- |
-| `ICTL_UPDATE_PUBLISHER` | Exact, case-sensitive `owner/repo` of this repository. For upstream releases use `Derrors/iphone-control`. A fork uses its own repository name. |
+| `ICTL_UPDATE_PUBLISHER` | Exact, case-sensitive `owner/repo` of this repository. For this repository use `trash-boy/phone-use`; other publishers use their own repository name. |
 | `ICTL_UPDATE_PUBLIC_KEYS` | Comma-separated Ed25519 public keys. Each is the lowercase hex encoding of the raw 32-byte public key. |
 | `ICTL_UPDATE_TAP` | Optional `owner/tap` Homebrew identity. For `owner/tap`, the push target is `owner/homebrew-tap`. Configure the repository-specific write deploy key in the `HOMEBREW_TAP_DEPLOY_KEY` secret. |
 
@@ -26,7 +26,7 @@ The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.
 
 ## Roll out a release
 
-Every stable release signs one manifest per archive and, on Linux, one per Debian package (`iphone-control_X.Y.Z_<arch>.deb.manifest.json` and `.sig`): `iphone-control update` installs a .deb through `sudo apt-get` only after its signature, name, size and SHA-256 match. Any newer signed stable release can be installed from any installed version; there is no rollback command and no per-release compatibility setting (the `ICTL_ROLLBACK_*` variables are gone and can be deleted from the repository settings). An upgrade whose new daemon fails its 60-second health check still puts the old executable back. Archive manifests keep `rollback_compatible: true` and `rollback_from: "0.2.2"` only because 0.2.2's updater refuses a manifest without them (`LEGACY_UPDATER` in `packaging/release.py`).
+Every stable release signs one manifest per archive and, on Linux, one per Debian package (`phone-use_X.Y.Z_<arch>.deb.manifest.json` and `.sig`): `phone-use update` installs a .deb through `sudo apt-get` only after its signature, name, size and SHA-256 match. Any newer signed stable release can be installed from any installed version; there is no rollback command and no per-release compatibility setting (the `ICTL_ROLLBACK_*` variables are gone and can be deleted from the repository settings). An upgrade whose new daemon fails its 60-second health check still puts the old executable back. Archive manifests keep `rollback_compatible: true` and `rollback_from: "0.2.2"` only because 0.2.2's updater refuses a manifest without them (`LEGACY_UPDATER` in `packaging/release.py`).
 
 Set `ICTL_UNATTENDED_TAG` to the same destination tag only after validating patch replacement and recovery without a connected phone, with busy clients, and on the target service managers. Each new tag requires a separate decision.
 
@@ -36,15 +36,15 @@ For key rotation, publish a normally signed release with both the current and ne
 
 ## Bootstrap and migration
 
-Use the standalone `install.sh` **release asset** with Python 3 and OpenSSL 3 on PATH. It embeds the release publisher and its public keys. For a fork, select the fork's Releases page and check that its signing job published an installer and the target's manifest and signature. For example, after upstream publishes its first signed release, the install command is
+Use the standalone `install.sh` **release asset** with Python 3 and OpenSSL 3 on PATH. It embeds the release publisher and its public keys. For a fork, select the fork's Releases page and check that its signing job published an installer and the target's manifest and signature. For example, after this repository publishes a signed `phone-use` release, the install command is
 
 ```sh
-curl -fsSL https://github.com/Derrors/iphone-control/releases/latest/download/install.sh | sh
+curl -fsSL https://github.com/trash-boy/phone-use/releases/latest/download/install.sh | sh
 ```
 
 A custom prefix and an explicit version can be supplied using `sh -s -- --prefix "$HOME/tools" --version v0.2.1`. A version-selected installation records a pin. `--no-service` is available for a manually started daemon. The source-tree script carries no publisher keys.
 
-The installer stores its receipt under `$XDG_CONFIG_HOME/iphone-control/install-receipt.json`, defaulting to `~/.config/iphone-control/install-receipt.json`. It checks the canonical executable path and binary digest before uninstall or delegation to the local updater. Re-running the signed installer on an existing receipted service delegates a normal upgrade to `iphone-control update apply`.
+The installer stores its receipt under `$XDG_CONFIG_HOME/phone-use/install-receipt.json`, defaulting to `~/.config/phone-use/install-receipt.json`. It checks the canonical executable path and binary digest before uninstall or delegation to the local updater. Re-running the signed installer on an existing receipted service delegates a normal upgrade to `phone-use update apply`.
 
 For an older script installation, close clients and stop the daemon, then uninstall its binary and service using the original installation method. Install the signed release at the intended prefix to create the receipt. Keep the existing configuration and device data during migration. Package-managed users continue through their Homebrew tap or Debian package.
 

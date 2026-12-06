@@ -27,4 +27,4 @@ services:
       NO_PROXY: ${NO_PROXY:-localhost,127.0.0.1,::1}
     volumes:
       - /dev/bus/usb:/dev/bus/usb
-      - ${DATA_DIR:-./data}:/var/lib/iphone-control
+      - ${DATA_DIR:-./data}:/var/lib/phone-use

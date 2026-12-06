@@ -71,6 +71,6 @@
   <rect x="24" y="298" width="1152" height="118" rx="14" fill="#fef2f2" stroke="#dc2626" stroke-width="2"/>
   <text x="44" y="328" style="font-size:15px;font-weight:700;fill:#b91c1c">Fail-Closed Lockout (This Device Only)</text>
   <text x="44" y="356" style="font-size:13px;fill:#1f2328">• Keeps the device's record and sends Bark / Telegram alert; never retries a potentially wrong passcode</text>
-  <text x="44" y="382" style="font-size:13px;fill:#59636e">• Recovery: unlock the phone manually → run iphone-control passcode set if changed → explicitly run iphone-control unlock-reset</text>
+  <text x="44" y="382" style="font-size:13px;fill:#59636e">• Recovery: unlock the phone manually → run phone-use passcode set if changed → explicitly run phone-use unlock-reset</text>
   <text x="44" y="405" style="font-size:11px;fill:#59636e">Note: Turn off Settings → StandBy when using auto-unlock (StandBy hides the passcode keypad while charging sideways).</text>
 </svg>

@@ -46,9 +46,9 @@ pub fn certificate_public_key(der: &[u8]) -> Option<Vec<u8>> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SignError {
-    #[error("{}", ictl_l10n::tr!("还没有登录 Apple ID：运行 iphone-control login", "Not signed in to an Apple ID yet: run iphone-control login"))]
+    #[error("{}", ictl_l10n::tr!("还没有登录 Apple ID：运行 phone-use login", "Not signed in to an Apple ID yet: run phone-use login"))]
     NotLoggedIn,
-    #[error("{}", ictl_l10n::trf!("Apple ID 会话已失效，需要重新登录（iphone-control login）：{0}", "The Apple ID session expired; sign in again (iphone-control login): {0}", .0))]
+    #[error("{}", ictl_l10n::trf!("Apple ID 会话已失效，需要重新登录（phone-use login）：{0}", "The Apple ID session expired; sign in again (phone-use login): {0}", .0))]
     SessionInvalid(String),
     #[error("{}", ictl_l10n::trf!("暂时连不上 Anisette 或苹果服务（可稍后重试）：{0}", "Temporarily unable to reach the Anisette or Apple service (retry later): {0}", .0))]
     Transient(String),
@@ -60,10 +60,10 @@ pub enum SignError {
     AccountBusy,
     /// The anisette state was provisioned by an older version, with an address it didn't record, and other instances
     /// share the account: it isn't sent anywhere until the user says where it came from
-    #[error("{}", ictl_l10n::tr!("Anisette 状态的来源未知（旧版本生成的）：运行 iphone-control login --reprovision-anisette 重新生成；确知它就是用现在的地址生成的，也可以 --confirm-anisette-origin", "Where the anisette state came from is unknown (an older version made it): run iphone-control login --reprovision-anisette to make a new one, or --confirm-anisette-origin if you know it was made with the address configured now"))]
+    #[error("{}", ictl_l10n::tr!("Anisette 状态的来源未知（旧版本生成的）：运行 phone-use login --reprovision-anisette 重新生成；确知它就是用现在的地址生成的，也可以 --confirm-anisette-origin", "Where the anisette state came from is unknown (an older version made it): run phone-use login --reprovision-anisette to make a new one, or --confirm-anisette-origin if you know it was made with the address configured now"))]
     AnisetteOriginUnknown,
     /// The anisette state was provisioned with another address than the one configured: never sent to this one
-    #[error("{}", ictl_l10n::trf!("Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：不会发给另一个地址。改回原来的地址，或运行 iphone-control login --reprovision-anisette 用现在的地址重新生成", "The anisette state was made with {recorded}, but {configured} is configured now: it isn't sent to another address. Set the old address again, or run iphone-control login --reprovision-anisette to make a new one with the current address"))]
+    #[error("{}", ictl_l10n::trf!("Anisette 状态是用 {recorded} 生成的，现在配置的是 {configured}：不会发给另一个地址。改回原来的地址，或运行 phone-use login --reprovision-anisette 用现在的地址重新生成", "The anisette state was made with {recorded}, but {configured} is configured now: it isn't sent to another address. Set the old address again, or run phone-use login --reprovision-anisette to make a new one with the current address"))]
     AnisetteOriginMismatch { recorded: String, configured: String },
     /// While this login waited (for a verification code), the same Apple ID was signed in again elsewhere, or the
     /// anisette state changed: its result isn't written over the newer one

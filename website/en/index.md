@@ -4,14 +4,14 @@ layout: home
 hero:
   name: Phone Use
   text: Let AI agents use real phones
-  tagline: iPhone, Android and HarmonyOS behind one gateway and one protocol. Plug the phone into any computer with Chrome and control it from the browser over WebUSB, or run the local iphone-control on Linux or a Mac, and hand it to Claude, Codex and other AI as MCP tools.
+  tagline: iPhone, Android and HarmonyOS behind one gateway and one protocol. Plug the phone into any computer with Chrome and control it from the browser over WebUSB, or run the local phone-use on Linux or a Mac, and hand it to Claude, Codex and other AI as MCP tools.
   image:
     src: /logo.svg
     alt: Phone Use
   actions:
     - theme: brand
       text: What is Phone Use?
-      link: /en/guide/what-is-iphone-control
+      link: /en/guide/what-is-phone-use
     - theme: alt
       text: Getting Started
       link: /en/guide/getting-started
@@ -43,5 +43,5 @@ features:
     details: Bark or Telegram notifications when the phone goes offline, needs its passcode after a reboot, or re-signing fails
   - icon: 📦
     title: One binary
-    details: Written in Rust. Install with one command, Homebrew or a .deb, then run iphone-control and it walks you through setup; or build from source
+    details: Written in Rust. Install with one command, Homebrew or a .deb, then run phone-use and it walks you through setup; or build from source
 ---

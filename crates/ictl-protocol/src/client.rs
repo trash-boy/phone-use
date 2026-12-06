@@ -150,10 +150,10 @@ pub const EXPECT_VIEW: &str = "expect_view";
 pub const TASK: &str = "task";
 /// Request key with the step (from [`Request::TaskStep`]) a request belongs to; see [`as_task`]
 pub const TASK_STEP: &str = "task_step";
-/// The environment variable that hands a task's token to `iphone-control mcp` (and anything else using this crate)
+/// The environment variable that hands a task's token to `phone-use mcp` (and anything else using this crate)
 pub const TASK_TOKEN_ENV: &str = env::TASK_TOKEN;
 /// The HTTP header that does the same for MCP over HTTP (the viewer's `/mcp`), per request
-pub const TASK_TOKEN_HEADER: &str = "iphone-control-task-token";
+pub const TASK_TOKEN_HEADER: &str = "phone-use-task-token";
 
 static PROCESS_TASK: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 

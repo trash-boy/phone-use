@@ -584,7 +584,7 @@ impl Device {
         .await
     }
 
-    /// 经 usbmuxd 直连手机上的 TCP 端口（`iphone-control wda-bridge` 用）
+    /// 经 usbmuxd 直连手机上的 TCP 端口（`phone-use wda-bridge` 用）
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         let dev = limit(ictl_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
             Ok(self.provider.connect(port).await?)

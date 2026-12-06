@@ -84,8 +84,8 @@ jobs:
           python3 -m unittest discover -s tests/device -p 'test_*.py'
       - name: Upstream terminal and viewer smoke tests
         run: |
-          python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
-          node tests/viewer/smoke.mjs --binary target/debug/iphone-control
+          python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
+          node tests/viewer/smoke.mjs --binary target/debug/phone-use
 
   # macOS（Apple Silicon）上能编译、测试通过；格式和平台无关，上面已经查过。Intel Mac 的发布包在同一台机器上交叉编译，
   # 这里也查一遍 x86_64 能编译（只 check，不链接、不跑测试）
@@ -116,11 +116,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: terminal
-      # 只要 iphone-control 和它的测试程序（pty_menu 在里面）
-      - run: cargo build -p iphone-control --all-features --locked
-      - run: cargo test -p iphone-control --all-features --locked --no-run
+      # 只要 phone-use 和它的测试程序（pty_menu 在里面）
+      - run: cargo build -p phone-use --all-features --locked
+      - run: cargo test -p phone-use --all-features --locked --no-run
       - name: Terminal menus (PTY)
-        run: python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
+        run: python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
 
   # 安装方式能用：deb 打得出、装得上；用临时签名发行包校验 install.sh；Homebrew formula 能生成
   packages:
@@ -134,24 +134,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: packages
-      - run: cargo build --release --locked -p iphone-control
+      - run: cargo build --release --locked -p phone-use
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-about@0.9.3
       # 第三方许可证清单（deb 里要带）：依赖里出现白名单（packaging/licenses/about.toml）以外的许可证时失败
-      - run: cargo about generate --locked -m apps/iphone-control/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
       - name: Debian package installs
         run: |
-          cargo deb -p iphone-control --no-build --output dist/iphone-control.deb
+          cargo deb -p phone-use --no-build --output dist/phone-use.deb
           sudo apt-get update
-          sudo apt-get install -y ./dist/iphone-control.deb
-          dpkg -s iphone-control | grep -E '^(Version|Depends):'
-          dpkg -L iphone-control
+          sudo apt-get install -y ./dist/phone-use.deb
+          dpkg -s phone-use | grep -E '^(Version|Depends):'
+          dpkg -L phone-use
           test -x /usr/sbin/usbmuxd
-          test -f /usr/lib/systemd/user/iphone-control.service
-          grep -q '^ExecStart=/usr/bin/iphone-control daemon$' /usr/lib/systemd/user/iphone-control.service
-          iphone-control --version
-          sudo apt-get remove -y iphone-control
+          test -f /usr/lib/systemd/user/phone-use.service
+          grep -q '^ExecStart=/usr/bin/phone-use daemon$' /usr/lib/systemd/user/phone-use.service
+          phone-use --version
+          sudo apt-get remove -y phone-use
       - name: install.sh
         run: |
           shellcheck -s sh install.sh
@@ -159,9 +159,9 @@ jobs:
       - name: Homebrew formula
         run: |
           shellcheck -s sh packaging/homebrew/formula.sh
-          ICTL_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc ddd > iphone-control.rb
-          grep -F "https://github.com/$GITHUB_REPOSITORY/releases/" iphone-control.rb
-          ruby -c iphone-control.rb
+          ICTL_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc ddd > phone-use.rb
+          grep -F "https://github.com/$GITHUB_REPOSITORY/releases/" phone-use.rb
+          ruby -c phone-use.rb
 
   # Cargo.toml 声明的最低版本（rust-version）要真能编译。RUSTUP_TOOLCHAIN overrides
   # rust-toolchain.toml for this job only.

@@ -32,7 +32,7 @@ Scenarios (the numbers are regression cases):
            and says so (#144); a tap right after unlocking isn't swallowed (#127)
 
 `lock` types the saved passcode into the phone. If the passcode saved for this device is not this device's
-(`iphone-control devices` says whether one is saved; `iphone-control passcode set` saves it), the phone counts a
+(`phone-use devices` says whether one is saved; `phone-use passcode set` saves it), the phone counts a
 wrong attempt and automatic unlocking is switched off. Make sure of it, then pass --lock.
 
 Everything else is harmless by design: Home, Clock, Spotlight, scrolling Settings, screenshots. Nothing is sent, bought, deleted or
@@ -474,7 +474,7 @@ async def url(p: Phone):
         check(c, f"#51 iphone_web_targets finds the page, and fast after the first time ({', '.join(f'{t:.2f}' for t in times)} s)",
               not err and "example" in text.lower() and max(times[1:]) < 3, text)
     else:
-        print(f"SKIP [{c}] #51 iphone_web_targets: the developer tools are off (IPHONE_CONTROL_DEV_TOOLS=1)", flush=True)
+        print(f"SKIP [{c}] #51 iphone_web_targets: the developer tools are off (PHONE_USE_DEV_TOOLS=1)", flush=True)
     err, text, _, _ = await p.call("iphone_open_url", {"url": "not a url"})
     check(c, "something that isn't a link is refused", err, text)
     await p.home(c)
@@ -538,7 +538,7 @@ async def main() -> int:
     for n, flag in OPT_IN.items():
         if n in names and not getattr(a, flag[2:]):
             ap.error(f"`{n}` needs {flag}: see --help")
-    cmd = shlex.split(os.environ.get("MCP_CMD", "iphone-control mcp"))
+    cmd = shlex.split(os.environ.get("MCP_CMD", "phone-use mcp"))
     params = StdioServerParameters(command=cmd[0], args=cmd[1:], env=dict(os.environ))
     t0 = time.time()
     async with connect(params) as session:
@@ -548,7 +548,7 @@ async def main() -> int:
         if not dev.is_expected(d):
             return 1
         if not (d.udid and d.w and d.h):
-            print("--- no device ready to test (`iphone-control status`)", flush=True)
+            print("--- no device ready to test (`phone-use status`)", flush=True)
             return 1
         p = Phone(session, d)
         for name in names:

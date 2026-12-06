@@ -1,6 +1,6 @@
 # Security and Privacy
 
-iphone-control is a remote control for a phone: whoever can reach it can do anything the owner can do while the phone is unlocked. Treat the host like the phone itself.
+phone-use is a remote control for a phone: whoever can reach it can do anything the owner can do while the phone is unlocked. Treat the host like the phone itself.
 
 This page has the essentials. What is stored, who can reach it and the details of each risk are in the full [SECURITY.md](https://github.com/Derrors/iphone-control/blob/main/SECURITY.md).
 
@@ -8,7 +8,7 @@ This page has the essentials. What is stored, who can reach it and the details o
 
 - **The data directory** holds the signing key and the Apple ID session (WDA only), and, with auto-unlock on, the passcode in **plain text**. Keep it and its backups as safe as a password. The Apple ID password is never stored. Pairing records aren't in it: the system's usbmuxd keeps them in `/var/lib/lockdown` (Linux) or `/var/db/lockdown` (macOS).
 - **The control socket** is a Unix socket with mode 0600, and whoever can connect to it controls the phone: root on the host and the user the daemon runs as.
-- **Notification keys** are in the settings file `~/.config/iphone-control/env`, mode 0600.
+- **Notification keys** are in the settings file `~/.config/phone-use/env`, mode 0600.
 
 ## Built-in protections
 
@@ -16,14 +16,14 @@ This page has the essentials. What is stored, who can reach it and the details o
 - **No root.** The daemon runs as your regular user, as a per-user service; the install script refuses to run as root.
 - **Auto-unlock is off by default** and disables itself after one wrong attempt.
 - **Developer tools are off by default.**
-- Exact dependency versions. Each release archive and .deb comes with an Ed25519-signed manifest; the installer and `iphone-control update` check its signature, name, size and sha256 before installing, and the WebDriverAgent download is sha256-checked too.
+- Exact dependency versions. Each release archive and .deb comes with an Ed25519-signed manifest; the installer and `phone-use update` check its signature, name, size and sha256 before installing, and the WebDriverAgent download is sha256-checked too.
 
 ## Risks to know about
 
 - **The anisette server (WDA only).** Apple ID logins use a public third-party server by default (`mac-ani.jkcoxson.com`). It never gets your password, but it can see when you log in. To avoid it, run your own [anisette-v3-server](https://github.com/Dadoum/anisette-v3-server) and set `ICTL_ANISETTE_URL`.
 - **Use a dedicated Apple ID (WDA only).** Native control on iOS 27 and later needs no Apple ID. A separate account contains the damage if the host is compromised.
 - **The agent acts with your hands.** It can send messages, buy things and change settings. The server tells agents to ask first for these, but that is an instruction, not enforcement.
-- **The developer tools add risk while they are on.** `iphone_web_eval` runs JavaScript in any inspectable page, Safari tabs included: it can read cookies and `localStorage` and send requests as the logged-in user. `iphone_install_app` accepts any path on the machine that runs the daemon. System logs and crash reports go into the agent's context and can contain private data. The `IPHONE_CONTROL_DEV_TOOLS` switch only decides whether the MCP server offers these tools; it is not a permission boundary. Turn it off when done.
+- **The developer tools add risk while they are on.** `iphone_web_eval` runs JavaScript in any inspectable page, Safari tabs included: it can read cookies and `localStorage` and send requests as the logged-in user. `iphone_install_app` accepts any path on the machine that runs the daemon. System logs and crash reports go into the agent's context and can contain private data. The `PHONE_USE_DEV_TOOLS` switch only decides whether the MCP server offers these tools; it is not a permission boundary. Turn it off when done.
 
 ## Disclaimer
 

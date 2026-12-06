@@ -1,4 +1,4 @@
-//! 守护进程配置：全部来自环境变量（服务从 ~/.config/iphone-control/env 读入，手动运行时由 shell 给），都有默认值。秘密只放文件，不放环境变量以外的地方。
+//! 守护进程配置：全部来自环境变量（服务从 ~/.config/phone-use/env 读入，手动运行时由 shell 给），都有默认值。秘密只放文件，不放环境变量以外的地方。
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -190,11 +190,11 @@ impl Config {
             },
             instance,
             registry,
-            // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/iphone-control）
+            // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/phone-use）
             socket: crate::protocol::default_socket(),
             udid: env(crate::protocol::env::UDID),
             wda_unsigned: env(crate::protocol::env::WDA_UNSIGNED).map(PathBuf::from).unwrap_or_else(|| {
-                let bundled = Path::new("/usr/share/iphone-control/WDA-unsigned.ipa");
+                let bundled = Path::new("/usr/share/phone-use/WDA-unsigned.ipa");
                 if bundled.is_file() { bundled.to_owned() } else { wda_unsigned_cache(data_dir) }
             }),
             ddi_url: env(crate::protocol::env::DDI_URL).unwrap_or_else(|| ictl_device::ddi::DEFAULT_BASE_URL.into()),
@@ -307,8 +307,8 @@ impl Config {
             anyhow::bail!(
                 "{}",
                 ictl_l10n::trf!(
-                    "实例 {} 缺 IPHONE_UDID 或 IPHONE_CONTROL_INSTANCE_ID：命名实例要按它的登记启动（--instance {}）",
-                    "The instance {} has no IPHONE_UDID or IPHONE_CONTROL_INSTANCE_ID: a named instance starts from its registration (--instance {})",
+                    "实例 {} 缺 IPHONE_UDID 或 PHONE_USE_INSTANCE_ID：命名实例要按它的登记启动（--instance {}）",
+                    "The instance {} has no IPHONE_UDID or PHONE_USE_INSTANCE_ID: a named instance starts from its registration (--instance {})",
                     name,
                     name
                 )
@@ -612,7 +612,7 @@ mod tests {
     fn a_first_start_makes_the_data_directory_and_above() {
         let root = std::env::temp_dir().join(format!("ictl-config-cold-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let data = root.join("new/share/iphone-control");
+        let data = root.join("new/share/phone-use");
         let cfg = Config::from_env(&data);
         cfg.prepare_dirs().unwrap();
         for d in ["secrets", "logs", "account", "wda", "ddi"] {

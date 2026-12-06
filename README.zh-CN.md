@@ -4,7 +4,7 @@
   </a>
 
   <p align="center">
-    让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机。手机插在任何装了 Chrome 的电脑上，在浏览器里直接控制；也可以在 Linux 或 Mac 上运行本机版 <code>iphone-control</code>。一个网关、一套协议，以 MCP 工具交给 Claude、Codex 等任何 AI。
+    让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机。手机插在任何装了 Chrome 的电脑上，在浏览器里直接控制；也可以在 Linux 或 Mac 上运行本机版 <code>phone-use</code>。一个网关、一套协议，以 MCP 工具交给 Claude、Codex 等任何 AI。
   </p>
 
   <p align="center">
@@ -18,7 +18,7 @@
   <p align="center">
     <a href="#浏览器路线"><strong>🌐 浏览器路线</strong></a>
     &nbsp;·&nbsp;
-    <a href="#本机路线iphone-control"><strong>💻 本机路线</strong></a>
+    <a href="#本机路线phone-use"><strong>💻 本机路线</strong></a>
     &nbsp;·&nbsp;
     <a href="docs/v2-browser-stack.md">📐 架构</a>
     &nbsp;·&nbsp;
@@ -43,7 +43,7 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 | 路线 | 设备代码在哪运行 | 支持的手机 | 适合 |
 | --- | --- | --- | --- |
 | **浏览器路线** | Chrome 标签页里，Rust 编译成 WebAssembly；手机接在这台电脑的 USB 上（WebUSB） | iPhone / iPad、安卓、鸿蒙 NEXT | 手机插在任何电脑上，电脑上什么都不用装；远程 AI 经网关的 MCP 接入 |
-| **本机路线**（`iphone-control`） | 手机所接的 Linux 或 Mac 上的常驻守护进程 | iPhone / iPad | 单机、无人值守，本机 AI 客户端经 stdio 接入 |
+| **本机路线**（`phone-use`） | 手机所接的 Linux 或 Mac 上的常驻守护进程 | iPhone / iPad（安卓和 HarmonyOS NEXT：开发中） | 单机、无人值守，本机 AI 客户端经 stdio 接入 |
 
 ## 浏览器路线
 
@@ -79,9 +79,9 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 
 要求：Chrome 或 Edge（Safari、Firefox 不支持 WebUSB）和能传数据的线。目前在 macOS 上开发和测试；Windows 上安卓装好厂商的 USB 调试驱动应该可用，iPhone 需要把苹果驱动换成 WinUSB，尚未验证。网关的运行与部署见 [browser-control/README.md](browser-control/README.md)，设计与线协议见 [docs/v2-browser-stack.md](docs/v2-browser-stack.md)。
 
-## 本机路线：iphone-control
+## 本机路线：phone-use
 
-最早的命令行路线。命令仍叫 `iphone-control`，配置和数据仍在 `~/.config/iphone-control` 和 `~/.local/share/iphone-control`。
+配置保存在 `~/.config/phone-use`，数据保存在 `~/.local/share/phone-use`。
 
 本机路线分三层，核心是设备控制：
 
@@ -102,7 +102,7 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="website/public/architecture-zh-dark.svg">
-    <img src="website/public/architecture-zh-light.svg" alt="架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行" width="900">
+    <img src="website/public/architecture-zh-light.svg" alt="架构：AI 客户端经 stdio 调用 phone-use mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行" width="900">
   </picture>
 </p>
 
@@ -139,41 +139,25 @@ Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`i
 
 需要一部 iPhone 或 iPad（推荐 iOS 27 及以上，iOS 17 起都能用）和能**传数据**的线，以及一台 Mac（macOS 11 及以上，Apple Silicon 或 Intel）或一台 Linux 机器。iOS 26 及以下还要一个免费 Apple ID（建议专门注册一个），用来给 WebDriverAgent 签名。
 
-**macOS 或 Linux，一行命令安装**
-
-以下安装的是上游 Derrors/iphone-control 的发行版；本仓库不发布 Release，要用本仓库的版本请[从源码编译](website/deploy/source.md)。
+**从本仓库编译本机命令**（需 Rust 1.89+ 和 C 编译器；Linux 还需安装系统的 usbmuxd）：
 
 ```bash
-curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+cargo install --path apps/phone-use --locked
 ```
 
-安装器会下载适合这台机器的版本，用 Python 3 和 OpenSSL 3 验证发行清单签名和安装包 SHA-256，把 `iphone-control` 装到 `~/.local/bin`，并把守护进程装成登录后自动启动的用户服务（macOS 用 launchd，Linux 用 systemd）。以普通用户运行。受管服务用 `iphone-control update` 升级，用 `sh iphone-control-install.sh --uninstall` 卸载，数据保留。国内网络下载 Release 慢的话，先在终端里设好 `HTTPS_PROXY` 再运行。
-
-上游 v0.2.0 发布时还没有签名安装器。安装该版本，或从已有的脚本安装迁移，请按 [v0.2.0 安装与迁移说明](website/guide/getting-started.md#legacy-script)操作。
-
-**或者用包管理器**
-
-```bash
-# macOS 或 Linux（Homebrew）
-brew install derrors/tap/iphone-control && brew services start iphone-control
-
-# Debian 12+ / Ubuntu 22.04+：从 Releases 下载 .deb（amd64 或 arm64），会自动装上 usbmuxd
-sudo apt install ./iphone-control_<版本>_amd64.deb && systemctl --user enable --now iphone-control
-```
-
-Linux 上要用系统的 usbmuxd（`sudo apt install usbmuxd`，.deb 会自动装上）。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。
+本仓库目前不发布 Release，详见[从源码编译](website/deploy/source.md)。
 
 **装好以后，各系统都一样**
 
 用数据线接好手机，运行：
 
 ```bash
-iphone-control
+phone-use
 ```
 
-第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `iphone-control` 只显示状态。
+第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `phone-use` 只显示状态。
 
-然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。想在浏览器里看着手机，可以运行 `iphone-control viewer` 打开浏览器里的控制台（http://127.0.0.1:8200，用 `iphone-control viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code 或 Codex；局域网和别的机器也能用，见[控制台与远程使用](website/guide/remote.md)。
+然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。想在浏览器里看着手机，可以运行 `phone-use viewer` 打开浏览器里的控制台（http://127.0.0.1:8200，用 `phone-use viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code 或 Codex；局域网和别的机器也能用，见[控制台与远程使用](website/guide/remote.md)。
 
 更多：[分步指南](website/guide/getting-started.md) · [从源码编译](website/deploy/source.md) · [macOS 指南](website/deploy/macos.md) · [其他 MCP 客户端](website/guide/mcp-clients.md)
 
@@ -196,11 +180,11 @@ iphone-control
 | `iphone_list_devices` | 列出 USB 上接着的 iPhone/iPad，标出正在控制哪台 |
 | `iphone_select_device` | 改为控制另一台，或改回自动选 |
 
-设 `IPHONE_CONTROL_DEV_TOOLS=1` 增加 6 个[开发者工具](docs/tools.md#developer-tools-opt-in)（英文）：日志、崩溃报告、安装和卸载 App，以及 Web Inspector 的两个工具（列出网页、在网页里执行 JavaScript）。默认关闭，开启前先看[安全说明](SECURITY.md#developer-tools)（英文）。
+设 `PHONE_USE_DEV_TOOLS=1` 增加 6 个[开发者工具](docs/tools.md#developer-tools-opt-in)（英文）：日志、崩溃报告、安装和卸载 App，以及 Web Inspector 的两个工具（列出网页、在网页里执行 JavaScript）。默认关闭，开启前先看[安全说明](SECURITY.md#developer-tools)（英文）。
 
 操作类工具可以带 `then: "elements" | "screenshot"`，顺带返回操作后的界面。截图的像素就是点击坐标，agent 看到哪里就能点哪里。游戏、地图、视频自己绘制界面，没有元素树，只能看截图按坐标操作。完整参数见 [docs/tools.md](docs/tools.md)（英文）。
 
-工具说明和结果、命令行输出、日志默认是简体中文；设 `IPHONE_CONTROL_LANG=en` 改成英文（见[配置](website/guide/configuration.md)）。
+工具说明和结果、命令行输出、日志默认是简体中文；设 `PHONE_USE_LANG=en` 改成英文（见[配置](website/guide/configuration.md)）。
 
 ### 常用命令
 
@@ -231,17 +215,17 @@ iphone-control
 
 全部命令和参数见[命令行](website/guide/cli.md)。
 
-运行 `iphone-control update` 检查最新稳定版。有新版时，受管服务安装签名更新，Homebrew 安装通过原来的 tap 升级，Debian 软件包通过 apt 升级。版本已是最新时会直接提示。源码安装请按[源码升级说明](website/deploy/source.md#升级)操作。
+运行 `phone-use update` 检查最新稳定版。有新版时，受管服务安装签名更新，Homebrew 安装通过原来的 tap 升级，Debian 软件包通过 apt 升级。版本已是最新时会直接提示。源码安装请按[源码升级说明](website/deploy/source.md#升级)操作。
 
-只想检查版本，可打开 Viewer 的「关于与更新」，或运行 `iphone-control update check --json`。受管服务可用 `iphone-control update policy auto-patch` 开启空闲时自动安装签名补丁，用 `iphone-control update policy notify` 改回只检查。升级前请阅读[更新日志](CHANGELOG.zh-CN.md)。
+只想检查版本，可打开 Viewer 的「关于与更新」，或运行 `phone-use update check --json`。受管服务可用 `phone-use update policy auto-patch` 开启空闲时自动安装签名补丁，用 `phone-use update policy notify` 改回只检查。升级前请阅读[更新日志](CHANGELOG.zh-CN.md)。
 
-卸载：`sh iphone-control-install.sh --uninstall`、`brew uninstall iphone-control` 或 `sudo apt remove iphone-control`，数据保留。设置在 `~/.config/iphone-control/env`，由设置引导写好；手改后运行 `iphone-control service restart`，见[配置说明](website/guide/configuration.md)。所有状态都在 `~/.local/share/iphone-control`：Apple ID 会话和签名私钥，开启自动解锁时还有锁屏密码。**要备份，不要提交或分享。**
+源码安装用 `phone-use service uninstall` 和 `cargo uninstall phone-use` 卸载，数据保留。设置在 `~/.config/phone-use/env`，由设置引导写好；手改后运行 `phone-use service restart`，见[配置说明](website/guide/configuration.md)。所有状态都在 `~/.local/share/phone-use`：Apple ID 会话和签名私钥，开启自动解锁时还有锁屏密码。**要备份，不要提交或分享。**
 
 ## 文档
 
 | | |
 | --- | --- |
-| 入门 | [什么是 Phone Use](website/guide/what-is-iphone-control.md) · [限制](website/guide/what-is-iphone-control.md#限制) · [快速开始](website/guide/getting-started.md) · [接入 AI 客户端](website/guide/mcp-clients.md) · [工具一览](website/guide/tools.md) |
+| 入门 | [什么是 Phone Use](website/guide/what-is-phone-use.md) · [限制](website/guide/what-is-phone-use.md#限制) · [快速开始](website/guide/getting-started.md) · [接入 AI 客户端](website/guide/mcp-clients.md) · [工具一览](website/guide/tools.md) |
 | 使用 | [配置](website/guide/configuration.md) · [命令行](website/guide/cli.md) · [多台设备](website/guide/multi-device.md) · [通知](website/guide/notifications.md) · [自动解锁](website/guide/auto-unlock.md) · [控制台与远程使用](website/guide/remote.md) |
 | 安装 | [安装](website/guide/getting-started.md#install) · [从源码编译](website/deploy/source.md) · [macOS](website/deploy/macos.md) · [数据与备份](website/deploy/backup.md) |
 | 问题 | [常见问题](website/troubleshoot/faq.md) · [排错（英文）](docs/troubleshooting.md) · [Issues](https://github.com/trash-boy/phone-use/issues) |

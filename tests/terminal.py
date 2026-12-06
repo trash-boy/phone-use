@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline menu regression on Linux/macOS; only Python's standard library.
 
-python3 tests/terminal.py --binary target/debug/iphone-control \
+python3 tests/terminal.py --binary target/debug/phone-use \
     --test-dir target/debug/deps
 
 Run cargo test --workspace --all-features --locked first (or use --no-run).
@@ -159,7 +159,7 @@ MENU_TEST = "guide::terminal::tests::pty_menu"
 
 def discover_test_binary(directory, env):
     candidates = sorted(
-        (path for path in directory.glob("iphone_control-*")
+        (path for path in directory.glob("phone_use-*")
          if path.is_file() and os.access(path, os.X_OK)),
         key=lambda path: path.stat().st_mtime_ns, reverse=True,
     )
@@ -192,7 +192,7 @@ def main():
         env = dict(os.environ, HOME=str(root), XDG_CONFIG_HOME=str(root / "config"),
                    XDG_DATA_HOME=str(root / "data"), XDG_CACHE_HOME=str(root / "cache"),
                    XDG_RUNTIME_DIR=str(root / "runtime"),
-                   IPHONE_CONTROL_LANG="en", TERM="xterm-256color", NO_COLOR="1")
+                   PHONE_USE_LANG="en", TERM="xterm-256color", NO_COLOR="1")
         if args.test_dir:
             try:
                 args.test_binary = discover_test_binary(args.test_dir, env)
@@ -230,9 +230,9 @@ def main():
                     session.close()
             # Language and proxy are saved together before daemon restart.
             # Cancelling proxy must leave both settings and setup-done untouched.
-            settings = root / "config" / "iphone-control" / "env"
+            settings = root / "config" / "phone-use" / "env"
             settings.parent.mkdir(parents=True, exist_ok=True)
-            settings.write_text("IPHONE_CONTROL_LANG=zh\n")
+            settings.write_text("PHONE_USE_LANG=zh\n")
             before = settings.read_bytes()
             marker = settings.with_name("setup-done")
             assert not marker.exists()

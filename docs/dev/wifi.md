@@ -6,7 +6,7 @@
 
 要做的：
 
-- 已经用 USB 配对过的手机，在主机上为它打开 Wi-Fi 控制（`iphone-control wifi on`），之后拔掉线，全部工具照常可用：截图、读界面、点击、输入、启动 App、控制台画面、AI 任务。
+- 已经用 USB 配对过的手机，在主机上为它打开 Wi-Fi 控制（`phone-use wifi on`），之后拔掉线，全部工具照常可用：截图、读界面、点击、输入、启动 App、控制台画面、AI 任务。
 - 同一台手机 USB 和 Wi-Fi 都在时用 USB。拔线换到 Wi-Fi、插线换回 USB，不用重启守护进程、不用重新注册 MCP，控制台页面不用刷新。
 - 一次只控制一台（D11）不变；没打开 Wi-Fi 控制的手机，在局域网里出现了也不理。
 
@@ -123,9 +123,9 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 ### 5.3 命令、协议、显示
 
-- `iphone-control wifi on [设备]`：要求这台正在经 USB 连接、已配对、开发者模式已开。在手机上打开 `EnableWifiConnections`，把 UDID 加进 `wifi_udids`。手机拒绝写入时提示在 Finder 里勾选「在 Wi-Fi 网络中显示此 iPhone」。
-- `iphone-control wifi off [设备]`：从 `wifi_udids` 去掉（手机不在也能做），手机在 USB 上时顺带把开关关掉。正在经 Wi-Fi 控制它时马上断开。
-- `iphone-control wifi`：列出每台打开了 Wi-Fi 控制的手机、现在看不看得到、经哪条线。
+- `phone-use wifi on [设备]`：要求这台正在经 USB 连接、已配对、开发者模式已开。在手机上打开 `EnableWifiConnections`，把 UDID 加进 `wifi_udids`。手机拒绝写入时提示在 Finder 里勾选「在 Wi-Fi 网络中显示此 iPhone」。
+- `phone-use wifi off [设备]`：从 `wifi_udids` 去掉（手机不在也能做），手机在 USB 上时顺带把开关关掉。正在经 Wi-Fi 控制它时马上断开。
+- `phone-use wifi`：列出每台打开了 Wi-Fi 控制的手机、现在看不看得到、经哪条线。
 - 协议（向后兼容，D10、D12）：新请求 `Wifi { udid, on }`、`WifiList`；`Snapshot` 加可选字段 `link`（`usb`/`wifi`）、`handoff`（正在换线）；`ListDevices` 的结构化数据每项加 `links`。旧客户端忽略新字段。MCP 工具不增不改，只把说明里的「通过 USB 连接」改成「通过 USB 或 Wi-Fi 连接」。
 - `status`、`devices`、控制台标明线路：`经 Wi-Fi`、`USB（Wi-Fi 也可用）`。
 - `doctor`：只经 Wi-Fi 连着时「USB 上没有手机」不算错误；另查 `wifi_udids` 里的手机：usbmuxd 列没列出网络项、手机上的开关、TLS 校验是否通过、保活是否正常。usbmuxd 长时间列不出一台确实在网的手机时，提示用户可以重启 usbmuxd（守护进程不替用户重启，D5）。

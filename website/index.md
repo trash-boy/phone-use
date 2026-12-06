@@ -4,14 +4,14 @@ layout: home
 hero:
   name: Phone Use
   text: 让 AI agent 操作真实的手机
-  tagline: iPhone、安卓、鸿蒙，一个网关、一套协议。手机插在任何装了 Chrome 的电脑上，浏览器经 WebUSB 直接控制；也可以在 Linux 或 Mac 上运行本机版 iphone-control。以 MCP 工具交给 Claude、Codex 等 AI。
+  tagline: iPhone、安卓、鸿蒙，一个网关、一套协议。手机插在任何装了 Chrome 的电脑上，浏览器经 WebUSB 直接控制；也可以在 Linux 或 Mac 上运行本机版 phone-use。以 MCP 工具交给 Claude、Codex 等 AI。
   image:
     src: /logo.svg
     alt: Phone Use
   actions:
     - theme: brand
       text: 什么是 Phone Use？
-      link: /guide/what-is-iphone-control
+      link: /guide/what-is-phone-use
     - theme: alt
       text: 快速开始
       link: /guide/getting-started
@@ -43,5 +43,5 @@ features:
     details: 手机离线、重启后要输密码、重签失败时，经 Bark 或 Telegram 推送
   - icon: 📦
     title: 一个二进制
-    details: Rust 编写。一行命令、Homebrew 或 deb 包安装，运行 iphone-control 一步步带你设置好；也可以从源码编译
+    details: Rust 编写。一行命令、Homebrew 或 deb 包安装，运行 phone-use 一步步带你设置好；也可以从源码编译
 ---

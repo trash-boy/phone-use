@@ -230,7 +230,7 @@ impl Daemon {
                 if g.dev.device_profile == DeviceProfile::Missing {
                     // 自动重签不替没装过的手机注册设备（占 Apple ID 的设备名额），交给用户决定
                     return Ok(
-                        ictl_l10n::tr!("这台手机上没有装当前 Apple ID 签的 WDA,不自动重签;要装就运行 iphone-control setup", "No WDA signed by the current Apple ID on this phone, not re-signing automatically; run iphone-control setup to install it").into()
+                        ictl_l10n::tr!("这台手机上没有装当前 Apple ID 签的 WDA,不自动重签;要装就运行 phone-use setup", "No WDA signed by the current Apple ID on this phone, not re-signing automatically; run phone-use setup to install it").into()
                     );
                 }
                 if let Some(left) = g.dev.device_profile.left(&g.persisted)
@@ -245,8 +245,8 @@ impl Daemon {
             }
             if g.resigning {
                 return Ok(ictl_l10n::tr!(
-                    "正在重签,稍后用 iphone-control status 查看结果",
-                    "Re-signing, check the result later with iphone-control status"
+                    "正在重签,稍后用 phone-use status 查看结果",
+                    "Re-signing, check the result later with phone-use status"
                 )
                 .into());
             }
@@ -263,12 +263,8 @@ impl Daemon {
             }
             // held until the result is written: a switch doesn't wait for a re-signing, it is refused meanwhile
             let pass = self.gate.admit(Some(crate::admission::Long::Resign))?;
-            let name = g
-                .info
-                .as_ref()
-                .map(|i| i.name.clone())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "iphone-control".into());
+            let name =
+                g.info.as_ref().map(|i| i.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "phone-use".into());
             g.resigning = true;
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
             (device, name, pass)

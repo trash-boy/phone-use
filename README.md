@@ -4,7 +4,7 @@
   </a>
 
   <p align="center">
-    Let an AI agent operate a real iPhone, Android or HarmonyOS phone. Plug the phone into any computer with Chrome and control it from the browser, or run the local <code>iphone-control</code> on Linux or a Mac. One gateway, one protocol, MCP tools for Claude, Codex and any other AI.
+    Let an AI agent operate a real iPhone, Android or HarmonyOS phone. Plug the phone into any computer with Chrome and control it from the browser, or run the local <code>phone-use</code> on Linux or a Mac. One gateway, one protocol, MCP tools for Claude, Codex and any other AI.
   </p>
 
   <p align="center">
@@ -18,7 +18,7 @@
   <p align="center">
     <a href="#browser-route"><strong>🌐 Browser route</strong></a>
     &nbsp;·&nbsp;
-    <a href="#local-route-iphone-control"><strong>💻 Local route</strong></a>
+    <a href="#local-route-phone-use"><strong>💻 Local route</strong></a>
     &nbsp;·&nbsp;
     <a href="docs/v2-browser-stack.md">📐 Architecture</a>
     &nbsp;·&nbsp;
@@ -43,7 +43,7 @@ There are two routes to a phone:
 | Route | Where the device code runs | Phones | Good for |
 | --- | --- | --- | --- |
 | **Browser route** | In a Chrome tab, compiled from Rust to WebAssembly; the phone is on the tab's USB (WebUSB) | iPhone / iPad, Android, HarmonyOS NEXT | A phone on any computer, nothing installed on it; remote AI agents through the gateway's MCP |
-| **Local route** (`iphone-control`) | A daemon on the Linux or Mac machine the phone is plugged into | iPhone / iPad | One machine, unattended, local AI clients over stdio |
+| **Local route** (`phone-use`) | A daemon on the Linux or Mac machine the phone is plugged into | iPhone / iPad (Android and HarmonyOS NEXT: in progress) | One machine, unattended, local AI clients over stdio |
 
 ## Browser route
 
@@ -79,9 +79,9 @@ For HarmonyOS NEXT nothing is installed on the computer: no DevEco Studio and no
 
 Requirements: Chrome or Edge (Safari and Firefox have no WebUSB) and a data cable. Developed and tested on macOS; on Windows an Android phone should work with its vendor's USB debugging driver, and iPhones need a WinUSB driver in place of Apple's, which hasn't been verified yet. Running and deploying the gateway: [browser-control/README.md](browser-control/README.md); design and wire protocol: [docs/v2-browser-stack.md](docs/v2-browser-stack.md).
 
-## Local route: iphone-control
+## Local route: phone-use
 
-The original command-line route. The command is still called `iphone-control`, and its settings and data still live under `~/.config/iphone-control` and `~/.local/share/iphone-control`.
+Settings live under `~/.config/phone-use` and data under `~/.local/share/phone-use`.
 
 The local route has three layers, and device control is the core:
 
@@ -102,7 +102,7 @@ Device control has two routes, picked by iOS version:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="website/public/architecture-dark.svg">
-    <img src="website/public/architecture-light.svg" alt="Architecture: AI clients use iphone-control mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed" width="900">
+    <img src="website/public/architecture-light.svg" alt="Architecture: AI clients use phone-use mcp over stdio, and the optional control page serves browsers and remote agents over HTTPS; both talk to the daemon over a Unix socket. The daemon is the core: it drives the iPhone or iPad over USB, natively on iOS 27 and later and through WebDriverAgent on iOS 17–26, and keeps running with the control page closed" width="900">
   </picture>
 </p>
 
@@ -140,39 +140,25 @@ Device control has two routes, picked by iOS version:
 You need an iPhone or iPad (iOS 27+ recommended, iOS 17+ supported) connected by a **data** cable, and a Mac (macOS 11+, Apple Silicon or Intel) or a Linux machine. On iOS 26 and earlier you also need a free Apple ID (use a dedicated one) to sign WebDriverAgent.
 
 
-**macOS or Linux, one command** (installs the upstream Derrors/iphone-control release; this repository publishes no releases, [build from source](website/en/deploy/source.md) for its version)
+**Build the local command from this repository** (Rust 1.89+ and a C compiler; on Linux also install the system usbmuxd):
 
 ```bash
-curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+cargo install --path apps/phone-use --locked
 ```
 
-It downloads the release for your machine, verifies the Ed25519 release manifest and archive SHA-256 (Python 3 and OpenSSL 3 required), installs `iphone-control` into `~/.local/bin` and runs the daemon as a per-user service that starts at login (launchd on macOS, systemd on Linux). Run it as your regular user. Use `iphone-control update` to upgrade this managed service. Running `sh iphone-control-install.sh --uninstall` removes it and keeps your data.
-
-Upstream v0.2.0 predates the signed installer. To install that release or migrate an existing script installation, follow the [v0.2.0 instructions](website/en/guide/getting-started.md#legacy-script).
-
-**Or with a package manager**
-
-```bash
-# macOS or Linux (Homebrew)
-brew install derrors/tap/iphone-control && brew services start iphone-control
-
-# Debian 12+ / Ubuntu 22.04+: the .deb from Releases (amd64 or arm64), pulls in usbmuxd
-sudo apt install ./iphone-control_<version>_amd64.deb && systemctl --user enable --now iphone-control
-```
-
-On Linux the system usbmuxd is needed (`sudo apt install usbmuxd`; the .deb brings it). Intel Mac packages come with 0.2.14 and later; they are cross-compiled on Apple Silicon and were only tested under Rosetta, not yet on a real Intel Mac.
+This repository currently publishes no releases. See [build from source](website/en/deploy/source.md).
 
 **Then, on every system**
 
 Connect the phone with the cable and run:
 
 ```bash
-iphone-control
+phone-use
 ```
 
-The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, and registering with Claude Code and Codex. Do what it asks on the phone. Steps already done are skipped; afterwards, `iphone-control` just shows the status.
+The first time, it walks you through setup in the terminal, one step at a time: language, proxy, the background service, pairing, Developer Mode (and on iOS 26 and earlier, Apple ID and signing and installing WebDriverAgent), the optional auto-unlock and notifications, and registering with Claude Code and Codex. Do what it asks on the phone. Steps already done are skipped; afterwards, `phone-use` just shows the status.
 
-Then open a new Claude Code or Codex session and ask, for example, *“Open Clock, switch to the stopwatch and start it.”* That is device control, complete; the control page is optional. To watch the phone in a browser, run `iphone-control viewer` for the control page in the browser (http://127.0.0.1:8200; log in with the link `iphone-control viewer token` prints), where you can act on the live screen and hand tasks to a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](website/en/guide/remote.md).
+Then open a new Claude Code or Codex session and ask, for example, *“Open Clock, switch to the stopwatch and start it.”* That is device control, complete; the control page is optional. To watch the phone in a browser, run `phone-use viewer` for the control page in the browser (http://127.0.0.1:8200; log in with the link `phone-use viewer token` prints), where you can act on the live screen and hand tasks to a local Claude Code or Codex; it works from the local network and other machines too, see [Viewer and Remote Use](website/en/guide/remote.md).
 
 More: [step-by-step guide](website/en/guide/getting-started.md) · [build from source](website/en/deploy/source.md) · [macOS guide](website/en/deploy/macos.md) · [other MCP clients](website/en/guide/mcp-clients.md).
 
@@ -195,11 +181,11 @@ More: [step-by-step guide](website/en/guide/getting-started.md) · [build from s
 | `iphone_list_devices` | Every iPhone/iPad on USB; marks the one being controlled |
 | `iphone_select_device` | Switch to another device, or back to automatic choice |
 
-`IPHONE_CONTROL_DEV_TOOLS=1` adds six opt-in [developer tools](docs/tools.md#developer-tools-opt-in): logs, crash reports, installing and removing apps, and two for Web Inspector (list web pages, run JavaScript in them). They are off by default; read the [security notes](SECURITY.md#developer-tools) before turning them on.
+`PHONE_USE_DEV_TOOLS=1` adds six opt-in [developer tools](docs/tools.md#developer-tools-opt-in): logs, crash reports, installing and removing apps, and two for Web Inspector (list web pages, run JavaScript in them). They are off by default; read the [security notes](SECURITY.md#developer-tools) before turning them on.
 
 Action tools accept `then: "elements" | "screenshot"` to return the screen after the action. Screenshot pixels are tap coordinates, so the agent can tap what it sees. Games, maps and video players draw their own UI and have no element tree — use screenshots and coordinates there. Full parameters: [docs/tools.md](docs/tools.md).
 
-Tool texts, results, CLI output and logs are in Simplified Chinese by default; set `IPHONE_CONTROL_LANG=en` for English ([configuration](website/en/guide/configuration.md)).
+Tool texts, results, CLI output and logs are in Simplified Chinese by default; set `PHONE_USE_LANG=en` for English ([configuration](website/en/guide/configuration.md)).
 
 ### Everyday Commands
 
@@ -230,17 +216,17 @@ Tool texts, results, CLI output and logs are in Simplified Chinese by default; s
 
 All commands and options: [CLI reference](website/en/guide/cli.md).
 
-Run `iphone-control update` to check for a stable release. When an upgrade is available, it uses the signed update for a managed service, Homebrew for a tap installation, or apt for a Debian package. It reports when you're up to date. Source installations follow the [source upgrade instructions](website/en/deploy/source.md#upgrade).
+Run `phone-use update` to check for a stable release. When an upgrade is available, it uses the signed update for a managed service, Homebrew for a tap installation, or apt for a Debian package. It reports when you're up to date. Source installations follow the [source upgrade instructions](website/en/deploy/source.md#upgrade).
 
-To check versions, open **About & updates** in Viewer or run `iphone-control update check --json`. Managed services can opt in to signed patches while idle with `iphone-control update policy auto-patch`. Use `iphone-control update policy notify` to return to checks only. Read the [upgrade notes](CHANGELOG.md) before upgrading.
+To check versions, open **About & updates** in Viewer or run `phone-use update check --json`. Managed services can opt in to signed patches while idle with `phone-use update policy auto-patch`. Use `phone-use update policy notify` to return to checks only. Read the [upgrade notes](CHANGELOG.md) before upgrading.
 
-Uninstall with `sh iphone-control-install.sh --uninstall`, `brew uninstall iphone-control` or `sudo apt remove iphone-control`; your data stays. Settings live in `~/.config/iphone-control/env`: the guide writes it, and after editing it by hand run `iphone-control service restart` — see [configuration](website/en/guide/configuration.md). All state lives in `~/.local/share/iphone-control`: the Apple ID session and signing key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
+For a source install, uninstall with `phone-use service uninstall` followed by `cargo uninstall phone-use`; your data stays. Settings live in `~/.config/phone-use/env`: the guide writes it, and after editing it by hand run `phone-use service restart` — see [configuration](website/en/guide/configuration.md). All state lives in `~/.local/share/phone-use`: the Apple ID session and signing key, and the passcode if auto-unlock is on. **Back it up; never commit or share it.**
 
 ## Documentation
 
 | | |
 | --- | --- |
-| Guide | [What is Phone Use](website/en/guide/what-is-iphone-control.md) · [Limitations](website/en/guide/what-is-iphone-control.md#limitations) · [Getting started](website/en/guide/getting-started.md) · [AI clients](website/en/guide/mcp-clients.md) · [Tools](website/en/guide/tools.md) |
+| Guide | [What is Phone Use](website/en/guide/what-is-phone-use.md) · [Limitations](website/en/guide/what-is-phone-use.md#limitations) · [Getting started](website/en/guide/getting-started.md) · [AI clients](website/en/guide/mcp-clients.md) · [Tools](website/en/guide/tools.md) |
 | Usage | [Configuration](website/en/guide/configuration.md) · [CLI](website/en/guide/cli.md) · [Several devices](website/en/guide/multi-device.md) · [Notifications](website/en/guide/notifications.md) · [Auto-unlock](website/en/guide/auto-unlock.md) · [Viewer and remote use](website/en/guide/remote.md) |
 | Deployment | [Install](website/en/guide/getting-started.md#install) · [Build from source](website/en/deploy/source.md) · [macOS](website/en/deploy/macos.md) · [Data and backups](website/en/deploy/backup.md) |
 | Problems | [FAQ](website/en/troubleshoot/faq.md) · [Troubleshooting](docs/troubleshooting.md) · [Issues](https://github.com/trash-boy/phone-use/issues) |

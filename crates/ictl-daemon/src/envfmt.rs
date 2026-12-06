@@ -1,4 +1,4 @@
-//! The `KEY=value` format of the settings files (`~/.config/iphone-control/env` and the instance registry's
+//! The `KEY=value` format of the settings files (`~/.config/phone-use/env` and the instance registry's
 //! `instances/<n>.env`), as systemd's `EnvironmentFile=`, a POSIX shell (`set -a; . file`) and this program all read
 //! it. Shared by the CLI (which writes the settings file) and the daemon (which reads the registry).
 

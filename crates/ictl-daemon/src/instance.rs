@@ -1,8 +1,8 @@
 //! Instances: one daemon per device on one host (docs/dev/multi-instance-plan.md 3).
 //!
-//! The default instance is what there always was: the settings file `~/.config/iphone-control/env`, the data
+//! The default instance is what there always was: the settings file `~/.config/phone-use/env`, the data
 //! directory, the socket and the services of before, unchanged. A named instance is registered in the registry
-//! directory (`~/.config/iphone-control/instances/`) as `<name>.env`: the keys it manages ([`Managed`]: its socket,
+//! directory (`~/.config/phone-use/instances/`) as `<name>.env`: the keys it manages ([`Managed`]: its socket,
 //! data directory, device, control page port and id), written by `instance add`, plus settings of its own. The
 //! registry is where every command, service and MCP server of a named instance finds the same absolute socket.
 //!
@@ -42,13 +42,13 @@ pub fn valid_name(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 
-/// `~/.config/iphone-control` (`XDG_CONFIG_HOME` if set)
+/// `~/.config/phone-use` (`XDG_CONFIG_HOME` if set)
 pub fn config_dir() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into())).join(".config"))
-        .join("iphone-control")
+        .join("phone-use")
 }
 
 /// Where the registry and the data root are, once an instance was added
@@ -283,7 +283,7 @@ fn parse_registered(name: &str, text: &str) -> io::Result<Registered> {
 pub fn render(r: &Registered) -> Option<String> {
     let m = &r.managed;
     let mut out = String::from(
-        "# Written by iphone-control instance add: one named instance (docs/dev/multi-instance-plan.md).\n\
+        "# Written by phone-use instance add: one named instance (docs/dev/multi-instance-plan.md).\n\
          # Don't edit the keys above the blank line; `instance remove` and `instance add` do. Settings of this\n\
          # instance's own may follow it (an empty value clears the one in ../env).\n",
     );
@@ -345,7 +345,7 @@ pub struct Invocation {
     /// `mcp --local` (or the control page's `mcp --task-token-file`): connect to `--socket`, whatever the settings say
     pub local: bool,
     /// `daemon` or `viewer`: a service's role, an instance only by `--instance` (the default instance's units read
-    /// the shared settings into their environment, and an `IPHONE_CONTROL_INSTANCE` there must not turn them into
+    /// the shared settings into their environment, and an `PHONE_USE_INSTANCE` there must not turn them into
     /// another instance)
     pub service: bool,
 }
@@ -368,7 +368,7 @@ pub struct Resolved {
 /// Works out the settings of the instance a command is for (docs/dev/multi-instance-plan.md 3.1).
 ///
 /// - The instance: `--instance`; without it, and without an explicit `--socket` (which wins) or `--local`,
-///   `IPHONE_CONTROL_INSTANCE` from the environment, then from the settings file. `default` is the default instance.
+///   `PHONE_USE_INSTANCE` from the environment, then from the settings file. `default` is the default instance.
 /// - The default instance: the settings file's values where the environment has none, as always.
 /// - A named one: the settings file, then the user keys of its `<name>.env` (an empty one clears the shared value),
 ///   where the environment has none; then its managed keys. A `--socket`, `--data-dir`, `ICTL_SOCKET`,
@@ -499,15 +499,15 @@ pub fn resolve(
 }
 
 /// The paths of a named instance, worked out when it is added: its data directory under the data root, its socket
-/// under `$XDG_RUNTIME_DIR/iphone-control/instances/<name>/` (or under its data directory without one)
+/// under `$XDG_RUNTIME_DIR/phone-use/instances/<name>/` (or under its data directory without one)
 pub fn paths_for(root: &Path, name: &str) -> (PathBuf, PathBuf) {
     let data = root.join("instances").join(name);
     let socket = match std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         Some(run) if !crate::protocol::running_as_root() => {
-            PathBuf::from(run).join("iphone-control/instances").join(name).join("ctl.sock")
+            PathBuf::from(run).join("phone-use/instances").join(name).join("ctl.sock")
         }
         _ if crate::protocol::running_as_root() => {
-            PathBuf::from("/run/iphone-control/instances").join(name).join("ctl.sock")
+            PathBuf::from("/run/phone-use/instances").join(name).join("ctl.sock")
         }
         _ => data.join("ctl.sock"),
     };
@@ -535,8 +535,8 @@ mod tests {
         let r = Registered {
             name: "ipad".into(),
             managed: Managed {
-                socket: "/run/user/1000/iphone-control/instances/ipad/ctl.sock".into(),
-                data_dir: "/home/u/.local/share/iphone-control/instances/ipad".into(),
+                socket: "/run/user/1000/phone-use/instances/ipad/ctl.sock".into(),
+                data_dir: "/home/u/.local/share/phone-use/instances/ipad".into(),
                 udid: "00008020-000925043499002E".into(),
                 port: 8203,
                 id: "3f2a".into(),
@@ -575,8 +575,8 @@ mod tests {
         let r = Registered {
             name: name.into(),
             managed: Managed {
-                socket: "/run/u/iphone-control/instances/ipad/ctl.sock".into(),
-                data_dir: "/home/u/.local/share/iphone-control/instances/ipad".into(),
+                socket: "/run/u/phone-use/instances/ipad/ctl.sock".into(),
+                data_dir: "/home/u/.local/share/phone-use/instances/ipad".into(),
                 udid: "00008020-000925043499002E".into(),
                 port: 8203,
                 id: "3f2a".into(),
@@ -700,7 +700,7 @@ mod tests {
     #[test]
     fn an_explicit_socket_and_local_mcp_keep_to_their_socket() {
         let (dir, _) = registry_with("ipad", &[]);
-        let sock = Invocation { socket: Some("/run/u/iphone-control/ctl.sock".into()), ..Default::default() };
+        let sock = Invocation { socket: Some("/run/u/phone-use/ctl.sock".into()), ..Default::default() };
         let r = run(&sock, &[(env::INSTANCE, "ipad")], &[(env::INSTANCE, "ipad")], &dir).unwrap();
         assert_eq!(r.name, None);
         assert!(r.unset.contains(&env::INSTANCE.to_string()));

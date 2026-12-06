@@ -9,7 +9,7 @@
 | 事件 | 适用路线 | 去重 / 冷却 | 恢复通知 | 建议处理 |
 |---|---|---|---|---|
 | **重签失败** (`resign`) | 仅 WDA | 20 小时内不重复 | — | 看 `status` 错误；会话失效时重跑 `login` |
-| **Apple ID 会话失效** (`session`，每天检查一次；网络/Anisette 瞬断会自动重试并在 1 小时后复查，不误报) | 仅 WDA | 20 小时内不重复 | — | 运行 `iphone-control login` 重新登录 |
+| **Apple ID 会话失效** (`session`，每天检查一次；网络/Anisette 瞬断会自动重试并在 1 小时后复查，不误报) | 仅 WDA | 20 小时内不重复 | — | 运行 `phone-use login` 重新登录 |
 | **重启后要输 UI 自动化密码** (`pin`) | 仅 WDA | 推一次直至恢复 | ✅ WDA 已恢复 (`pin-recovered`) | 在手机上输入锁屏密码 |
 | **签名证书换了** (`cert`，新建或吊销了旧证书) | 仅 WDA | 每次都推 | — | 本机受影响设备会自动重签；其他机器或侧载工具需在那边重签（见[常见问题](../troubleshoot/faq#cert)） |
 | **自动解锁失败已停用** (`unlock`) | 全部 | 每台设备推一次（停用后这台不再尝试，直至 `unlock-reset`） | — | 先人工解锁并核对密码，见[自动解锁](./auto-unlock) |
@@ -20,9 +20,9 @@
 
 ## 设置
 
-最简单的是在引导里设：首次运行 `iphone-control` 时会问，以后运行 `iphone-control setup --reconfigure` 选「通知」。选 Bark 或 Telegram，填好后会发一条测试通知，并重启守护进程让设置生效。
+最简单的是在引导里设：首次运行 `phone-use` 时会问，以后运行 `phone-use setup --reconfigure` 选「通知」。选 Bark 或 Telegram，填好后会发一条测试通知，并重启守护进程让设置生效。
 
-也可以手动写进[设置文件](./configuration#settings-file) `~/.config/iphone-control/env`，改完运行 `iphone-control service restart`。
+也可以手动写进[设置文件](./configuration#settings-file) `~/.config/phone-use/env`，改完运行 `phone-use service restart`。
 
 ## Bark
 
@@ -41,8 +41,8 @@ TG_CHAT_ID=你的chat id
 ## 测试
 
 ```bash
-iphone-control notify-test            # 每类事件各发一条，标题带「[测试]」
-iphone-control notify-test offline    # 只发一类：resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon
+phone-use notify-test            # 每类事件各发一条，标题带「[测试]」
+phone-use notify-test offline    # 只发一类：resign / session / pin / pin-recovered / unlock / offline / online / cert / daemon
 ```
 
 ::: info 没被拉起或主机宕机时发不了通知

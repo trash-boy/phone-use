@@ -6,7 +6,7 @@ Most of the code comments, design documents and commit messages in this reposito
 
 ## Before you start
 
-- **Bugs:** include the iPhone or iPad model, iOS version, how you installed it (install.sh, Homebrew, .deb or source; Linux or macOS), and the output of `iphone-control doctor`, with private data removed. The [issue template](.github/ISSUE_TEMPLATE/bug_report.yml) asks for these.
+- **Bugs:** include the iPhone or iPad model, iOS version, how you installed it (install.sh, Homebrew, .deb or source; Linux or macOS), and the output of `phone-use doctor`, with private data removed. The [issue template](.github/ISSUE_TEMPLATE/bug_report.yml) asks for these.
 - **Larger changes:** open an issue first. The key design decisions and their reasons are in [docs/decisions.md](docs/decisions.md); the regression cases every change must keep passing are in [docs/dev/regression-cases.md](docs/dev/regression-cases.md).
 - **Tests:** every pull request must pass the tests in [Required tests](#required-tests); read it before you start, since the device part needs a phone.
 - **Security problems:** don't open an issue — see [SECURITY.md](SECURITY.md).
@@ -19,12 +19,12 @@ You need rustup and a C compiler. [`rust-toolchain.toml`](rust-toolchain.toml) p
 # --all-features also builds the debug-cmds feature, as CI does
 cargo test --workspace --all-features --locked
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
-python3 tests/terminal.py --binary target/debug/iphone-control --test-dir target/debug/deps
+python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-# the control page's tests (Node 22, no packages): the page is apps/iphone-control/web/, put together by build.rs
+# the control page's tests (Node 22, no packages): the page is apps/phone-use/web/, put together by build.rs
 node --test tests/viewer/*.test.mjs
 # headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
-node tests/viewer/smoke.mjs --binary target/debug/iphone-control
+node tests/viewer/smoke.mjs --binary target/debug/phone-use
 # vendor/ is upstream code and isn't formatted; check every workspace member (as CI does):
 cargo fmt $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name | "-p " + .') -- --check
 # the vendored jktcp keeps its own regression tests (the two TUN tests need root):
@@ -50,12 +50,12 @@ Anything that touches the device, timing or WebDriverAgent behaviour needs a rea
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r tests/device/requirements.txt
-export MCP_CMD="$PWD/target/release/iphone-control mcp"   # your build; the daemon must be the same build
+export MCP_CMD="$PWD/target/release/phone-use mcp"   # your build; the daemon must be the same build
 .venv/bin/python tests/device/run.py            # default steps: harmless (Home, Clock tabs, Spotlight search)
 .venv/bin/python tests/device/run.py '[["iphone_launch_app", {"app": "设置"}], ["iphone_screenshot", {}]]'
 ```
 
-`run.py` prints every result with its wall time, ends with a line counting calls and failures, saves screenshots to `./shots` and exits with 1 if any step failed. It starts with a `###` line naming the device it controls (model, iOS version, screen, native or WDA) and fails if another device is controlled by the end. The default steps check their answers (the tab tapped becomes the selected one, a screenshot has the screen's size, the typed text shows up) and work on any screen size and in any language; a step of your own may carry a third element saying what to expect: `["iphone_type_text", {"text": "x"}, {"error": true, "has": ["keyboard"]}]` (`has`, `lacks`, `error`, `max_s`, `image`; see `judge` in `tests/device/device.py`). `MCP_CMD` defaults to `iphone-control mcp` on your `PATH`. To test your branch, run its daemon too (stop the installed service with `iphone-control service stop`, then start `target/release/iphone-control daemon` in another terminal; `service start` afterwards). What a pull request has to run on the device is in [Required tests](#required-tests).
+`run.py` prints every result with its wall time, ends with a line counting calls and failures, saves screenshots to `./shots` and exits with 1 if any step failed. It starts with a `###` line naming the device it controls (model, iOS version, screen, native or WDA) and fails if another device is controlled by the end. The default steps check their answers (the tab tapped becomes the selected one, a screenshot has the screen's size, the typed text shows up) and work on any screen size and in any language; a step of your own may carry a third element saying what to expect: `["iphone_type_text", {"text": "x"}, {"error": true, "has": ["keyboard"]}]` (`has`, `lacks`, `error`, `max_s`, `image`; see `judge` in `tests/device/device.py`). `MCP_CMD` defaults to `phone-use mcp` on your `PATH`. To test your branch, run its daemon too (stop the installed service with `phone-use service stop`, then start `target/release/phone-use daemon` in another terminal; `service start` afterwards). What a pull request has to run on the device is in [Required tests](#required-tests).
 
 The tools themselves have scenarios in `tests/device/scenarios.py`: the device cases of [docs/dev/regression-cases.md](docs/dev/regression-cases.md) that a script can repeat, each check a PASS / FAIL line with the case's number:
 
@@ -66,7 +66,7 @@ The tools themselves have scenarios in `tests/device/scenarios.py`: the device c
 .venv/bin/python tests/device/scenarios.py --lock lock      # locks the phone and lets it unlock itself
 ```
 
-`lock` types the saved passcode into the phone: make sure the passcode saved for this device is this device's (`iphone-control passcode set`) before passing `--lock`, or the phone counts a wrong attempt and automatic unlocking is switched off.
+`lock` types the saved passcode into the phone: make sure the passcode saved for this device is this device's (`phone-use passcode set`) before passing `--lock`, or the phone counts a wrong attempt and automatic unlocking is switched off.
 
 To compare times with `main`, let `run.py` write them down and `compare.py` judge them (the median of several runs, without the time an automatic unlock took):
 
@@ -79,25 +79,25 @@ python3 tests/device/compare.py main.json branch.json                 # marks st
 AI tasks (anything in `crates/ictl-daemon/src/tasks.rs`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
 
 ```bash
-export ICTL_BIN="$PWD/target/release/iphone-control"         # your build (the daemon too)
+export ICTL_BIN="$PWD/target/release/phone-use"         # your build (the daemon too)
 .venv/bin/python tests/device/tasks.py                       # every scenario but restart
 .venv/bin/python tests/device/tasks.py pause confirm         # only these
 ```
 
-With `MCP_URL` (the viewer's `/mcp`) the agents connect over HTTP instead of stdio, and `ICTL_VIEWER_TOKEN` is the viewer's login token (`iphone-control viewer token`); `ICTL_VIEWER` (the viewer's address) adds the checks through its API, and the `remote` scenario, which plays a platform on another machine, needs all three. `MCP_CA` trusts the viewer's self-signed certificate for an `https://` address. The scenarios are harmless (Home, Settings, Clock, screenshots) and stop any task they leave behind.
-`tests/device/run.py` is manual only: CI has no phone and never runs it, so a green CI run says nothing about device behaviour. `run.py` prints every result with its wall time and saves screenshots to `./shots`. Set `MCP_CMD` for a source install (for example `MCP_CMD="iphone-control mcp"`). Please mention in the pull request what you ran on which device and iOS version.
+With `MCP_URL` (the viewer's `/mcp`) the agents connect over HTTP instead of stdio, and `ICTL_VIEWER_TOKEN` is the viewer's login token (`phone-use viewer token`); `ICTL_VIEWER` (the viewer's address) adds the checks through its API, and the `remote` scenario, which plays a platform on another machine, needs all three. `MCP_CA` trusts the viewer's self-signed certificate for an `https://` address. The scenarios are harmless (Home, Settings, Clock, screenshots) and stop any task they leave behind.
+`tests/device/run.py` is manual only: CI has no phone and never runs it, so a green CI run says nothing about device behaviour. `run.py` prints every result with its wall time and saves screenshots to `./shots`. Set `MCP_CMD` for a source install (for example `MCP_CMD="phone-use mcp"`). Please mention in the pull request what you ran on which device and iOS version.
 
 On macOS, the full checklist (setup, `debug` checks, coexistence with Finder, reconnect) is in [docs/dev/macos-verification.md](docs/dev/macos-verification.md).
 
 Notes:
 
-- Wait until `iphone-control status` says 就绪 (ready) before calling tools after a restart. Restarting the daemon several times in quick succession can make the phone ask for the passcode to enable UI automation again.
-- Never run two daemons, or the hidden `iphone-control debug …` diagnostics, against the same phone at once: only one usbmuxd and one XCTest session can own it. `debug` is not compiled by default; build it with `cargo build -p iphone-control --features debug-cmds` or `cargo install --path apps/iphone-control --locked --features debug-cmds`.
+- Wait until `phone-use status` says 就绪 (ready) before calling tools after a restart. Restarting the daemon several times in quick succession can make the phone ask for the passcode to enable UI automation again.
+- Never run two daemons, or the hidden `phone-use debug …` diagnostics, against the same phone at once: only one usbmuxd and one XCTest session can own it. `debug` is not compiled by default; build it with `cargo build -p phone-use --features debug-cmds` or `cargo install --path apps/phone-use --locked --features debug-cmds`.
 - Don't automate anything that sends messages, pays, deletes data or changes account or privacy settings in tests.
 
 ### Adding an element-tree fixture
 
-1. `iphone-control wda-bridge --port 18100` (stop it afterwards — WebDriverAgent has no authentication).
+1. `phone-use wda-bridge --port 18100` (stop it afterwards — WebDriverAgent has no authentication).
 2. ```bash
    curl -s "127.0.0.1:18100/source?format=xml&excluded_attributes=visible,accessible,focused,enabled,selected,index,traits,placeholderValue,hittable,customActions,nativeFrame" \
      | python3 -c 'import sys, json; print(json.load(sys.stdin)["value"])' > fixture.xml
@@ -109,10 +109,10 @@ Notes:
 - **Pin exact versions** (`=x.y.z`) and keep `Cargo.lock` committed; upgrade dependencies in separate commits ([D9](docs/decisions.md)).
 - **Don't break the MCP interface:** tool names, parameters and default outputs stay compatible; add optional parameters instead ([D10](docs/decisions.md)).
 - **Vendored code** (`vendor/`) keeps its license. Record any change in [THIRD_PARTY.md](THIRD_PARTY.md); changed MPL-2.0 files stay MPL-2.0.
-- **Never commit** `data/`, `~/.config/iphone-control/env` or other settings files with secrets, certificates, provisioning profiles, pairing records or anything Apple ships (Developer Disk Images, frameworks).
+- **Never commit** `data/`, `~/.config/phone-use/env` or other settings files with secrets, certificates, provisioning profiles, pairing records or anything Apple ships (Developer Disk Images, frameworks).
 - Comments explain *why*, especially device quirks; put measured numbers next to timeouts and thresholds.
 - **Errors:** the daemon returns `crate::error::Result` (`ictl_daemon::error::Error`): WDA's, the device's and unlocking's errors pass through `?` as they are, the daemon's own messages are `Error::Msg`; small pure helpers may keep `Result<_, String>`. The caller gets the text in its language, so word messages for it. The CLI uses `anyhow` (with context for people reading it), the control page's JSON carries a `message` string. New facts a client acts on go into a structured field (`Outcome`, `Data`, `retry_as_gesture`), never into wording it has to match.
-- **Environment variables** are listed in one place, `crates/ictl-protocol/src/env.rs`: add a new one there (an `IPHONE_CONTROL_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
+- **Environment variables** are listed in one place, `crates/ictl-protocol/src/env.rs`: add a new one there (an `PHONE_USE_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
 
 ## Required tests
 
@@ -125,7 +125,7 @@ Every pull request must pass the tests below, and its description must show it: 
 - `cargo test`, clippy with `-D warnings` and `cargo fmt --check` ([commands above](#building-and-testing-without-a-phone)) pass on your machine. CI runs them on Linux and macOS, plus the MSRV check, gitleaks and the package checks; a pull request with a failing check isn't merged.
 - New behaviour and every bug fix come with a unit test when the logic can run without a phone (parsing, decisions, state, arguments, protocol). For a fix, the test fails without it. Name the tests in the pull request, or say why there can't be one.
 - Don't delete, `#[ignore]` or loosen an existing test to make a change pass. If a test is wrong, fix it and explain why in the pull request.
-- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`apps/iphone-control/src/video/`, needs ffmpeg) and `measure_recording` (`video/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
+- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`apps/phone-use/src/video/`, needs ffmpeg) and `measure_recording` (`video/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
 
 ### 2. Real-device regression — every pull request that touches the phone
 
@@ -176,7 +176,7 @@ The changelog is the release notes, so write for someone deciding whether to upg
 
 ## Documentation site
 
-The user guide at [derrors.github.io/iphone-control](https://derrors.github.io/iphone-control/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests and pushes to `main` that change `website/` (dead links fail the build) and deploys it from `main`. Changes elsewhere, including `docs/`, don't trigger it.
+The user guide at [trash-boy.github.io/phone-use](https://trash-boy.github.io/phone-use/) is a VitePress site in [`website/`](website/) (Chinese at the root, English under `en/`; keep both in step). Preview it with `cd website && pnpm install && pnpm docs:dev`. [`docs.yml`](.github/workflows/docs.yml) builds it on pull requests and pushes to `main` that change `website/` (dead links fail the build) and deploys it from `main`. Changes elsewhere, including `docs/`, don't trigger it.
 
 ## Releasing (maintainers)
 

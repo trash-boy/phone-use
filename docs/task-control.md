@@ -51,7 +51,7 @@
 
 ### 2.5 口令与执行/控制分离
 
-- **执行方（actor）**：持有任务口令（`IPHONE_CONTROL_TASK_TOKEN` / `Iphone-Control-Task-Token`），凭它操作手机、报告步骤、请求确认与结束任务。
+- **执行方（actor）**：持有任务口令（`PHONE_USE_TASK_TOKEN` / `Phone-Use-Task-Token`），凭它操作手机、报告步骤、请求确认与结束任务。
 - **控制方（controller）**：本机通过进程树校验（`SO_PEERCRED` + Linux `/proc` / macOS `libproc`，见 [5.6](#56-执行方不能控制自己的任务25-的落地版)）识别人与宿主；跨主机则持有控制台的 `operate` 登录令牌，实现**物理上的执行/控制分离**（见 [7.6](#76-命名令牌只读权限与跨主机开任务)）。
 - **边界说明**：同一系统用户下，进程能读彼此的文件与环境，本机进程校验防的是 Agent 用自己的 Shell 自批/恢复，并非操作系统级隔离；需要严格安全边界时，须将 Agent 放入独立 uid 或沙箱，或跨主机运行。
 
@@ -78,7 +78,7 @@
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 一 | 任务状态机与连接租约下沉至守护进程：控制面请求、准入、落盘、设备绑定、接管后重观察、批处理子步骤检查；内建 Runner 与 MCP 切到守护进程；`iphone-control task` 命令 | 已完成 |
+| 一 | 任务状态机与连接租约下沉至守护进程：控制面请求、准入、落盘、设备绑定、接管后重观察、批处理子步骤检查；内建 Runner 与 MCP 切到守护进程；`phone-use task` 命令 | 已完成 |
 | 二 | 控制台自动接管运行中的任务（刷新重连、外部创建的任务）；CLI 查看任务事件 | 已完成 |
 | 三 | 任务范围（App 白名单）与越界确认（[5.5](#55-任务范围)）；防 Agent 自控（本机 `SO_PEERCRED` + `/proc` + macOS `libproc`，[5.6](#56-执行方不能控制自己的任务25-的落地版)） | 已完成 |
 | 四 | 局域网 HTTPS 控制台、控制台独立后台服务（[7.3](#73-https-与同端口分流)）、同端口 Streamable HTTP `/mcp`（[7.4](#74-http-mcp)）、全局令牌登录（[7.5](#75-登录认证与限速)）、命名/只读令牌与跨主机开任务（[7.6](#76-命名令牌只读权限与跨主机开任务)）、远端 stdio 桥接与 `task --url`（[7.7](#77-远端-stdio-转接与-task---url)） | 已完成 |
@@ -118,9 +118,9 @@
 
 每个任务写入 `tasks/<id>.jsonl`，最多保留最近 50 个任务。单任务设事件上限（**16,384 条或 16 MiB**，含首条 `task`）：满额后停写普通事件，但始终放行首条 `task` 与终态 `done`，防止重启误判已完成任务为 `interrupted` 或慢消费者漏收 `done`。事件回放采用「持锁拍下序号与文件字节长度 → 放锁经 `spawn_blocking` 读取精确前缀」，绝不阻塞守护进程主循环。
 
-### 5.4 外部平台命令行（`iphone-control task run`）
+### 5.4 外部平台命令行（`phone-use task run`）
 
-`iphone-control task run --title … [--app …] -- <命令>` 创建任务、持有连接租约，并在独立进程组中带着 `IPHONE_CONTROL_TASK_TOKEN` 与 `IPHONE_CONTROL_TASK_ID` 启动命令。命令内拉起的 `iphone-control mcp` 自动加入该任务；命令退出则任务结束（结果取退出码），或由命令内部调用 `task finish [--failed] <总结>` 主动收尾（之后给 5 秒宽限退出）；若任务在别处被停止，则直接终止整个进程组。
+`phone-use task run --title … [--app …] -- <命令>` 创建任务、持有连接租约，并在独立进程组中带着 `PHONE_USE_TASK_TOKEN` 与 `PHONE_USE_TASK_ID` 启动命令。命令内拉起的 `phone-use mcp` 自动加入该任务；命令退出则任务结束（结果取退出码），或由命令内部调用 `task finish [--failed] <总结>` 主动收尾（之后给 5 秒宽限退出）；若任务在别处被停止，则直接终止整个进程组。
 
 ### 5.5 任务范围
 
@@ -141,7 +141,7 @@
 
 `pause`、`resume`、`takeover`、`handback`、`confirm` 只能由人或控制方执行；仅 `stop` 允许 Agent 自行放弃。守护进程拦截以下两类控制请求：
 
-1. **携带任务口令的控制请求**：Agent 环境自带 `IPHONE_CONTROL_TASK_TOKEN`，在自己环境运行 `iphone-control task …` 即被拒。
+1. **携带任务口令的控制请求**：Agent 环境自带 `PHONE_USE_TASK_TOKEN`，在自己环境运行 `phone-use task …` 即被拒。
 2. **来自 Agent 进程树的控制请求**：宿主进程（控制台、`task run`）启动 Agent 前先发 `task_agent` 登记自身 PID（经 `SO_PEERCRED` 校验）。此后任何来自其子孙进程的控制请求均被拒绝（宿主自身发出的放行）。对发往本机控制台 HTTP API 的控制请求，控制台在 Linux 通过 `/proc/net/tcp` + `/proc/*/fd`、在 macOS 通过 `libproc`（`proc_listpids` / `proc_pidfdinfo`，#215）反查源 PID，随 `for_pid` 交由守护进程统一裁决。
 
 所有成功的控制操作均记录 `control` 事件 `{action, by, step?, approve?}`，`by` 标明 `viewer:<令牌名>`（局域网附带 IP）、`cli` 或 `owner`。
@@ -160,13 +160,13 @@
 
 ### 7.1 设计目标与演进
 
-`iphone-control viewer` 既是浏览器控制台，也是跨主机 HTTP 控制面与 Streamable HTTP MCP 网关，复用同一端口（默认 `8200`）与同一套认证、安全检查，且可作为独立用户服务运行（`iphone-control service viewer install`，自更新时自动暂停并在升级后拉起）。
+`phone-use viewer` 既是浏览器控制台，也是跨主机 HTTP 控制面与 Streamable HTTP MCP 网关，复用同一端口（默认 `8200`）与同一套认证、安全检查，且可作为独立用户服务运行（`phone-use service viewer install`，自更新时自动暂停并在升级后拉起）。
 
 > 演进注：2026-11-13 第一版 `--lan` 曾临时以无登录 HTTP 落地并很快在同日补齐 HTTPS（7.3）、全局令牌登录（7.5）与命名/只读令牌（7.6）；v0.3.0（#209）将底层手写 HTTP/1.1 迁移至 `hyper`，统一支持分块传输与严格帧头检查。
 
 ### 7.2 局域网网络边界（`viewer --lan`）
 
-- **显式开启**：默认仅监听 `127.0.0.1`；指定 `--lan`（或 `IPHONE_CONTROL_VIEWER_LAN=1`）才监听所有 IPv4 网卡。
+- **显式开启**：默认仅监听 `127.0.0.1`；指定 `--lan`（或 `PHONE_USE_VIEWER_LAN=1`）才监听所有 IPv4 网卡。
 - **来源地址白名单**：仅接受回环、私网（`10/8`、`172.16/12`、`192.168/16`）、链路本地（`169.254/16`）与 CGNAT（`100.64/10`，Tailscale）来源连接，公网直连直接断开。
 - **反 DNS Rebinding 与 CSRF**：`Host` 仅放行回环名、主机名 / `.local`、启动时本机 IPv4 及 `--lan-host` 白名单；带 Cookie 的写操作强制校验 `Origin` 属于本控制台自身；只读接口检查 `Sec-Fetch-Site`。
 
@@ -178,9 +178,9 @@
 
 ### 7.4 HTTP MCP（`/mcp`）
 
-- **协议与传输**：在控制台同端口提供 Streamable HTTP（基于 `rmcp`），工具集与 stdio `iphone-control mcp` 共享同一个 `McpServer`，无任何功能差异（[D10](decisions.md#d10与-toolkit-工具接口一致)）。底层由 `hyper` 解析请求与分块输出 SSE，POST 支持 `Content-Length` 与 `Transfer-Encoding: chunked`（上限 **1 MiB**，同时携带两者或重复 `Content-Length` 拒绝以防走私）。
-- **按请求绑定任务**：HTTP 单进程服务多客户端，因此通过请求头 `Iphone-Control-Task-Token` 按请求绑定任务（`protocol::as_task` / `in_task`），带口令即自动暴露 `iphone_confirm` 并记录步骤。
-- **开关**：`--mcp on|off`（`IPHONE_CONTROL_VIEWER_MCP`，默认开启）。
+- **协议与传输**：在控制台同端口提供 Streamable HTTP（基于 `rmcp`），工具集与 stdio `phone-use mcp` 共享同一个 `McpServer`，无任何功能差异（[D10](decisions.md#d10与-toolkit-工具接口一致)）。底层由 `hyper` 解析请求与分块输出 SSE，POST 支持 `Content-Length` 与 `Transfer-Encoding: chunked`（上限 **1 MiB**，同时携带两者或重复 `Content-Length` 拒绝以防走私）。
+- **按请求绑定任务**：HTTP 单进程服务多客户端，因此通过请求头 `Phone-Use-Task-Token` 按请求绑定任务（`protocol::as_task` / `in_task`），带口令即自动暴露 `iphone_confirm` 并记录步骤。
+- **开关**：`--mcp on|off`（`PHONE_USE_VIEWER_MCP`，默认开启）。
 
 ### 7.5 登录认证与限速
 
@@ -199,10 +199,10 @@
   - **只读令牌（`view`）**：仅放行 `GET`（不含 `/mcp`）与 `POST /api/video/ack`，其余一律 `403`；读元素/查弹窗时不会触发自动解锁；前端根据 `/api/info` 的 `login.role` 自动隐藏全部操作入口。
 - **跨主机开任务与物理隔离**：
   - `POST /api/agent/tasks/open`（需 `operate` 令牌，`{title, owner?, apps?}`）：控制台向守护进程 `task_open`，首条 SSE 事件 `opened` 返回 `{id, token}`，随后转发任务事件（每 15 秒发注释保活防代理掐断）；**该 HTTP 响应流即连接租约**。
-  - 平台保留登录令牌用于 `POST /api/agent/tasks/<id>/<动作>`，仅将任务口令下发给远端 Agent；控制台仅对 `/mcp` 与 `POST /api/agent/tasks/finish` 接受 `Iphone-Control-Task-Token`，其余控制接口一律拒绝，实现跨主机下的彻底执行/控制分离。
-  - `task run --url <控制台> [--ca <PEM>]` 从 `IPHONE_CONTROL_VIEWER_TOKEN` 读取登录令牌并在启动子命令前将其从环境剥离，仅向命令注入 `IPHONE_CONTROL_TASK_TOKEN`、`IPHONE_CONTROL_TASK_ID`、`IPHONE_CONTROL_URL`、`IPHONE_CONTROL_MCP_URL`（及 `IPHONE_CONTROL_CA`）。
+  - 平台保留登录令牌用于 `POST /api/agent/tasks/<id>/<动作>`，仅将任务口令下发给远端 Agent；控制台仅对 `/mcp` 与 `POST /api/agent/tasks/finish` 接受 `Phone-Use-Task-Token`，其余控制接口一律拒绝，实现跨主机下的彻底执行/控制分离。
+  - `task run --url <控制台> [--ca <PEM>]` 从 `PHONE_USE_VIEWER_TOKEN` 读取登录令牌并在启动子命令前将其从环境剥离，仅向命令注入 `PHONE_USE_TASK_TOKEN`、`PHONE_USE_TASK_ID`、`PHONE_USE_URL`、`PHONE_USE_MCP_URL`（及 `PHONE_USE_CA`）。
 
 ### 7.7 远端 stdio 转接与 `task --url`
 
-- **`iphone-control mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，stdin 关闭时发送 `DELETE` 清理会话。有 `IPHONE_CONTROL_TASK_TOKEN` 时仅携带任务口令，否则携带 `IPHONE_CONTROL_VIEWER_TOKEN`。
-- **`task … --url`**：`--url` 与 `--ca` 作用于所有 `task` 子命令（自动回退读取 `IPHONE_CONTROL_URL` / `IPHONE_CONTROL_CA`），使远程控制与事件订阅体验与本机保持一致。
+- **`phone-use mcp --url <控制台> [--ca <PEM>]`**：在 JSON-RPC 层将本地 stdio 桥接到远端 `/mcp`（Streamable HTTP），独立管理 `Mcp-Session-Id` 与协议版本；普通请求并发转发，通知与服务端回复有序发送，HTTP 故障转回标准 JSON-RPC 错误避免客户端挂死，stdin 关闭时发送 `DELETE` 清理会话。有 `PHONE_USE_TASK_TOKEN` 时仅携带任务口令，否则携带 `PHONE_USE_VIEWER_TOKEN`。
+- **`task … --url`**：`--url` 与 `--ca` 作用于所有 `task` 子命令（自动回退读取 `PHONE_USE_URL` / `PHONE_USE_CA`），使远程控制与事件订阅体验与本机保持一致。

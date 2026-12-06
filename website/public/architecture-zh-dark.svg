@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="iphone-control 架构：AI 客户端经 stdio 调用 iphone-control mcp，可选的控制台（iphone-control viewer）经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行">
-  <title>iphone-control 整体架构</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 660" width="1200" height="660" role="img" aria-label="phone-use 架构：AI 客户端经 stdio 调用 phone-use mcp，可选的控制台（phone-use viewer）经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行">
+  <title>phone-use 整体架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
       <path d="M0 0 L10 5 L0 10 Z" fill="#9198a1"/>
@@ -42,7 +42,7 @@
   <line x1="178" y1="202" x2="178" y2="258" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
   <text x="194" y="236" class="label" style="font-size:14px">MCP · stdio</text>
   <rect x="48" y="262" width="260" height="112" rx="16" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
-  <text x="72" y="304" style="font-size:18px;font-weight:700;fill:#e6edf3">iphone-control mcp</text>
+  <text x="72" y="304" style="font-size:18px;font-weight:700;fill:#e6edf3">phone-use mcp</text>
   <text x="72" y="334" style="font-size:15px;fill:#9198a1">每个会话一个实例，</text>
   <text x="72" y="356" style="font-size:15px;fill:#9198a1">无状态薄客户端</text>
   <line x1="310" y1="318" x2="388" y2="318" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
@@ -52,7 +52,7 @@
   <text x="72" y="462" style="font-size:19px;font-weight:700">控制台</text>
   <rect x="226" y="442" width="62" height="26" rx="13.0" fill="#3d444d"/>
   <text x="257.0" y="459.68" text-anchor="middle" style="font-size:13px;font-weight:600;fill:#e6edf3">可选</text>
-  <text x="72" y="492" class="label" style="font-size:14px">iphone-control viewer</text>
+  <text x="72" y="492" class="label" style="font-size:14px">phone-use viewer</text>
   <text x="72" y="522" style="font-size:14px;fill:#9198a1">实时画面 · AI 任务编排</text>
   <text x="72" y="546" style="font-size:14px;fill:#9198a1">HTTP MCP（/mcp）</text>
   <line x1="310" y1="498" x2="388" y2="498" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
@@ -61,7 +61,7 @@
   <line x1="178" y1="632" x2="178" y2="580" stroke="#9198a1" stroke-width="2" stroke-dasharray="6 5" marker-end="url(#arrow)"/>
   <text x="194" y="616" style="font-size:14px;fill:#9198a1">浏览器、远端 agent · HTTPS、令牌登录</text>
   <rect x="392" y="88" width="496" height="512" rx="20" fill="#0b2a33" stroke="#22d3ee" stroke-width="2"/>
-  <text x="420" y="130" style="font-size:24px;font-weight:700;fill:#22d3ee">iphone-control daemon</text>
+  <text x="420" y="130" style="font-size:24px;font-weight:700;fill:#22d3ee">phone-use daemon</text>
   <text x="420" y="160" style="font-size:15px;fill:#9198a1">核心：独占手机，不开控制台也常驻运行</text>
   <rect x="420" y="186" width="440" height="116" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>
   <text x="444" y="226" style="font-size:18px;font-weight:700;fill:#e6edf3">原生控制</text>

@@ -34,8 +34,8 @@ impl Daemon {
         // also name a device other than the one it is bound to
         if reset && ctx.task.is_some() {
             return Response::error(ictl_l10n::tr!(
-                "AI 任务不能恢复自动解锁：要由人核对密码后在命令行里运行 iphone-control unlock-reset",
-                "An AI task can't re-enable auto-unlock: a person runs iphone-control unlock-reset after checking the passcode"
+                "AI 任务不能恢复自动解锁：要由人核对密码后在命令行里运行 phone-use unlock-reset",
+                "An AI task can't re-enable auto-unlock: a person runs phone-use unlock-reset after checking the passcode"
             ))
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }

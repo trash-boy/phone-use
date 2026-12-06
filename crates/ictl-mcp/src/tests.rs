@@ -133,7 +133,7 @@ fn has_cjk(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{3000}'..='\u{303f}' | '\u{4e00}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}'))
 }
 
-/// With IPHONE_CONTROL_LANG=en nothing the agent reads up front is Chinese: instructions, tool
+/// With PHONE_USE_LANG=en nothing the agent reads up front is Chinese: instructions, tool
 /// descriptions, titles and parameter docs (only examples of Chinese input may stay)
 #[test]
 fn delivery_hints_do_not_repeat_punctuation_or_existing_screen_guidance() {
@@ -359,7 +359,7 @@ fn alert_check_after_actions_but_not_buttons_or_reads() {
 fn toolkit_tools_plus_wait_for_batch_and_devices() {
     let names: Vec<_> = tools().iter().map(|t| t.name.to_string()).collect();
     assert_eq!(names.len(), 18);
-    // the developer tools only with IPHONE_CONTROL_DEV_TOOLS
+    // the developer tools only with PHONE_USE_DEV_TOOLS
     let dev: Vec<_> = tools_with(true).iter().skip(18).map(|t| t.name.to_string()).collect();
     assert_eq!(dev, DEV_TOOLS);
     assert_eq!(tools_with(false).len(), 18);

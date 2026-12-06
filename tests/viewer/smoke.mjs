@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency headless Chrome / Chromium CDP smoke test for the control page (`iphone-control viewer`).
+ * Zero-dependency headless Chrome / Chromium CDP smoke test for the control page (`phone-use viewer`).
  *
  * Uses Node 22+'s built-in WebSocket client to speak CDP directly to a local Chrome / Chromium binary
  * (no npm packages, no Playwright/Puppeteer). Starts an isolated temporary mock daemon Unix socket and
- * the built `iphone-control viewer` binary in a temporary directory — never touches the host daemon,
- * user settings (`~/.config/iphone-control`), or any real USB device.
+ * the built `phone-use viewer` binary in a temporary directory — never touches the host daemon,
+ * user settings (`~/.config/phone-use`), or any real USB device.
  *
  * Usage:
- *   node tests/viewer/smoke.mjs --binary target/debug/iphone-control
- *   CHROME_BIN=/path/to/chrome node tests/viewer/smoke.mjs --binary target/debug/iphone-control
+ *   node tests/viewer/smoke.mjs --binary target/debug/phone-use
+ *   CHROME_BIN=/path/to/chrome node tests/viewer/smoke.mjs --binary target/debug/phone-use
  */
 
 import assert from 'node:assert/strict';
@@ -74,7 +74,7 @@ function parseArgs(argv) {
     }
   }
   if (!binary) {
-    for (const rel of ['target/debug/iphone-control', 'target/release/iphone-control']) {
+    for (const rel of ['target/debug/phone-use', 'target/release/phone-use']) {
       const p = path.join(ROOT, rel);
       if (isExecutable(p)) {
         binary = p;
@@ -83,7 +83,7 @@ function parseArgs(argv) {
     }
   }
   if (!binary) {
-    throw new Error('Could not find iphone-control binary; build it first or pass --binary <path>');
+    throw new Error('Could not find phone-use binary; build it first or pass --binary <path>');
   }
   const resolvedBinary = path.resolve(binary);
   if (!isExecutable(resolvedBinary)) {
@@ -181,7 +181,7 @@ function cleanEnv(extra = {}) {
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
     if (/^(http|https|all|no)_proxy$/i.test(k)) continue;
-    if (/^(IPHONE_CONTROL|ICTL)_/.test(k)) continue;
+    if (/^(PHONE_USE|ICTL)_/.test(k)) continue;
     env[k] = v;
   }
   return { ...env, ...extra };
@@ -383,10 +383,10 @@ async function startViewer(binary, dataDir, socketPath, tmpDir) {
     XDG_CONFIG_HOME: configDir,
     XDG_DATA_HOME: xdgData,
     XDG_RUNTIME_DIR: runDir,
-    IPHONE_CONTROL_DATA_DIR: dataDir,
-    IPHONE_CONTROL_SOCKET: socketPath,
-    IPHONE_CONTROL_LANG: 'zh',
-    IPHONE_CONTROL_VIEWER_CODEC: 'mjpeg',
+    PHONE_USE_DATA_DIR: dataDir,
+    PHONE_USE_SOCKET: socketPath,
+    PHONE_USE_LANG: 'zh',
+    PHONE_USE_VIEWER_CODEC: 'mjpeg',
   });
 
   const proc = spawn(

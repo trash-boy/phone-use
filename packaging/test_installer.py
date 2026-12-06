@@ -19,7 +19,7 @@ import installer
 
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = "example/iphone-control"
+REPO = "example/phone-use"
 VERSION = "0.2.1"
 
 
@@ -31,9 +31,9 @@ class InstallerTest(unittest.TestCase):
         self.dist = self.root / "dist"
         self.dist.mkdir()
         self.prefix = self.root / "custom prefix"
-        self.config = self.root / "config/iphone-control"
+        self.config = self.root / "config/phone-use"
         self.receipt = self.config / "install-receipt.json"
-        self.binary = self.prefix / "bin/iphone-control"
+        self.binary = self.prefix / "bin/phone-use"
         commands = self.root / "commands"
         commands.mkdir()
         self.log = self.root / "calls"
@@ -43,7 +43,7 @@ class InstallerTest(unittest.TestCase):
                             'case "$0 $*" in\n'
                             '  *"launchctl print "*) echo "Could not find service" >&2; exit 1;;\n'
                             '  *" -p LoadState -p ActiveState") echo LoadState=not-found; echo ActiveState=inactive;;\n'
-                            '  *" --user show iphone-control "*) echo "FragmentPath=$XDG_CONFIG_HOME/systemd/user/iphone-control.service"; echo DropInPaths=;;\n'
+                            '  *" --user show phone-use "*) echo "FragmentPath=$XDG_CONFIG_HOME/systemd/user/phone-use.service"; echo DropInPaths=;;\n'
                             '  *pgrep*|*" --user cat "*) exit 1;;\nesac\n')
             stub.chmod(0o755)
         key = self.root / "private.pem"
@@ -60,7 +60,7 @@ class InstallerTest(unittest.TestCase):
         self.stack.enter_context(patch.object(installer, "download", self.download))
         self.target = installer.release_target(sys.platform, platform.machine(),
                                                lambda: installer.run("arch", "-arm64", "/usr/bin/true"))
-        self.name = f"iphone-control-v{VERSION}-{self.target}"
+        self.name = f"phone-use-v{VERSION}-{self.target}"
         self.archive = self.dist / (self.name + ".tar.gz")
         self.manifest = self.dist / (self.name + ".manifest.json")
         self.sig = self.dist / (self.name + ".manifest.json.sig")
@@ -69,11 +69,11 @@ class InstallerTest(unittest.TestCase):
 
     def make_archive(self, bad=""):
         with tarfile.open(self.archive, "w:gz") as tar:
-            exe = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo iphone-control 0.2.1; exit; fi\n'
+            exe = (b'#!/bin/sh\nif [ "$1" = --version ]; then echo phone-use 0.2.1; exit; fi\n'
                    b'echo "$*" >> "$INSTALL_LOG"\n'
-                   b'job="$XDG_CONFIG_HOME/iphone-control/update-job.sh"\n'
+                   b'job="$XDG_CONFIG_HOME/phone-use/update-job.sh"\n'
                    b'case "$*" in "update schedule"|"update policy notify")\n'
-                   b'  printf "#!/bin/sh\\n# iphone-control update job\\nexe=\'%s\'\\n" "$0" > "$job";;\n'
+                   b'  printf "#!/bin/sh\\n# phone-use update job\\nexe=\'%s\'\\n" "$0" > "$job";;\n'
                    b'  "update policy manual") rm -f "$job";;\nesac\n'
                    b'if [ "$*" = "update check --json" ]; then\n'
                    b'  if [ -n "$FIXTURE_CHECK_ERROR" ]; then\n'
@@ -82,7 +82,7 @@ class InstallerTest(unittest.TestCase):
                    b'  fi\n'
                    b'  printf \'{"availability":"%s","install_method":"managed","guidance":"checked"}\\n\' '
                    b'"${FIXTURE_AVAILABILITY:-available}"\nfi\n')
-            for leaf, contents in [("iphone-control", exe), ("env.example", b"# Example\n")]:
+            for leaf, contents in [("phone-use", exe), ("env.example", b"# Example\n")]:
                 entry = tarfile.TarInfo(f"{self.name}/{leaf}")
                 entry.size = len(contents)
                 tar.addfile(entry, io.BytesIO(contents))
@@ -136,7 +136,7 @@ class InstallerTest(unittest.TestCase):
         self.assertIn("update policy manual", self.log.read_text())
 
     def test_service_arguments_are_literal(self):
-        binary = self.root / 'custom $(name) " & % path' / "iphone-control"
+        binary = self.root / 'custom $(name) " & % path' / "phone-use"
         launch = plistlib.loads(installer.service_text(binary, "launchd", self.config).encode())
         self.assertEqual(launch["ProgramArguments"], [str(binary), "daemon"])
         self.assertEqual(launch["EnvironmentVariables"]["XDG_CONFIG_HOME"], str(self.config.parent))
@@ -198,7 +198,7 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(self.binary.exists())
         self.assertIn("update policy manual", self.log.read_text())
         self.assertNotIn("bootout", self.log.read_text())
-        self.assertNotIn("disable --now iphone-control", self.log.read_text())
+        self.assertNotIn("disable --now phone-use", self.log.read_text())
 
     def test_replaced_service_is_left_alone(self):
         self.install()
@@ -231,7 +231,7 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(job.exists())
         self.assertTrue(other.exists())
         self.install("--no-service")
-        contents = "#!/bin/sh\n# iphone-control update job\nexe=/other/iphone-control\n"
+        contents = "#!/bin/sh\n# phone-use update job\nexe=/other/phone-use\n"
         job.write_text(contents)
         self.log.write_text("")
         self.install("--uninstall")
@@ -271,13 +271,13 @@ class InstallerTest(unittest.TestCase):
         self.assertFalse(self.binary.exists() or self.receipt.exists() or (self.config / "update-job.sh").exists())
 
     def test_cli_recreated_service_must_point_to_this_binary(self):
-        binary = self.root / "bin/iphone-control"
+        binary = self.root / "bin/phone-use"
         path = self.root / "daemon-service"
-        script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
+        script = f'set -a; f="$HOME/.config/phone-use/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
         path.write_bytes(plistlib.dumps(dict(Label=installer.LABEL, ProgramArguments=["/bin/sh", "-c", script])))
         self.assertTrue(installer.owns_service(path, binary, "launchd"))
         self.assertFalse(installer.owns_service(path, self.binary, "launchd"))
-        path.write_text(f"# Written by iphone-control. Settings: ~/.config/iphone-control/env\n"
+        path.write_text(f"# Written by phone-use. Settings: ~/.config/phone-use/env\n"
                         f"[Service]\nExecStart={binary} daemon\n")
         self.assertTrue(installer.owns_service(path, binary, "systemd"))
         self.assertFalse(installer.owns_service(path, self.binary, "systemd"))
@@ -285,7 +285,7 @@ class InstallerTest(unittest.TestCase):
     def test_uninstall_removes_verified_update_files(self):
         self.install()
         receipt = json.loads(self.receipt.read_bytes())
-        state = self.binary.parent / ".iphone-control-update"
+        state = self.binary.parent / ".phone-use-update"
         state.mkdir(mode=0o700)
         backup = state / "previous"
         backup.write_bytes(b"previous verified executable")
@@ -317,7 +317,7 @@ class InstallerTest(unittest.TestCase):
     def test_debian_package_is_signed_for_its_own_name(self):
         command = [sys.executable, ROOT / "packaging/release.py", "sign-deb", self.dist, "linux-x86_64"]
         self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0, "no package to sign")
-        deb = self.dist / f"iphone-control_{VERSION}_amd64.deb"
+        deb = self.dist / f"phone-use_{VERSION}_amd64.deb"
         deb.write_bytes(b"debian package bytes")
         subprocess.run(command, check=True)
         manifest = self.dist / (deb.name + ".manifest.json")
@@ -379,7 +379,7 @@ class InstallerTest(unittest.TestCase):
         for arch in ("aarch64", "x86_64"):
             with self.subTest(arch=arch), patch.object(sys, "platform", "linux"), patch.object(platform, "machine", return_value=arch):
                 self.target = "linux-" + arch
-                self.name = f"iphone-control-v{VERSION}-{self.target}"
+                self.name = f"phone-use-v{VERSION}-{self.target}"
                 self.archive = self.dist / (self.name + ".tar.gz")
                 self.make_archive()
                 self.sign()

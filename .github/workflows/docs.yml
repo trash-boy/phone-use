@@ -1,6 +1,6 @@
 name: Docs
 
-# 把 website/ 下的 VitePress 文档站发布到 GitHub Pages：https://derrors.github.io/iphone-control/
+# 把 website/ 下的 VitePress 文档站发布到 GitHub Pages：https://trash-boy.github.io/phone-use/
 # 仓库 Settings → Pages 的 Source 要选「GitHub Actions」
 on:
   push:

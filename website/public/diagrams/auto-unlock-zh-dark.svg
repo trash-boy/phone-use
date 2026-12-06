@@ -71,6 +71,6 @@
   <rect x="24" y="298" width="1152" height="118" rx="14" fill="#2d1216" stroke="#f87171" stroke-width="2"/>
   <text x="44" y="328" style="font-size:15px;font-weight:700;fill:#fca5a5">触发安全停用（只停用这台设备，其他设备不受影响）</text>
   <text x="44" y="356" style="font-size:13px;fill:#e6edf3">• 保留这台的停用记录并立刻推送 Bark / Telegram 通知；绝不再次尝试可能错误的密码（只试 1 次）</text>
-  <text x="44" y="382" style="font-size:13px;fill:#9198a1">• 恢复步骤：先人工解锁手机 → 若改过密码先运行 iphone-control passcode set → 确认无误后显式运行 iphone-control unlock-reset</text>
+  <text x="44" y="382" style="font-size:13px;fill:#9198a1">• 恢复步骤：先人工解锁手机 → 若改过密码先运行 phone-use passcode set → 确认无误后显式运行 phone-use unlock-reset</text>
   <text x="44" y="405" style="font-size:11px;fill:#9198a1">注意：待机显示（横放充电）界面调不出密码键盘，开启自动解锁时请关闭手机「设置 → 待机显示」。</text>
 </svg>

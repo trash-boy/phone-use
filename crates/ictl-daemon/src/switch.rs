@@ -87,12 +87,12 @@ impl Daemon {
             // a named instance's device is its registration's (a managed key): another device is another instance
             return Err(match &self.cfg.instance {
                 Some(n) => ictl_l10n::trf!(
-                    "实例 {n} 登记的设备是 {u}，不换设备；别的设备用默认实例或另一个命名实例控制（iphone-control instance add）",
-                    "The instance {n} is registered for {u} and doesn't switch devices; control another one from the default instance or another named instance (iphone-control instance add)"
+                    "实例 {n} 登记的设备是 {u}，不换设备；别的设备用默认实例或另一个命名实例控制（phone-use instance add）",
+                    "The instance {n} is registered for {u} and doesn't switch devices; control another one from the default instance or another named instance (phone-use instance add)"
                 ),
                 None => ictl_l10n::trf!(
-                    "IPHONE_UDID 固定为 {u};要换设备,先改 ~/.config/iphone-control/env 里的 IPHONE_UDID,再重启守护进程",
-                    "IPHONE_UDID pins {u}; to switch devices, change IPHONE_UDID in ~/.config/iphone-control/env and restart the daemon"
+                    "IPHONE_UDID 固定为 {u};要换设备,先改 ~/.config/phone-use/env 里的 IPHONE_UDID,再重启守护进程",
+                    "IPHONE_UDID pins {u}; to switch devices, change IPHONE_UDID in ~/.config/phone-use/env and restart the daemon"
                 ),
             }
             .into());
@@ -200,14 +200,14 @@ impl Daemon {
     fn select_auto(&self, g: &mut Inner) -> Result<String> {
         if let Some(u) = &self.cfg.udid {
             return Err(ictl_l10n::trf!(
-                "IPHONE_UDID 固定为 {u};要改回自动选,先从 ~/.config/iphone-control/env 里删掉它,再重启守护进程",
-                "IPHONE_UDID pins {u}; to go back to automatic, remove it from ~/.config/iphone-control/env and restart the daemon"
+                "IPHONE_UDID 固定为 {u};要改回自动选,先从 ~/.config/phone-use/env 里删掉它,再重启守护进程",
+                "IPHONE_UDID pins {u}; to go back to automatic, remove it from ~/.config/phone-use/env and restart the daemon"
             ).into());
         }
         if self.restricted() {
             return Err(ictl_l10n::tr!(
-                "有命名实例时默认实例不能自动选设备（会选到别的实例的）：用 iphone-control select <UDID> 选定一台",
-                "With named instances the default instance can't choose a device by itself (it could take another instance's): select one with iphone-control select <UDID>"
+                "有命名实例时默认实例不能自动选设备（会选到别的实例的）：用 phone-use select <UDID> 选定一台",
+                "With named instances the default instance can't choose a device by itself (it could take another instance's): select one with phone-use select <UDID>"
             )
             .into());
         }
@@ -220,7 +220,7 @@ impl Daemon {
         Ok(match g.info.as_ref().filter(|_| g.device.is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
             None if g.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
-            None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 iphone-control status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with iphone-control status or iphone_status first").into(),
+            None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 phone-use status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with phone-use status or iphone_status first").into(),
         })
     }
 
@@ -359,8 +359,8 @@ impl Daemon {
             ""
         } else {
             ictl_l10n::tr!(
-                ";这台没设自动解锁密码,锁屏时要人工解锁(在这台连着时运行 iphone-control passcode set)",
-                "; this device has no auto-unlock passcode, so unlock it by hand when locked (run iphone-control passcode set while it is connected)"
+                ";这台没设自动解锁密码,锁屏时要人工解锁(在这台连着时运行 phone-use passcode set)",
+                "; this device has no auto-unlock passcode, so unlock it by hand when locked (run phone-use passcode set while it is connected)"
             )
         };
         let wait = if self.cfg.ios_backend.drives_natively(Some(target)) {
@@ -369,8 +369,8 @@ impl Daemon {
             ictl_l10n::tr!("WDA 起来要 10~60 秒", "WDA takes 10-60 seconds to start")
         };
         ictl_l10n::trf!(
-            "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 iphone-control status 或 iphone_status 确认就绪{pin}",
-            "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with iphone-control status or iphone_status first{pin}",
+            "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 phone-use status 或 iphone_status 确认就绪{pin}",
+            "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with phone-use status or iphone_status first{pin}",
             g.state.describe()
         )
     }

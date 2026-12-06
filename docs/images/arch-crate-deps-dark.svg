@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="iphone-control 12 个 workspace crate 与 vendor 层的单向分层依赖关系：入口层 apps 与 ictl-mcp，核心层 ictl-daemon，协议与基础层 ictl-protocol/ictl-ui/ictl-l10n，能力引擎层，以及底层设备与第三方库">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="phone-use 12 个 workspace crate 与 vendor 层的单向分层依赖关系：入口层 apps 与 ictl-mcp，核心层 ictl-daemon，协议与基础层 ictl-protocol/ictl-ui/ictl-l10n，能力引擎层，以及底层设备与第三方库">
   <title>Workspace Crate 分层依赖架构</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -46,7 +46,7 @@
   <rect x="20" y="518" width="120" height="86" rx="10" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
   <text x="80" y="566.0" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#9198a1">传输与第三方</text>
   <rect x="160" y="88" width="660" height="92" rx="14" fill="#0b2a33" stroke="#22d3ee" stroke-width="1.5"/>
-  <text x="176" y="116" style="font-size:15px;font-weight:700;fill:#22d3ee">apps/iphone-control（单一可执行二进制）</text>
+  <text x="176" y="116" style="font-size:15px;font-weight:700;fill:#22d3ee">apps/phone-use（单一可执行二进制）</text>
   <text x="176" y="140" style="font-size:12px;fill:#9198a1">CLI 入口（clap）· 首次引导 · service · update 自更新 · task / remote 跨机命令</text>
   <text x="176" y="160" style="font-size:12px;fill:#9198a1">viewer/（hyper HTTP/1.1 · TLS · 令牌 · SSE）· video/（hub · vt/ · ffmpeg · transcode）· web/（构建期拼装）</text>
   <rect x="840" y="88" width="340" height="92" rx="14" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>

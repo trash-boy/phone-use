@@ -42,11 +42,11 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `iphone-control doctor`
+      label: Output of `phone-use doctor`
       render: text
   - type: textarea
     id: logs
     attributes:
       label: Relevant logs / 相关日志
-      description: "`iphone-control status`, `~/.local/share/iphone-control/logs/daemon.log`, `journalctl --user -u iphone-control` (Linux) or `~/Library/Logs/iphone-control/daemon.log` (macOS); for MCP problems, the tool call and its result."
+      description: "`phone-use status`, `~/.local/share/phone-use/logs/daemon.log`, `journalctl --user -u phone-use` (Linux) or `~/Library/Logs/phone-use/daemon.log` (macOS); for MCP problems, the tool call and its result."
       render: text

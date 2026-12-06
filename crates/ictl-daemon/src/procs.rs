@@ -3,7 +3,7 @@
 //!
 //! Not a security boundary: the agent runs as the same user, and a process it double-forks into a daemon is
 //! adopted by init (or a subreaper) and no longer descends from it. It does stop an agent that runs
-//! `iphone-control task approve`, or calls the page's API, from its own shell.
+//! `phone-use task approve`, or calls the page's API, from its own shell.
 
 /// The process that started `pid`; `None` when it is gone or can't be read
 pub fn parent(pid: u32) -> Option<u32> {

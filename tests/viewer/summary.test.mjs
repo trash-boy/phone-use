@@ -27,7 +27,7 @@ test('what agents write: bold, lists, line breaks', () => {
 });
 
 test('code, italics and links, without mangling ordinary text', () => {
-  assert.equal(mdLite('运行 `iphone-control **status**`'), '<p>运行 <code>iphone-control **status**</code></p>');
+  assert.equal(mdLite('运行 `phone-use **status**`'), '<p>运行 <code>phone-use **status**</code></p>');
   assert.equal(mdLite('这是 *重点*，2*3=6 不变'), '<p>这是 <em>重点</em>，2*3=6 不变</p>');
   assert.equal(mdLite('com.apple.mobile_cal 和 snake_case_name'), '<p>com.apple.mobile_cal 和 snake_case_name</p>');
   assert.equal(mdLite('Python 的 __init__ 方法'), '<p>Python 的 __init__ 方法</p>');

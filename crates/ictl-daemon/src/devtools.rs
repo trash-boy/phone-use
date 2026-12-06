@@ -1,4 +1,4 @@
-//! Developer tools (`IPHONE_CONTROL_DEV_TOOLS`): the phone's logs, crash reports, installing and removing apps.
+//! Developer tools (`PHONE_USE_DEV_TOOLS`): the phone's logs, crash reports, installing and removing apps.
 //!
 //! The MCP server only lists these tools when the switch is on; the daemon always understands the requests.
 //!
@@ -234,8 +234,8 @@ impl Daemon {
         let bid = uninstall_target(app, &all)?;
         if is_wda_runner(&bid, g.persisted.wda_bundle.as_deref()) {
             return Err(ictl_l10n::trf!(
-                "{bid} 是 WebDriverAgent,iphone-control 靠它控制手机,不能卸载",
-                "{bid} is WebDriverAgent, which iphone-control needs to control the phone; it can't be uninstalled"
+                "{bid} 是 WebDriverAgent,phone-use 靠它控制手机,不能卸载",
+                "{bid} is WebDriverAgent, which phone-use needs to control the phone; it can't be uninstalled"
             )
             .into());
         }

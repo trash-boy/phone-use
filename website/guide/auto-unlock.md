@@ -8,17 +8,17 @@
 
 ## 开启
 
-首次运行 `iphone-control` 的引导里会问要不要设（可选），以后可以运行 `iphone-control setup --reconfigure` 选「自动解锁密码」。也可以直接用命令：
+首次运行 `phone-use` 的引导里会问要不要设（可选），以后可以运行 `phone-use setup --reconfigure` 选「自动解锁密码」。也可以直接用命令：
 
 ```bash
-iphone-control passcode set
+phone-use passcode set
 ```
 
 密码存给守护进程正在控制的那台设备；要给别的设备设，加 `--device <UDID 或设备名>`。只支持 4 位以上的纯数字密码。关闭：
 
 ```bash
-iphone-control passcode clear           # 正在控制的那台；别的设备加 --device
-iphone-control passcode clear --all     # 所有设备
+phone-use passcode clear           # 正在控制的那台；别的设备加 --device
+phone-use passcode clear --all     # 所有设备
 ```
 
 ## 多台设备
@@ -44,13 +44,13 @@ iphone-control passcode clear --all     # 所有设备
 先人工解锁手机。如果是密码错了（例如你改了锁屏密码），先更新密码，再恢复：
 
 ```bash
-iphone-control passcode set
-iphone-control unlock-reset
+phone-use passcode set
+phone-use unlock-reset
 ```
 
 如果是输入中途出错、进程被杀，密码本身可能没错，确认无误后只运行 `unlock-reset` 就行。`unlock-reset` 不会核对密码，`passcode set`、`passcode clear` 也不会解除停用。不要靠删除数据目录里的文件来恢复，那会撤掉这层保护。
 
-`unlock-reset` 只恢复守护进程正在控制的那台；别的设备加 `--device <UDID>`（设备要接着；只收 UDID，不收设备名，因为名字会变，用 `iphone-control devices` 查看）。守护进程正在操作这台设备时（可能正在输密码）会拒绝，稍后再运行即可；AI 任务不能运行它。守护进程还是 0.3.2 或更早版本时，新版 `unlock-reset` 会被它拒绝，先升级守护进程。
+`unlock-reset` 只恢复守护进程正在控制的那台；别的设备加 `--device <UDID>`（设备要接着；只收 UDID，不收设备名，因为名字会变，用 `phone-use devices` 查看）。守护进程正在操作这台设备时（可能正在输密码）会拒绝，稍后再运行即可；AI 任务不能运行它。守护进程还是 0.3.2 或更早版本时，新版 `unlock-reset` 会被它拒绝，先升级守护进程。
 
 从 0.3.2 及更早版本升级时，如果旧版本停用过自动解锁，它没记是哪台设备出的错，所以升级后**每台设备都保持停用**，要逐台核对密码后各运行一次 `unlock-reset`（`doctor` 会提示）。存了锁屏密码的设备都恢复后，旧版本的停用标记自动撤掉，之后新接的设备不受影响。
 

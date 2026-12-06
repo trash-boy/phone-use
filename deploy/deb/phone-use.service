@@ -1,0 +1,22 @@
+# systemd user service installed by the phone-use .deb package (/usr/lib/systemd/user/).
+# Each user turns it on for themselves:
+#   systemctl --user enable --now phone-use
+#   sudo loginctl enable-linger "$USER"     # also start at boot without logging in
+# Settings: ~/.config/phone-use/env (same format as /usr/share/doc/phone-use/env.example).
+
+[Unit]
+Description=phone-use daemon (iPhone over USB, MCP)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/phone-use daemon
+EnvironmentFile=-%h/.config/phone-use/env
+# memory freed after screenshots goes back to the system
+Environment=MALLOC_ARENA_MAX=2
+Restart=on-failure
+RestartSec=10
+# on stop it ends the phone's HID session and WDA first
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

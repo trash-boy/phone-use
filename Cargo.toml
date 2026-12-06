@@ -15,7 +15,7 @@ members = [
     "crates/ictl-unlock",
     "crates/ictl-daemon",
     "crates/ictl-mcp",
-    "apps/iphone-control",
+    "apps/phone-use",
     "crates/ictl-gateway",
     "crates/ictl-web",
     "crates/ictl-hdc",
@@ -58,7 +58,7 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "misagent",
     "xctest",
     "device_info",
-    # developer tools (IPHONE_CONTROL_DEV_TOOLS): os_trace logs, crash reports
+    # developer tools (PHONE_USE_DEV_TOOLS): os_trace logs, crash reports
     "syslog_relay",
     "crashreportcopymobile",
 ] }

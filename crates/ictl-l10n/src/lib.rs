@@ -5,7 +5,7 @@
 //! each other and can be reviewed together; there is no separate catalog to keep in sync.
 //! `trf!` is the `format!` counterpart (same placeholders in both literals).
 //!
-//! The language is read once from `IPHONE_CONTROL_LANG` (`en`/`english`/`en_US…` → English,
+//! The language is read once from `PHONE_USE_LANG` (`en`/`english`/`en_US…` → English,
 //! `zh`/`chinese`/`zh_CN…` → Chinese). Unset or unknown keeps Simplified Chinese, the language the
 //! project started with, so existing setups don't change.
 //!
@@ -28,7 +28,7 @@ pub enum Lang {
 static LANG: AtomicU8 = AtomicU8::new(0);
 
 /// Environment variable that selects the language
-pub const ENV: &str = "IPHONE_CONTROL_LANG";
+pub const ENV: &str = "PHONE_USE_LANG";
 
 /// Parse a language name; `None` for anything unrecognised
 pub fn parse(value: &str) -> Option<Lang> {
@@ -81,7 +81,7 @@ pub fn lang() -> Lang {
     own_lang()
 }
 
-/// The process's own setting (`IPHONE_CONTROL_LANG`, decided on first use), ignoring a request's language
+/// The process's own setting (`PHONE_USE_LANG`, decided on first use), ignoring a request's language
 /// ([`scope`]) and [`with_lang`]
 pub fn own_lang() -> Lang {
     match LANG.load(Ordering::Relaxed) {

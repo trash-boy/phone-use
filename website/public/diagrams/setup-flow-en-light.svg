@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="First-time setup diagram: install the binary, run iphone-control to pair and enable Developer Mode; iOS 27+ skips Apple ID and signing and gets ready in seconds, while iOS 17–26 signs in to a free Apple ID and installs WDA; finally register MCP with your AI client">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 480" width="1200" height="480" role="img" aria-label="First-time setup diagram: install the binary, run phone-use to pair and enable Developer Mode; iOS 27+ skips Apple ID and signing and gets ready in seconds, while iOS 17–26 signs in to a free Apple ID and installs WDA; finally register MCP with your AI client">
   <title>First-time setup paths</title>
   <defs>
     <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
@@ -34,7 +34,7 @@
     </style>
   </defs>
   <text x="28" y="38" class="h1">First-Time Setup: Automatic Path by iOS Version</text>
-  <text x="28" y="62" class="sub">Run iphone-control once; the guide skips completed steps. iOS 27+ needs no Apple ID or signing</text>
+  <text x="28" y="62" class="sub">Run phone-use once; the guide skips completed steps. iOS 27+ needs no Apple ID or signing</text>
   <rect x="24" y="150" width="210" height="172" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="40" y="182" style="font-size:15px;font-weight:700;fill:#1f2328">1. Install binary</text>
   <rect x="162" y="163" width="58" height="24" rx="12.0" fill="#d0d7de"/>
@@ -46,7 +46,7 @@
   <line x1="234" y1="236" x2="264" y2="236" stroke="#59636e" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="266" y="150" width="226" height="172" rx="14" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1.5"/>
   <text x="282" y="182" style="font-size:15px;font-weight:700;fill:#1f2328">2. Plug in &amp; Pair</text>
-  <text x="282" y="214" style="font-size:12px;fill:#59636e">Run iphone-control:</text>
+  <text x="282" y="214" style="font-size:12px;fill:#59636e">Run phone-use:</text>
   <text x="282" y="236" style="font-size:12px;fill:#59636e">• Pick language &amp; proxy</text>
   <text x="282" y="258" style="font-size:12px;fill:#59636e">• Tap “Trust” on phone</text>
   <text x="282" y="280" style="font-size:12px;fill:#59636e">• Enable Developer Mode</text>
@@ -79,5 +79,5 @@
   <text x="1006" y="270" style="font-size:12px;fill:#59636e">  Claude / Codex</text>
   <text x="1006" y="292" style="font-size:12px;fill:#59636e">• Open a new chat</text>
   <text x="1006" y="314" style="font-size:12px;fill:#59636e">  &amp; drive the phone!</text>
-  <text x="28" y="462" style="font-size:12px;fill:#59636e">Tip: Run iphone-control setup --reconfigure anytime to redo a single step (language, proxy, phone, alerts, MCP).</text>
+  <text x="28" y="462" style="font-size:12px;fill:#59636e">Tip: Run phone-use setup --reconfigure anytime to redo a single step (language, proxy, phone, alerts, MCP).</text>
 </svg>

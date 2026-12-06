@@ -8,12 +8,12 @@ use std::time::{Duration, Instant};
 pub enum DeviceState {
     /// usbmuxd 看不到手机
     Absent,
-    /// 没有配对记录，需要在手机上点「信任」（iphone-control setup）
+    /// 没有配对记录，需要在手机上点「信任」（phone-use setup）
     NeedsTrust,
     DeveloperModeOff,
     /// 锁屏时建不了隧道（BFU 只能人工解锁）
     NeedsUnlock,
-    /// 还没签名安装 WDA（iphone-control sign）
+    /// 还没签名安装 WDA（phone-use sign）
     NeedsSigning,
     /// 正在建隧道、挂镜像、启动 WDA，或启动失败在退避
     WdaStarting {
@@ -39,10 +39,10 @@ impl DeviceState {
     pub fn describe(&self) -> String {
         match self {
             Self::Absent => ictl_l10n::tr!("手机未连接", "Phone not connected").into(),
-            Self::NeedsTrust => ictl_l10n::tr!("未配对：运行 iphone-control setup，在手机上点「信任」", "Not paired: run iphone-control setup and tap “Trust” on the phone").into(),
-            Self::DeveloperModeOff => ictl_l10n::tr!("开发者模式未打开：运行 iphone-control setup", "Developer Mode is off: run iphone-control setup").into(),
+            Self::NeedsTrust => ictl_l10n::tr!("未配对：运行 phone-use setup，在手机上点「信任」", "Not paired: run phone-use setup and tap “Trust” on the phone").into(),
+            Self::DeveloperModeOff => ictl_l10n::tr!("开发者模式未打开：运行 phone-use setup", "Developer Mode is off: run phone-use setup").into(),
             Self::NeedsUnlock => ictl_l10n::tr!("手机锁屏，隧道建不起来：请解锁手机", "The phone is locked, the tunnel can't be opened: unlock the phone").into(),
-            Self::NeedsSigning => ictl_l10n::tr!("WDA 还没签名安装：运行 iphone-control sign", "WDA not signed and installed yet: run iphone-control sign").into(),
+            Self::NeedsSigning => ictl_l10n::tr!("WDA 还没签名安装：运行 phone-use sign", "WDA not signed and installed yet: run phone-use sign").into(),
             Self::WdaStarting { last_error: None } => ictl_l10n::tr!("正在启动 WDA", "Starting WDA").into(),
             Self::WdaStarting { last_error: Some(e) } => ictl_l10n::trf!("WDA 启动失败，稍后重试：{e}", "WDA failed to start, retrying later: {e}"),
             Self::NeedsAutomationPin => ictl_l10n::tr!("WDA 卡在手机上的「Enable UI Automation」密码框：请在手机上输入锁屏密码", "WDA is stuck at the “Enable UI Automation” passcode prompt on the phone: enter the passcode on the phone").into(),
@@ -50,7 +50,7 @@ impl DeviceState {
             Self::Preparing { last_error: Some(e) } => ictl_l10n::trf!("准备手机失败，稍后重试：{e}", "Preparing the phone failed, retrying later: {e}"),
             Self::Ready => ictl_l10n::tr!("就绪", "Ready").into(),
             Self::ClaimedElsewhere { by } => ictl_l10n::trf!("这台设备由实例 {by} 控制：本实例不碰它，它放开后自动接手", "This device is controlled by the instance {by}: this instance leaves it alone and takes over once it is let go"),
-            Self::NeedsSelection => ictl_l10n::tr!("有命名实例时默认实例只控制选定的那台，还没选：用 iphone-control select <UDID> 选一台（别的实例的设备除外）", "With named instances the default instance only controls the device selected for it, and none is: choose one with iphone-control select <UDID> (not another instance's)").into(),
+            Self::NeedsSelection => ictl_l10n::tr!("有命名实例时默认实例只控制选定的那台，还没选：用 phone-use select <UDID> 选一台（别的实例的设备除外）", "With named instances the default instance only controls the device selected for it, and none is: choose one with phone-use select <UDID> (not another instance's)").into(),
         }
     }
 }

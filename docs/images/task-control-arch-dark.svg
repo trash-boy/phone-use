@@ -44,7 +44,7 @@
   <text x="54" y="207" style="font-size:11px;fill:#9198a1">• 内建 Claude/Codex Runner 宿主</text>
   <rect x="302" y="130" width="246" height="86" rx="10" fill="#1d1533" stroke="#a78bfa" stroke-width="1.5"/>
   <text x="314" y="153" style="font-size:13px;font-weight:700;fill:#c4b5fd">执行方（本机 Agent）</text>
-  <text x="314" y="173" style="font-size:11px;fill:#9198a1">• 携带 IPHONE_CONTROL_TASK_TOKEN</text>
+  <text x="314" y="173" style="font-size:11px;fill:#9198a1">• 携带 PHONE_USE_TASK_TOKEN</text>
   <text x="314" y="190" style="font-size:11px;fill:#9198a1">• 调用设备动作 + iphone_confirm</text>
   <text x="314" y="207" style="font-size:11px;fill:#9198a1">• 只能放弃（stop），不能自批/恢复</text>
   <rect x="42" y="230" width="506" height="76" rx="10" fill="#0d1117" stroke="#3d444d" stroke-width="1.2"/>
@@ -64,7 +64,7 @@
   <text x="902" y="190" style="font-size:11px;fill:#9198a1">• 不下发登录令牌（真正物理隔离）</text>
   <text x="902" y="207" style="font-size:11px;fill:#9198a1">• 仅放行 /mcp 与 /tasks/finish</text>
   <rect x="606" y="230" width="554" height="76" rx="10" fill="#0d1117" stroke="#a78bfa" stroke-width="1.2"/>
-  <text x="620" y="254" style="font-size:13px;font-weight:700;fill:#c4b5fd">iphone-control viewer（hyper HTTP/1.1 + 首字节 TLS + 令牌鉴权）</text>
+  <text x="620" y="254" style="font-size:13px;font-weight:700;fill:#c4b5fd">phone-use viewer（hyper HTTP/1.1 + 首字节 TLS + 令牌鉴权）</text>
   <text x="620" y="276" style="font-size:11px;fill:#9198a1">• /mcp 支持 Content-Length 与 chunked（≤1 MiB）；错误令牌限速 20 次/分（不影响正确令牌）</text>
   <text x="620" y="294" style="font-size:11px;fill:#9198a1">• 只读令牌仅放行 GET + /api/video/ack，禁止操作、切设备、开任务与自动解锁</text>
   <line x1="294" y1="322" x2="294" y2="368" stroke="#22d3ee" stroke-width="2.5" marker-end="url(#arrow)"/>
@@ -72,7 +72,7 @@
   <line x1="882" y1="322" x2="882" y2="368" stroke="#a78bfa" stroke-width="2.5" marker-end="url(#arrow-purple)"/>
   <text x="896" y="350" class="label" style="font-size:12px">Viewer 转接至 Unix Socket</text>
   <rect x="24" y="372" width="1152" height="288" rx="18" fill="#0b2a33" stroke="#22d3ee" stroke-width="2"/>
-  <text x="46" y="404" style="font-size:19px;font-weight:700;fill:#22d3ee">iphone-control daemon：唯一执行点与监管强制层</text>
+  <text x="46" y="404" style="font-size:19px;font-weight:700;fill:#22d3ee">phone-use daemon：唯一执行点与监管强制层</text>
   <rect x="982" y="384" width="174" height="26" rx="13.0" fill="#0e7490"/>
   <text x="1069.0" y="401.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#ffffff">所有调用方均不可绕过</text>
   <rect x="46" y="424" width="258" height="152" rx="14" fill="#0d1117" stroke="#155e75" stroke-width="1.5"/>

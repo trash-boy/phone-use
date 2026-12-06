@@ -175,13 +175,13 @@ pub(crate) mod tests {
     fn a_new_tree_is_kept_from_the_first_missing_directory_down() {
         let root = std::env::temp_dir().join(format!("ictl-durable-tree-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let data = root.join("new/share/iphone-control");
+        let data = root.join("new/share/phone-use");
         synced();
         create_tree(&data, &["secrets", "logs"]).unwrap();
         let got = synced();
         let at =
             |p: &Path| got.iter().position(|q| q == p).unwrap_or_else(|| panic!("{} not synced: {got:?}", p.display()));
-        // new/ in the root, share/ in new/, iphone-control/ in share/, secrets/ and logs/ in iphone-control/
+        // new/ in the root, share/ in new/, phone-use/ in share/, secrets/ and logs/ in phone-use/
         let order = [root.clone(), root.join("new"), root.join("new/share"), data.clone()];
         for w in order.windows(2) {
             assert!(at(&w[0]) < at(&w[1]), "{} before {}: {got:?}", w[0].display(), w[1].display());

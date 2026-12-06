@@ -1,4 +1,4 @@
-"""Install a verified iphone-control release for the current user (Python 3 and OpenSSL 3)."""
+"""Install a verified phone-use release for the current user (Python 3 and OpenSSL 3)."""
 import argparse
 import contextlib
 import fcntl
@@ -24,7 +24,7 @@ import urllib.request
 # packaging/release.py binds these in the generated, standalone install.sh.
 PUBLISHER = ""
 PUBLIC_KEYS = ""
-LABEL = "io.github.derrors.iphone-control"
+LABEL = "io.github.derrors.phone-use"
 MIB = 1024 * 1024
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 
@@ -81,7 +81,7 @@ def verify_manifest(directory, manifest, sig, repo, keys, version, target, asset
     else:
         raise ValueError("Ed25519 manifest verification failed (requires OpenSSL 3 and a trusted signing key)")
     data = json.loads(manifest.read_bytes())
-    name = asset or f"iphone-control-v{version}-{target}.tar.gz"
+    name = asset or f"phone-use-v{version}-{target}.tar.gz"
     if (type(data["schema"]) is not int or data["schema"] != 1 or data["publisher"] != repo
             or data["version"] != version or data["target"] != target or data["asset"] != name
             or not re.fullmatch("[0-9a-f]{64}", data["sha256"])
@@ -106,11 +106,11 @@ def extract(archive, directory, name):
                     or leaf in seen or len(seen) >= 64):
                 raise ValueError("invalid entry in release archive")
             seen.add(leaf)
-            if leaf in ("iphone-control", "env.example"):
+            if leaf in ("phone-use", "env.example"):
                 with tar.extractfile(item) as src, (directory / leaf).open("xb") as out:
                     if copy_limited(src, out, item.size) != item.size:
                         raise ValueError("truncated release archive")
-    binary = directory / "iphone-control"
+    binary = directory / "phone-use"
     binary.chmod(0o755)
     return binary
 
@@ -127,7 +127,7 @@ def candidate(directory, target, requested):
         version = release["tag_name"][1:]
     if not re.fullmatch(VERSION, version):
         raise ValueError("expected a stable version (vX.Y.Z)")
-    name = f"iphone-control-v{version}-{target}"
+    name = f"phone-use-v{version}-{target}"
     base = f"https://github.com/{PUBLISHER}/releases/download/v{version}/{name}"
     manifest, sig, archive = (directory / ext for ext in ("manifest.json", "manifest.sig", "archive.tgz"))
     download(base + ".manifest.json", manifest, 16 * 1024)
@@ -139,7 +139,7 @@ def candidate(directory, target, requested):
         raise ValueError("release archive size or SHA-256 mismatch")
     binary = extract(archive, directory, name)
     found = subprocess.check_output([binary, "--version"], timeout=15).decode().strip()
-    if found != f"iphone-control {version}":
+    if found != f"phone-use {version}":
         raise ValueError("executable version does not match the signed manifest")
     return binary, version
 
@@ -162,7 +162,7 @@ def release_target(system, machine, arm64_capable):
 def service_files(config):
     if sys.platform == "darwin":
         return "launchd", Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
-    return "systemd", config.parent / "systemd/user/iphone-control.service"
+    return "systemd", config.parent / "systemd/user/phone-use.service"
 
 
 def service_text(binary, kind, config):
@@ -174,7 +174,7 @@ def service_text(binary, kind, config):
                 raise ValueError(f"{name} must be an absolute path")
             env[name] = value
     if kind == "launchd":
-        log = str(Path.home() / "Library/Logs/iphone-control/daemon.log")
+        log = str(Path.home() / "Library/Logs/phone-use/daemon.log")
         return plistlib.dumps(dict(
             Label=LABEL, ProgramArguments=[str(binary), "daemon"], EnvironmentVariables=env,
             RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), ThrottleInterval=10, ExitTimeOut=30,
@@ -191,7 +191,7 @@ def service_text(binary, kind, config):
     environment = "\n".join("Environment=" + quote(name + "=" + val) for name, val in env.items())
     return f"""# Installed by install.sh
 [Unit]
-Description=iphone-control daemon (iPhone over USB, MCP)
+Description=phone-use daemon (iPhone over USB, MCP)
 After=network-online.target
 [Service]
 ExecStart="{binary}" daemon
@@ -214,7 +214,7 @@ def owns_service(path, binary, kind):
     if kind == "launchd":
         data = plistlib.loads(path.read_bytes())
         args = data.get("ProgramArguments")
-        script = f'set -a; f="$HOME/.config/iphone-control/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
+        script = f'set -a; f="$HOME/.config/phone-use/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
         # 'service install' can recreate a removed definition using the older shell form.
         shell_safe = not any(c in str(binary) for c in '\\"$`\n\r')
         return (data.get("Label") == LABEL and "Program" not in data and
@@ -223,7 +223,7 @@ def owns_service(path, binary, kind):
     commands = [line.strip() for line in lines if line.strip().startswith("ExecStart=")]
     if "# Installed by install.sh" in lines:
         return commands == [f'ExecStart="{binary}" daemon']
-    return (bool(lines) and lines[0].startswith("# Written by iphone-control. Settings: ")
+    return (bool(lines) and lines[0].startswith("# Written by phone-use. Settings: ")
             and not any(c.isspace() or c in '\\"$%' for c in str(binary))
             and commands == [f"ExecStart={binary} daemon"])
 
@@ -241,7 +241,7 @@ def launchd_loaded(path):
 
 
 def systemd_owner(path):
-    result = subprocess.run(["systemctl", "--user", "show", "iphone-control", "--all", "-p", "FragmentPath", "-p", "DropInPaths"],
+    result = subprocess.run(["systemctl", "--user", "show", "phone-use", "--all", "-p", "FragmentPath", "-p", "DropInPaths"],
                             text=True, check=True, capture_output=True)
     if f"FragmentPath={path}" not in result.stdout.splitlines() or "DropInPaths=" not in result.stdout.splitlines():
         raise ValueError("systemd loaded another unit or an override for this service")
@@ -256,7 +256,7 @@ def service_removed(kind, path):
         if launchd_loaded(path):
             raise ValueError("daemon service is still loaded without its definition")
     else:
-        result = subprocess.run(["systemctl", "--user", "show", "iphone-control", "-p", "LoadState",
+        result = subprocess.run(["systemctl", "--user", "show", "phone-use", "-p", "LoadState",
                                  "-p", "ActiveState"], text=True, capture_output=True)
         if not {"LoadState=not-found", "ActiveState=inactive"}.issubset(result.stdout.splitlines()):
             raise ValueError("could not confirm removal of the recorded systemd service")
@@ -272,13 +272,13 @@ def start_service(binary, config):
         loaded = launchd_loaded(path)
         if loaded and not ours:
             raise ValueError("another launch agent owns this service label")
-        conflicts = [p for p in path.parent.glob("*.iphone-control.plist") if p != path]
+        conflicts = [p for p in path.parent.glob("*.phone-use.plist") if p != path]
     else:
         if not shutil.which("systemctl") or not run("systemctl", "--user", "show-environment"):
             print("No systemd user session. Start the installed binary with 'daemon'.")
             return "none"
-        conflicts = [unit for unit in ("iphone-control", "homebrew.iphone-control") if not (unit == "iphone-control" and ours) and run("systemctl", "--user", "cat", unit)]
-    if ((path.is_symlink() or path.exists()) and not ours) or conflicts or (not ours and run("pgrep", "-f", r"iphone-control daemon( |$)")):
+        conflicts = [unit for unit in ("phone-use", "homebrew.phone-use") if not (unit == "phone-use" and ours) and run("systemctl", "--user", "cat", unit)]
+    if ((path.is_symlink() or path.exists()) and not ours) or conflicts or (not ours and run("pgrep", "-f", r"phone-use daemon( |$)")):
         raise ValueError("another daemon or service already exists; stop it and resolve its ownership first")
     path.parent.mkdir(parents=True, exist_ok=True)
     if not ours:
@@ -286,13 +286,13 @@ def start_service(binary, config):
         with os.fdopen(fd, "w") as f:
             f.write(expected)
     if kind == "launchd":
-        (Path.home() / "Library/Logs/iphone-control").mkdir(parents=True, exist_ok=True)
+        (Path.home() / "Library/Logs/phone-use").mkdir(parents=True, exist_ok=True)
         if not loaded:
             subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", path], check=True)
     else:
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         systemd_owner(path)
-        subprocess.run(["systemctl", "--user", "enable", "--now", "iphone-control"], check=True)
+        subprocess.run(["systemctl", "--user", "enable", "--now", "phone-use"], check=True)
     return kind
 
 
@@ -323,7 +323,7 @@ def read_receipt(path, binary, target):
 
 
 def remove_update_state(binary):
-    state = binary.parent / ".iphone-control-update"
+    state = binary.parent / ".phone-use-update"
     if state.is_symlink() or not state.is_dir():
         return
     meta = state.stat()
@@ -359,7 +359,7 @@ def owns_update_job(binary, config):
                 assignment = shlex.split(f.readline())
             except ValueError:
                 assignment = []
-        return header == ("#!/bin/sh\n", "# iphone-control update job\n") and assignment == ["exe=" + str(binary)]
+        return header == ("#!/bin/sh\n", "# phone-use update job\n") and assignment == ["exe=" + str(binary)]
     return False
 
 
@@ -409,19 +409,19 @@ def uninstall(binary, config, receipt, data):
                 if loaded:
                     subprocess.run(["launchctl", "bootout", domain], check=True)
             else:
-                subprocess.run(["systemctl", "--user", "disable", "--now", "iphone-control"], check=True)
+                subprocess.run(["systemctl", "--user", "disable", "--now", "phone-use"], check=True)
             path.unlink()
             if kind == "systemd":
                 subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
         remove_update_state(binary)
         binary.unlink()
         receipt.unlink()
-    print("Removed iphone-control. Your configuration and device data are preserved.")
+    print("Removed phone-use. Your configuration and device data are preserved.")
 
 
 @contextlib.contextmanager
 def transaction_lock(binary_dir):
-    path = binary_dir / ".iphone-control-update.lock"
+    path = binary_dir / ".phone-use-update.lock"
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "rb+") as lock:
         info = os.fstat(fd)
@@ -435,7 +435,7 @@ def transaction_lock(binary_dir):
 
 
 def bootstrap(binary, config, receipt, data, target, requested, no_service):
-    with tempfile.TemporaryDirectory(prefix=".iphone-control-install-", dir=binary.parent) as temp:
+    with tempfile.TemporaryDirectory(prefix=".phone-use-install-", dir=binary.parent) as temp:
         directory = Path(temp)
         source, version = candidate(directory, target, requested)
         sha = digest(source)
@@ -455,17 +455,17 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
             write_receipt(receipt, new)
             if new["service"] != "none":
                 subprocess.run([binary, "update", "schedule"], check=True)
-    print(f"Installed iphone-control {version} at {binary} ({new['service']}).")
+    print(f"Installed phone-use {version} at {binary} ({new['service']}).")
     if str(binary.parent) not in map(os.path.realpath, os.get_exec_path()):
-        print("To run iphone-control by name, run this command and add it to your shell profile.")
+        print("To run phone-use by name, run this command and add it to your shell profile.")
         print(f'  export PATH={shlex.quote(str(binary.parent))}:"$PATH"')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", default=os.getenv("IPHONE_CONTROL_VERSION"))
-    parser.add_argument("--prefix", type=Path, default=os.environ.get("IPHONE_CONTROL_PREFIX", str(Path.home() / ".local")))
-    parser.add_argument("--no-service", action="store_true", default=os.environ.get("IPHONE_CONTROL_NO_SERVICE") == "1")
+    parser.add_argument("--version", default=os.getenv("PHONE_USE_VERSION"))
+    parser.add_argument("--prefix", type=Path, default=os.environ.get("PHONE_USE_PREFIX", str(Path.home() / ".local")))
+    parser.add_argument("--no-service", action="store_true", default=os.environ.get("PHONE_USE_NO_SERVICE") == "1")
     parser.add_argument("--uninstall", action="store_true")
     args = parser.parse_args()
     if not PUBLISHER or not PUBLIC_KEYS:
@@ -479,8 +479,8 @@ def main():
     binary_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     if binary_dir.stat().st_uid != os.getuid() or binary_dir.stat().st_mode & 0o022:
         raise ValueError("choose a user-owned prefix writable only by this user")
-    binary = binary_dir / "iphone-control"
-    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "iphone-control"
+    binary = binary_dir / "phone-use"
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "phone-use"
     if not config.is_absolute():
         raise ValueError("XDG_CONFIG_HOME must be absolute")
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -490,8 +490,8 @@ def main():
     with (config / "install.lock").open("a+b") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with transaction_lock(binary_dir):
-            if (binary_dir / ".iphone-control-update/transaction.json").exists():
-                raise ValueError(f"finish recovery first: {binary_dir}/.iphone-control-update/recovery update recover")
+            if (binary_dir / ".phone-use-update/transaction.json").exists():
+                raise ValueError(f"finish recovery first: {binary_dir}/.phone-use-update/recovery update recover")
             data = read_receipt(receipt, binary, target)
             if args.uninstall:
                 uninstall(binary, config, receipt, data)
@@ -522,14 +522,14 @@ def main():
         # The updater acquires the same per-prefix lock.
         subprocess.run([binary, "update", "schedule"], check=True)
         if data["pinned"]:
-            print(f"Keeping pinned iphone-control {data['version']}.")
+            print(f"Keeping pinned phone-use {data['version']}.")
             return
         # `update check` exits non-zero when the release check failed (rate limit, offline: a cached error is kept
         # until its retry time) but still prints the report. The reinstall itself succeeded: keep this version
         report = json.loads(subprocess.run([binary, "update", "check", "--json"], stdout=subprocess.PIPE).stdout)
         if report.get("error_code"):
-            print(f"Could not check for a newer release ({report['error_code']}); keeping iphone-control "
-                  f"{data['version']}. Run `iphone-control update check` later.")
+            print(f"Could not check for a newer release ({report['error_code']}); keeping phone-use "
+                  f"{data['version']}. Run `phone-use update check` later.")
             return
         if report["availability"] in ("current", "ahead"):
             print(report["guidance"])

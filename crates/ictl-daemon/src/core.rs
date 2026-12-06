@@ -93,7 +93,7 @@ impl DisplayGeometry {
     }
 }
 
-/// 快照：`iphone-control status` 显示
+/// 快照：`phone-use status` 显示
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]

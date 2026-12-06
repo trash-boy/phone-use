@@ -1,6 +1,6 @@
 # Getting Started
 
-Install the program, plug in the phone, run `iphone-control` and follow the guide. It takes about 15 minutes. The steps are the same on Linux and a Mac; Mac details are in [macOS](../deploy/macos).
+Install the program, plug in the phone, run `phone-use` and follow the guide. It takes about 15 minutes. The steps are the same on Linux and a Mac; Mac details are in [macOS](../deploy/macos).
 
 ## You need
 
@@ -10,73 +10,22 @@ Install the program, plug in the phone, run `iphone-control` and follow the guid
 - Internet access to Apple and GitHub from the host (the guide asks for a proxy if you need one)
 
 ::: warning One phone, one owner
-Don't run two copies of iphone-control, or other usbmuxd-based tools (go-ios, pymobiledevice3, …), against the same phone.
+Don't run two copies of phone-use, or other usbmuxd-based tools (go-ios, pymobiledevice3, …), against the same phone.
 :::
 
 ## 1. Install {#install}
 
-Pick one method and install as your regular user (never run `iphone-control` as root or with `sudo`):
-
-| Method | Platform | Background service | `usbmuxd` | Upgrades |
-|---|---|---|---|---|
-| **One command (recommended)** | macOS / Linux (Python 3 + OpenSSL 3) | Sets up launchd / systemd user service | Install on Linux | `iphone-control update` (supports signed `auto-patch`) |
-| **Homebrew** | macOS / Linux | `brew services` | Install on Linux | `iphone-control update` (via Homebrew tap) |
-| **`.deb` package** | Debian 12+ / Ubuntu 22.04+ | Ships systemd user unit | **Installed automatically** | `iphone-control update` (verifies signature, runs `apt`) |
-| **Build from source** | Rust 1.89+ ([source guide](../deploy/source)) | `service install` | Install on Linux | `git pull && cargo install` |
-
-**One command** (macOS or Linux, with Python 3 and OpenSSL 3 on PATH)
+Build this repository as your regular user with Rust 1.89+ and a C compiler (see [Build from Source](../deploy/source); Mac details: [macOS](../deploy/macos)):
 
 ```bash
-curl -fsSLo iphone-control-install.sh https://github.com/Derrors/iphone-control/releases/latest/download/install.sh && sh iphone-control-install.sh
+cargo install --path apps/phone-use --locked
 ```
 
-It installs the program into `~/.local/bin` and the daemon as a per-user service (launchd on macOS, a systemd user service on Linux) that starts when you log in. Run `iphone-control update` to check for and install an upgrade, or `iphone-control update check` to check versions only. Pass `--version vX.Y.Z` for a specific signed release, `--prefix DIR` to install into `DIR/bin`, or `--no-service` to install only the program.
+This repository currently publishes no releases. A publisher can generate signed installers, Homebrew formulae and Debian packages from `packaging/`; use those only for releases that provide `phone-use`.
 
-**Homebrew** (macOS, Linux):
+On Linux, install the system usbmuxd (`sudo apt install usbmuxd`, or your distribution's package manager). Optionally install ffmpeg for H.264 control-page video; macOS supports H.264 without it. See [the control page's picture](./cli#viewer-picture).
 
-```bash
-brew install derrors/tap/iphone-control
-brew services start iphone-control
-```
-
-**Debian / Ubuntu package:** download `iphone-control_<version>_amd64.deb` (`_arm64.deb` on ARM) from the [GitHub Release](https://github.com/Derrors/iphone-control/releases), then:
-
-```bash
-sudo apt install ./iphone-control_<version>_amd64.deb
-systemctl --user enable --now iphone-control     # as your regular user; each user turns it on for themselves
-```
-
-You can skip the second line: the guide below starts it for you.
-
-::: tip Linux needs the system usbmuxd
-Talking to the phone over USB goes through the system's usbmuxd: `sudo apt install usbmuxd` (or your distribution's package manager). The .deb pulls it in.
-:::
-
-::: tip Optional: ffmpeg
-On Linux with ffmpeg installed, the control page's picture is H.264, about 1/15 of the traffic, which is much smoother through a tunnel or over the internet: `sudo apt install ffmpeg`. On macOS it is H.264 without installing anything. See [the control page's picture](./cli#viewer-picture).
-:::
-
-The one-line installer and Homebrew work on Apple Silicon and Intel Macs (Intel packages from 0.2.14). Development runs from source; see [Build from Source](../deploy/source).
-
-<a id="legacy-script"></a>
-
-::: details Upstream v0.2.0 legacy script installation and migration
-The v0.2.0 release uses archive checksums and has no signed installer asset. To install this version, use its tagged script and specify the same release:
-
-```sh
-curl -fsSLo iphone-control-v0.2.0-install.sh https://raw.githubusercontent.com/Derrors/iphone-control/v0.2.0/install.sh && sh iphone-control-v0.2.0-install.sh --version v0.2.0
-```
-
-To migrate an existing v0.2.0 script installation, close Viewer and MCP clients, stop the daemon, then remove the old binary and service with the v0.2.0 script (settings and device data are kept):
-
-```sh
-curl -fsSLo iphone-control-v0.2.0-install.sh https://raw.githubusercontent.com/Derrors/iphone-control/v0.2.0/install.sh && sh iphone-control-v0.2.0-install.sh --uninstall
-```
-
-Then run the [signed installer](#install). If your old installation used `--prefix DIR`, pass the same option to both commands.
-:::
-
-## 2. Plug in the phone and run iphone-control {#first-run}
+## 2. Plug in the phone and run phone-use {#first-run}
 
 ![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-light.svg){.light-only}
 ![First-time setup paths: install the binary, pair and enable Developer Mode, branch automatically to iOS 27+ native control or iOS 17–26 WebDriverAgent, then register MCP with your AI client](/diagrams/setup-flow-en-dark.svg){.dark-only}
@@ -84,10 +33,10 @@ Then run the [signed installer](#install). If your old installation used `--pref
 Plug in the phone with a cable, unlock it, then run in a terminal:
 
 ```bash
-iphone-control
+phone-use
 ```
 
-The first time, it walks you through setup step by step. Steps that are already done are skipped; if you stop halfway, running `iphone-control` again picks up where you left. It needs an interactive terminal.
+The first time, it walks you through setup step by step. Steps that are already done are skipped; if you stop halfway, running `phone-use` again picks up where you left. It needs an interactive terminal.
 
 A phone on iOS 27 or later is controlled natively, so the guide skips the Apple ID and WDA steps: the rows marked *iOS 26 and earlier* below don't apply.
 
@@ -107,13 +56,13 @@ A phone on iOS 27 or later is controlled natively, so the guide skips the Apple 
 | Notifications (optional) | Pick Bark or Telegram and enter the key or token; a test message is sent. See [Notifications](./notifications) |
 | MCP registration | If Claude Code or Codex is found, press Enter to register with it |
 
-You're finished when it says *All set*. Settings are saved in `~/.config/iphone-control/env`; see [Configuration](./configuration#settings-file).
+You're finished when it says *All set*. Settings are saved in `~/.config/phone-use/env`; see [Configuration](./configuration#settings-file).
 
 ::: tip Your password stays in the terminal
 The Apple ID password and code are only typed here and never written to disk; only the resulting session is stored.
 :::
 
-From then on, `iphone-control` just shows the status, and starts the daemon first if it isn't running. To change a setting, run `iphone-control setup --reconfigure` and pick the part to set up again; see [CLI](./cli#setup).
+From then on, `phone-use` just shows the status, and starts the daemon first if it isn't running. To change a setting, run `phone-use setup --reconfigure` and pick the part to set up again; see [CLI](./cli#setup).
 
 ## 3. Try it
 
@@ -126,8 +75,8 @@ The agent will use `iphone_launch_app`, `iphone_tap_element`, `iphone_screenshot
 You can also watch and control the phone in a browser, or hand tasks to a local Claude Code or Codex there:
 
 ```bash
-iphone-control viewer          # the control page, on http://127.0.0.1:8200
-iphone-control viewer token    # in another terminal: open the link it prints to log in
+phone-use viewer          # the control page, on http://127.0.0.1:8200
+phone-use viewer token    # in another terminal: open the link it prints to log in
 ```
 
 The page needs a login, on this machine too; a browser stays logged in for 30 days. The local network, read-only tokens and use from other machines: [Viewer and Remote Use](./remote).
@@ -135,19 +84,20 @@ The page needs a login, on this machine too; a browser stays logged in for 30 da
 ## Checking on it
 
 ```bash
-iphone-control status   # state, native or WDA, recent log
-iphone-control doctor   # layer-by-layer checks with a fix for each failure
+phone-use status   # state, native or WDA, recent log
+phone-use doctor   # layer-by-layer checks with a fix for each failure
 ```
 
 Something wrong? See the [FAQ](../troubleshoot/faq).
 
 ## Uninstall
 
+For a source install, run `phone-use service uninstall`, then `cargo uninstall phone-use`. Published packages can be removed as follows:
+
 | Installed with | Uninstall |
 |---|---|
-| Signed installer | Run `sh iphone-control-install.sh --uninstall` using the script downloaded above and your original prefix |
-| v0.2.0 script | Use the [v0.2.0 uninstall command](#legacy-script) |
-| Homebrew | `brew services stop iphone-control`, then `brew uninstall iphone-control` |
-| .deb | `systemctl --user disable --now iphone-control`, then `sudo apt remove iphone-control` |
+| Signed installer | Run `sh phone-use-install.sh --uninstall` using the publisher's release script and your original prefix |
+| Homebrew | `brew services stop phone-use`, then `brew uninstall phone-use` |
+| .deb | `systemctl --user disable --now phone-use`, then `sudo apt remove phone-use` |
 
-The data directory `~/.local/share/iphone-control` (Apple ID session, signing, auto-unlock passcodes) stays; delete it if you no longer need it, and if WDA was used, remove WebDriverAgent on the phone.
+The data directory `~/.local/share/phone-use` (Apple ID session, signing, auto-unlock passcodes) stays; delete it if you no longer need it, and if WDA was used, remove WebDriverAgent on the phone.

@@ -632,8 +632,8 @@ fn log_removed_env_notices(log: &eventlog::EventLog, removed: &[&protocol::env::
     for v in removed {
         let msg = ictl_l10n::in_own_lang(|| {
             ictl_l10n::trf!(
-                "忽略已移除的配置项 {}（{}），可从 ~/.config/iphone-control/env 或环境中移除",
-                "Ignoring removed setting {} ({}); you can remove it from ~/.config/iphone-control/env or your environment",
+                "忽略已移除的配置项 {}（{}），可从 ~/.config/phone-use/env 或环境中移除",
+                "Ignoring removed setting {} ({}); you can remove it from ~/.config/phone-use/env or your environment",
                 v.name,
                 v.reason()
             )

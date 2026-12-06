@@ -3,7 +3,7 @@
 //!
 //! A task is opened on a connection that stays open ([`crate::protocol::Request::TaskOpen`]); that connection is its
 //! lease, and when it closes before the task ended the task is abandoned. The opener gets a token and hands it to
-//! the agent (`IPHONE_CONTROL_TASK_TOKEN` for `iphone-control mcp`); every request with the token belongs to the task.
+//! the agent (`PHONE_USE_TASK_TOKEN` for `phone-use mcp`); every request with the token belongs to the task.
 //!
 //! While a task is active ([`Tasks::admit`]):
 //! - its requests wait while it is paused, taken over or waiting for a confirmation, and only go to the device it was
