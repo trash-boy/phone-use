@@ -458,7 +458,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                     st.ready = true;
                     st.ready_tx.take()
                 };
-                self.set_status("HarmonyOS NEXT WebUSB HDC 已就绪");
+                self.set_status("HarmonyOS NEXT HDC 已就绪");
                 if let Some(tx) = tx {
                     let _ = tx.send(Ok(()));
                 }

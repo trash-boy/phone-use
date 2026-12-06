@@ -5,11 +5,14 @@
 //! - [`HdcDevice::execute`]: answers `ictl_protocol::Request` JSON with `ictl_protocol::Response` JSON using `uitest`,
 //!   `snapshot_display`, `aa` and `bm` over HDC shell.
 //!
-//! No sockets, processes, files or async runtime: the browser (`ictl-web`, WebUSB) and native tests plug in their own
-//! I/O through [`Transport`] and [`Host`].
+//! The protocol core assumes no async runtime: the browser (`ictl-web`, WebUSB) and tests plug in their own
+//! I/O through [`Transport`] and [`Host`]. The opt-in `native` feature supplies nusb USB I/O, a tokio host and
+//! a persisted RSA identity for the local daemon.
 
 mod executor;
 pub mod live;
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+pub mod native;
 pub mod parse;
 pub mod proto;
 mod session;

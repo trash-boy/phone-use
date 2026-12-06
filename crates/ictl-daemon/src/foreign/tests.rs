@@ -410,3 +410,129 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
         })
         .await;
 }
+
+/// The HDC adapter uses exactly the same actor, selection, leases and iPhone-only guard as Android.
+#[tokio::test]
+async fn harmony_routes_through_foreign_actor_and_reports_authorization_without_waiting() {
+    tokio::task::LocalSet::new().run_until(async {
+        use ictl_hdc::{HdcDevice, HdcKeypair, Transport, native::NativeHost, proto::*};
+        struct FakeUsb(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
+        impl Transport for FakeUsb {
+            async fn write(&self, bytes: Vec<u8>) -> anyhow::Result<()> {
+                self.0.send(bytes)?;
+                Ok(())
+            }
+        }
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let actor = Actor::spawn(move || {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let dev = HdcDevice::new("harmony:MATE".into(), 512, HdcKeypair::generate(2048).unwrap(), FakeUsb(tx), NativeHost::new(|_| {}));
+            let phone = dev.clone();
+            tokio::task::spawn_local(async move {
+                let mut decoder = UsbStreamDecoder::default();
+                while let Some(bytes) = rx.recv().await {
+                    decoder.push(&bytes).unwrap();
+                    while let Some(message) = decoder.pop() {
+                        if message.command != CMD_UNITY_EXECUTE { continue; }
+                        for (cmd, data) in [(CMD_KERNEL_ECHO_RAW, b"ok\n".to_vec()), (CMD_KERNEL_CHANNEL_CLOSE, vec![0])] {
+                            for bytes in encode_usb_message(phone.session_id(), message.channel_id, cmd, &data, 512) {
+                                phone.feed(&bytes).await.unwrap();
+                            }
+                        }
+                    }
+                }
+            });
+            // An already-authorized fake daemon, to exercise real HDC request framing in the actor.
+            let ready = dev.clone();
+            tokio::task::spawn_local(async move {
+                let hs = SessionHandShake { banner: HANDSHAKE_MESSAGE.into(), auth_type: AUTH_OK, session_id: ready.session_id(), connect_key: "MATE".into(), buf: format!("{:<16}{:<16}HUAWEI Mate{:<16}{:<16}SUCCESS", TAG_DEVNAME, "11", TAG_DAEMON_AUTHSTATUS, "7"), version: HDC_HOST_VERSION.into() };
+                for bytes in encode_usb_message(ready.session_id(), 0, CMD_KERNEL_HANDSHAKE, &hs.encode(), 512) { ready.feed(&bytes).await.unwrap(); }
+                let _ = ready_tx.send(());
+            });
+            dev
+        }).unwrap();
+        ready_rx.await.unwrap();
+        let (d, dir) = crate::core::tests::test_daemon("harmony-routing");
+        {
+            let mut g = d.inner.lock().await;
+            g.foreign.insert("harmony:MATE".into(), Device {
+                identity: Identity { platform: "HarmonyOS NEXT".into(), id: "harmony:MATE".into(), name: "HUAWEI Mate".into(), model: "Mate".into(), state: "unauthorized".into() },
+                actor: Some(actor),
+            });
+        }
+        let list = text(call(&d, Request::ListDevices).await);
+        assert!(list.contains("HarmonyOS NEXT") && list.contains("允许 USB 调试"), "{list}");
+        call(&d, Request::SelectDevice { device: "MATE".into() }).await;
+        let error = tokio::time::timeout(Duration::from_millis(200), call(&d, Request::Screenshot { region: None })).await.unwrap();
+        assert!(matches!(error, Response::Error { message, .. } if message.contains("允许 USB 调试")));
+        {
+            let mut g = d.inner.lock().await;
+            g.foreign.get_mut("harmony:MATE").unwrap().identity.state = "device".into();
+            d.online_foreign(&mut g, "harmony:MATE").await;
+            d.publish(&g);
+        }
+        assert!(text(call(&d, Request::PressButton { button: "home".into() }).await).contains("home"));
+        assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains("iPhone only")));
+        call(&d, Request::SelectDevice { device: "HUAWEI Mate".into() }).await;
+        assert_eq!(d.controlled_udid().as_deref(), Some("harmony:MATE"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await;
+}
+
+#[tokio::test]
+async fn harmony_discovery_keeps_pending_actor_across_reset_and_keeps_refusal_final() {
+    struct Idle(std::rc::Rc<()>);
+    impl Executor for Idle {
+        async fn handle(&mut self, _: Request) -> Response {
+            let _ = &self.0;
+            Response::text("idle")
+        }
+        fn take_timing(&self) -> String {
+            String::new()
+        }
+    }
+    let (d, dir) = crate::core::tests::test_daemon("harmony-discovery");
+    let identity = Identity {
+        platform: "HarmonyOS NEXT".into(),
+        id: "harmony:MATE".into(),
+        name: "Mate".into(),
+        model: "Mate".into(),
+        state: "unauthorized".into(),
+    };
+    let (status, rx) = tokio::sync::watch::channel(identity.clone());
+    let mut actor = Actor::spawn(|| Idle(Default::default())).unwrap();
+    actor.1 = Some(rx);
+    let original = actor.clone();
+    let mut g = d.inner.lock().await;
+    g.foreign.insert(identity.id.clone(), Device { identity, actor: Some(actor) });
+    d.note_harmony(&mut g, Vec::new());
+    assert!(g.foreign["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
+    status.send_modify(|i| {
+        i.name = "HUAWEI Mate".into();
+        i.state = "拒绝 USB 调试 E000003".into();
+    });
+    d.note_harmony(&mut g, vec![ictl_hdc::native::DeviceInfo { serial: "MATE".into(), product: "localhost".into() }]);
+    assert_eq!(g.foreign["harmony:MATE"].identity.name, "HUAWEI Mate");
+    assert!(g.foreign["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
+    d.note_harmony(&mut g, Vec::new());
+    assert!(!g.foreign.contains_key("harmony:MATE"));
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn harmony_discovery_does_not_claim_another_instances_usb_interface() {
+    let (d, dir) = crate::core::tests::test_daemon("harmony-held-elsewhere");
+    let crate::lease::Claim::Got(_lease) =
+        crate::lease::try_claim(&d.cfg.devices_dir(), "harmony:OTHER", crate::lease::Holder::instance("other"))
+            .unwrap()
+    else {
+        panic!("free lease");
+    };
+    let mut g = d.inner.lock().await;
+    d.note_harmony(&mut g, vec![ictl_hdc::native::DeviceInfo { serial: "OTHER".into(), product: "Mate".into() }]);
+    assert!(g.foreign["harmony:OTHER"].actor.is_none());
+    assert!(g.foreign["harmony:OTHER"].identity.hint().contains("实例"));
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}

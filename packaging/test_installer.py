@@ -394,6 +394,8 @@ class InstallerTest(unittest.TestCase):
         subprocess.run(cmd, check=True)
         subprocess.run(["sh", bound, "--help"], stdout=subprocess.DEVNULL, check=True)
         self.assertIn(f"PUBLISHER = {REPO!r}", bound.read_text())
+        rule = (ROOT / "packaging/70-phone-use-hdc.rules").read_text()
+        self.assertIn(f"HDC_UDEV_RULE = {rule!r}", bound.read_text())
         self.assertNotIn("PRIVATE KEY", bound.read_text())
         # Exercise the generated shell entry point in a child process; substitute only
         # the HTTPS transport. All verification, staging and receipt code runs as shipped.
@@ -414,6 +416,21 @@ class InstallerTest(unittest.TestCase):
         unbound = subprocess.run(["sh", ROOT / "install.sh", "--no-service", "--prefix", self.prefix], capture_output=True)
         self.assertNotEqual(unbound.returncode, 0)
         self.assertFalse(self.binary.exists())
+
+    def test_linux_stages_hdc_rule_and_prints_install_instructions(self):
+        rule = (ROOT / "packaging/70-phone-use-hdc.rules").read_text()
+        output = io.StringIO()
+        with patch.object(installer, "HDC_UDEV_RULE", rule), contextlib.redirect_stdout(output):
+            # bootstrap's target is already checked by main; avoid platform-dependent service fixtures.
+            with patch.object(installer, "candidate", return_value=(self.binary, VERSION)):
+                self.binary.parent.mkdir(parents=True)
+                self.binary.write_bytes(b"fixture")
+                self.config.mkdir(parents=True)
+                data = dict(version=VERSION, sha256=installer.digest(self.binary), pinned=False)
+                installer.bootstrap(self.binary, self.config, self.receipt, data, "linux-x86_64", None, True)
+        self.assertEqual((self.config / "70-phone-use-hdc.rules").read_text(), rule)
+        self.assertIn("sudo install -m 644", output.getvalue())
+        self.assertIn("sudo udevadm control --reload-rules", output.getvalue())
 
 
 if __name__ == "__main__":

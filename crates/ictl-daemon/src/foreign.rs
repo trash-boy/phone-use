@@ -12,6 +12,7 @@ use crate::core::{Daemon, Inner};
 
 const POLL: Duration = Duration::from_secs(2);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
+mod harmony;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
@@ -26,6 +27,10 @@ impl Identity {
     pub fn hint(&self) -> String {
         match self.state.as_str() {
             "device" => String::new(),
+            "connecting" if self.platform == "HarmonyOS NEXT" => {
+                ictl_l10n::tr!("正在与鸿蒙设备进行 HDC 握手…", "Connecting to HarmonyOS HDC…").into()
+            }
+            "unauthorized" if self.platform == "HarmonyOS NEXT" => ictl_hdc::UNAUTHORIZED_STATUS.into(),
             "unauthorized" => ictl_l10n::tr!(
                 "未授权：请在手机上接受 USB 调试 RSA 授权提示",
                 "unauthorized: accept the USB debugging RSA prompt on the phone"
@@ -45,7 +50,7 @@ impl Identity {
     }
 }
 
-/// Implemented by Android now and HDC next. Construct this inside Actor::spawn's factory, never on the caller's
+/// Implemented by Android and HarmonyOS. Construct this inside Actor::spawn's factory, never on the caller's
 /// thread. Neither the executor nor the future is required to be Send.
 pub(crate) trait Executor: 'static {
     fn handle(&mut self, request: Request) -> impl Future<Output = Response>;
@@ -95,7 +100,7 @@ struct Call {
 }
 
 #[derive(Clone)]
-pub(crate) struct Actor(mpsc::Sender<Call>);
+pub(crate) struct Actor(mpsc::Sender<Call>, Option<tokio::sync::watch::Receiver<Identity>>);
 
 impl Actor {
     pub(crate) fn spawn<E: Executor>(factory: impl FnOnce() -> E + Send + 'static) -> std::io::Result<Self> {
@@ -122,7 +127,7 @@ impl Actor {
                 }
             });
         })?;
-        Ok(Self(tx))
+        Ok(Self(tx, None))
     }
 
     pub(crate) async fn handle_leased(&self, request: Request, pass: Option<crate::admission::Pass>) -> Response {
@@ -184,11 +189,17 @@ impl Daemon {
             loop {
                 ticks.tick().await;
                 let found = discover(&server).await;
+                let harmony = ictl_hdc::native::discover().await;
                 let Some(d) = weak.upgrade() else { break };
                 let mut g = d.inner.lock().await;
                 let before: Vec<_> = g.foreign.values().map(|d| d.identity.clone()).collect();
                 let available = g.adb_available;
                 d.note_android(&mut g, &server, found);
+                // Enumeration failure is not evidence that every HDC device disconnected.
+                match harmony {
+                    Ok(found) => d.note_harmony(&mut g, found),
+                    Err(e) => tracing::debug!("HarmonyOS discovery: {e}"),
+                }
                 let changed = available != g.adb_available
                     || before != g.foreign.values().map(|d| d.identity.clone()).collect::<Vec<_>>();
                 if changed {
@@ -237,7 +248,7 @@ impl Daemon {
         }
         if let Some(device) = g.foreign.get(id) {
             g.info = Some(device.identity.info());
-            let state = if device.actor.is_some() {
+            let state = if device.actor.is_some() && device.identity.state == "device" {
                 crate::machine::DeviceState::Ready
             } else {
                 crate::machine::DeviceState::NeedsTrust
@@ -292,6 +303,15 @@ pub async fn android_ids() -> Vec<String> {
         .into_iter()
         .map(|e| format!("android:{}", e.serial))
         .collect()
+}
+
+/// Local foreign identities, including HDC phones that have not yet authorized this host.
+pub async fn local_ids() -> Vec<String> {
+    let mut ids = android_ids().await;
+    if let Ok(devices) = ictl_hdc::native::discover().await {
+        ids.extend(devices.into_iter().map(|d| format!("harmony:{}", d.serial)));
+    }
+    ids
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ impl Daemon {
             out.push(crate::foreign::adb_hint().into());
         }
         for d in g.foreign.values() {
-            out.push(format!("Android {} {} {}", d.identity.id, d.identity.model, d.identity.hint()));
+            out.push(format!("{} {} {} {}", d.identity.platform, d.identity.id, d.identity.model, d.identity.hint()));
         }
 
         out.push(ictl_l10n::tr!("== 设备连接", "== Device connection").into());

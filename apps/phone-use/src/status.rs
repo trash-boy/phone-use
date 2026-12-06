@@ -109,7 +109,15 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         }
     }
     if foreign {
-        println!("{}", ictl_l10n::tr!("控制方式  本地 ADB server", "Control   local ADB server"));
+        let harmony = s.device.as_ref().is_some_and(|d| d.udid.starts_with("harmony:"));
+        println!(
+            "{}",
+            if harmony {
+                ictl_l10n::tr!("控制方式  原生 USB HDC", "Control   native USB HDC")
+            } else {
+                ictl_l10n::tr!("控制方式  本地 ADB server", "Control   local ADB server")
+            }
+        );
     } else if s.native {
         // 原生控制用不到 WDA 和签名：不提示装 WDA（签名详情见 doctor）
         println!(

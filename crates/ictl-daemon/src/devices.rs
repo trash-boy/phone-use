@@ -18,7 +18,10 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
         return Err(ictl_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into());
     }
     if let Some(i) = devices.iter().position(|d| {
-        d.udid.eq_ignore_ascii_case(q) || d.udid.strip_prefix("android:").is_some_and(|serial| serial == q)
+        d.udid.eq_ignore_ascii_case(q)
+            || ["android:", "harmony:"]
+                .iter()
+                .any(|prefix| d.udid.strip_prefix(prefix).is_some_and(|serial| serial == q))
     }) {
         return Ok(i);
     }

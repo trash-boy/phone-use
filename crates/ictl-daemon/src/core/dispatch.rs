@@ -653,6 +653,10 @@ impl Daemon {
                 return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
                     .with_failure(Delivery::NotSent, FailureStage::Preflight);
             };
+            if device.identity.state != "device" {
+                return Response::error(device.identity.hint())
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
             let Some(actor) = device.actor.clone() else {
                 return Response::error(device.identity.hint())
                     .with_failure(Delivery::NotSent, FailureStage::Preflight);

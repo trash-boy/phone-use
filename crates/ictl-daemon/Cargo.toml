@@ -12,6 +12,7 @@ description = "守护进程：状态机、usbmuxd 看护、重签、通知、控
 [dependencies]
 libc.workspace = true
 ictl-adb = { workspace = true, features = ["native"] }
+ictl-hdc = { workspace = true, features = ["native"] }
 ictl-l10n.workspace = true
 ictl-webinspector.workspace = true
 ictl-ax.workspace = true

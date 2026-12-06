@@ -72,6 +72,7 @@ recommends = "ffmpeg"
 maintainer-scripts = "../../deploy/deb"
 assets = [
   ["target/release/phone-use", "usr/bin/", "755"],
+  ["../../packaging/70-phone-use-hdc.rules", "usr/lib/udev/rules.d/", "644"],
   ["../../deploy/deb/phone-use.service", "usr/lib/systemd/user/", "644"],
   ["../../packaging/env.example", "usr/share/doc/phone-use/env.example", "644"],
   ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/phone-use/", "644"],

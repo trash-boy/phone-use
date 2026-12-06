@@ -22,6 +22,7 @@ import urllib.request
 
 
 # packaging/release.py binds these in the generated, standalone install.sh.
+HDC_UDEV_RULE = ""
 PUBLISHER = ""
 PUBLIC_KEYS = ""
 LABEL = "io.github.derrors.phone-use"
@@ -455,6 +456,12 @@ def bootstrap(binary, config, receipt, data, target, requested, no_service):
             write_receipt(receipt, new)
             if new["service"] != "none":
                 subprocess.run([binary, "update", "schedule"], check=True)
+    if target.startswith("linux-") and HDC_UDEV_RULE:
+        rule = config / "70-phone-use-hdc.rules"
+        rule.write_text(HDC_UDEV_RULE)
+        print("HarmonyOS NEXT USB access: install the bundled udev rule once, then replug the phone:")
+        print(f"  sudo install -m 644 {shlex.quote(str(rule))} /etc/udev/rules.d/70-phone-use-hdc.rules")
+        print("  sudo udevadm control --reload-rules")
     print(f"Installed phone-use {version} at {binary} ({new['service']}).")
     if str(binary.parent) not in map(os.path.realpath, os.get_exec_path()):
         print("To run phone-use by name, run this command and add it to your shell profile.")

@@ -1,0 +1,5 @@
+# HDC (HarmonyOS NEXT), Huawei USB devices exposing the ff/50/01 interface.
+# usb_id fills ID_USB_INTERFACES on the usb_device, where the device node lives;
+# matching bInterfaceClass on a usb_interface would not grant access to that node.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="12d1", IMPORT{builtin}="usb_id"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="12d1", ENV{ID_USB_INTERFACES}=="*:ff5001:*", TAG+="uaccess"

@@ -76,6 +76,7 @@ def main():
         return
     if args.command == "installer":
         code = (ROOT / "packaging/installer.py").read_text()
+        code = code.replace('HDC_UDEV_RULE = ""', "HDC_UDEV_RULE = " + repr((ROOT / "packaging/70-phone-use-hdc.rules").read_text()), 1)
         code = code.replace('PUBLISHER = ""', f"PUBLISHER = {repo!r}", 1)
         code = code.replace('PUBLIC_KEYS = ""', f"PUBLIC_KEYS = {keys!r}", 1)
         args.output.write_text("#!/bin/sh\nexec python3 - \"$@\" <<'ICTL_INSTALLER'\n" + code + "\nICTL_INSTALLER\n")

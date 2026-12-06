@@ -19,8 +19,8 @@ impl Daemon {
                 return Ok(app.to_owned());
             }
             return Err(ictl_l10n::tr!(
-                "Android App 请使用包名（iphone_list_apps）",
-                "Use an Android package name (iphone_list_apps)"
+                "Android / HarmonyOS App 请使用包名（iphone_list_apps）",
+                "Use an Android / HarmonyOS package name (iphone_list_apps)"
             )
             .into());
         }

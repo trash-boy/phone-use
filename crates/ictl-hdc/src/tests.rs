@@ -68,31 +68,42 @@ fn layout() -> Vec<u8> {
 /// else `[E000003]` (refused).
 fn spawn_daemon(
     dev: Dev,
+    out: mpsc::UnboundedReceiver<Vec<u8>>,
+    seen: Rc<RefCell<Vec<String>>>,
+    refuse_first: usize,
+    allow: bool,
+) {
+    spawn_fake_daemon(out, seen, refuse_first, allow, move |piece| {
+        let dev = dev.clone();
+        async move {
+            dev.feed(&piece).await.unwrap();
+        }
+    });
+}
+
+/// Shared fake hdcd, with bytes delivered through either feed directly or a fake USB IN pipe.
+pub(crate) fn spawn_fake_daemon<F, Fut>(
     mut out: mpsc::UnboundedReceiver<Vec<u8>>,
     seen: Rc<RefCell<Vec<String>>>,
     mut refuse_first: usize,
     allow: bool,
-) {
+    sink: F,
+) where
+    F: Fn(Vec<u8>) -> Fut + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
     tokio::task::spawn_local(async move {
         let mut dec = UsbStreamDecoder::default();
         let mut client_pubkey: Option<RsaPublicKey> = None;
         let challenge = "harmony-challenge-token-01234567";
-        let send = |dev: Dev, cid: u32, cmd: u32, payload: Vec<u8>| async move {
-            // Deliver in odd-sized chunks, as WebUSB transferIn may split them.
-            let mut wire = Vec::new();
-            for t in encode_usb_message(dev.session_id(), cid, cmd, &payload, 512) {
-                wire.extend(t);
-            }
-            for piece in wire.chunks(4093) {
-                dev.feed(piece).await.unwrap();
-            }
-        };
+        let mut session_id = 0;
         while let Some(transfer) = out.next().await {
             dec.push(&transfer).unwrap();
             while let Some(msg) = dec.pop() {
                 match msg.command {
                     CMD_KERNEL_HANDSHAKE => {
                         let hs = SessionHandShake::decode(&msg.payload).unwrap();
+                        session_id = hs.session_id;
                         let reply = |auth_type, buf: String| SessionHandShake {
                             banner: HANDSHAKE_MESSAGE.into(),
                             auth_type,
@@ -124,8 +135,8 @@ fn spawn_daemon(
                                     refuse_first -= 1;
                                     seen.borrow_mut().push("unauthorized".into());
                                     let asking = unauth("[E000002]:The device unauthorized.");
-                                    send(dev.clone(), 0, CMD_KERNEL_HANDSHAKE, asking.encode()).await;
-                                    send(dev.clone(), 0, CMD_KERNEL_CHANNEL_CLOSE, vec![1]).await;
+                                    send_fake(&sink, session_id, 0, CMD_KERNEL_HANDSHAKE, asking.encode()).await;
+                                    send_fake(&sink, session_id, 0, CMD_KERNEL_CHANNEL_CLOSE, vec![1]).await;
                                     // the user looks at the dialog for a moment
                                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                                     if allow {
@@ -152,7 +163,7 @@ fn spawn_daemon(
                             }
                             _ => continue,
                         };
-                        send(dev.clone(), 0, CMD_KERNEL_HANDSHAKE, answer.encode()).await;
+                        send_fake(&sink, session_id, 0, CMD_KERNEL_HANDSHAKE, answer.encode()).await;
                     }
                     CMD_UNITY_EXECUTE => {
                         let cmd = String::from_utf8_lossy(&msg.payload).trim_end_matches('\0').to_owned();
@@ -174,14 +185,25 @@ fn spawn_daemon(
                         } else {
                             b"ok\n".to_vec()
                         };
-                        send(dev.clone(), msg.channel_id, CMD_KERNEL_ECHO_RAW, body).await;
-                        send(dev.clone(), msg.channel_id, CMD_KERNEL_CHANNEL_CLOSE, vec![0]).await;
+                        send_fake(&sink, session_id, msg.channel_id, CMD_KERNEL_ECHO_RAW, body).await;
+                        send_fake(&sink, session_id, msg.channel_id, CMD_KERNEL_CHANNEL_CLOSE, vec![0]).await;
                     }
                     _ => {}
                 }
             }
         }
     });
+}
+
+async fn send_fake<F, Fut>(sink: &F, session: u32, cid: u32, cmd: u32, payload: Vec<u8>)
+where
+    F: Fn(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let wire: Vec<u8> = encode_usb_message(session, cid, cmd, &payload, 512).into_iter().flatten().collect();
+    for piece in wire.chunks(4093) {
+        sink(piece.to_vec()).await;
+    }
 }
 
 /// A scripted phone screen for one test (thread-local: each test runs on its own thread). `layout` is the dump;
@@ -275,7 +297,7 @@ async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
     (dev, seen)
 }
 
-fn local<F: std::future::Future>(f: F) -> F::Output {
+pub(crate) fn local<F: std::future::Future>(f: F) -> F::Output {
     let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
     tokio::task::LocalSet::new().block_on(&rt, f)
 }
