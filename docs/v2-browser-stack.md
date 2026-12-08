@@ -28,6 +28,21 @@ high-level calls and compressed results. Android here already works that way (Ta
  gateway (NAS): auth, sessions, MCP (/mcp), AI tasks, OCR, model calls, signing service (Apple account, WDA)
 ```
 
+### Execution and approval credentials
+
+`POST /api/sessions` requires the trusted controller token and returns two session-scoped secrets to the browser:
+`token` for relay, MCP and ordinary session requests, and `approvalToken` only for takeover resume and task confirm.
+The browser retains both internally; its MCP connection command contains only `token`. Session snapshots,
+activity logs and fleet cards do not include the approval secret. The fleet uses the controller token for approval.
+An external agent holding only the session MCP token gets HTTP 403 on both approval routes. The global `/mcp`
+endpoint still uses the trusted controller token; it is an administrative credential, so use the per-session MCP
+connection when delegating device execution without approval authority.
+
+While takeover is pending, session MCP device actions are rejected as NotSent both before queuing and before
+browser dispatch. Screenshots and element reads remain available, and manual browser commands stay usable.
+Returning control requires a new AI observation before another action; an observation from an earlier handoff
+cannot satisfy it. Calls already dispatched to the browser cannot be undone.
+
 ### Executor protocol (all platforms)
 
 Same frames Android used in v1 (`crates/ictl-protocol/src/relay.rs` `Frame`):
@@ -145,7 +160,7 @@ share one in-flight device call; a cancelled waiter does not cancel the shared c
 
 - Browser: everything that talks to the phone, image downscaling/JPEG encoding (OffscreenCanvas), HEVC decode
   for the live view and for screenshots (WebCodecs), element tree formatting, gesture timing, pairing records
-  (IndexedDB; mirrored to the gateway so another browser can reuse them).
+  (localStorage in this browser; not mirrored to the gateway or automatically shared with other browsers).
 - Gateway: things needing secrets or Apple/network access the page can't do (CORS, credentials): WDA signing with
   the Apple account, TSS / developer disk image download proxy, OCR, LLM calls, MCP endpoint, AI task loop.
 

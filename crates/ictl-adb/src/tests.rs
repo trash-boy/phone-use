@@ -17,6 +17,7 @@ struct FakeShell {
     failures: Vec<&'static str>,
     ran: RefCell<Vec<String>>,
     scrcpy: bool,
+    dumps: RefCell<std::collections::VecDeque<String>>,
 }
 
 impl FakeShell {
@@ -31,6 +32,18 @@ impl Shell for FakeShell {
         self.ran.borrow_mut().push(command.to_owned());
         if self.failures.iter().any(|needle| command.contains(needle)) {
             anyhow::bail!("shell failed");
+        }
+        if command.contains("uiautomator dump") {
+            if command.contains("--windows") && !self.dumps.borrow().is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut dumps = self.dumps.borrow_mut();
+            if dumps.len() > 1 {
+                return Ok(dumps.pop_front().unwrap().into_bytes());
+            }
+            if let Some(xml) = dumps.front() {
+                return Ok(xml.as_bytes().to_vec());
+            }
         }
         Ok(self.rules.iter().find(|(n, _)| command.contains(n)).map(|(_, o)| o.clone()).unwrap_or_default())
     }
@@ -557,5 +570,109 @@ fn requests_out_of_bounds_are_refused_before_the_shell_runs() {
             assert!(matches!(r, Response::Error { .. }), "{bad}: {r:?}");
         }
         assert!(ran(&ex).is_empty(), "{:?}", ran(&ex));
+    });
+}
+
+#[test]
+fn auto_prefers_exact_text_description_and_id_before_contains() {
+    run(async {
+        for field in ["text", "content-desc", "resource-id"] {
+            let xml = format!(
+                r#"<hierarchy><node {field}="Cancel subscription" enabled="true" bounds="[0,0][100,100]"/><node {field}="Cancel" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#
+            );
+            let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+            let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+            let r = ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0})).await;
+            assert!(ran(&ex).iter().any(|c| c.starts_with("input tap 50 250")), "{field}: {r:?}");
+            let r = ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":1})).await;
+            assert!(matches!(r, Response::Text { outcome: Some(ref o), .. } if o.tapped_nothing));
+            let r = ex.handle_json(json!({"op":"wait_for","text":"Cancel","timeout_ms":1000})).await;
+            assert!(!text_of(&r).contains("subscription"), "{r:?}");
+            for op in ["tap_element", "wait_for"] {
+                let r = ex.handle_json(json!({"op":op,"text":"subscription","index":0,"timeout_ms":1000})).await;
+                assert!(text_of(&r).contains("包含") || text_of(&r).contains("containing"), "{r:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn scroll_search_defers_contains_until_exact_search_finishes() {
+    run(async {
+        let xml =
+            r#"<hierarchy><node text="Cancel subscription" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#;
+        let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+        let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        let r =
+            ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}})).await;
+        let commands = ran(&ex);
+        assert_eq!(commands.iter().filter(|c| c.starts_with("input swipe")).count(), 2, "{r:?}");
+        assert!(commands.last().unwrap().starts_with("input tap"), "{commands:?}");
+    });
+}
+
+#[test]
+fn wait_for_ignores_text_in_editable_fields() {
+    run(async {
+        let xml = r#"<hierarchy><node class="android.widget.EditText" text="Saved" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#;
+        let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+        let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        let r = ex.handle_json(json!({"op":"wait_for","text":"Saved","timeout_ms":0})).await;
+        assert!(matches!(r, Response::Error { .. }), "{r:?}");
+    });
+}
+
+fn search_page(label: &str, y: u32) -> String {
+    format!(
+        r#"<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node class="android.widget.Button" text="{label}" enabled="true" bounds="[100,{y}][300,{}]"/></node></hierarchy>"#,
+        y + 100
+    )
+}
+
+#[test]
+fn scroll_search_prefers_later_exact_and_backtracks_only_without_one() {
+    run(async {
+        for (pages, expected_swipes, expected_tap) in [
+            (vec![search_page("Cancel subscription", 400), search_page("Cancel", 800)], 1, "input tap 200 850"),
+            (
+                vec![
+                    search_page("Cancel subscription", 400),
+                    search_page("Other", 800),
+                    search_page("Last", 900),
+                    search_page("Other", 800),
+                    search_page("Cancel subscription", 400),
+                ],
+                4,
+                "input tap 200 450",
+            ),
+        ] {
+            let shell = FakeShell { dumps: RefCell::new(pages.into()), ..FakeShell::default() };
+            let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+            let r = ex
+                .handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}))
+                .await;
+            let commands = ran(&ex);
+            let swipes: Vec<_> = commands.iter().filter(|c| c.starts_with("input swipe")).collect();
+            assert_eq!(swipes.len(), expected_swipes, "{r:?}: {commands:?}");
+            assert_eq!(commands.last().unwrap(), &format!("{expected_tap} 2>&1"));
+            if expected_swipes == 4 {
+                assert_ne!(swipes[0], swipes[2], "backtracking reverses the swipe");
+                assert!(matches!(r, Response::Text { text, .. } if text.contains("往回") || text.contains("back")));
+            }
+        }
+    });
+}
+
+#[test]
+fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
+    run(async {
+        let shell = FakeShell {
+            dumps: RefCell::new(vec![search_page("Cancel subscription", 400)].into()),
+            ..FakeShell::default()
+        };
+        let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"selector":{"mode":"contains"},"scroll":{"down":true,"max":2}})).await;
+        assert!(!ran(&ex).iter().any(|c| c.starts_with("input swipe")));
+        assert!(ran(&ex).last().unwrap().starts_with("input tap"));
     });
 }

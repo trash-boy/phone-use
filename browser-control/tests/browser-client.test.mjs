@@ -54,6 +54,7 @@ function fixture(overrides = {}) {
                 id: "session",
                 deviceId: UID,
                 token: "SESSION_SECRET",
+                approvalToken: "APPROVAL_SECRET",
                 relayUrl: "ws://cloud/ios/device/ws?token=SESSION_SECRET",
               }
             : { state: "connected", ready: true },
@@ -100,7 +101,6 @@ test("chooser synchronous; canonical identity and session token reach SDK pair e
   });
   assert.deepEqual(calls, [["choose"]]);
   await pending;
-  assert.equal(calls[1][1], UID);
   assert.equal(
     JSON.parse(calls.find((c) => c[0] === "fetch")[2].body).device.serialNumber,
     UID,
@@ -222,6 +222,10 @@ test("task bodies exact", async () => {
   await client.connect({ apiBase: "http://cloud", accessToken: "token" });
   await client.startTask("打开设置");
   await client.confirmTask("task", "action", true);
+  const confirmCall = calls.find(c => c[0] === "fetch" && String(c[1]).endsWith("/confirm"));
+  assert.equal(confirmCall[2].headers.Authorization, "Bearer APPROVAL_SECRET");
+  assert.ok(!client.mcpClaudeCommand().includes("APPROVAL_SECRET"));
+  assert.ok(!JSON.stringify(client.snapshot()).includes("APPROVAL_SECRET"));
   await client.stopTask("task");
   assert.deepEqual(
     calls
@@ -810,4 +814,13 @@ test("a failed HarmonyOS pairing uploads its connection log before the session i
   const failedAt = fetches.findIndex((c) => c[1].endsWith("/client-log") && c[2].body.includes("pairDevice failed"));
   const deletedAt = fetches.findIndex((c) => c[2].method === "DELETE");
   assert.ok(failedAt >= 0 && deletedAt > failedAt, "the failure reaches the gateway before the session is deleted");
+});
+
+test("creating a session keeps the browser pairing credentials local", async () => {
+  const { client, calls } = fixture();
+  await client.connect({ apiBase: "http://cloud", accessToken: "token" });
+  const create = calls.find(c => c[0] === "fetch" && c[2].method === "POST");
+  assert.deepEqual(Object.keys(JSON.parse(create[2].body)), ["device"]);
+  assert.ok(!create[2].body.includes("pairRecord"));
+  await client.disconnect();
 });

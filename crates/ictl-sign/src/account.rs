@@ -382,13 +382,13 @@ mod tests {
         // A begins: what it saw. B signs the same Apple ID in again meanwhile (new token, same team)
         let seen = a.credentials_of("a@b.c").unwrap();
         add(gsa("a@b.c", "newer"));
-        let e = a.commit_login(gsa("a@b.c", "older-login"), &seen, &origin).await.unwrap_err();
+        let e = a.commit_login(gsa("a@b.c", "older-login"), &seen, &origin, || Some(())).await.unwrap_err();
         assert!(matches!(e, SignError::LoginSuperseded), "{e}");
         assert_eq!(a.credentials_of("a@b.c").unwrap().unwrap().1, "newer", "kept");
         assert!(!e.is_transient() && !e.is_configuration());
         // another Apple ID: merged, the first one's kept
         let none = a.credentials_of("x@y.z").unwrap();
-        a.commit_login(gsa("x@y.z", "t"), &none, &origin).await.unwrap();
+        a.commit_login(gsa("x@y.z", "t"), &none, &origin, || Some(())).await.unwrap();
         assert_eq!(a.credentials_of("a@b.c").unwrap().unwrap().1, "newer");
         assert!(a.credentials_of("x@y.z").unwrap().is_some());
         // the anisette state changed meanwhile (provisioned again): refused too
@@ -400,7 +400,10 @@ mod tests {
              <key>adi_pb</key><data>AQID</data></dict></plist>",
         )
         .unwrap();
-        assert!(matches!(a.commit_login(gsa("x@y.z", "t2"), &now, &origin).await, Err(SignError::LoginSuperseded)));
+        assert!(matches!(
+            a.commit_login(gsa("x@y.z", "t2"), &now, &origin, || Some(())).await,
+            Err(SignError::LoginSuperseded)
+        ));
         // the same address both times, the state provisioned again meanwhile: another state, refused too
         let state = |pb: &str| {
             format!(
@@ -416,9 +419,26 @@ mod tests {
         let now = a.credentials_of("x@y.z").unwrap();
         std::fs::write(dir.join("state.plist"), state("BAUG")).unwrap();
         assert_eq!(a.anisette_identity().unwrap().origin, OriginCheck::Known, "the same address");
-        assert!(matches!(a.commit_login(gsa("x@y.z", "t3"), &now, &used).await, Err(SignError::LoginSuperseded)));
+        assert!(matches!(
+            a.commit_login(gsa("x@y.z", "t3"), &now, &used, || Some(())).await,
+            Err(SignError::LoginSuperseded)
+        ));
         std::fs::write(dir.join("state.plist"), state("AQID")).unwrap();
-        a.commit_login(gsa("x@y.z", "t3"), &now, &used).await.unwrap();
+        a.commit_login(gsa("x@y.z", "t3"), &now, &used, || Some(())).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_login_cannot_commit_into_an_empty_account() {
+        let (a, dir) = acct(false);
+        let before = a.credentials_of("a@b.c").unwrap();
+        assert!(before.is_none());
+        a.logout().await.unwrap();
+        let origin = a.anisette_identity().unwrap();
+        let gsa = plume_store::GsaAccount::new("a@b.c".into(), "A".into(), "id".into(), "token".into(), "T".into());
+        let e = a.commit_login(gsa, &before, &origin, || None::<()>).await.unwrap_err();
+        assert!(matches!(e, SignError::LoginSuperseded));
+        assert!(a.selected_account().await.unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

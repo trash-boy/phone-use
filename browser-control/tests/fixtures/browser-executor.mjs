@@ -53,5 +53,5 @@ export function createExecutor({ env = {}, deviceId, event = () => {} }) {
     await new Promise(resolve => setTimeout(resolve, 5 + delay));
     return response;
   };
-  return { execute, counts, envelopes, close: () => clearTimeout(recoveryTimer) };
+  return { execute, counts, envelopes, snapshot: () => ({ taps, typeRequests, counts: { ...counts } }), close: () => clearTimeout(recoveryTimer) };
 }

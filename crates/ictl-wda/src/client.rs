@@ -219,7 +219,8 @@ pub fn detection_point(screen: ScreenSize) -> (u32, u32) {
 /// 改变手机状态的请求：没有应答时要结束会话，免得它和排在它后面的请求过一阵才执行（见 [`WdaClient::in_session`]）。
 /// 读的请求（GET、`POST /element`、`POST /elements` 找元素）不算：排在读后面的东西不会动手机，结束会话只会让下一次开会话
 /// 也排到它后面。对元素的操作（`POST /element/:id/clear`）算
-fn acts(method: &str, path: &str) -> bool {
+/// Whether a session-relative HTTP request sends device input (queries may also use POST).
+pub fn acts(method: &str, path: &str) -> bool {
     method != "GET" && !path.ends_with("/element") && !path.ends_with("/elements")
 }
 

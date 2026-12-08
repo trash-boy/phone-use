@@ -9,7 +9,12 @@ use super::pairing::MuxProvider;
 use crate::js;
 use ictl_ios::{Bitmap, Crop, ImageCodec, IosExecutor, LocalFuture, WdaExecutor, WdaOptions};
 use js_sys::{Promise, Uint8Array, Uint8ClampedArray};
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
@@ -166,10 +171,10 @@ enum Executor {
 
 impl Executor {
     /// The request's `Response`, as a JS value
-    async fn handle_json(&mut self, value: serde_json::Value) -> JsValue {
+    async fn handle_json(&mut self, value: serde_json::Value, abort: ictl_ios::Abort) -> JsValue {
         match self {
             Self::Native(e) => {
-                let response = js::to_value(&e.handle_json(value).await);
+                let response = js::to_value(&e.handle_json_with_abort(value, abort).await);
                 // where the time went, for the gateway's log (stage names and milliseconds only)
                 let timing = e.take_timing();
                 if !timing.is_empty() {
@@ -178,7 +183,7 @@ impl Executor {
                 response
             }
             Self::Wda(e) => {
-                let response = js::to_value(&e.handle_json(value).await);
+                let response = js::to_value(&e.handle_json_with_abort(value, abort).await);
                 let timing = e.take_timing();
                 if !timing.is_empty() {
                     js::set(&response, "timing", &timing.into());
@@ -352,11 +357,19 @@ impl WdaLive {
 #[wasm_bindgen]
 pub struct IosSession {
     executor: Shared,
+    health: Rc<RefCell<JsValue>>,
     alive: Rc<Cell<bool>>,
     /// bumped by every start/stop of the live view: a running viewer loop exits when it changes
     live: Rc<Cell<u32>>,
     /// The screen in points at the latest request: the live view maps gestures through it
     points: Rc<Cell<Option<(f64, f64)>>>,
+}
+
+fn publish_health(health: &RefCell<JsValue>, executor: &Executor) {
+    let callback = health.borrow().clone();
+    if callback.is_function() {
+        let _ = js::apply(&callback, &JsValue::NULL, &[js::json(executor.status())]);
+    }
 }
 
 /// `status()["screen"]` as `(width, height)` points
@@ -388,6 +401,7 @@ impl IosSession {
     fn start(executor: Executor) -> IosSession {
         let session = IosSession {
             executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
+            health: Rc::new(RefCell::new(JsValue::UNDEFINED)),
             alive: Rc::new(Cell::new(true)),
             live: Rc::new(Cell::new(0)),
             points: Rc::new(Cell::new(None)),
@@ -398,7 +412,7 @@ impl IosSession {
 
     /// Closes the idle HID session (and the video it carries) when it's due; re-prepares a phone in error
     fn maintain_loop(&self) {
-        let (executor, alive) = (self.executor.clone(), self.alive.clone());
+        let (executor, alive, health) = (self.executor.clone(), self.alive.clone(), self.health.clone());
         wasm_bindgen_futures::spawn_local(async move {
             while alive.get() {
                 let wait = {
@@ -411,6 +425,7 @@ impl IosSession {
                 ictl_rt::time::sleep(wait.min(Duration::from_secs(1))).await;
                 if let Some(e) = executor.lock().await.as_mut() {
                     e.maintain().await;
+                    publish_health(&health, e);
                 }
             }
         });
@@ -419,11 +434,24 @@ impl IosSession {
 
 #[wasm_bindgen]
 impl IosSession {
+    /// Publishes the current health and every subsequent request/maintenance health snapshot.
+    #[wasm_bindgen(js_name = onHealth)]
+    pub fn on_health(&self, callback: JsValue) -> Promise {
+        *self.health.borrow_mut() = callback;
+        let (executor, health) = (self.executor.clone(), self.health.clone());
+        future_to_promise(async move {
+            if let Some(e) = executor.lock().await.as_ref() {
+                publish_health(&health, e);
+            }
+            Ok(JsValue::UNDEFINED)
+        })
+    }
+
     /// Runs one gateway request (`{op, …}` as JSON, optionally with `lang`/`watched`) and resolves to the
     /// `ictl_protocol::Response` JSON. Requests run one at a time, in order. An aborted `signal` before the start
-    /// skips it; a running one finishes (actions on a phone can't be half-undone)
+    /// skips it; a running one stops before the next input (sent actions cannot be undone)
     pub fn execute(&self, request: JsValue, signal: JsValue) -> Promise {
-        let (executor, points) = (self.executor.clone(), self.points.clone());
+        let (executor, points, health) = (self.executor.clone(), self.points.clone(), self.health.clone());
         future_to_promise(async move {
             js::abort_check(&signal)?;
             let value: serde_json::Value =
@@ -431,7 +459,17 @@ impl IosSession {
             let mut guard = executor.lock().await;
             js::abort_check(&signal)?;
             let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
-            let response = e.handle_json(value).await;
+            let abort = ictl_ios::Abort::new();
+            let following = abort.clone();
+            let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || following.cancel());
+            if js::truth(&signal) {
+                js::call(&signal, "addEventListener", &["abort".into(), listener.as_ref().clone()])?;
+            }
+            let response = e.handle_json(value, abort).await;
+            if js::truth(&signal) {
+                let _ = js::call(&signal, "removeEventListener", &["abort".into(), listener.as_ref().clone()]);
+            }
+            publish_health(&health, e);
             points.set(screen_points(e).or(points.get()));
             Ok(response)
         })

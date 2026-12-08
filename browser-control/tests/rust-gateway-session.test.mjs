@@ -284,3 +284,20 @@ contract('relay accepts the session token from an Authorization header or a subp
   const [, response] = await once(wrong, 'unexpected-response');
   assert.equal(response.statusCode, 401);
 });
+
+contract('SIGTERM waits for every session directory to be removed before the gateway exits', async t => {
+  const temp = await mkdtemp(path.join(tmpdir(), 'rust-gateway-shutdown-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const app = await harness(t, { TMPDIR: temp });
+  for (let i = 0; i < 8; i++) {
+    await app.session({ device: { ...device, serialNumber: `00008110-${i.toString(16).padStart(16, '0')}` } });
+  }
+  const directories = (await readdir(temp)).filter(name => name.startsWith('ictl-'));
+  assert.equal(directories.length, 8);
+  const exited = once(app.process, 'close', { signal: AbortSignal.timeout(10000) });
+  app.process.kill('SIGTERM');
+  const [code, signal] = await exited;
+  assert.equal(code, 0, app.logs());
+  assert.equal(signal, null);
+  assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('ictl-')), []);
+});

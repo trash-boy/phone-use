@@ -143,6 +143,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             };
             let mut partial_at = None;
             loop {
+                self.input.check()?;
                 if search::reachable_exact(&tree, sel, index) {
                     break;
                 }

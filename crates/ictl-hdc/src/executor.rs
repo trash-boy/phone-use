@@ -61,6 +61,33 @@ fn node_matches(n: &LayoutNode, text: &str, selector: &ElementSelector) -> bool 
     }
 }
 
+// Auto chooses within the exact matches first, including when the caller supplies an index.
+fn matching_nodes<'a>(
+    nodes: impl Iterator<Item = &'a LayoutNode> + Clone,
+    text: &str,
+    selector: &ElementSelector,
+) -> (Vec<&'a LayoutNode>, bool) {
+    if selector.mode == MatchMode::Auto {
+        let exact = ElementSelector { mode: MatchMode::Exact, ..selector.clone() };
+        let found: Vec<_> = nodes.clone().filter(|n| node_matches(n, text, &exact)).collect();
+        if !found.is_empty() {
+            return (found, false);
+        }
+    }
+    (nodes.filter(|n| node_matches(n, text, selector)).collect(), selector.mode == MatchMode::Auto)
+}
+
+fn contains_note(fallback: bool) -> &'static str {
+    if fallback {
+        ictl_l10n::tr!(
+            "（没有文字完全相同的，匹配的是包含它的）",
+            " (no exact text match; matched an element containing it)"
+        )
+    } else {
+        ""
+    }
+}
+
 /// Text as compared after typing: a field may group digits ("7,777") or wrap lines
 fn normalized(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace() && !matches!(c, ',' | '\u{2009}' | '\u{202f}')).collect()
@@ -291,7 +318,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     /// The view taps map through; takes a screenshot first if there is none yet.
     async fn ensure_view(&self, abort: &Abort) -> Result<View> {
-        if std::mem::take(&mut self.0.state.borrow_mut().turned) {
+        if self.0.state.borrow().turned {
             bail!("鸿蒙屏幕方向或尺寸已变化，请先重新截取全屏再操作");
         }
         if let Some(v) = self.view() {
@@ -543,11 +570,19 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         let down = scroll.is_none_or(|s| s.down);
         let wanted = if text.is_empty() { selector.id.clone().unwrap_or_default() } else { text.to_owned() };
         let mut found_any = false;
-        for attempt in 0..=max_scrolls {
+        let (mut scrolled, mut back) = (0, 0);
+        let mut partial_at = None;
+        loop {
             let (layout, view) = self.layout(LAYOUT_MS, abort).await?;
-            let matches: Vec<&LayoutNode> = layout.nodes.iter().filter(|n| node_matches(n, text, selector)).collect();
+            let (matches, fallback) = matching_nodes(layout.nodes.iter(), text, selector);
             found_any |= !matches.is_empty();
-            if let Some(target) = matches.get(index) {
+            let target = matches.get(index);
+            if fallback && target.is_some() && partial_at.is_none() {
+                partial_at = Some(scrolled);
+            }
+            if let Some(target) =
+                target.filter(|_| !fallback || scroll.is_none() || scrolled >= max_scrolls || back > 0)
+            {
                 // a menu or dialog is open and the target isn't in it: the tap would only close the popup
                 if let Some(overlay) = layout.overlay.as_deref()
                     && !target.in_overlay
@@ -571,18 +606,34 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                         if kind.contains("image") || kind.contains("icon") { "图标" } else { "可点元素" };
                     ((p.x, p.y), format!(" {direction}的{description}"))
                 };
-                return Ok(Response::text(format!(
-                    "已点击 {} \"{}\"{moved} @({vx:.0},{vy:.0})",
-                    target.kind, target.label
-                )));
+                return Ok(Response::text(
+                    format!("已点击 {} \"{}\"{moved} @({vx:.0},{vy:.0})", target.kind, target.label)
+                        + contains_note(fallback)
+                        + &if back > 0 {
+                            ictl_l10n::trf!(
+                                "（滑了 {scrolled} 次没有完全匹配，又往回滑了 {back} 次）",
+                                " (scrolled {scrolled} times without an exact match, then {back} back)"
+                            )
+                        } else {
+                            String::new()
+                        },
+                ));
             }
-            if attempt < max_scrolls {
+            let forward = scrolled < max_scrolls;
+            if forward || partial_at.is_some_and(|at| back <= scrolled - at) {
                 let (w, h) = (view.native_width, view.native_height);
                 let mid = (w * 0.5).round() as i64;
                 let (hi, lo) = ((h * 0.72).round() as i64, (h * 0.28).round() as i64);
-                let (y1, y2) = if down { (hi, lo) } else { (lo, hi) };
+                let (y1, y2) = if down == forward { (hi, lo) } else { (lo, hi) };
                 self.swipe_native((mid, y1), (mid, y2), 0.35, false, abort).await?;
                 self.sleep(350, abort).await?;
+                if forward {
+                    scrolled += 1;
+                } else {
+                    back += 1;
+                }
+            } else {
+                break;
             }
         }
         let why = if found_any {
@@ -943,10 +994,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         loop {
             let (layout, view) = self.layout(LAYOUT_MS, abort).await?;
             // what was typed into an input doesn't count as the app showing it
-            let found = layout.nodes.iter().find(|n| !n.editable && node_matches(n, text, selector));
+            let (matches, fallback) = matching_nodes(layout.nodes.iter().filter(|n| !n.editable), text, selector);
+            let found = matches.first();
             if want_present && let Some(el) = found {
                 let (cx, cy) = to_view(&view, &el.element()).center();
-                return Ok(Response::text(format!("已出现 {} \"{}\" @({cx:.0},{cy:.0})", el.kind, el.label)));
+                return Ok(Response::text(
+                    format!("已出现 {} \"{}\" @({cx:.0},{cy:.0})", el.kind, el.label) + contains_note(fallback),
+                ));
             }
             if !want_present && found.is_none() {
                 return Ok(Response::text(format!("已消失 \"{wanted}\"")));

@@ -84,7 +84,7 @@ contract('Android AI tasks observe the Android device and require confirmation b
   await until(async()=>{state=await(await app.api(route,s.token)).json();return state.task?.state==='awaiting_confirmation';});
   assert.deepEqual(typed,[]);assert.deepEqual(keys,[]);
   const task=state.task;
-  assert.equal((await app.api(route+`/tasks/${task.id}/confirm`,s.token,{actionId:task.confirmation.actionId,approved:true})).status,200);
+  assert.equal((await app.api(route+`/tasks/${task.id}/confirm`,s.approvalToken,{actionId:task.confirmation.actionId,approved:true})).status,200);
   await until(async()=>{state=await(await app.api(route,s.token)).json();return ['completed','failed'].includes(state.task?.state);});
   assert.equal(state.task.state,'completed',JSON.stringify(state.task));
   assert.deepEqual(typed,['你好，安卓 👋']);assert.deepEqual(keys,['input keyevent 66 2>&1'],'no scrcpy key injection here: Enter goes through the shell');assert.equal(captures.n,2);

@@ -13,6 +13,7 @@
 //! Phones on iOS 17–26 are driven through WebDriverAgent instead: [`WdaExecutor`] (`wda/`), with the same surface
 //! and the same pure parts (element matching, screen comparison, scroll collection, screenshot geometry, texts).
 
+mod abort;
 mod actions;
 mod check;
 mod codec;
@@ -36,6 +37,7 @@ use ictl_protocol::{Data, Delivery, FailureStage, Outcome, Request, Response};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 
+pub use abort::Abort;
 pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]
 pub use codec::NativeCodec;
@@ -89,6 +91,7 @@ struct Swiped {
 }
 
 pub struct IosExecutor {
+    input: abort::InputContext,
     device: Device,
     info: DeviceInfo,
     tunnel: Option<Tunnel>,
@@ -145,6 +148,7 @@ impl IosExecutor {
             ));
         }
         let mut me = Self {
+            input: abort::InputContext::default(),
             device,
             info,
             tunnel: None,
@@ -258,6 +262,9 @@ impl IosExecutor {
 
     /// When [`Self::maintain`] has something to do; `None`: nothing until the next request
     pub fn next_maintenance(&self) -> Option<Instant> {
+        if self.state != State::Ready {
+            return Some(Instant::now() + Duration::from_secs(1));
+        }
         match self.hid_due(Instant::now()) {
             Due::Never => None,
             Due::Now => Some(Instant::now()),
@@ -268,6 +275,9 @@ impl IosExecutor {
     /// Housekeeping between requests: closes the HID session once it has been idle ([`Options::hid_idle`]) with no
     /// live viewer
     pub async fn maintain(&mut self) {
+        if self.state != State::Ready {
+            self.prepare().await;
+        }
         if self.hid_due(Instant::now()) == Due::Now
             && let Some(t) = self.tunnel.as_mut()
         {
@@ -298,12 +308,16 @@ impl IosExecutor {
 
     /// A request as the gateway sends it: the [`Request`] JSON, with `lang` and `watched` beside its fields
     pub async fn handle_json(&mut self, value: serde_json::Value) -> Response {
+        self.handle_json_with_abort(value, Abort::new()).await
+    }
+
+    pub async fn handle_json_with_abort(&mut self, value: serde_json::Value, abort: Abort) -> Response {
         // `ictl_protocol::LANG` and `WATCHED`, which live with the daemon's socket client (not built for the browser)
         let lang = value.get("lang").and_then(|v| v.as_str()).and_then(ictl_l10n::parse);
         let meta = Meta { watched: value.get("watched").and_then(serde_json::Value::as_bool).unwrap_or(false) };
         let run = async {
             match serde_json::from_value::<Request>(value) {
-                Ok(req) => self.handle_with(req, meta).await,
+                Ok(req) => self.handle_with_abort(req, meta, abort).await,
                 Err(e) => Response::error(ictl_l10n::trf!("请求格式不对:{e}", "Malformed request: {e}"))
                     .with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
@@ -326,6 +340,14 @@ impl IosExecutor {
     }
 
     pub async fn handle_with(&mut self, req: Request, meta: Meta) -> Response {
+        self.handle_with_abort(req, meta, Abort::new()).await
+    }
+
+    pub async fn handle_with_abort(&mut self, req: Request, meta: Meta, abort: Abort) -> Response {
+        self.input.reset(abort);
+        if let Err(e) = self.input.check() {
+            return e.response();
+        }
         self.timings.clear();
         if let Err(e) = check_request(&req) {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -343,6 +365,8 @@ impl IosExecutor {
             let message = ictl_l10n::trf!("手机还没准备好:{e}", "The phone isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
         }
+        let observation =
+            matches!(req, Request::Screenshot { .. } | Request::ListElements { .. } | Request::Observe { .. });
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
@@ -357,7 +381,13 @@ impl IosExecutor {
                 self.cache = None;
             }
         }
-        r
+        if !self.input.cancelled()
+            && let Response::Error { message, failure, .. } = &r
+            && (observation || failure.is_some_and(|f| f.stage == FailureStage::Connect))
+        {
+            self.state = State::Error(message.clone());
+        }
+        self.input.finish(r)
     }
 
     /// What is answered without the phone

@@ -15,6 +15,18 @@ pub async fn serve(listener: TcpListener, gateway: Arc<Gateway>) -> anyhow::Resu
             _ = term.recv() => {},
         }
     };
+    serve_with_shutdown(|| listener.accept(), gateway, shutdown).await
+}
+
+pub(crate) async fn serve_with_shutdown<A, F>(
+    mut accept: A,
+    gateway: Arc<Gateway>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> anyhow::Result<()>
+where
+    A: FnMut() -> F,
+    F: std::future::Future<Output = std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)>>,
+{
     tokio::pin!(shutdown);
     let mut connections = JoinSet::new();
     loop {
@@ -22,7 +34,7 @@ pub async fn serve(listener: TcpListener, gateway: Arc<Gateway>) -> anyhow::Resu
             biased;
             _ = &mut shutdown => break,
             _ = connections.join_next(), if !connections.is_empty() => {},
-            accepted = listener.accept() => {
+            accepted = accept() => {
                 let (socket, _) = accepted?;
                 let router = gateway.router();
                 let cancel = gateway.cancel.clone();

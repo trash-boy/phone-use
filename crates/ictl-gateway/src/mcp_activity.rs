@@ -57,6 +57,8 @@ struct State {
     events: VecDeque<McpEvent>,
     takeover: Option<PendingTakeover>,
     closed: bool,
+    needs_reobserve: bool,
+    control_generation: u64,
 }
 
 #[derive(Default)]
@@ -71,6 +73,39 @@ fn truncate(s: &str, max_chars: usize) -> String {
 }
 
 impl McpActivity {
+    /// A generation binds a successful AI observation to the current human handoff.
+    pub async fn needs_reobserve(&self) -> bool {
+        self.0.lock().await.needs_reobserve
+    }
+
+    pub async fn observation_generation(&self) -> u64 {
+        self.0.lock().await.control_generation
+    }
+
+    pub async fn observed(&self, generation: u64) {
+        let mut s = self.0.lock().await;
+        if s.takeover.is_none() && s.control_generation == generation {
+            s.needs_reobserve = false;
+        }
+    }
+
+    pub async fn action_blocked(&self) -> Option<&'static str> {
+        let s = self.0.lock().await;
+        if s.takeover.is_some() {
+            Some(ictl_l10n::tr!(
+                "正在等待人工接管；等人交还后，请先重新截图或读取元素再操作",
+                "Waiting for human takeover. After control is returned, take a fresh screenshot or read elements before acting"
+            ))
+        } else if s.needs_reobserve {
+            Some(ictl_l10n::tr!(
+                "人工接管已结束；请先重新截图或读取元素再操作",
+                "Human takeover ended. Take a fresh screenshot or read elements before acting"
+            ))
+        } else {
+            None
+        }
+    }
+
     pub async fn begin(&self, tool: &str, summary: String, point: Option<TouchOverlay>) -> u64 {
         let mut s = self.0.lock().await;
         s.next_id += 1;
@@ -114,6 +149,7 @@ impl McpActivity {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         s.revision += 1;
+        s.control_generation += 1;
         s.takeover = Some(PendingTakeover {
             id: id.clone(),
             reason,
@@ -137,6 +173,8 @@ impl McpActivity {
             return Err(ApiError::new(404, "Takeover request not found or already resolved"));
         }
         let mut pending = s.takeover.take().unwrap();
+        s.control_generation += 1;
+        s.needs_reobserve = true;
         s.revision += 1;
         if let Some(tx) = pending.responder.take() {
             let _ = tx.send(TakeoverResolution { approved, note: clean_note.to_owned() });
@@ -153,6 +191,8 @@ impl McpActivity {
         let mut s = self.0.lock().await;
         if s.takeover.as_ref().is_some_and(|t| t.id == id) {
             s.takeover = None;
+            s.control_generation += 1;
+            s.needs_reobserve = true;
             s.revision += 1;
         }
     }
@@ -183,5 +223,25 @@ impl McpActivity {
             "events": events,
             "takeover": takeover,
         })
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_observation_started_before_handoff_cannot_clear_reobserve() {
+        let activity = McpActivity::default();
+        let before = activity.observation_generation().await;
+        let (id, _wait) = activity.request_takeover("Inspect".into()).await.unwrap();
+        activity.observed(before).await;
+        assert!(activity.action_blocked().await.is_some());
+        activity.resolve_takeover(&id, true, "").await.unwrap();
+        activity.observed(before).await;
+        assert!(activity.action_blocked().await.is_some());
+        let current = activity.observation_generation().await;
+        activity.observed(current).await;
+        assert!(activity.action_blocked().await.is_none());
     }
 }

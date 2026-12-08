@@ -848,6 +848,16 @@ impl Tunnel {
     /// 不粘，所以这里不还原：调用方等弹窗答完再用返回的 [`PendingRestore`] 调 [`Self::restore_pasteboard`]。
     /// 手机不确认按键，没有输入框获得焦点时什么也粘不上，结果要看屏幕
     pub async fn paste_text(&mut self, text: &str) -> Result<Option<PendingRestore>> {
+        self.paste_text_with_check(text, || Ok(())).await
+    }
+
+    /// Checks cancellation before writing the clipboard and again immediately before sending Cmd-V.
+    /// On refusal, restores the saved clipboard without sending keyboard input.
+    pub async fn paste_text_with_check(
+        &mut self,
+        text: &str,
+        mut before_input: impl FnMut() -> Result<()>,
+    ) -> Result<Option<PendingRestore>> {
         let Tunnel { adapter, handshake, hid, .. } = self;
         let Some(hid) = hid.as_mut() else {
             return Err(DeviceError::InvalidInput(ictl_l10n::text!("HID 会话没开", "The HID session isn't open")));
@@ -866,6 +876,7 @@ impl Tunnel {
         .ok()
         .and_then(|c| c.items);
         let ours = pasteboard::text_items(text);
+        before_input()?;
         let written = limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
             pasteboard::write(adapter, handshake, &ours).await?;
             pasteboard::read(adapter, handshake).await
@@ -886,6 +897,12 @@ impl Tunnel {
                 "文字写进剪贴板后读回来对不上，没有粘贴",
                 "The text read back from the pasteboard didn't match what was written; nothing was pasted"
             )));
+        }
+        if let Err(e) = before_input() {
+            if let Some(items) = &saved {
+                write_back(adapter, handshake, items).await;
+            }
+            return Err(e);
         }
         hid.paste_shortcut().await.map_err(|e| {
             DeviceError::Idevice(ictl_l10n::trf!(

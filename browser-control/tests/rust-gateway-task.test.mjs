@@ -67,7 +67,7 @@ contract('WDA recovery preserves unrelated failures and uncertain confirmed acti
       if (confirmed) {
         let waiting;
         await until(async () => { waiting = await fixture.snapshot(); return waiting.task?.state === 'awaiting_confirmation'; });
-        await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.token, {
+        await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, {
           actionId: waiting.task.confirmation.actionId, approved: true,
         });
       }
@@ -346,10 +346,10 @@ contract('Rust task calls OCR text provider, confirms once, completes and cancel
   let state; await until(async () => { state = await (await app.api(route, s.token)).json(); return state.task?.confirmation; });
   assert.ok(lastBody.messages[1].content.every(part => part.type === 'text'));
   assert.equal(JSON.parse(lastBody.messages[1].content[0].text).observation.ocr.lines[0].text, 'Fixture screen');
-  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.token, { actionId: 'stale', approved: true })).status, 409);
+  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.approvalToken, { actionId: 'stale', approved: true })).status, 409);
   const decision = { actionId: state.task.confirmation.actionId, approved: true };
-  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.token, decision)).status, 200);
-  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.token, decision)).status, 409);
+  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.approvalToken, decision)).status, 200);
+  assert.equal((await app.api(`${route}/tasks/${task.id}/confirm`, s.approvalToken, decision)).status, 409);
   await until(async () => { state = await (await app.api(route, s.token)).json(); return state.task?.state === 'completed'; });
   assert.equal(state.task.steps[0].state, 'succeeded'); assert.ok(!JSON.stringify(state).includes('fixture-secret-key'));
   hanging = true;
@@ -425,7 +425,7 @@ contract('control boundaries hold task ownership through model and confirmation 
     assert.equal(after.taps, before.taps);
     assert.deepEqual(after.counts, before.counts);
     if (confirmation) {
-      assert.equal((await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.token, { actionId: state.task.confirmation.actionId, approved: true })).status, 200);
+      assert.equal((await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, { actionId: state.task.confirmation.actionId, approved: true })).status, 200);
     } else release();
     await until(async () => { state = await fixture.snapshot(); return ['completed', 'failed'].includes(state.task?.state); });
     assert.equal(state.task.state, 'completed', JSON.stringify(state.task));
@@ -573,7 +573,7 @@ contract('a goal update voids an action awaiting confirmation without sending it
   assert.equal(state.task.state, 'completed', JSON.stringify(state.task));
   assert.deepEqual(state.task.steps.map(step => step.state), ['cancelled']);
   assert.equal(state.task.confirmation, null);
-  const stale = await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.token, { actionId, approved: true });
+  const stale = await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, { actionId, approved: true });
   assert.equal(stale.status, 409);
   assert.equal((await nativeCounts(fixture)).taps, 0);
   const history = JSON.parse(fixture.requests[1].messages[1].content[0].text).recentHistory;
@@ -663,7 +663,7 @@ contract('sensitive actions wait for confirmation even when the model omits its 
       assert.equal(state.task.confirmation.tool, action.tool);
       const before = await nativeCounts(fixture);
       assert.equal(before.taps, 0); assert.equal(before.counts.terminate_app, 0);
-      await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.token, { actionId: state.task.confirmation.actionId, approved: true });
+      await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, { actionId: state.task.confirmation.actionId, approved: true });
       await until(async () => { state = await fixture.snapshot(); return ['completed', 'failed'].includes(state.task?.state); });
       assert.equal(state.task.state, 'completed', JSON.stringify(state.task));
       assert.deepEqual(state.task.steps.map(step => step.state), ['succeeded']);
@@ -681,12 +681,13 @@ contract('confirmation decisions are authenticated and validated, and a second t
   assert.equal((await app.api(route + '/tasks', s.token, { instruction: 'another' })).status, 409);
   const url = `${route}/tasks/${fixture.task.id}/confirm`;
   const decision = { actionId: state.task.confirmation.actionId, approved: true };
-  assert.equal((await app.api(url, 'wrong', decision)).status, 401);
-  assert.equal((await app.api(url, s.token, decision, { Origin: 'https://evil.test' })).status, 403);
-  assert.equal((await app.api(url, s.token, { ...decision, approved: 'yes' })).status, 400);
-  assert.equal((await app.api(url, s.token, { ...decision, extra: true })).status, 400);
+  assert.equal((await app.api(url, 'wrong', decision)).status, 403);
+  assert.equal((await app.api(url, s.token, decision)).status, 403);
+  assert.equal((await app.api(url, s.approvalToken, decision, { Origin: 'https://evil.test' })).status, 403);
+  assert.equal((await app.api(url, s.approvalToken, { ...decision, approved: 'yes' })).status, 400);
+  assert.equal((await app.api(url, s.approvalToken, { ...decision, extra: true })).status, 400);
   assert.equal((await nativeCounts(fixture)).taps, 0);
-  assert.equal((await app.api(url, s.token, decision)).status, 200);
+  assert.equal((await app.api(url, s.approvalToken, decision)).status, 200);
   await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed'; });
   assert.equal((await nativeCounts(fixture)).taps, 1);
 });
@@ -701,13 +702,13 @@ contract('declining or stopping a pending confirmation cancels the action withou
       await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'awaiting_confirmation'; });
       const url = `${fixture.route}/tasks/${fixture.task.id}`;
       const { actionId } = state.task.confirmation;
-      if (choice === 'decline') assert.equal((await fixture.app.api(url + '/confirm', fixture.session.token, { actionId, approved: false })).status, 200);
+      if (choice === 'decline') assert.equal((await fixture.app.api(url + '/confirm', fixture.session.approvalToken, { actionId, approved: false })).status, 200);
       else assert.equal((await fixture.app.api(url + '/stop', fixture.session.token, {})).status, 200);
       state = await fixture.snapshot();
       assert.equal(state.task.state, 'stopped');
       assert.deepEqual(state.task.steps.map(step => step.state), ['cancelled']);
       assert.equal(state.task.confirmation, null);
-      assert.equal((await fixture.app.api(url + '/confirm', fixture.session.token, { actionId, approved: true })).status, 409);
+      assert.equal((await fixture.app.api(url + '/confirm', fixture.session.approvalToken, { actionId, approved: true })).status, 409);
       await pause(50);
       assert.equal((await nativeCounts(fixture)).taps, 0);
       assert.equal(fixture.requests.length, 1);

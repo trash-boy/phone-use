@@ -29,10 +29,11 @@ use ictl_wda::automation::AutomationState;
 use ictl_wda::http::{DeviceTransport, Transport};
 use ictl_wda::{WdaClient, WdaError};
 
+use crate::abort::{CancellableTransport, InputContext};
 use crate::check::{self, Plan, check_request, plan};
 use crate::error::{Error, Result};
 use crate::look::Screen;
-use crate::{ImageCodec, Meta};
+use crate::{Abort, ImageCodec, Meta};
 
 /// Where WDA listens on the phone, and how long [`WdaExecutor::open`] waits for it
 #[derive(Debug, Clone)]
@@ -85,7 +86,8 @@ struct Swiped {
 }
 
 pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
-    client: WdaClient<T>,
+    client: WdaClient<CancellableTransport<T>>,
+    input: InputContext,
     /// For a new client once WDA was launched again (its stall count starts over)
     transport: T,
     /// The phone itself (apps through installation_proxy, the log for the passcode prompt); none in tests
@@ -192,8 +194,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         images: Box<dyn ImageCodec>,
         options: WdaOptions,
     ) -> Self {
+        let input = InputContext::default();
         Self {
-            client: fast_client(transport.clone()),
+            client: fast_client(CancellableTransport { transport: transport.clone(), input: input.clone() }),
+            input,
             transport,
             device,
             info,
@@ -224,7 +228,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         self.state = State::Preparing;
         if self.client.stalled() {
             // launched again since (or still stuck: then it stalls again)
-            self.client = fast_client(self.transport.clone());
+            self.client =
+                fast_client(CancellableTransport { transport: self.transport.clone(), input: self.input.clone() });
         }
         let r = self.probe().await;
         self.checked_at = Some(Instant::now());
@@ -407,11 +412,15 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
 
     /// A request as the gateway sends it: the [`Request`] JSON, with `lang` and `watched` beside its fields
     pub async fn handle_json(&mut self, value: serde_json::Value) -> Response {
+        self.handle_json_with_abort(value, Abort::new()).await
+    }
+
+    pub async fn handle_json_with_abort(&mut self, value: serde_json::Value, abort: Abort) -> Response {
         let lang = value.get("lang").and_then(|v| v.as_str()).and_then(ictl_l10n::parse);
         let meta = Meta { watched: value.get("watched").and_then(serde_json::Value::as_bool).unwrap_or(false) };
         let run = async {
             match serde_json::from_value::<Request>(value) {
-                Ok(req) => self.handle_with(req, meta).await,
+                Ok(req) => self.handle_with_abort(req, meta, abort).await,
                 Err(e) => Response::error(ictl_l10n::trf!("请求格式不对:{e}", "Malformed request: {e}"))
                     .with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
@@ -438,6 +447,14 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     }
 
     pub async fn handle_with(&mut self, req: Request, meta: Meta) -> Response {
+        self.handle_with_abort(req, meta, Abort::new()).await
+    }
+
+    pub async fn handle_with_abort(&mut self, req: Request, meta: Meta, abort: Abort) -> Response {
+        self.input.reset(abort);
+        if let Err(e) = self.input.check() {
+            return e.response();
+        }
         self.timings.clear();
         let _ = self.client.take_timings();
         if let Err(e) = check_request(&req) {
@@ -506,7 +523,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         } else {
             self.checked_at = Some(Instant::now());
         }
-        r
+        self.input.finish(r)
     }
 
     /// What is answered without the phone

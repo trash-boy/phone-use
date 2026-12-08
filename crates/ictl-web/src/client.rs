@@ -583,7 +583,7 @@ impl BrowserClient {
             safe_message =
                 "设备已被另一个会话占用。请回到原工作台点击“断开连接”，或关闭重复页面，等待释放后重连。".into();
         }
-        for secret in [&a.access_token, &text(&a.session, "token")] {
+        for secret in [&a.access_token, &text(&a.session, "token"), &text(&a.session, "approvalToken")] {
             if !secret.is_empty() {
                 safe_message = safe_message.replace(secret, "[已隐藏]");
             }
@@ -690,7 +690,8 @@ impl BrowserClient {
         if cancelled || !truth(&session) {
             return Err(error("请先连接手机"));
         }
-        let token = text(&session, "token");
+        let approval = method == "POST" && (route.ends_with("/confirm") || route.ends_with("/resume"));
+        let token = text(&session, if approval { "approvalToken" } else { "token" });
         let headers = obj(&[("Authorization", format!("Bearer {token}").into())]);
         let options = obj(&[
             ("method", method.into()),
@@ -835,7 +836,6 @@ impl BrowserClient {
         set(&device, "serialNumber", &uid.clone().into());
         self.update(obj(&[("phase", "pairing".into()), ("device", device)]));
         let sdk = a.borrow().sdk.clone();
-        let stored = invoke(&sdk, "getPairRecord", &[uid.clone().into()]).await?;
         if a.borrow().cancelled {
             return Ok(());
         }
@@ -851,14 +851,6 @@ impl BrowserClient {
             set(&device, "productName", &get(&hello, "productName"));
         }
         let data = obj(&[("device", device)]);
-        if truth(&stored) {
-            let udid = canonical_uid(&text(&stored, "udid")).map_err(error)?;
-            set(
-                &data,
-                "pairRecord",
-                &obj(&[("udid", udid.into()), ("pairRecordBase64", get(&stored, "pairRecordBase64"))]),
-            );
-        }
         let (base, token) = {
             let a = a.borrow();
             (a.base.clone(), a.access_token.clone())

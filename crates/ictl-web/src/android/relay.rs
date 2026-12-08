@@ -221,6 +221,8 @@ impl AndroidRelay {
         let request = get(&value, "request");
         // the language the gateway's caller reads (its texts come from the executor)
         let lang = get(&value, "lang");
+        let timeout_ms =
+            get(&value, "timeoutMs").as_f64().filter(|ms| ms.is_finite() && *ms >= 0.0).unwrap_or(40_000.0);
         let arrived = js_sys::Date::now();
         let handler = callback(move |_| {
             let this = this.clone();
@@ -228,7 +230,7 @@ impl AndroidRelay {
             let request = request.clone();
             let lang = lang.clone();
             future_to_promise(async move {
-                this.execute_one(id, request, abort, lang, arrived).await;
+                this.execute_one(id, request, abort, lang, arrived, timeout_ms).await;
                 Ok(JsValue::UNDEFINED)
             })
             .into()
@@ -290,7 +292,15 @@ impl AndroidRelay {
     }
 }
 impl AndroidRelay {
-    async fn execute_one(&self, id: u32, request: JsValue, abort: JsValue, lang: JsValue, arrived: f64) {
+    async fn execute_one(
+        &self,
+        id: u32,
+        request: JsValue,
+        abort: JsValue,
+        lang: JsValue,
+        arrived: f64,
+        timeout_ms: f64,
+    ) {
         let signal = get(&abort, "signal");
         let timed_out = Rc::new(RefCell::new(false));
         let timer_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
@@ -329,7 +339,7 @@ impl AndroidRelay {
                     JsValue::UNDEFINED
                 });
                 *timer_slot.borrow_mut() =
-                    global_call("setTimeout", &[timeout_callback, 40000.into()]).unwrap_or_default();
+                    global_call("setTimeout", &[timeout_callback, timeout_ms.into()]).unwrap_or_default();
             });
             let execute = self.inner.borrow().execute.clone();
             let operation = apply(&execute, &JsValue::UNDEFINED, &[request, signal.clone(), lang])

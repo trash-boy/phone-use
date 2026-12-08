@@ -416,3 +416,105 @@ async fn observing_after_a_swipe_reuses_its_read_of_the_stopped_list() {
     run(&mut e, Request::Observe { limit: 50, snapshot_timeout_ms: 5000 }).await;
     assert!(w.count("GET", "/source") > reads);
 }
+
+/// A scripted device that cancels at the actual send boundary, without timers or polling races.
+#[derive(Clone)]
+struct CancelAfterInputs {
+    wda: ScriptedWda,
+    abort: crate::Abort,
+    inputs: Arc<std::sync::atomic::AtomicUsize>,
+    after: usize,
+}
+
+impl Transport for CancelAfterInputs {
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        if method == "POST"
+            && (path.ends_with("/actions") || path.ends_with("/wda/keys"))
+            && self.inputs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.after
+        {
+            self.abort.cancel();
+        }
+        if method == "GET" && path.contains("/source") {
+            let n = self.inputs.load(std::sync::atomic::Ordering::SeqCst);
+            return Ok((200, json!({"value":xml(&[("Button", &format!("Page {n}"), 50)])}).to_string().into_bytes()));
+        }
+        self.wda.send(method, path, body, timeout).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_scroll_search_sends_no_more_swipes_or_target_tap() {
+    // Missing target would cause another swipe; a newly visible target would cause a tap.
+    for wanted in ["Never shown", "Page 2"] {
+        let abort = crate::Abort::new();
+        let transport = CancelAfterInputs { wda: wda(), abort: abort.clone(), inputs: Arc::default(), after: 2 };
+        let mut e =
+            WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+        assert!(e.prepare().await);
+        let req = Request::TapElement {
+            text: wanted.into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 5 }),
+            selector: ElementSelector::default(),
+        };
+        let response = e.handle_with_abort(req.clone(), crate::Meta::default(), abort).await;
+        assert!(matches!(response, Response::Error { .. }), "{response:?}");
+        assert_eq!(response.delivery(&req), Delivery::Sent);
+        assert_eq!(transport.inputs.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(transport.wda.count("POST", "/actions"), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_typing_does_not_send_return_and_reports_sent() {
+    let abort = crate::Abort::new();
+    let w = wda();
+    w.on("POST", "/elements", Reply::value(json!([{"ELEMENT":"keyboard"}])));
+    w.on("POST", "/wda/keys", Reply::value(Value::Null));
+    // No readable field: the text is acknowledged but cannot be verified.
+    w.on("GET", "/element/active", Reply::value(Value::Null));
+    let transport = CancelAfterInputs { wda: w, abort: abort.clone(), inputs: Arc::default(), after: 1 };
+    let mut e =
+        WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await);
+    let req = Request::TypeText { text: "draft".into(), submit: true };
+    let response = e.handle_with_abort(req.clone(), crate::Meta::default(), abort).await;
+    assert!(matches!(response, Response::Error { .. }), "{response:?}");
+    assert_eq!(response.delivery(&req), Delivery::Sent);
+    assert_eq!(transport.inputs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_before_start_sends_nothing_and_reports_not_sent() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let before = w.requests().len();
+    let abort = crate::Abort::new();
+    abort.cancel();
+    let req = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+    let response = e.handle_with_abort(req.clone(), crate::Meta::default(), abort).await;
+    assert_eq!(response.delivery(&req), Delivery::NotSent);
+    assert_eq!(w.requests().len(), before);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_input_with_lost_reply_reports_unknown_without_retry() {
+    let abort = crate::Abort::new();
+    let w = wda();
+    w.on("POST", "/actions", Reply::interrupted());
+    let transport = CancelAfterInputs { wda: w, abort: abort.clone(), inputs: Arc::default(), after: 1 };
+    let mut e =
+        WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await);
+    let req = Request::Tap { x: 10.0, y: 20.0, count: 1 };
+    let response = e.handle_with_abort(req.clone(), crate::Meta::default(), abort).await;
+    assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
+    assert_eq!(transport.inputs.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

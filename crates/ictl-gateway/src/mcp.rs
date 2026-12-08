@@ -22,8 +22,7 @@ use axum::{
 use bytes::Bytes;
 use http_body_util::Full;
 use ictl_mcp::{
-    Step, THEN_LIMIT, THEN_SETTLE_MS, Then, ThenOpts, batch_steps, check_args, instructions, parse_then, tap_missed,
-    to_request, to_result, tools, wants_alert_check,
+    Step, Then, ThenOpts, batch_steps, check_args, instructions, parse_then, tap_missed, to_request, to_result, tools,
 };
 use ictl_protocol::{Request, Response};
 use rmcp::{
@@ -529,21 +528,7 @@ impl GatewayMcp {
                             Err(e) => to_result(Response::error(e)),
                             Ok(()) => {
                                 let resp = self.dispatch(&session, &req, cancel.clone()).await;
-                                match resp {
-                                    Response::Text { text, outcome, .. } if req.is_device_action() => {
-                                        let check = session.device.platform == Platform::Ios
-                                            && wants_alert_check(&req)
-                                            && !outcome.is_some_and(|o| o.alert_reported);
-                                        let settle = !tap_missed(outcome);
-                                        self.finish(&session, text, false, then, check, settle, cancel).await
-                                    }
-                                    Response::Error { message, .. }
-                                        if then.then != Then::None && req.is_device_action() =>
-                                    {
-                                        self.finish(&session, message, true, then, false, false, cancel).await
-                                    }
-                                    other => to_result(other),
-                                }
+                                self.finish_response(&session, &req, resp, then, cancel).await
                             }
                         },
                     }
@@ -892,88 +877,33 @@ impl GatewayMcp {
     async fn finish(
         &self,
         session: &Session,
-        mut text: String,
+        text: String,
         failed: bool,
         opts: ThenOpts,
         alert_check: bool,
         settle: bool,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        let mut elements = None;
-        let mut image = None;
-        if opts.then == Then::None {
-            if alert_check
-                && let Response::Text { text: t, .. } =
-                    self.dispatch(session, &Request::AlertCheck, cancel.clone()).await
-            {
-                text += &t;
-            }
-        } else {
-            if settle {
-                if session.device.platform == Platform::Ios {
-                    match self.dispatch(session, &Request::Settle { max_ms: opts.settle_ms }, cancel.clone()).await {
-                        Response::Text { text: t, .. } => text += &format!("\n{t}"),
-                        Response::Error { message, .. } => text += &format!("\n(settle failed: {message})"),
-                        _ => {}
-                    }
-                } else {
-                    let wait = Duration::from_millis(opts.settle_ms.min(400));
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {},
-                        _ = session.cancel.cancelled() => {},
-                        _ = tokio::time::sleep(wait) => {},
-                    }
-                }
-            }
-            let read = match opts.then {
-                Then::Elements(filter) => {
-                    Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
-                }
-                Then::Screenshot(region) => Request::Screenshot { region },
-                Then::None => unreachable!(),
-            };
-            match self.dispatch(session, &read, cancel).await {
-                Response::Text { text: t, data, .. } if matches!(read, Request::ListElements { .. }) => {
-                    elements = data;
-                    text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
-                }
-                Response::Image { jpeg_base64, caption, geometry } if matches!(read, Request::Screenshot { .. }) => {
-                    image = Some((jpeg_base64, caption, geometry));
-                }
-                Response::Error { message, .. } => {
-                    text += &ictl_l10n::trf!("\n(读界面失败:{message})", "\n(reading the screen failed: {message})");
-                }
-                _ => {
-                    text += ictl_l10n::tr!("\n(未收到请求的界面)", "\n(The requested screen was not returned.)");
-                }
-            }
-        }
-        let mut blocks = vec![ContentBlock::text(text)];
-        let mut structured = None;
-        if let Some((jpeg, caption, geometry)) = image {
-            blocks.push(ContentBlock::image(jpeg, "image/jpeg"));
-            blocks.push(ContentBlock::text(caption));
-            if let Some(g) = geometry {
-                structured = Some(json!({
-                    "type": "screenshot",
-                    "width": g.width,
-                    "height": g.height,
-                    "point_width": g.point_width,
-                    "point_height": g.point_height,
-                    "region": g.region,
-                    "coordinate_scale": g.coordinate_scale,
-                }));
-            }
-        } else if let Some(
-            data @ (ictl_protocol::Data::Elements { .. } | ictl_protocol::Data::ScrollCollection { .. }),
-        ) = elements
-        {
-            structured = serde_json::to_value(data).ok();
-        }
-        let mut result = if failed { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
-        result.structured_content = structured;
-        result
+        ictl_mcp::finish_action(text, failed, opts, alert_check, settle, None, None, |req| {
+            let cancel = cancel.clone();
+            async move { self.dispatch(session, &req, cancel).await }
+        })
+        .await
+    }
+
+    async fn finish_response(
+        &self,
+        session: &Session,
+        req: &Request,
+        resp: Response,
+        opts: ThenOpts,
+        cancel: CancellationToken,
+    ) -> CallToolResult {
+        ictl_mcp::finish_response(req, resp, opts, session.device.platform == Platform::Ios, None, |read| {
+            let cancel = cancel.clone();
+            async move { self.dispatch(session, &read, cancel).await }
+        })
+        .await
     }
 }
 
@@ -1044,6 +974,102 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[tokio::test]
+    async fn remote_and_local_response_contract_preserves_delivery_readback_stage_and_scroll_data() {
+        let (gateway, _dir) = test_gateway().await;
+        let (session, _, rx) = gateway.create_test_android_session("android:contract").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(session.clone(), rx, seen.clone());
+        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let req = Request::TypeText { text: "draft".into(), submit: false };
+        for delivery in [ictl_protocol::Delivery::Sent, ictl_protocol::Delivery::Unknown] {
+            let resp =
+                Response::error("field readback failed").with_failure(delivery, ictl_protocol::FailureStage::Readback);
+            let opts = ThenOpts { then: Then::None, settle_ms: 0 };
+            let local = ictl_mcp::finish_response(&req, resp.clone(), opts.clone(), true, Some("phone-A"), |_| async {
+                panic!("no extra observation requested")
+            })
+            .await;
+            let remote = mcp.finish_response(&session, &req, resp, opts, CancellationToken::new()).await;
+            assert_eq!(serde_json::to_value(&remote).unwrap(), serde_json::to_value(local).unwrap());
+            let data = remote.structured_content.unwrap();
+            assert_eq!(data["delivery"], json!(delivery));
+            assert_eq!(data["stage"], "readback");
+            assert_eq!(data["readback"]["field"], "failed");
+        }
+        let scan = ictl_mcp::to_request("iphone_scroll_collect", &Map::new()).unwrap();
+        let data = ictl_protocol::Data::ScrollCollection {
+            stop_reason: ictl_protocol::ScrollStop::MaxScrolls,
+            scrolls: 2,
+            rows: vec![ictl_protocol::ScrollRow {
+                kind: "Cell".into(),
+                label: "row".into(),
+                name: "row-id".into(),
+                value: "value".into(),
+            }],
+            matched: None,
+        };
+        let resp = Response::text_data("Collected", Default::default(), Some(data.clone()));
+        let opts = ThenOpts { then: Then::None, settle_ms: 0 };
+        let remote = mcp.finish_response(&session, &scan, resp.clone(), opts, CancellationToken::new()).await;
+        assert_eq!(remote.structured_content, Some(json!(data)));
+        assert_eq!(serde_json::to_value(remote).unwrap(), serde_json::to_value(ictl_mcp::to_result(resp)).unwrap());
+        assert!(seen.lock().await.is_empty());
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_barrier_keeps_not_sent_for_buttons_and_scroll_collection() {
+        let (gateway, _dir) = test_gateway().await;
+        let (session, _, _rx) = gateway.create_test_android_session("android:barrier-result").await;
+        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let scan = ictl_mcp::to_request("iphone_scroll_collect", &Map::new()).unwrap();
+        for req in [Request::PressButton { button: "home".into() }, scan] {
+            let response = Response::error("Human takeover pending")
+                .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight);
+            let result = mcp
+                .finish_response(
+                    &session,
+                    &req,
+                    response,
+                    ThenOpts { then: Then::None, settle_ms: 0 },
+                    CancellationToken::new(),
+                )
+                .await;
+            let data = result.structured_content.unwrap();
+            assert_eq!(data["delivery"], "not_sent");
+            assert_eq!(data["stage"], "preflight");
+        }
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn remote_then_screenshot_and_elements_preserve_primary_input_delivery() {
+        let (gateway, _dir) = test_gateway().await;
+        let (session, _, rx) = gateway.create_test_android_session("android:readbacks").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(session.clone(), rx, seen.clone());
+        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let req = Request::TypeText { text: "draft".into(), submit: false };
+        for then in [Then::Screenshot(None), Then::Elements(String::new())] {
+            let resp = Response::text_with(
+                "Typed",
+                ictl_protocol::Outcome { field_verified: Some(true), ..Default::default() },
+            );
+            let result = mcp
+                .finish_response(&session, &req, resp, ThenOpts { then, settle_ms: 0 }, CancellationToken::new())
+                .await;
+            let data = result.structured_content.unwrap();
+            assert_eq!(data["delivery"], "sent");
+            assert_eq!(data["readback"]["field"], "verified");
+            assert_eq!(data["readback"]["screen"], "ok");
+            assert_eq!(data["readback"]["settle"], "ok");
+        }
+        let ops: Vec<_> = seen.lock().await.iter().map(|r| r["op"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(ops, ["settle", "screenshot", "settle", "list_elements"]);
+        gateway.close().await;
     }
 
     async fn http_call(
@@ -1560,7 +1586,7 @@ mod tests {
             &g,
             Method::POST,
             &format!("/api/sessions/{}/takeover/{tid2}/resume", session.id),
-            &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")],
+            &[("Authorization", &format!("Bearer {ADMIN_TOKEN}")), ("Content-Type", "application/json")],
             &json!({"approved": false, "note": "不支付"}).to_string(),
         )
         .await;

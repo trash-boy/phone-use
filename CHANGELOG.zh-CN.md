@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+- MCP 人工接管期间阻止 AI 动作并隔离网页批准凭据；远程保留投递与回读结果，取消 iOS 组合动作的后续输入，如实上报浏览器降级健康状态，Android/鸿蒙滚动查找优先精确项。
+
+- 修复网关静态托管下的 MCP 鉴权、优雅关闭、Apple 登录取消与签名缓存发布；Fleet 补取漏掉的新截图，Android/鸿蒙优先精确匹配元素，鸿蒙转屏后持续拒绝旧坐标直到重新截图；浏览器不再上传配对记录，发布镜像注入源码版本。
+
 ### 不兼容变更与手动升级
 
 - **BREAKING：** 本机命令由 `iphone-control` 硬改名为 `phone-use`，没有旧命令别名，也不自动迁移。默认配置/数据目录改为 `~/.config/phone-use`、`~/.local/share/phone-use`（root：`/var/lib/phone-use`；运行目录：`/run/phone-use` 或 `$XDG_RUNTIME_DIR/phone-use`）。软件包、shell 补全、skill 也改为 `phone-use`；MCP 工具名保留 `iphone_*`。

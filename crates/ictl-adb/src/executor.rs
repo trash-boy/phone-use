@@ -81,6 +81,33 @@ fn matches(n: &UiNode, wanted: &str, selector: &ElementSelector) -> bool {
     }
 }
 
+// Auto chooses within the exact matches first, including when the caller supplies an index.
+fn matching_nodes<'a>(
+    nodes: impl Iterator<Item = &'a UiNode> + Clone,
+    wanted: &str,
+    selector: &ElementSelector,
+) -> (Vec<&'a UiNode>, bool) {
+    if selector.mode == MatchMode::Auto {
+        let exact = ElementSelector { mode: MatchMode::Exact, ..selector.clone() };
+        let found: Vec<_> = nodes.clone().filter(|n| matches(n, wanted, &exact)).collect();
+        if !found.is_empty() {
+            return (found, false);
+        }
+    }
+    (nodes.filter(|n| matches(n, wanted, selector)).collect(), selector.mode == MatchMode::Auto)
+}
+
+fn contains_note(fallback: bool) -> &'static str {
+    if fallback {
+        ictl_l10n::tr!(
+            "（没有文字完全相同的，匹配的是包含它的）",
+            " (no exact text match; matched an element containing it)"
+        )
+    } else {
+        ""
+    }
+}
+
 /// Worth listing: it says something, or it can be tapped or typed into (an empty text field)
 fn listed(n: &UiNode) -> bool {
     !n.label().trim().is_empty() || n.clickable || n.focusable
@@ -739,28 +766,51 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
         let scrolls = scroll.map_or(0, |s| s.max);
         let down = scroll.is_none_or(|s| s.down);
-        for attempt in 0..=scrolls {
+        let (mut scrolled, mut back) = (0, 0);
+        let mut partial_at = None;
+        loop {
             let (nodes, view) = self.nodes(LAYOUT).await?;
-            let found: Vec<&UiNode> = nodes.iter().filter(|n| n.enabled && matches(n, wanted, selector)).collect();
-            if let Some(target) = found.get(index) {
+            let (found, fallback) = matching_nodes(nodes.iter().filter(|n| n.enabled), wanted, selector);
+            let target = found.get(index);
+            if fallback && target.is_some() && partial_at.is_none() {
+                partial_at = Some(scrolled);
+            }
+            if let Some(target) = target.filter(|_| !fallback || scroll.is_none() || scrolled >= scrolls || back > 0) {
                 let (cx, cy) = center(target);
                 self.run(&format!("input tap {cx} {cy}")).await?;
                 let e = element(&view, target);
                 let (vx, vy) = e.center();
+                let searched = if back > 0 {
+                    ictl_l10n::trf!(
+                        "（滑了 {scrolled} 次没有完全匹配，又往回滑了 {back} 次）",
+                        " (scrolled {scrolled} times without an exact match, then {back} back)"
+                    )
+                } else {
+                    String::new()
+                };
+                let note = contains_note(fallback);
                 return Ok(text(ictl_l10n::trf!(
-                    "已点击 {} \"{}\" @({vx:.0},{vy:.0})",
-                    "Tapped {} \"{}\" @({vx:.0},{vy:.0})",
+                    "已点击 {} \"{}\" @({vx:.0},{vy:.0}){note}{searched}",
+                    "Tapped {} \"{}\" @({vx:.0},{vy:.0}){note}{searched}",
                     e.kind,
-                    e.label
+                    e.label,
                 )));
             }
-            if attempt < scrolls {
+            let forward = scrolled < scrolls;
+            if forward || partial_at.is_some_and(|at| back <= scrolled - at) {
                 let (w, h) = (view.native_width, view.native_height);
                 let mid = (w * 0.5).round() as i64;
                 let (hi, lo) = ((h * 0.72).round() as i64, (h * 0.28).round() as i64);
-                let (y1, y2) = if down { (hi, lo) } else { (lo, hi) };
+                let (y1, y2) = if down == forward { (hi, lo) } else { (lo, hi) };
                 self.swipe((mid, y1), (mid, y2), 0.35, 0.0).await?;
                 ictl_rt::time::sleep(Duration::from_millis(350)).await;
+                if forward {
+                    scrolled += 1;
+                } else {
+                    back += 1;
+                }
+            } else {
+                break;
             }
         }
         Ok(Response::Text {
@@ -884,15 +934,18 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let timeout = Duration::from_millis(timeout_ms);
         loop {
             let (nodes, view) = self.nodes(LAYOUT).await?;
-            match nodes.iter().find(|n| matches(n, wanted, selector)) {
+            let (found, fallback) =
+                matching_nodes(nodes.iter().filter(|n| !n.kind.eq_ignore_ascii_case("EditText")), wanted, selector);
+            match found.first() {
                 Some(n) if present => {
                     let e = element(&view, n);
                     let (cx, cy) = e.center();
                     return Ok(text(ictl_l10n::trf!(
-                        "已出现 {} \"{}\" @({cx:.0},{cy:.0})",
-                        "Appeared: {} \"{}\" @({cx:.0},{cy:.0})",
+                        "已出现 {} \"{}\" @({cx:.0},{cy:.0}){}",
+                        "Appeared: {} \"{}\" @({cx:.0},{cy:.0}){}",
                         e.kind,
-                        e.label
+                        e.label,
+                        contains_note(fallback)
                     )));
                 }
                 None if !present => return Ok(text(ictl_l10n::trf!("已消失 \"{wanted}\"", "Gone: \"{wanted}\""))),

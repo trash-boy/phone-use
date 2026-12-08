@@ -96,7 +96,7 @@ pub(crate) fn elements_output_schema() -> Map<String, Value> {
 }
 
 pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protocol::Data>) -> CallToolResult {
-    if let Some(data @ (protocol::Data::Elements { .. } | protocol::Data::ScrollCollection { .. })) = data {
+    if let Some(data) = data {
         result.structured_content = serde_json::to_value(data).ok();
     }
     result
@@ -126,7 +126,16 @@ pub fn to_result(r: Response) -> CallToolResult {
             }
             result
         }
-        Response::Error { message, .. } => CallToolResult::error(vec![ContentBlock::text(message)]),
+        Response::Error { message, failure, .. } => {
+            let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+            if let Some(failure) = failure {
+                result.structured_content = Some(json!({
+                    "delivery": failure.delivery, "stage": failure.stage,
+                    "readback": {"settle": "not_requested", "screen": "not_requested"},
+                }));
+            }
+            result
+        }
     }
 }
 
@@ -160,7 +169,7 @@ pub(crate) fn input_error(
     result
 }
 
-pub(crate) fn add_delivery_hint(message: &mut String, delivery: Delivery) {
+pub fn add_delivery_hint(message: &mut String, delivery: Delivery) {
     let lower = message.to_ascii_lowercase();
     let already_guided =
         ["inspect the screen", "take a screenshot", "check with a screenshot", "查看屏幕", "截图确认", "截图看看"]
@@ -177,9 +186,163 @@ pub(crate) fn add_delivery_hint(message: &mut String, delivery: Delivery) {
     }
 }
 
-pub(crate) struct InputResult<'a> {
-    pub(crate) delivery: Delivery,
-    pub(crate) stage: Option<FailureStage>,
-    pub(crate) field: Option<&'static str>,
-    pub(crate) udid: Option<&'a str>,
+pub struct InputResult<'a> {
+    pub delivery: Delivery,
+    pub stage: Option<FailureStage>,
+    pub field: Option<&'static str>,
+    pub udid: Option<&'a str>,
+}
+
+/// The response contract shared by the daemon-backed server and the browser gateway.
+/// `alert_checks` reflects whether the device provides iOS alert checks.
+pub async fn finish_response<F, Fut>(
+    req: &Request,
+    resp: Response,
+    opts: ThenOpts,
+    alert_checks: bool,
+    udid: Option<&str>,
+    call: F,
+) -> CallToolResult
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    if matches!(req, Request::ScrollCollect(_)) || !req.is_device_action() {
+        return to_result(resp);
+    }
+    let input = (req.reports_delivery() || resp.failure_stage().is_some()).then(|| InputResult {
+        delivery: resp.delivery(req),
+        stage: resp.failure_stage(),
+        field: resp.field_readback(req),
+        udid,
+    });
+    let (text, failed, check, settle, data) = match resp {
+        Response::Text { text, outcome, data } => (
+            text,
+            false,
+            alert_checks && wants_alert_check(req) && !outcome.is_some_and(|o| o.alert_reported),
+            !tap_missed(outcome),
+            data,
+        ),
+        Response::Error { mut message, .. } => {
+            if let Some(input) = &input {
+                add_delivery_hint(&mut message, input.delivery);
+            }
+            (message, true, false, false, None)
+        }
+        other => return to_result(other),
+    };
+    finish_action(text, failed, opts, check, settle, input, data, call).await
+}
+
+/// Assemble action delivery, data and optional observations for local and remote MCP clients.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish_action<F, Fut>(
+    mut text: String,
+    failed: bool,
+    opts: ThenOpts,
+    alert_check: bool,
+    settle: bool,
+    input: Option<InputResult<'_>>,
+    primary_data: Option<protocol::Data>,
+    mut call: F,
+) -> CallToolResult
+where
+    F: FnMut(Request) -> Fut,
+    Fut: std::future::Future<Output = Response>,
+{
+    let mut elements = primary_data;
+    let mut readback = json!({"settle": "not_requested", "screen": "not_requested"});
+    let mut image = None;
+    if opts.then == Then::None {
+        if alert_check {
+            match call(Request::AlertCheck).await {
+                Response::Text { text: t, .. } => {
+                    text += &t;
+                    readback["alert"] = "ok".into();
+                }
+                Response::Error { message, .. } if input.is_some() => {
+                    text += &ictl_l10n::trf!("\n(检查弹窗失败:{message})", "\n(alert check failed: {message})");
+                    readback["alert"] = "failed".into();
+                }
+                _ => readback["alert"] = "failed".into(),
+            }
+        }
+    } else {
+        if settle {
+            match call(Request::Settle { max_ms: opts.settle_ms }).await {
+                Response::Text { text: t, .. } => {
+                    text += &format!("\n{t}");
+                    readback["settle"] = "ok".into();
+                }
+                Response::Error { message, .. } => {
+                    text += &ictl_l10n::trf!(
+                        "\n(等界面稳定失败:{message})",
+                        "\n(waiting for the screen to settle failed: {message})"
+                    );
+                    readback["settle"] = "failed".into();
+                }
+                _ => readback["settle"] = "failed".into(),
+            }
+        }
+        let read = match opts.then {
+            Then::Elements(filter) => {
+                Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
+            }
+            Then::Screenshot(region) => Request::Screenshot { region },
+            Then::None => unreachable!(),
+        };
+        let screen = match call(read.clone()).await {
+            Response::Text { text: t, data, .. } if matches!(read, Request::ListElements { .. }) => {
+                elements = data;
+                text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
+                "ok"
+            }
+            Response::Image { jpeg_base64, caption, geometry } if matches!(read, Request::Screenshot { .. }) => {
+                image = Some((jpeg_base64, caption, geometry));
+                "ok"
+            }
+            Response::Error { message, .. } => {
+                text += &ictl_l10n::trf!("\n(读界面失败:{message})", "\n(reading the screen failed: {message})");
+                "failed"
+            }
+            _ => {
+                text += ictl_l10n::tr!("\n(未收到请求的界面)", "\n(The requested screen was not returned.)");
+                "failed"
+            }
+        };
+        readback["screen"] = screen.into();
+    }
+    let read_failed = readback.as_object().unwrap().values().any(|v| v == "failed");
+    if input.is_some() && read_failed && !failed {
+        text += ictl_l10n::tr!(
+            "\n请单独读取屏幕确认结果，避免重复之前的输入。",
+            "\nRead the screen separately before repeating any input."
+        );
+    }
+    let mut blocks = vec![ContentBlock::text(text)];
+    let mut image_geometry = None;
+    if let Some((jpeg, caption, geometry)) = image {
+        blocks.push(ContentBlock::image(jpeg, "image/jpeg"));
+        blocks.push(ContentBlock::text(caption));
+        image_geometry = geometry;
+    }
+    let mut result = if failed { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
+    result = with_element_data(result, elements);
+    if let Some(g) = image_geometry {
+        let data = result.structured_content.get_or_insert_with(|| json!({}));
+        data["screenshot"] = json!(g);
+    }
+    if let Some(input) = input {
+        let data = result.structured_content.get_or_insert_with(|| json!({}));
+        data["delivery"] = json!(input.delivery);
+        data["readback"] = readback;
+        if let Some(field) = input.field {
+            data["readback"]["field"] = field.into();
+        }
+        if let Some(stage) = input.stage.or_else(|| (read_failed && !failed).then_some(FailureStage::Readback)) {
+            data["stage"] = json!(stage);
+        }
+    }
+    result
 }

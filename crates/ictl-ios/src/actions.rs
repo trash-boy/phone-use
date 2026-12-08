@@ -72,18 +72,12 @@ impl IosExecutor {
     pub(crate) async fn tap(&mut self, x: f64, y: f64, count: u32) -> Result<String> {
         self.ensure_unlocked().await?;
         let rot = self.touch_rotation().await?;
-        self.hid_do(rot, move |h| {
-            Box::pin(async move {
-                for i in 0..count {
-                    if i > 0 {
-                        ictl_rt::time::sleep(MULTI_TAP_GAP).await;
-                    }
-                    h.tap(x, y).await?;
-                }
-                Ok(())
-            })
-        })
-        .await?;
+        for i in 0..count {
+            if i > 0 {
+                ictl_rt::time::sleep(MULTI_TAP_GAP).await;
+            }
+            self.hid_do(rot, move |h| Box::pin(h.tap(x, y))).await?;
+        }
         let times = if count > 1 { ictl_l10n::trf!(",连点 {count} 下", ", {count} times") } else { String::new() };
         let pos = point(x, y);
         Ok(ictl_l10n::trf!("已点击 {pos}{times}", "Tapped {pos}{times}"))
@@ -92,19 +86,12 @@ impl IosExecutor {
     pub(crate) async fn tap_sequence(&mut self, points: &[(f64, f64)]) -> Result<String> {
         self.ensure_unlocked().await?;
         let rot = self.touch_rotation().await?;
-        let pts = points.to_vec();
-        self.hid_do(rot, move |h| {
-            Box::pin(async move {
-                for (i, (x, y)) in pts.into_iter().enumerate() {
-                    if i > 0 {
-                        ictl_rt::time::sleep(SEQUENCE_GAP).await;
-                    }
-                    h.tap(x, y).await?;
-                }
-                Ok(())
-            })
-        })
-        .await?;
+        for (i, &(x, y)) in points.iter().enumerate() {
+            if i > 0 {
+                ictl_rt::time::sleep(SEQUENCE_GAP).await;
+            }
+            self.hid_do(rot, move |h| Box::pin(h.tap(x, y))).await?;
+        }
         let n = points.len();
         let list = points.iter().map(|(x, y)| point(*x, *y)).collect::<Vec<_>>().join(" ");
         Ok(ictl_l10n::trf!("依次点了 {n} 个点:{list}", "Tapped {n} points: {list}"))
@@ -169,6 +156,7 @@ impl IosExecutor {
                 "No finger is down; send down first"
             )));
         };
+        let input = self.input.clone();
         let h = match self.tunnel.as_mut().and_then(|t| t.open_hid()) {
             Some(h) => h,
             None => match self.hid().await {
@@ -184,7 +172,11 @@ impl IosExecutor {
             },
         };
         h.rotation = rot;
+        input.before_send().map_err(Error::response)?;
         let result = Box::pin(h.touch(contact, x, y)).await;
+        if result.is_ok() {
+            input.sent();
+        }
         self.hid_used = Some(Instant::now());
         match result {
             Ok(()) if !contact => self.touch_rotation = None,
@@ -259,6 +251,7 @@ impl IosExecutor {
             };
             let mut partial_at = None;
             loop {
+                self.input.check()?;
                 if search::reachable_exact(&tree, sel, index) {
                     break;
                 }
@@ -566,10 +559,18 @@ impl IosExecutor {
     /// edit; then puts the pasteboard back. What the field shows, and whether the prompt was answered
     async fn paste(&mut self, text: &str, before: &AxScreen, target: PasteTarget<'_>) -> Result<(Pasted, bool)> {
         self.hid().await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
-        let r = Box::pin(self.tunnel.as_mut().expect("hid() opened it").paste_text(text)).await;
+        let input = self.input.clone();
+        input.check()?;
+        let r = Box::pin(self.tunnel.as_mut().expect("hid() opened it").paste_text_with_check(text, || {
+            input.before_send().map_err(|e| DeviceError::PasteNotSent(e.message.into()))
+        }))
+        .await;
         self.hid_used = Some(Instant::now());
         let pending = match r {
-            Ok(p) => p,
+            Ok(p) => {
+                self.input.sent();
+                p
+            }
             Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
             Err(e) => {
                 self.drop_tunnel().await;
@@ -597,6 +598,7 @@ impl IosExecutor {
         let mut seen_at: Option<Instant> = None;
         let mut renewed = false;
         let typed = loop {
+            self.input.check()?;
             let late = Instant::now() >= deadline;
             let mut prompt = match self.paste_prompt(before).await {
                 Ok(p) => p,
@@ -810,7 +812,12 @@ impl IosExecutor {
     /// Launches `bundle_id` in front (with `url`, the link for it to open) and waits for it to be there
     async fn launch(&mut self, bundle_id: &str, url: Option<&str>) -> Result<Launch> {
         let t0 = Instant::now();
-        self.tunnel().await?.launch_foreground(bundle_id, url).await?;
+        self.input.check()?;
+        let input = self.input.clone();
+        let tunnel = self.tunnel().await?;
+        input.before_send()?;
+        tunnel.launch_foreground(bundle_id, url).await?;
+        input.sent();
         loop {
             ictl_rt::time::sleep(Duration::from_millis(300)).await;
             let s = self.ax_snapshot(AX_WAIT, true).await?;
@@ -865,7 +872,11 @@ impl IosExecutor {
             return Ok(ictl_l10n::trf!("{bid} 没在运行", "{bid} wasn't running"));
         }
         for pid in &pids {
-            self.tunnel().await?.signal(*pid, 9).await?;
+            let input = self.input.clone();
+            let t = self.tunnel().await?;
+            input.before_send()?;
+            t.signal(*pid, 9).await?;
+            input.sent();
             self.bundles.remove(&(*pid as i64));
         }
         // gone before this says so: a launch right after can't find a process that is still ending
