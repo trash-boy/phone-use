@@ -2,12 +2,12 @@
 // and stops tasks, but never drives a phone directly.
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { contract, harness, peer, ready, until, token } from './helpers/rust-gateway.mjs';
+import { contract, harness, peer, ready, until, token, fixtureApiHandler } from './helpers/rust-gateway.mjs';
 
 contract('the fleet console lists phones, starts one task on several and stops them with the controller token', async t => {
   // a model that never answers: started tasks stay running until stopped
   const pending = [];
-  const provider = http.createServer((req, res) => { pending.push(res); req.resume(); });
+  const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'], (req, res) => { pending.push(res); req.resume(); }));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, {

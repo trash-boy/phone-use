@@ -257,6 +257,7 @@ impl CallTrace {
 
 tokio::task_local! {
     pub(crate) static CALL_TRACE: Arc<CallTrace>;
+    pub(crate) static CALL_CONTROL: Option<ictl_execution_core::control::ControlLease>;
 }
 
 /// The session's MCP tool calls: how many so far (numbers them in the log), how many are running now, and when the
@@ -525,23 +526,27 @@ impl GatewayMcp {
         let event_id =
             session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
-        let mut result = CALL_TRACE
-            .scope(log.trace.clone(), async {
-                if name == "iphone_batch" {
-                    self.handle_batch(&session, &args, then, cancel).await
-                } else {
-                    match to_request(name, &args) {
-                        Err(e) => to_result(Response::error(e)),
-                        Ok(req) => match validate_remote_request(&req, session.device.platform) {
+        let control = session.control_lease();
+        let mut result = CALL_CONTROL
+            .scope(
+                control,
+                CALL_TRACE.scope(log.trace.clone(), async {
+                    if name == "iphone_batch" {
+                        self.handle_batch(&session, &args, then, cancel).await
+                    } else {
+                        match to_request(name, &args) {
                             Err(e) => to_result(Response::error(e)),
-                            Ok(()) => {
-                                let resp = self.dispatch(&session, &req, cancel.clone()).await;
-                                self.finish_response(&session, &req, resp, then, cancel).await
-                            }
-                        },
+                            Ok(req) => match validate_remote_request(&req, session.device.platform) {
+                                Err(e) => to_result(Response::error(e)),
+                                Ok(()) => {
+                                    let resp = self.dispatch(&session, &req, cancel.clone()).await;
+                                    self.finish_response(&session, &req, resp, then, cancel).await
+                                }
+                            },
+                        }
                     }
-                }
-            })
+                }),
+            )
             .await;
 
         if let Some(data) = &mut result.structured_content {
@@ -1117,7 +1122,7 @@ mod tests {
         assert_eq!(frame.kind, relay::REQUEST);
         let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
         let route = format!("/api/sessions/{}/takeover/{id}/resume", session.id);
-        for (auth, status) in [(token.as_str(), 403), (ADMIN_TOKEN, 200)] {
+        for (auth, status) in [(token.as_str(), 403), (ADMIN_TOKEN, 409)] {
             assert_eq!(
                 http_call(
                     &g,
@@ -1144,6 +1149,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(old.await.unwrap().0, 200);
+        assert_eq!(
+            http_call(
+                &g,
+                Method::POST,
+                &route,
+                &[("Authorization", &format!("Bearer {ADMIN_TOKEN}")), ("Content-Type", "application/json")],
+                r#"{"approved":true}"#
+            )
+            .await
+            .0,
+            200,
+            "return only after the old executor actually stopped"
+        );
+        while let Ok(frame) = rx.try_recv() {
+            assert_eq!(frame.kind, relay::CANCEL);
+        }
+
         let (_, blocked) = mcp_post(
             &g,
             &path,
@@ -1200,6 +1222,13 @@ mod tests {
         assert_eq!(failed["result"]["structuredContent"]["delivery"], "unknown");
         assert_eq!(failed["result"]["structuredContent"]["stage"], "readback");
         assert_eq!(failed["result"]["structuredContent"]["readback"]["field"], "failed");
+        let generation = session.mcp_activity.observation_generation().await;
+        assert!(session.mcp_activity.action_blocked().await.is_some(), "Unknown keeps all writes quarantined");
+        session.mcp_activity.observed(generation).await;
+        assert!(session.mcp_activity.action_blocked().await.is_some(), "a screenshot alone cannot clear Unknown");
+        session.mcp_activity.reconcile("current", generation).await.unwrap();
+        let fresh_generation = session.mcp_activity.observation_generation().await;
+        session.mcp_activity.observed(fresh_generation).await;
         let (_, scan) = mcp_post(
             &g,
             &path,
@@ -1769,7 +1798,7 @@ mod tests {
             &g,
             Method::POST,
             &format!("/api/sessions/{}/command", session.id),
-            &[("Authorization", &format!("Bearer {token}")), ("Content-Type", "application/json")],
+            &[("Authorization", &format!("Bearer {}", session.approval_token_for_test())), ("Content-Type", "application/json")],
             &json!({"deviceId":"android:takeover-1","requestId":"manual-during-takeover","tool":"iphone_tap","args":{"x":50,"y":60}}).to_string(),
         )
         .await;

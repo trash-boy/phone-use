@@ -61,6 +61,7 @@ impl Tunnel {
     pub async fn launch_foreground(&mut self, bundle_id: &str, url: Option<&str>) -> Result<u64> {
         limit(ictl_l10n::text!("启动 App", "launch the app"), Duration::from_secs(30), async {
             let mut c = AppService::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            ictl_execution_core::control::input_boundary()?;
             let res =
                 c.0.invoke_with_plist("com.apple.coredevice.feature.launchapplication", launch_request(bundle_id, url))
                     .await?;
@@ -79,6 +80,7 @@ impl Tunnel {
     pub async fn signal(&mut self, pid: u64, signal: u32) -> Result<()> {
         limit(ictl_l10n::text!("结束进程", "end a process"), Duration::from_secs(20), async {
             let mut c = AppServiceClient::connect_rsd(&mut self.adapter, &mut self.handshake).await?;
+            ictl_execution_core::control::input_boundary()?;
             c.send_signal(pid as u32, signal).await?;
             Ok(())
         })

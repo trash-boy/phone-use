@@ -334,9 +334,17 @@ impl Gateway {
         self: &Arc<Self>,
         serial: &str,
     ) -> (Arc<Session>, String, mpsc::Receiver<Frame>) {
+        self.create_test_session(Platform::Android, serial).await
+    }
+    #[cfg(test)]
+    pub(crate) async fn create_test_session(
+        self: &Arc<Self>,
+        platform: Platform,
+        serial: &str,
+    ) -> (Arc<Session>, String, mpsc::Receiver<Frame>) {
         let device = Device {
             serial_number: serial.to_owned(),
-            platform: Platform::Android,
+            platform,
             vendor_id: 0x18d1,
             product_id: 0x4ee7,
             product_name: Some(format!("Test Android {serial}")),
@@ -344,7 +352,10 @@ impl Gateway {
         let session = self.create_session(device).await.expect("test session");
         session.hello.cancel();
         let (outbound, rx) = mpsc::channel::<Frame>(64);
-        let controller = BrowserController::new(Platform::Android, serial.to_owned(), outbound, session.cancel.clone());
+        let controller = BrowserController::new(platform, serial.to_owned(), outbound, session.cancel.clone());
+        controller
+            .handle_event(&Frame::json(relay::EVENT, 0, &json!({"deviceId":serial,"event":{"type":"ready"}})))
+            .unwrap();
         session.controller.set(controller).ok().expect("set controller");
         *session.state.lock().await = "connected".into();
         let token = session.token.clone();
@@ -379,6 +390,7 @@ impl Gateway {
         private_dir(&socket_dir).await.map_err(|_| ApiError::unavailable("Could not secure control directory"))?;
         let (jobs, receiver) = mpsc::channel(256);
         let session_cancel = self.cancel.child_token();
+        let control = crate::control::Control::default();
         let session = Arc::new_cyclic(|weak| Session {
             id: sid.clone(),
             device,
@@ -394,7 +406,7 @@ impl Gateway {
             attachments: crate::attachments::Attachments::new(socket_dir.clone()),
             socket_dir,
             commands: Mutex::new(Commands::default()),
-            control: crate::control::Control::default(),
+            control: control.clone(),
             jobs,
             shared_reads: Mutex::new(HashMap::new()),
             service_calls: Services::limiter(),
@@ -404,7 +416,7 @@ impl Gateway {
             close_lock: Mutex::new(false),
             close_reason: crate::heartbeat::CloseReason::default(),
             mcp: crate::mcp::session_service(weak.clone(), session_cancel),
-            mcp_activity: crate::mcp_activity::McpActivity::default(),
+            mcp_activity: crate::mcp_activity::McpActivity::new(control.clone()),
             tasks: TaskManager::new(),
             tool_calls: Default::default(),
             hello_name: Default::default(),
@@ -562,7 +574,7 @@ impl Session {
         entered: Instant,
         deadline: ictl_protocol::ActionDeadline,
     ) -> Result<Value> {
-        self.run_command_admitted(input, cancel, entered, deadline, None).await
+        self.run_command_admitted(input, cancel, entered, deadline, None, false).await
     }
     pub(crate) async fn run_task_command(
         &self,
@@ -573,7 +585,14 @@ impl Session {
         let entered = Instant::now();
         let deadline =
             ictl_protocol::ActionDeadline::admit().map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        self.run_command_admitted(input, cancel, entered, deadline, Some(lease)).await
+        self.run_command_admitted(input, cancel, entered, deadline, Some(lease), false).await
+    }
+    #[cfg(test)]
+    pub(crate) fn approval_token_for_test(&self) -> &str {
+        &self.approval_token
+    }
+    pub(crate) fn control_lease(&self) -> Option<ictl_execution_core::control::ControlLease> {
+        self.control.fence().lease(ictl_execution_core::control::Owner::Actor).ok()
     }
     fn manual_admission(&self) -> Result<crate::control::Admission> {
         self.control.manual().inspect_err(|_| {
@@ -605,6 +624,7 @@ impl Session {
         entered: Instant,
         deadline: ictl_protocol::ActionDeadline,
         task: Option<&crate::control::TaskLease>,
+        human_authorized: bool,
     ) -> Result<Value> {
         if device_uid(self.device.platform, input["deviceId"].as_str().unwrap_or("")).ok().as_deref()
             != Some(self.device.serial_number.as_str())
@@ -652,7 +672,7 @@ impl Session {
             let admission = if let Some(task) = task {
                 Some(self.control.task_job(task)?)
             } else if typed.requires_control() {
-                Some(self.manual_admission()?)
+                Some(self.control.manual_for(!human_authorized)?)
             } else {
                 None
             };
@@ -726,7 +746,15 @@ impl Session {
             .then(ictl_protocol::ActionDeadline::admit)
             .transpose()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        let admission = if req.requires_control() { Some(self.manual_admission()?) } else { None };
+        let admission = if req.requires_control() { Some(self.control.manual_for(true)?) } else { None };
+        if mcp_changes_device(req)
+            && crate::mcp::CALL_CONTROL
+                .try_with(|lease| lease.as_ref().is_none_or(|lease| lease.check().is_err()))
+                .unwrap_or(false)
+        {
+            return Ok(ictl_protocol::Response::error("MCP call control generation revoked; input not sent")
+                .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight));
+        }
         let mut fresh_request = req.clone();
         if self.mcp_activity.needs_reobserve().await
             && let ictl_protocol::Request::ListElements { max_age_ms, .. } = &mut fresh_request
@@ -802,7 +830,7 @@ impl Session {
         include_elements: bool,
     ) -> Result<Output> {
         let admission = Some(match task {
-            Some(task) => self.control.task_job(task)?,
+            Some(task) => self.control.task_read(task)?,
             None => self.manual_admission()?,
         });
         let receiver = self
@@ -896,7 +924,16 @@ impl Session {
                     ))
                 } else {
                     crate::mcp::CALL_TRACE
-                        .scope(job.trace.clone(), self.execute(job.request, job.cancel, job.deadline, job.queued_at))
+                        .scope(
+                            job.trace.clone(),
+                            self.execute_bound(
+                                job.request,
+                                job.cancel,
+                                job.deadline,
+                                job.queued_at,
+                                job.admission.as_ref().and_then(|a| a.lease().cloned()),
+                            ),
+                        )
                         .await
                 };
             if let Ok(Output { value, .. }) = &mut result
@@ -991,12 +1028,118 @@ impl Session {
         }
         Ok(())
     }
+    #[cfg(test)]
     async fn execute(
         &self,
         request: JobRequest,
         cancel: CancellationToken,
         deadline: Option<ictl_protocol::ActionDeadline>,
         entered: Instant,
+    ) -> Result<Output> {
+        let lease = self
+            .control
+            .fence()
+            .lease(if self.control.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned {
+                ictl_execution_core::control::Owner::Human
+            } else {
+                ictl_execution_core::control::Owner::Actor
+            })
+            .ok();
+        self.execute_bound(request, cancel, deadline, entered, lease).await
+    }
+    async fn execute_bound(
+        &self,
+        request: JobRequest,
+        cancel: CancellationToken,
+        deadline: Option<ictl_protocol::ActionDeadline>,
+        entered: Instant,
+        lease: Option<ictl_execution_core::control::ControlLease>,
+    ) -> Result<Output> {
+        self.check_deadline(deadline, entered, "gateway_queue")?;
+        use ictl_execution_core::control::ContactRelease;
+        let typed = match &request {
+            JobRequest::Command(value, _) => serde_json::from_value::<ictl_protocol::Request>(value.clone()).ok(),
+            _ => None,
+        };
+        let changes = typed.as_ref().is_some_and(mcp_changes_device);
+        let lease = lease.filter(|_| typed.as_ref().is_none_or(ictl_protocol::Request::requires_control));
+        let flight = match lease.as_ref() {
+            Some(lease) => self.control.fence().start(lease).ok(),
+            None => None,
+        };
+        if changes && flight.is_none() {
+            if matches!(request, JobRequest::Command(_, false)) {
+                return Err(ApiError::new(409, "Control unavailable; take a fresh observation before input; reconcile if executor stop or contact release is unknown").with_execution(ictl_protocol::ExecutionError::new(
+                    ictl_protocol::ErrorCode::OperationNeedsReconciliation,
+                    ictl_protocol::Delivery::NotSent,
+                    ictl_protocol::FailureStage::Preflight,
+                    crate::mcp::CallTrace::capture().context.clone(),
+                )));
+            }
+            return Ok(Output::value(
+                serde_json::to_value(
+                    ictl_protocol::Response::error("Stale or unavailable control fence; input not sent")
+                        .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight),
+                )
+                .unwrap(),
+            ));
+        }
+        let cached_preview = matches!(&request, JobRequest::Preview) && self.control.task_owned();
+        let observation = self.control.fence().observation();
+        let result = self.execute_inner(request, cancel, deadline, entered, lease).await;
+        if let Some(flight) = flight
+            && let Ok(output) = &result
+        {
+            if changes {
+                if let Some(typed) = &typed
+                    && let Ok(response) = serde_json::from_value::<ictl_protocol::Response>(output.value.clone())
+                {
+                    let (delivery, release) = ictl_execution_core::control::response_facts(typed, &response);
+                    flight.finish(delivery, release);
+                }
+            } else if output.value["kind"] != "error" || output.value["failure"]["delivery"] == "not_sent" {
+                flight.finish(ictl_protocol::Delivery::NotSent, ContactRelease::NotNeeded);
+            } else {
+                flight.finish(ictl_protocol::Delivery::Unknown, ContactRelease::Unknown);
+            }
+        }
+        let fresh = typed.as_ref().is_none_or(|req| {
+            matches!(
+                req,
+                ictl_protocol::Request::Screenshot { .. }
+                    | ictl_protocol::Request::Observe { .. }
+                    | ictl_protocol::Request::ListElements { max_age_ms: 0, .. }
+            )
+        });
+        let success = result.as_ref().is_ok_and(|out| match typed.as_ref() {
+            Some(ictl_protocol::Request::Screenshot { .. }) => {
+                out.value["kind"] == "image" && out.value["jpeg_base64"].as_str().is_some_and(|image| !image.is_empty())
+            }
+            Some(ictl_protocol::Request::Observe { .. }) => out.value["text"]
+                .as_str()
+                .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                .is_some_and(|value| {
+                    value["deviceId"] == self.device.serial_number
+                        && value["imageBase64"].as_str().is_some_and(|image| !image.is_empty())
+                }),
+            Some(_) => out.value["kind"] == "text",
+            None => {
+                out.value["deviceId"] == self.device.serial_number
+                    && out.value["imageBase64"].as_str().is_some_and(|image| !image.is_empty())
+            }
+        });
+        if !changes && fresh && success && !cached_preview {
+            observation.observed();
+        }
+        result
+    }
+    async fn execute_inner(
+        &self,
+        request: JobRequest,
+        cancel: CancellationToken,
+        deadline: Option<ictl_protocol::ActionDeadline>,
+        entered: Instant,
+        input_lease: Option<ictl_execution_core::control::ControlLease>,
     ) -> Result<Output> {
         self.check_deadline(deadline, entered, "gateway_queue")?;
         let observe = matches!(request, JobRequest::Observe { .. });
@@ -1007,7 +1150,23 @@ impl Session {
         let controller = self.ready().await;
         self.check_deadline(deadline, entered, "gateway_ready")?;
         let controller = controller?;
-        let native = |r| controller.request_with_deadline(r, Duration::from_secs(45), cancel.clone(), deadline);
+        let input_lease = if matches!(&request, JobRequest::Command(_, true))
+            && self.control.fence().snapshot().phase != ictl_execution_core::control::ControlPhase::ActorOwned
+        {
+            None
+        } else {
+            input_lease
+        };
+        let native = |r| {
+            controller.request_with_fence(
+                r,
+                Duration::from_secs(45),
+                cancel.clone(),
+                deadline,
+                input_lease.clone(),
+                input_lease.is_none(),
+            )
+        };
         if let JobRequest::Command(request, mcp) = request {
             if mcp
                 && serde_json::from_value::<ictl_protocol::Request>(request.clone())
@@ -1025,7 +1184,11 @@ impl Session {
             if let Some(frame) = self.latest_screen.lock().await.as_mut() {
                 frame.fresh = false;
             }
-            return native(request).await.map(Output::value).map_err(native_error);
+            let mut result = native(request.clone()).await.map_err(native_error)?;
+            if self.device.platform == Platform::Ios && request["op"] == "type_text" {
+                crate::error::normalize_legacy_typing_failure(&mut result);
+            }
+            return Ok(Output::value(result));
         }
         let capture = Instant::now();
         let mut result = if observe {
@@ -1565,13 +1728,24 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     let admin_access = equal(&token, &g.config.token)
         && matches!(
             (&method, route),
-            (&Method::POST, ["takeover", _, "resume"])
+            (&Method::POST, ["takeover", _, "resume" | "reconcile"])
                 | (&Method::GET, ["frame.jpg"])
                 | (&Method::POST, ["tasks", _, "stop" | "confirm"])
         );
     let approval_route =
-        matches!((&method, route), (&Method::POST, ["takeover", _, "resume"] | ["tasks", _, "confirm"]));
-    let browser_approval = approval_route && equal(&token, &s.approval_token);
+        matches!((&method, route), (&Method::POST, ["takeover", _, "resume" | "reconcile"] | ["tasks", _, "confirm"]));
+    let command_route = matches!((&method, route), (&Method::POST, ["command"]));
+    let human_authorized = equal(&token, &s.approval_token);
+    let browser_approval = (approval_route || command_route) && equal(&token, &s.approval_token);
+    if command_route
+        && !human_authorized
+        && s.control.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned
+    {
+        return Err(ApiError::new(
+            403,
+            "Human control credentials required; execution token cannot act as the human owner",
+        ));
+    }
     if approval_route && !admin_access && !browser_approval {
         return Err(ApiError::new(
             403,
@@ -1586,6 +1760,16 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     }
     match (method, route) {
         (Method::GET | Method::POST | Method::DELETE, ["mcp"]) => crate::mcp::serve_http(&s.mcp, request).await,
+        (Method::POST, ["takeover", takeover_id, "reconcile"]) => {
+            let input = body(request).await?;
+            if input["executorStopped"] != true
+                || input["contactReleased"] != true
+                || input["generation"].as_u64().is_none()
+            {
+                return Err(ApiError::new(400, "Confirm executorStopped, contactReleased and current generation"));
+            }
+            Ok(reply(200, s.mcp_activity.reconcile(takeover_id, input["generation"].as_u64().unwrap()).await?))
+        }
         (Method::POST, ["takeover", takeover_id, "resume"]) => {
             let input = body(request).await?;
             if input.as_object().unwrap().keys().any(|k| !["approved", "note"].contains(&k.as_str()))
@@ -1660,7 +1844,10 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
                 .expect("control route captured admission")
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
             let input = body(request).await?;
-            Ok(reply(200, s.run_command_at(input, s.cancel.clone(), entered, deadline).await?))
+            Ok(reply(
+                200,
+                s.run_command_admitted(input, s.cancel.clone(), entered, deadline, None, human_authorized).await?,
+            ))
         }
         (Method::GET, ["screen"]) => {
             let deadline = control_deadline
@@ -1791,6 +1978,12 @@ mod boundary_tests {
     use std::sync::atomic::AtomicUsize;
 
     async fn fixture() -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
+        fixture_with_input(false, false).await
+    }
+    async fn fixture_with_input(
+        delay_input: bool,
+        unknown_input: bool,
+    ) -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::new(
             Config {
@@ -1833,7 +2026,12 @@ mod boundary_tests {
                     if request["request"]["op"] == "screenshot" {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                     }
-                    let result = if request["request"]["op"] == "screenshot" {
+                    if delay_input && request["request"]["op"] == "tap" {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    let result = if unknown_input && request["request"]["op"] == "tap" {
+                        json!({"kind":"error","message":"lost input receipt","failure":{"delivery":"unknown","stage":"reply"}})
+                    } else if request["request"]["op"] == "screenshot" {
                         json!({"kind":"image","jpeg_base64":"/9j/","caption":"fixture"})
                     } else {
                         json!({"kind":"text","text":"dispatched"})
@@ -2282,5 +2480,8 @@ mod boundary_tests {
         assert_eq!(second.await.unwrap().unwrap()["kind"], "image");
         assert_eq!(sent.load(Ordering::SeqCst), 1);
         session.cancel.cancel();
+    }
+    mod m6a_tests {
+        include!("m6a_tests.rs");
     }
 }

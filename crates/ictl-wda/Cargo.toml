@@ -13,6 +13,7 @@ description = "WDA：启动 XCTest runner、HTTP 客户端"
 test-util = []
 
 [dependencies]
+ictl-execution-core.workspace = true
 ictl-protocol.workspace = true
 ictl-l10n.workspace = true
 ictl-device.workspace = true

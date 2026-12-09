@@ -305,6 +305,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     /// A shell command, timed under its program's name (`screencap`, `uiautomator`, `input`…)
     async fn sh(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let t0 = ictl_rt::Instant::now();
+        if ictl_execution_core::control::shell_changes_device(command) {
+            ictl_execution_core::control::input_boundary()?;
+        }
         let out = self.shell.exec(command, timeout).await;
         let program = command.split_whitespace().next().unwrap_or("sh");
         let stage: String = program.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(24).collect();
@@ -500,6 +503,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     async fn press(&self, code: u32) -> Result<()> {
         let t0 = ictl_rt::Instant::now();
+        ictl_execution_core::control::input_boundary()?;
         let injected = self.shell.key(code).await?;
         if injected {
             self.time("key", t0);
@@ -946,6 +950,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             }
         }
         let t0 = ictl_rt::Instant::now();
+        ictl_execution_core::control::input_boundary()?;
         let pasted = !t.is_empty() && self.shell.paste(t).await?;
         if pasted {
             self.time("paste", t0);

@@ -259,9 +259,27 @@ impl Daemon {
 
     /// Independent of the viewer connection and screen viewers: a dead page cannot send its own Up.
     pub(crate) async fn release_expired_touch(&self, g: &mut Inner) {
+        use ictl_execution_core::control::{ContactRelease, ControlPhase};
         if g.dev.touch_rotation.is_some()
-            && g.dev.touch_updated.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+            && (g.dev.touch_updated.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+                || self.tasks.fence.snapshot().phase == ControlPhase::Quiescing)
         {
+            // The device lock orders release after the last Move. Require an actual release receipt.
+            if self.tasks.fence.snapshot().in_flight != 0 {
+                return;
+            }
+            let cleanup = self.tasks.fence.cleanup_contact().ok();
+            let released = if let Some(hid) = g.tunnel.as_mut().and_then(|t| t.open_hid()) {
+                hid.release_current_contact().await.is_ok()
+            } else {
+                false
+            };
+            if let Some(cleanup) = cleanup {
+                cleanup.finish(
+                    if released { ictl_protocol::Delivery::NotSent } else { ictl_protocol::Delivery::Unknown },
+                    if released { ContactRelease::Released } else { ContactRelease::Unknown },
+                );
+            }
             crate::core::close_hid(g).await;
         }
     }

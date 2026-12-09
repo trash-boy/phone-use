@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import http from 'node:http';
 import WebSocket from 'ws';
 import { encodeFrame, jsonPayload } from './support/relay-protocol.mjs';
-import { contract, origin, token, until, harness, ready } from './helpers/rust-gateway.mjs';
+import { contract, origin, token, until, harness, ready, fixtureApiHandler } from './helpers/rust-gateway.mjs';
 
 // Android sessions driven through the browser ADB relay, answered by the shared executor (ictl-adb via WASM).
 
@@ -57,13 +57,20 @@ contract('Android uses browser ADB RPC with session isolation, compressed observ
 contract('Android AI tasks observe the Android device and require confirmation before Unicode submit', async t => {
   const { AndroidRelay } = await import('../web/android/relay.mjs');
   const { AndroidCommands } = await import('../web/android/core.mjs');
-  const bodies=[];
-  const provider=http.createServer(async (request,response)=>{
+  const bodies=[],providerRequests=[];
+  // Ignore local port scans and other external probes before recording API traffic.
+  const provider=http.createServer(fixtureApiHandler(['GET /v1/models','POST /v1/chat/completions'],async (request,response)=>{
+    providerRequests.push(`${request.method} ${request.url}`);
+    if(request.method==='GET' && request.url==='/v1/models') {
+      response.setHeader('Content-Type','application/json');
+      response.end(JSON.stringify({data:[{id:'fixture'}]}));return;
+    }
     let body='';for await(const chunk of request) body+=chunk;
+    assert.ok(body, `empty completion body: ${request.method} ${request.url}`);
     bodies.push(JSON.parse(body));
     const action=bodies.length===1 ? {type:'action',tool:'iphone_type_text',args:{text:'你好，安卓 👋',submit:true},reason:'输入用户指定的中文并提交'} : {type:'done',message:'已观察提交后的 Android 页面'};
     response.setHeader('Content-Type','application/json');response.end(JSON.stringify({choices:[{message:{content:JSON.stringify(action)}}]}));
-  });
+  }));
   await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
   t.after(()=>{provider.closeAllConnections();provider.close();});
   const app=await harness(t,{LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture-only'});
@@ -78,6 +85,8 @@ contract('Android AI tasks observe the Android device and require confirmation b
   const relay=new AndroidRelay(ws,s.deviceId,(request,signal)=>commands.execute(request,signal));
   t.after(()=>relay.close());await once(ws,'open');
   ws.send(encodeFrame({type:1,payload:jsonPayload(selected)}));await relay.ready;await ready(app,s);
+  // The public configuration endpoint legitimately reads the provider catalog without a JSON body.
+  assert.equal((await app.api('/api/config')).status,200);
   const route=`/api/sessions/${s.id}`;
   assert.equal((await app.api(route+'/tasks',s.token,{instruction:'输入你好，安卓并提交'})).status,201);
   let state;
@@ -89,5 +98,6 @@ contract('Android AI tasks observe the Android device and require confirmation b
   assert.equal(state.task.state,'completed',JSON.stringify(state.task));
   assert.deepEqual(typed,['你好，安卓 👋']);assert.deepEqual(keys,['input keyevent 66 2>&1'],'no scrcpy key injection here: Enter goes through the shell');assert.equal(captures.n,2);
   assert.equal(bodies.length,2);assert.match(JSON.parse(bodies[0].messages[1].content[0].text).observation.caption,/Android/);
+  assert.deepEqual(providerRequests,['GET /v1/models','POST /v1/chat/completions','POST /v1/chat/completions']);
   assert.equal(state.deviceId,'android:AI_TEST');assert.equal(state.setup.state,'complete');
 });

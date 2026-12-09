@@ -94,6 +94,9 @@ async fn run_shell_inner(
     )?;
     let mut process = JsValue::UNDEFINED;
     let result = async {
+        if ictl_adb::execution_core::control::shell_changes_device(&command) {
+            ictl_adb::execution_core::control::input_boundary().map_err(|e| error(e.to_string()))?;
+        }
         process = invoke(&protocol, "spawn", &[command.into(), get(&abort, "signal")]).await?;
         abort_check(&get(&abort, "signal"))?;
         let stdout =

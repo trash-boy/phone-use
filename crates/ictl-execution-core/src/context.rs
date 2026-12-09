@@ -59,7 +59,7 @@ impl CancelHandle {
     pub fn is_cancelled(&self) -> bool {
         self.0.cancelled.load(Ordering::SeqCst)
     }
-    async fn cancelled(&self) {
+    pub async fn cancelled(&self) {
         poll_fn(|cx| {
             self.0.wake.register(cx.waker());
             if self.is_cancelled() { Poll::Ready(()) } else { Poll::Pending }
@@ -170,6 +170,7 @@ pub trait PermitSource {
 
 pub struct InputPermit {
     stamp: ObservationStamp,
+    lease: Option<crate::control::ControlLease>,
 }
 impl InputPermit {
     /// Called by the trusted host authority after its own lease check, never by a wire DTO parser.
@@ -177,7 +178,27 @@ impl InputPermit {
         if binding.expected != current {
             return Err(ExecutionError::ContextChanged);
         }
-        Ok(Self { stamp: current })
+        Ok(Self { stamp: current, lease: None })
+    }
+    pub fn fenced(
+        binding: &ExecutionBinding,
+        current: ObservationStamp,
+        lease: crate::control::ControlLease,
+    ) -> Result<Self, ExecutionError> {
+        lease.check()?;
+        if lease.generation() != current.control_generation {
+            return Err(ExecutionError::ContextChanged);
+        }
+        let mut permit = Self::checked(binding, current)?;
+        permit.lease = Some(lease);
+        Ok(permit)
+    }
+    /// Recheck the same source at the actual transport boundary, including after preparation awaits.
+    pub fn recheck(&self) -> Result<(), ExecutionError> {
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        Ok(())
     }
     pub fn stamp(&self) -> ObservationStamp {
         self.stamp

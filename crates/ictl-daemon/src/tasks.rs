@@ -121,7 +121,6 @@ struct TaskState {
     /// Steps whose tool taps by text: where it tapped comes with the result
     taps_by_text: Vec<u64>,
     /// The screen may have changed under the agent (the user acted, or handed back): look before acting
-    recheck: bool,
     confirm: Option<(u64, oneshot::Sender<bool>)>,
     /// The user turned down a step: the task ends as rejected
     rejected: bool,
@@ -149,6 +148,7 @@ pub struct Subscription {
 pub struct Task {
     pub id: String,
     token: String,
+    pub(crate) fence: ictl_execution_core::control::ControlFence,
     title: String,
     owner: String,
     udid: String,
@@ -188,6 +188,7 @@ pub enum Admission {
 }
 
 pub struct Tasks {
+    pub(crate) fence: ictl_execution_core::control::ControlFence,
     dir: Option<PathBuf>,
     list: Mutex<Vec<Arc<Task>>>,
 }
@@ -207,7 +208,7 @@ fn ended_message() -> &'static str {
     )
 }
 
-/// Requests that show the agent the screen: after one, it may act again ([`TaskState::recheck`])
+/// Requests that show the agent the screen: after one, it may act again (the control fence)
 pub(crate) fn observes(req: &Request) -> bool {
     matches!(
         req,
@@ -281,7 +282,7 @@ impl Tasks {
                 }
             }
         }
-        Self { dir, list: Mutex::new(list) }
+        Self { fence: Default::default(), dir, list: Mutex::new(list) }
     }
 
     fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Task>>> {
@@ -340,6 +341,7 @@ impl Tasks {
         let file = self.dir.as_ref().map(|d| d.join(format!("{id}.jsonl")));
         let on_disk = file.is_some();
         let task = Arc::new(Task {
+            fence: self.fence.clone(),
             file,
             id,
             token: uuid::Uuid::new_v4().simple().to_string(),
@@ -364,7 +366,6 @@ impl Tasks {
                 last: None,
                 in_flight: Vec::new(),
                 taps_by_text: Vec::new(),
-                recheck: false,
                 confirm: None,
                 rejected: false,
                 ended: None,
@@ -424,7 +425,7 @@ impl Tasks {
                 )));
             }
             let waited = task.wait_running(gone).await?;
-            if acts(req) && task.lock().recheck {
+            if acts(req) && task.needs_reobserve() {
                 return Err(look_first());
             }
             *expect_udid = Some(task.udid.clone());
@@ -440,7 +441,7 @@ impl Tasks {
             Admission::Actor(task) => {
                 let st = task.lock();
                 match st.status {
-                    Status::Running if acts(req) && st.recheck => Still::Refused(look_first()),
+                    Status::Running if acts(req) && task.needs_reobserve() => Still::Refused(look_first()),
                     Status::Running => Still::Admitted,
                     Status::Ended(_) => Still::Refused(refuse(ended_message())),
                     _ => Still::Wait(task.clone()),
@@ -475,10 +476,11 @@ impl Tasks {
         if !acts(req) || matches!(req, Request::Touch { phase: TouchPhase::Up, .. }) {
             return Ok(Admission::Free);
         }
-        let mut st = task.lock();
-        if st.status == Status::Takeover {
+        let st = task.lock();
+        if st.status == Status::Takeover
+            && task.fence.snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned
+        {
             // the agent looks again before its next action
-            st.recheck = true;
             drop(st);
             return Ok(Admission::Supervisor(task));
         }
@@ -516,6 +518,24 @@ impl Tasks {
         peer: Option<u32>,
         gone: &mut Option<oneshot::Receiver<()>>,
     ) -> Option<Response> {
+        if let Request::TaskControl { id, action, step, approve: true, for_pid, .. } = req
+            && id == "current"
+            && action == "reconcile"
+        {
+            if token.is_some() || self.active().is_some_and(|task| from_agent(&task, token, [peer, *for_pid])) {
+                return Some(refuse("Only the human controller may reconcile executor/contact state"));
+            }
+            return Some(match step.filter(|generation| *generation == self.fence.snapshot().generation) {
+                Some(generation) => match self.fence.reconcile(generation) {
+                    Ok(()) => {
+                        tracing::info!(event = "control_reconciled", generation);
+                        Response::text("Reconciled; take a fresh observation")
+                    }
+                    Err(_) => refuse("Executor still in flight or reconciliation not pending"),
+                },
+                None => refuse("Supply the current control generation in step"),
+            });
+        }
         Some(match req {
             Request::TaskList => Response::text(serde_json::to_string(&self.infos()).unwrap_or_default()),
             Request::TaskControl { id, action, step, approve, by, for_pid } => match self.get(id) {

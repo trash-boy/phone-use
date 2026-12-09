@@ -173,8 +173,12 @@ impl IosExecutor {
             },
         };
         h.rotation = rot;
-        input.before_send().map_err(Error::response)?;
-        let result = Box::pin(h.touch(contact, x, y)).await;
+        if contact {
+            input.before_send().map_err(Error::response)?;
+        } else {
+            input.before_cleanup();
+        }
+        let result = if contact { Box::pin(h.touch(true, x, y)).await } else { h.release_current_contact().await };
         if result.is_ok() {
             input.sent();
         }

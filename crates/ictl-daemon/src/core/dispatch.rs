@@ -14,7 +14,7 @@ impl Daemon {
             trace_id = trace.as_ref().map(|t| t.trace_id.as_str()).unwrap_or(""),
             operation_id = trace.as_ref().map(|t| t.operation_id.as_str()).unwrap_or("")
         );
-        let response = self.handle_traced(req, queued_at, ctx).instrument(scope).await;
+        let response = Box::pin(self.handle_traced(req, queued_at, ctx)).instrument(scope).await;
         if let Some(trace) = trace {
             tracing::info!(event = "execution_complete", trace_id = %trace.trace_id, operation_id = %trace.operation_id, error = matches!(response, Response::Error { .. }));
         }
@@ -39,7 +39,10 @@ impl Daemon {
             s.elsewhere = sw.elsewhere;
             s.no_auto = sw.no_auto;
             s.no_switch = sw.no_switch;
-            return Response::text(serde_json::to_string_pretty(&s).unwrap_or_default());
+            let mut value = serde_json::to_value(s).unwrap_or_default();
+            let control = self.tasks.fence.snapshot();
+            value["control"] = serde_json::json!({"phase":format!("{:?}",control.phase),"generation":control.generation,"inFlight":control.in_flight,"contactHeld":self.tasks.fence.contact_held()});
+            return Response::text(serde_json::to_string_pretty(&value).unwrap_or_default());
         }
         let checked = if self.controlled_udid().is_some_and(|id| id.contains(':')) {
             req.validate(crate::protocol::ArgPolicy::Compatible).map_err(|e| e.to_string())
@@ -63,11 +66,16 @@ impl Daemon {
             return r;
         }
         // while a task runs, only it acts on the phone (or the user, after taking over): see `crate::tasks`
+        let admitted_generation = self.tasks.fence.snapshot().generation;
         let (admission, waited) =
             match self.tasks.admit(&req, ctx.task.as_deref(), &mut ctx.expect_udid, &mut ctx.gone).await {
                 Ok(a) => a,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
+        if acts_control(&req) && self.tasks.fence.snapshot().generation != admitted_generation {
+            return Response::error("Control generation changed while queued; input not sent")
+                .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
         if reset {
             return self.unlock_reset_now(&req, ctx.expect_udid.as_deref());
         }
@@ -76,7 +84,11 @@ impl Daemon {
         if let crate::tasks::Admission::Actor(t) = &admission
             && t.scoped()
         {
-            match self.scope_gate(t, &req, ctx.task_step, &mut ctx.gone).await {
+            // Scope discovery precedes the executor grant. It cannot smuggle implicit unlock/input.
+            match ictl_execution_core::control::InputScope::read_only()
+                .run(Box::pin(self.scope_gate(t, &req, ctx.task_step, &mut ctx.gone)))
+                .await
+            {
                 Ok(g) => gated = g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             }
@@ -98,16 +110,83 @@ impl Daemon {
             serde_json::to_value(&req).ok().and_then(|v| v["op"].as_str().map(str::to_owned)).unwrap_or_default(),
         );
         // boxed: the request's state machine is large, and a connection's task shouldn't carry it on the stack
-        let resp = Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved)).await;
+        use ictl_execution_core::control::{ContactRelease, InputScope, Owner};
+        let generation = self.tasks.fence.snapshot().generation;
+        if acts_control(&req) && generation != admitted_generation {
+            return Response::error("Control generation changed during scope approval; input not sent")
+                .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        let owner =
+            if matches!(admission, crate::tasks::Admission::Supervisor(_)) { Owner::Human } else { Owner::Actor };
+        let lease = if matches!(admission, crate::tasks::Admission::Free) && self.tasks.active().is_some() {
+            None // an outside observer cannot borrow the task's automatic-unlock/input grant
+        } else {
+            self.tasks.fence.lease(owner).ok()
+        };
+        let changes = acts_control(&req);
+        let cleanup = matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. });
+        if changes && !cleanup && lease.is_none() {
+            return Response::error("Control fence blocks input; reconcile and observe before continuing")
+                .with_failure(
+                    if self.tasks.fence.snapshot().phase
+                        == ictl_execution_core::control::ControlPhase::NeedsReconciliation
+                    {
+                        Delivery::Unknown
+                    } else {
+                        Delivery::NotSent
+                    },
+                    FailureStage::Preflight,
+                );
+        }
+        let flight = if cleanup && self.tasks.fence.contact_held() {
+            self.tasks.fence.cleanup_contact().ok()
+        } else {
+            lease.as_ref().and_then(|lease| {
+                self.tasks
+                    .fence
+                    .start_continuation(
+                        lease,
+                        matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Move, .. }),
+                    )
+                    .ok()
+            })
+        };
+        if changes && flight.is_none() && !cleanup {
+            return Response::error("Control fence or active contact blocks input")
+                .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        let input_scope = if flight.is_some() {
+            lease.map(InputScope::local).unwrap_or_else(InputScope::read_only)
+        } else {
+            InputScope::read_only()
+        };
+        let check = req.clone();
+        let resp = input_scope
+            .run(Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved)))
+            .await;
+        if let Some(flight) = flight {
+            let implicit_unknown = check.requires_control()
+                && matches!(resp, Response::Error { .. })
+                && resp.delivery(&check) != Delivery::NotSent;
+            let (delivery, release) = if changes || implicit_unknown {
+                ictl_execution_core::control::response_facts(&check, &resp)
+            } else {
+                (Delivery::NotSent, ContactRelease::NotNeeded)
+            };
+            flight.finish(delivery, release);
+        }
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
+        }
+        if looks && !matches!(resp, Response::Error { .. }) {
+            self.tasks.fence.observed(generation);
         }
         // the agent has seen the screen only once its look succeeded
         if let crate::tasks::Admission::Actor(t) = &admission
             && looks
             && !matches!(resp, Response::Error { .. })
         {
-            t.observed();
+            t.observed_generation(generation);
         }
         resp
     }
@@ -131,6 +210,10 @@ impl Daemon {
             let waiting = counted.then(|| Waiting::new(self));
             let g = acquire(lock, gone).await?;
             drop(waiting);
+            if ictl_execution_core::control::InputScope::current().is_some_and(|scope| scope.revoked()) {
+                return Err(Response::error("Control revoked while queued; input not sent")
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight));
+            }
             match self.tasks.still(admission, req) {
                 Still::Admitted => return Ok(g),
                 Still::Refused(r) => return Err(r),
@@ -1095,4 +1178,9 @@ pub(super) fn check_request(req: &Request) -> Result<(), String> {
         ictl_device::hid::Button::check(button)?;
     }
     Ok(())
+}
+
+fn acts_control(req: &Request) -> bool {
+    req.is_device_action()
+        || matches!(req, Request::Resign { .. } | Request::UnlockReset | Request::UnlockResetDevice { .. })
 }

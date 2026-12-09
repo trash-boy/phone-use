@@ -1663,15 +1663,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             }
             // These exact native preflight errors guarantee that no text was sent.
             // Re-observe and re-plan once, requiring a successful tap before typing.
-            let no_input_sent = ios
-                && request["op"] == "type_text"
-                && matches!(
-                    result["message"].as_str(),
-                    Some(
-                        "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
-                            | "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入"
-                    )
-                );
+            let no_input_sent = ios && request["op"] == "type_text" && crate::error::typing_preflight_not_sent(&result);
             if no_input_sent && self.counters.focus_recoveries == 0 {
                 self.counters.focus_recoveries += 1;
                 self.typing_blocked = true;
@@ -2825,5 +2817,8 @@ mod tests {
         assert_eq!(value["timings"], json!({}));
         assert_eq!(value["confirmation"], Value::Null);
         assert_eq!(value["attachments"], json!(["a.png"]));
+    }
+    mod recovery_lease {
+        include!("task_recovery_tests.rs");
     }
 }

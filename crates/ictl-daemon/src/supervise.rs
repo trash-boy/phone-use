@@ -51,6 +51,9 @@ impl Daemon {
     /// 每 10 秒一次。有请求在用设备就跳过这一轮（巡检不排队，下一轮再来）。返回这一轮跑了没有（拿不到设备锁时
     /// 没跑：被唤醒的一轮就再来，见 `lib.rs` 的主循环）
     pub async fn tick(self: Arc<Self>) -> bool {
+        ictl_execution_core::control::InputScope::read_only().run(self.tick_read_only()).await
+    }
+    async fn tick_read_only(self: Arc<Self>) -> bool {
         let Ok(_lease) = crate::maintenance::shared() else {
             self.heartbeat.beat();
             return true;

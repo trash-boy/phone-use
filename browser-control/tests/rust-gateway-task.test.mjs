@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fixtureImageBase64 } from './fixtures/screen-image.mjs';
 import http from 'node:http';
 import {
-  contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts,
+  contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts, fixtureApiHandler,
 } from './helpers/rust-gateway.mjs';
 
 // AI task loop: WDA recovery, typing focus, plans, goal updates, confirmation and control ownership.
@@ -244,7 +244,7 @@ contract('typing focus cannot report completion while the failed input is unreso
 contract('AI previews reuse its observation and query text plus screenshot crops reach the next model call', async t => {
   let calls = 0, release;
   const bodies = [];
-  const provider = http.createServer(async (req, res) => {
+  const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'], async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     bodies.push(JSON.parse(body)); calls++;
     const reply = calls === 1
@@ -253,7 +253,7 @@ contract('AI previews reuse its observation and query text plus screenshot crops
       : { type: 'done', message: 'Fixture completed' };
     const send = () => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }] })); };
     if (calls === 1) release = send; else send();
-  });
+  }));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'fixture', LLM_API_KEY: 'fixture-only' });
@@ -288,10 +288,10 @@ contract('AI previews reuse its observation and query text plus screenshot crops
 
 contract('exact home command skips initial model planning but still observes and verifies its result', async t => {
   const bodies = [];
-  const provider = http.createServer(async (req, res) => {
+  const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'], async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk; bodies.push(JSON.parse(body));
     res.setHeader('Content-Type','application/json'); res.end(JSON.stringify({ choices:[{ message:{ content:JSON.stringify({ type:'done',message:'Fixture verified home' }) } }] }));
-  });
+  }));
   await new Promise(resolve => provider.listen(0,'127.0.0.1',resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL:'fixture', LLM_API_KEY:'fixture' });
@@ -313,10 +313,10 @@ contract('query-only evidence cannot dispatch coordinate taps until a fresh imag
     { type:'action',tool:'iphone_tap',args:{ x:5,y:7 },reason:'Coordinates from fresh observation' },
     { type:'done',message:'Fixture completed' },
   ];
-  const provider = http.createServer(async (req,res) => {
+  const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'], async (req,res) => {
     let body = ''; for await (const chunk of req) body += chunk; bodies.push(JSON.parse(body));
     res.setHeader('Content-Type','application/json'); res.end(JSON.stringify({ choices:[{ message:{ content:JSON.stringify(replies[bodies.length-1] || { type:'done',message:'Unexpected extra call' }) } }] }));
-  });
+  }));
   await new Promise(resolve => provider.listen(0,'127.0.0.1',resolve)); t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t,{ LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture' });
   const s = await app.session(); await peer(t,s); await ready(app,s); const route = `/api/sessions/${s.id}`;
@@ -330,14 +330,14 @@ contract('query-only evidence cannot dispatch coordinate taps until a fresh imag
 
 contract('Rust task calls OCR text provider, confirms once, completes and cancels pending generation', async t => {
   let calls = 0, lastBody, hanging = false;
-  const provider = http.createServer(async (req, res) => {
+  const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'], async (req, res) => {
     let body = ''; for await (const chunk of req) body += chunk;
     lastBody = JSON.parse(body); calls++;
     if (hanging) return;
     res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(calls === 1
       ? { type: 'action', tool: 'iphone_type_text', args: { text: 'hello', submit: true }, reason: 'Submit text' }
       : { type: 'done', message: 'Finished' }) } }] }));
-  });
+  }));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'fixture-vision', LLM_API_KEY: 'fixture-secret-key' });
@@ -482,6 +482,12 @@ contract('control boundaries retain task ownership during WDA recovery and relea
   assert.equal(JSON.parse((await (await command('recovery-status', 'iphone_status')).json()).text).taps, 1);
   await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/stop`, fixture.session.token, {});
   await pause(30);
+  const unchecked = await command('after-stop-before-observe', 'iphone_tap', { x: 3, y: 4 });
+  assert.equal(unchecked.status, 409);
+  assert.match((await unchecked.json()).error, /observ/i);
+  const observed = await command('after-stop-observe', 'iphone_screenshot');
+  assert.equal(observed.status, 200, await observed.clone().text());
+  assert.equal((await observed.json()).kind, 'image');
   const fresh = await command('after-recovery-stop', 'iphone_tap', { x: 3, y: 4 });
   assert.equal(fresh.status, 200, await fresh.clone().text());
   assert.equal(JSON.parse((await fresh.json()).text).taps, 2);

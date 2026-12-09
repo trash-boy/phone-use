@@ -54,6 +54,7 @@ impl<S: Shell, I: Images> Backend<'_, S, I> {
     }
     async fn key(&mut self, key: u32, cx: &ExecutionContext<'_>) -> std::result::Result<Delivery, ExecutionError> {
         self.guard(cx).await?;
+        ictl_execution_core::control::input_boundary().map_err(|_| ExecutionError::ContextChanged)?;
         match self.executor.shell.key_for_text(key, cx.remaining()).await {
             Ok(true) => {
                 self.delivery.record(Delivery::Sent);
@@ -142,6 +143,7 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
         Box::pin(async move {
             self.guard(cx).await?;
             self.executor.core_text_snapshot = None;
+            ictl_execution_core::control::input_boundary().map_err(|_| ExecutionError::ContextChanged)?;
             match self.executor.shell.paste_for_text(value, cx.remaining()).await {
                 Ok(true) => {
                     self.delivery.record(Delivery::Sent);

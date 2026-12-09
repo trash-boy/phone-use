@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { modelReplyHandler, nativeCounts } from './helpers/rust-gateway.mjs';
+import { fixtureApiHandler, modelReplyHandler, nativeCounts } from './helpers/rust-gateway.mjs';
 import { createExecutor } from './fixtures/browser-executor.mjs';
 
 function request(method, url, body = '') {
@@ -11,6 +11,43 @@ function request(method, url, body = '') {
 function response() {
   return { status: null, body: '', writeHead(status) { this.status = status; }, end(body = '') { this.body = body; } };
 }
+
+test('external port probes never reach API fixture parsing, assertions or counters', async () => {
+  for (const routes of [
+    ['GET /v1/models', 'POST /v1/chat/completions'],
+    ['POST /v1/chat/completions'],
+    ['GET /secret', 'POST /secret'],
+    ['GET /stolen', 'POST /stolen'],
+  ]) {
+    const seen = [];
+    const handle = fixtureApiHandler(routes, async (req, res) => {
+      assert.equal(req.headers.authorization, 'Bearer fixture-key');
+      let body = ''; for await (const chunk of req) body += chunk;
+      seen.push([`${req.method} ${req.url}`, JSON.parse(body)]);
+      res.writeHead(200); res.end();
+    });
+    for (const [method, url] of [
+      ['GET', '/'], ['HEAD', '/'], ['POST', '/unknown'], ['OPTIONS', '/v1/chat/completions'],
+      ['GET', '/v1/chat/completions'], ['POST', '/v1/models'],
+    ]) {
+      const probe = request(method, url);
+      probe.headers = { 'user-agent': 'persona-ports', accept: 'text/html' };
+      const res = response();
+      await handle(probe, res);
+      assert.equal(res.status, 404);
+      assert.deepEqual(seen, [], 'external probes must not reach the scripted handler');
+    }
+    for (const route of routes) {
+      const [method, url] = route.split(' ');
+      const api = request(method, url, '{"fixture":true}');
+      api.headers = { authorization: 'Bearer fixture-key' };
+      const res = response();
+      await handle(api, res);
+      assert.equal(res.status, 200);
+    }
+    assert.deepEqual(seen, routes.map(route => [route, { fixture: true }]));
+  }
+});
 
 test('catalog probes do not parse an empty body or consume task model replies', async () => {
   const requests = [];
@@ -30,6 +67,10 @@ test('catalog probes do not parse an empty body or consume task model replies', 
   const missing = response();
   await handle(request('GET', '/unknown'), missing);
   assert.equal(missing.status, 404); assert.equal(requests.length, 1);
+  const scan = response();
+  await handle(request('GET', '/'), scan);
+  assert.equal(scan.status, 404); assert.equal(requests.length, 1);
+  assert.deepEqual(replies, [1]);
 });
 
 test('fixture counters remain readable while a device action hangs without submitting another command', async () => {

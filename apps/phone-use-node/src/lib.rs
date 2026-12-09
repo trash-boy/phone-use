@@ -96,8 +96,8 @@ async fn quiesce(
 ) {
     if let Some(cancel) = cancel {
         cancel.cancel();
-        let _ = work.await;
     }
+    let _ = work.await;
 }
 #[cfg(test)]
 mod gesture_tests;
@@ -237,8 +237,12 @@ impl Node {
             let request = payload["request"].clone();
             let mut pongs = Vec::new();
             let response = {
-                let cancellation = device.prepare_cancellation();
-                let work = ictl_l10n::scope(lang, device.handle(request));
+                let cancellation = Some(device.prepare_cancellation().unwrap_or_default());
+                let scope = ictl_adb::execution_core::control::InputScope::remote(
+                    cancellation.clone().unwrap(),
+                    payload["control"]["inputBlocked"] != true,
+                );
+                let work = scope.run(ictl_l10n::scope(lang, device.handle(request)));
                 tokio::pin!(work);
                 loop {
                     tokio::select! {
@@ -254,8 +258,8 @@ impl Node {
                             }
                             Ok(Incoming::Request(id, payload)) => queue.push_back((id, payload)),
                             Ok(Incoming::Cancel(c)) if c == id => {
-                                quiesce(cancellation.as_ref(), &mut work).await;
-                                break None;
+                                if let Some(cancel) = &cancellation { cancel.cancel(); }
+                                break Some(work.await);
                             },
                             Ok(Incoming::Cancel(c)) => queue.retain(|(q, _)| *q != c),
                             Ok(Incoming::Ping(p)) => pongs.push(p),

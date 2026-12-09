@@ -12,6 +12,7 @@ test-support = []
 [dependencies]
 ictl-protocol.workspace = true
 ictl-rt.workspace = true
+tokio = { version = "=1.54.1", default-features = false, features = ["sync"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std", "async-await"] }
 
 [dev-dependencies]

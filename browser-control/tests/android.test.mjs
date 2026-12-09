@@ -183,17 +183,34 @@ test("Android relay serializes actions, cancels queued work, and rejects duplica
   socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } });
   socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "tap", x:2, y:2 } });
   socket.receive(16, 2, null); await turn(); release(); await relay.chain;
-  assert.deepEqual(calls, [1]); assert.deepEqual(socket.sent.map((f) => f.requestId), [1]);
+  assert.deepEqual(calls, [1]); assert.deepEqual(socket.sent.map((f) => f.requestId), [1, 2]);
+  assert.equal(socket.sent[1].value.result.failure.delivery, "not_sent");
   socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } });
   assert.equal(relay.closed, true); assert.deepEqual(calls, [1]);
 });
-test("Android cancellation frees relay queue even if an input ack is stalled", async () => {
-  let started; const start = new Promise((resolve) => { started = resolve; }); const calls = [];
-  const { socket, relay } = relayFixture(async (r) => { calls.push(r.x); if (r.x === 1) { started(); await new Promise(() => {}); } return { kind: "text", text: "ok" }; });
-  await relay.ready; socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } }); await start;
+test("M6a cancellation keeps the relay fenced until the stalled executor actually stops", async () => {
+  let started, release;
+  const start = new Promise(resolve => { started = resolve; });
+  const stopped = new Promise(resolve => { release = resolve; });
+  const calls = [];
+  const { socket, relay } = relayFixture(async r => {
+    calls.push(r.x);
+    if (r.x === 1) { started(); await stopped; }
+    return { kind: "text", text: "stopped" };
+  });
+  await relay.ready;
+  socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } });
+  await start;
   socket.receive(16, 1, null);
-  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "tap", x:2, y:2 } }); await relay.chain;
-  assert.deepEqual(calls, [1, 2]); assert.equal(socket.sent.length, 1); assert.equal(socket.sent[0].requestId, 2); relay.close();
+  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "tap", x:2, y:2 } });
+  await turn();
+  assert.deepEqual(calls, [1]);
+  assert.equal(socket.sent.length, 0, "cancel is not a stopped receipt");
+  release();
+  await relay.chain;
+  assert.deepEqual(calls, [1, 2]);
+  assert.deepEqual(socket.sent.map(frame => frame.requestId), [1, 2]);
+  relay.close();
 });
 test("Android relay replies to malformed requests and keeps its queue usable", {timeout:3000}, async () => {
   const calls=[];
@@ -749,5 +766,60 @@ test("M2b unknown gesture and release never replay or open the next input",async
     assert.equal((await adapter.execute({op:"press_button",button:"home"},signal(),"en")).kind,"error");
     assert.equal(commands.filter(c=>c.startsWith("input swipe")).length,1);
     assert.equal(commands.filter(c=>c.startsWith("input motionevent UP")).length,1);
+  }
+});
+
+test('M6a task observation crosses the relay with a read-only grant on both Android policy paths', async () => {
+  for (const executionCore of [false, true]) {
+    const { adapter, shell } = fixture({ executionCore });
+    const { socket, relay } = relayFixture((request, signal, lang) => adapter.execute(request, signal, lang));
+    await relay.ready;
+    try {
+      for (const [index, limit] of [0, 80].entries()) {
+        socket.receive(14, index + 1, {
+          deviceId: 'android:ABC', request: { op: 'observe', limit, snapshot_timeout_ms: 0 },
+          control: { generation: null, owner: null, inputBlocked: true }, lang: 'en',
+        });
+        await relay.chain;
+        const response = socket.sent.at(-1).value.result;
+        assert.equal(response.kind, 'text', JSON.stringify(response));
+        const observed = JSON.parse(response.text);
+        assert.equal(observed.deviceId, 'android:ABC');
+        assert.equal(observed.imageBase64, 'AQID');
+        assert.equal(observed.elementsText === '', limit === 0);
+      }
+      socket.receive(14, 3, {
+        deviceId: 'android:ABC', request: { op: 'tap', x: 10, y: 10, count: 1 },
+        control: { generation: null, owner: null, inputBlocked: true }, lang: 'en',
+      });
+      await relay.chain;
+      assert.equal(socket.sent.at(-1).value.result.kind, 'error');
+      assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
+    } finally { relay.close(); }
+  }
+});
+
+test('M6a a read-only grant cannot send input with either Android policy path', async () => {
+  for (const executionCore of [false, true]) {
+    const { adapter, shell } = fixture({ executionCore });
+    const readOnly = signal();
+    readOnly.inputBlocked = true;
+    const response = await adapter.execute({ op: 'tap', x: 10, y: 10, count: 1 }, readOnly, 'en');
+    assert.equal(response.kind, 'error');
+    assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
+  }
+});
+
+test('M6a read-only screenshot rendering still respects cancellation after capture', async () => {
+  for (const executionCore of [false, true]) {
+    const abort = new AbortController();
+    abort.signal.inputBlocked = true;
+    const frames = video();
+    const { adapter } = fixture({ executionCore, video: {
+      snapshot: async () => { const frame = await frames.snapshot(); abort.abort(); return frame; },
+    } });
+    const before = draws.length;
+    await assert.rejects(adapter.execute({ op: 'observe', limit: 0, snapshot_timeout_ms: 0 }, abort.signal, 'en'));
+    assert.equal(draws.length, before, 'cancelled reads must stop before JPEG rendering');
   }
 });

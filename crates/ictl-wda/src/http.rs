@@ -309,6 +309,14 @@ impl DeviceTransport {
                 };
                 // From the first write onward a mutation may have reached WDA.
                 // Keep this true even if a GET retries its stale connection.
+                let route = path.strip_prefix("/session/").and_then(|p| p.find('/').map(|i| &p[i..])).unwrap_or(path);
+                if method == "POST"
+                    && route != "/session"
+                    && route != "/appium/settings"
+                    && crate::client::acts(method, route)
+                {
+                    ictl_execution_core::control::input_boundary()?;
+                }
                 write_started = true;
                 let response = if let Some(budget) = response_timeout {
                     match within(budget, exchange(&mut *socket, &req, &mut stage, &mut trace)).await {

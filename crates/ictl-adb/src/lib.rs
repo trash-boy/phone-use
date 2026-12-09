@@ -43,11 +43,17 @@ pub trait Shell {
     /// Narrow cleanup entry. Never issue Down/Move here and never inherit business cancellation.
     fn release_contact(
         &self,
-        _permit: execution_core::gesture::CleanupPermit,
+        permit: execution_core::gesture::CleanupPermit,
         point: (f64, f64),
         timeout: Duration,
     ) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
-        async move { self.exec(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout).await }
+        async move {
+            execution_core::control::cleanup_scope(
+                permit,
+                self.exec(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout),
+            )
+            .await
+        }
     }
 
     /// Types any text into the focused field (scrcpy's clipboard paste: Chinese, emoji). `Ok(false)`: this host

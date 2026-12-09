@@ -74,8 +74,12 @@ impl BrowserHost {
     fn option(&self, key: &str) -> JsValue {
         get(&self.0.options, key)
     }
-    fn check(&self) -> anyhow::Result<()> {
+    fn check_cancelled(&self) -> anyhow::Result<()> {
         abort_check(&self.signal()).map_err(js_error)
+    }
+    fn check_input(&self) -> anyhow::Result<()> {
+        self.check_cancelled()?;
+        ictl_adb::execution_core::control::input_boundary().map_err(Into::into)
     }
     async fn isolated_shell(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
         let abort = IsolatedShellSignal(ctor("AbortController", &[]).map_err(js_error)?);
@@ -107,7 +111,7 @@ impl BrowserHost {
         if !get(&controller, "setClipboard").is_function() {
             return Ok(false);
         }
-        self.check()?;
+        self.check_input()?;
         let sequence = self.0.clipboard_sequence.get();
         self.0.clipboard_sequence.set(sequence + 1);
         let message = obj(&[
@@ -117,7 +121,7 @@ impl BrowserHost {
         ]);
         invoke(&controller, "setClipboard", &[message]).await.map_err(js_error)?;
         if check_after {
-            self.check()?;
+            self.check_input()?;
         }
         Ok(true)
     }
@@ -140,16 +144,20 @@ impl Shell for BrowserHost {
     }
 
     async fn gesture(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
-        self.check()?;
+        self.check_input()?;
         self.isolated_shell(command, timeout).await
     }
     async fn release_contact(
         &self,
-        _permit: ictl_adb::execution_core::gesture::CleanupPermit,
+        permit: ictl_adb::execution_core::gesture::CleanupPermit,
         point: (f64, f64),
         timeout: Duration,
     ) -> anyhow::Result<Vec<u8>> {
-        self.isolated_shell(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout).await
+        ictl_adb::execution_core::control::cleanup_scope(
+            permit,
+            self.isolated_shell(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout),
+        )
+        .await
     }
 
     /// scrcpy's clipboard paste: any text, acknowledged by the phone
@@ -168,7 +176,7 @@ impl Shell for BrowserHost {
         if !get(&controller, "injectKeyCode").is_function() {
             return Ok(false);
         }
-        self.check()?;
+        self.check_input()?;
         let down = json(serde_json::json!({"keyCode":code,"repeat":0,"metaState":0,"action":0}));
         let pressed =
             ictl_rt::time::timeout(timeout, invoke(&controller, "injectKeyCode", std::slice::from_ref(&down))).await;
@@ -190,14 +198,14 @@ impl Shell for BrowserHost {
         if !get(&controller, "injectKeyCode").is_function() {
             return Ok(false);
         }
-        self.check()?;
+        self.check_input()?;
         let down = json(serde_json::json!({"keyCode":code,"repeat":0,"metaState":0,"action":0}));
         let pressed = invoke(&controller, "injectKeyCode", std::slice::from_ref(&down)).await;
         let up = copy(&down);
         set(&up, "action", &1.into());
         invoke(&controller, "injectKeyCode", &[up]).await.map_err(js_error)?;
         pressed.map_err(js_error)?;
-        self.check()?;
+        self.check_input()?;
         Ok(true)
     }
 }
@@ -228,7 +236,7 @@ impl Images for BrowserHost {
 
     /// `OffscreenCanvas`, at lower JPEG qualities until it fits the relay
     async fn render_jpeg(&self, bitmap: &Bitmap, crop: Rect, width: u32, height: u32) -> anyhow::Result<Vec<u8>> {
-        self.check()?;
+        self.check_cancelled()?;
         let canvas = ctor("OffscreenCanvas", &[width.into(), height.into()]).map_err(js_error)?;
         let context = call(&canvas, "getContext", &["2d".into()]).map_err(js_error)?;
         if !truth(&context) {
@@ -262,7 +270,7 @@ impl Images for BrowserHost {
         }
     }
     async fn stability_pixels(&self) -> anyhow::Result<Option<ictl_adb::PixelEvidence>> {
-        self.check()?;
+        self.check_cancelled()?;
         let video = self.option("video");
         let frame = get(&get(&video, "mailbox"), "latest");
         if truth(&get(&video, "closed")) || truth(&get(&get(&video, "mailbox"), "error")) || !truth(&frame) {
@@ -308,7 +316,7 @@ impl Images for BrowserHost {
             Ok(frame) => frame,
             Err(_) => {
                 // a stalled video falls back to screencap; a cancel doesn't
-                self.check()?;
+                self.check_cancelled()?;
                 return Ok(None);
             }
         };
@@ -380,8 +388,10 @@ impl AndroidCommands {
                     cancel.cancel();
                 }
             }
-            executor.set_wait_cancel(cancel);
-            let response = executor.handle_json(request).await;
+            executor.set_wait_cancel(cancel.clone());
+            let scope =
+                ictl_adb::execution_core::control::InputScope::remote(cancel, !truth(&get(&signal, "inputBlocked")));
+            let response = scope.run(executor.handle_json(request)).await;
             if let Some(signal) = signal.dyn_ref::<web_sys::AbortSignal>() {
                 let _ = signal.remove_event_listener_with_callback("abort", listener.as_ref().unchecked_ref());
             }

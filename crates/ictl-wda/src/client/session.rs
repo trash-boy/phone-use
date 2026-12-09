@@ -126,6 +126,10 @@ impl<T: Transport> WdaClient<T> {
     }
 
     pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
+        let route = path.strip_prefix("/session/").and_then(|p| p.find('/').map(|i| &p[i..])).unwrap_or(path);
+        if method == "POST" && route != "/session" && route != "/appium/settings" && acts(method, route) {
+            ictl_execution_core::control::input_boundary().map_err(|e| WdaError::Unavailable(e.to_string().into()))?;
+        }
         let body = body.map(|b| b.to_string().into_bytes());
         let (status, raw) = self.transport.send(method, path, body, timeout).await.map_err(|e| match e.kind() {
             std::io::ErrorKind::TimedOut => WdaError::Timeout(e.to_string().into()),

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { fixtureImageBase64 } from './fixtures/screen-image.mjs';
 import http from 'node:http';
 import {
-  contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts,
+  contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts, fixtureApiHandler,
 } from './helpers/rust-gateway.mjs';
 
 // Model provider protocol: reply decoding and correction, schema fallback, catalog and observation modes.
@@ -213,7 +213,7 @@ contract('model reply correction is cancelled when the user stops the task', asy
 
 contract('provider model catalog is cached and each task keeps its own validated model selection', async t => {
   let catalogCalls = 0; const generated = [];
-  const provider = http.createServer(async (req, res) => {
+  const provider = http.createServer(fixtureApiHandler(['GET /v1/models', 'POST /v1/chat/completions'], async (req, res) => {
     assert.equal(req.headers.authorization, 'Bearer fixture-catalog-key');
     res.setHeader('Content-Type', 'application/json');
     if (req.url === '/v1/models') {
@@ -228,7 +228,7 @@ contract('provider model catalog is cached and each task keeps its own validated
     const input = JSON.parse(body); generated.push(input.model);
     await pause(50);
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ type: 'done', message: 'fixture completed' }) } }] }));
-  });
+  }));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'codex/default', LLM_API_KEY: 'fixture-catalog-key' });
@@ -253,15 +253,15 @@ contract('provider model catalog is cached and each task keeps its own validated
 
 contract('failed or redirected model discovery preserves default use without leaking provider errors or credentials', async t => {
   let catalogs = 0, redirected = 0;
-  const sink = http.createServer((_req, res) => { redirected++; res.end('{}'); });
+  const sink = http.createServer(fixtureApiHandler(['GET /secret', 'POST /secret'], (_req, res) => { redirected++; res.end('{}'); }));
   await new Promise(resolve => sink.listen(0, '127.0.0.1', resolve));
-  const provider = http.createServer((req, res) => {
+  const provider = http.createServer(fixtureApiHandler(['GET /v1/models', 'POST /v1/chat/completions'], (req, res) => {
     if (req.url.endsWith('/models')) {
       catalogs++; res.writeHead(302, { Location: `http://127.0.0.1:${sink.address().port}/secret` });
       return res.end('private provider error and fixture-secret');
     }
     res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ type: 'done', message: 'fixture completed' }) } }] }));
-  });
+  }));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); sink.closeAllConnections(); sink.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'default', LLM_API_KEY: 'fixture-secret' });
@@ -317,8 +317,8 @@ contract('default image planning sends a screenshot without starting OCR', async
   assert.equal(JSON.parse(content[0].text).observation.ocr, undefined);
 });
 
-async function provider(t, handler) {
-  const server = http.createServer(handler);
+async function provider(t, handler, routes = ['POST /v1/chat/completions']) {
+  const server = http.createServer(fixtureApiHandler(routes, handler));
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => { server.closeAllConnections(); server.close(); });
   return `http://127.0.0.1:${server.address().port}`;
@@ -359,7 +359,7 @@ contract('image planning sends the screenshot and element text as untrusted evid
 
 contract('provider redirects are not followed and oversized replies are refused without leaking the key', async t => {
   let targetCalls = 0;
-  const target = await provider(t, (_req, res) => { targetCalls++; res.end('unexpected redirect target'); });
+  const target = await provider(t, (_req, res) => { targetCalls++; res.end('unexpected redirect target'); }, ['GET /stolen', 'POST /stolen']);
   const redirecting = await provider(t, (req, res) => {
     req.resume(); res.writeHead(302, { Location: `${target}/stolen` }); res.end('server-only-key');
   });

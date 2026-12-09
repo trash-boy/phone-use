@@ -264,7 +264,18 @@ impl HarmonyDevice {
                 serde_json::from_str(&text).map_err(|e| error(format!("Invalid HarmonyOS request: {e}")))?;
             let abort = Abort::new();
             let listener = follow(&signal, &abort);
-            let response = this.device.execute(request, &abort).await;
+            let cancel = ictl_adb::execution_core::context::CancelHandle::default();
+            let following = cancel.clone();
+            let control_listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || following.cancel());
+            if truth(&signal) {
+                call(&signal, "addEventListener", &["abort".into(), control_listener.as_ref().clone()])?;
+            }
+            let scope =
+                ictl_adb::execution_core::control::InputScope::remote(cancel, !truth(&get(&signal, "inputBlocked")));
+            let response = scope.run(this.device.execute(request, &abort)).await;
+            if truth(&signal) {
+                let _ = call(&signal, "removeEventListener", &["abort".into(), control_listener.as_ref().clone()]);
+            }
             unfollow(&signal, listener);
             abort_check(&signal)?;
             Ok(json(response))

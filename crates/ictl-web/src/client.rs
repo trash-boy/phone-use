@@ -691,7 +691,9 @@ impl BrowserClient {
             return Err(error("请先连接手机"));
         }
         let approval = method == "POST" && (route.ends_with("/confirm") || route.ends_with("/resume"));
-        let token = text(&session, if approval { "approvalToken" } else { "token" });
+        // Manual input uses the human credential; it does not grant control outside the active fence.
+        let manual = method == "POST" && route == "/command" && !text(&session, "approvalToken").is_empty();
+        let token = text(&session, if approval || manual { "approvalToken" } else { "token" });
         let headers = obj(&[("Authorization", format!("Bearer {token}").into())]);
         let options = obj(&[
             ("method", method.into()),

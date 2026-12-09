@@ -476,7 +476,11 @@ impl IosSession {
             if js::truth(&signal) {
                 js::call(&signal, "addEventListener", &["abort".into(), listener.as_ref().clone()])?;
             }
-            let response = e.handle_json(value, abort).await;
+            let scope = ictl_adb::execution_core::control::InputScope::remote(
+                abort.core_cancel(),
+                !js::truth(&js::get(&signal, "inputBlocked")),
+            );
+            let response = scope.run(e.handle_json(value, abort)).await;
             if js::truth(&signal) {
                 let _ = js::call(&signal, "removeEventListener", &["abort".into(), listener.as_ref().clone()]);
             }

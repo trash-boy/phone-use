@@ -223,6 +223,10 @@ impl Model {
     pub fn ready(&self) -> bool {
         self.endpoint.is_some()
     }
+    fn catalog_request(&self) -> Option<reqwest::RequestBuilder> {
+        let endpoint = self.endpoint.as_ref()?.as_str().strip_suffix("chat/completions")?;
+        Some(self.client.get(format!("{endpoint}models")).bearer_auth(&self.key))
+    }
     async fn model_names(&self) -> (Vec<String>, bool) {
         if self.cc {
             return (self.cc_models.clone(), false);
@@ -231,9 +235,7 @@ impl Model {
         let ttl = if catalog.failed { 15 } else { 60 };
         if catalog.fetched.is_none_or(|at| at.elapsed() >= Duration::from_secs(ttl)) {
             let fetch = async {
-                let endpoint = self.endpoint.as_ref()?.as_str().strip_suffix("chat/completions")?;
-                let mut response =
-                    self.client.get(format!("{endpoint}models")).bearer_auth(&self.key).send().await.ok()?;
+                let mut response = self.catalog_request()?.send().await.ok()?;
                 if !response.status().is_success() || response.content_length().is_some_and(|n| n > 512 * 1024) {
                     return None;
                 }
@@ -1236,6 +1238,26 @@ mod ocr_tests {
     use axum::{Json, Router, extract::State, routing::post};
     use base64::Engine;
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn provider_catalog_is_a_bodyless_get_and_selection_keeps_the_configured_model() {
+        let model = Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
+            ("LLM_BASE_URL".into(), "http://127.0.0.1:1/v1".into()),
+            ("LLM_MODEL".into(), "fixture".into()),
+            ("LLM_API_KEY".into(), "fixture-only".into()),
+        ]))
+        .unwrap();
+        let request = model.catalog_request().unwrap().build().unwrap();
+        assert_eq!(request.method(), reqwest::Method::GET);
+        assert_eq!(request.url().path(), "/v1/models");
+        assert!(request.body().is_none(), "a catalog read is not a completion request");
+        *model.catalog.lock().await =
+            Catalog { fetched: Some(Instant::now()), names: vec!["fixture".into()], failed: false };
+        assert_eq!(model.configuration().await["models"], json!(["fixture"]));
+        assert_eq!(model.select(None).await.unwrap().name.as_deref(), Some("fixture"));
+        assert_eq!(model.select(Some(&json!("fixture"))).await.unwrap().name.as_deref(), Some("fixture"));
+    }
 
     #[test]
     fn model_reply_optional_null_swipe_reaches_the_command_validator_without_socket() {

@@ -209,56 +209,72 @@ impl HidSession {
     }
 
     pub async fn tap(&mut self, x: f64, y: f64) -> Result<()> {
-        let (hx, hy) = self.hid_point((x, y))?;
-        limit(ictl_l10n::text!("HID 点击", "HID tap"), Duration::from_secs(10), async {
-            Ok(self.touch.tap(hx, hy).await?)
-        })
-        .await
+        self.hid_point((x, y))?;
+        let result = self.touch(true, x, y).await;
+        if result.is_ok() {
+            ictl_rt::time::sleep(Duration::from_millis(50)).await;
+        }
+        let released = self.release_current_contact().await;
+        result.and(released)
     }
 
     /// 拖动：按时长换算采样数（每 20ms 一个点，至少 10 个），太快会被识别成点击
     pub async fn drag(&mut self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<()> {
-        let (x1, y1) = self.hid_point(from)?;
-        let (x2, y2) = self.hid_point(to)?;
-        let moving = gesture_time(seconds)?;
-        let steps = ((moving.as_secs_f64() * 1000.0 / 20.0).round() as u32).max(10);
-        let d = moving + Duration::from_secs(10);
-        limit(ictl_l10n::text!("HID 拖动", "HID drag"), d, async {
-            Ok(self.touch.drag(x1, y1, x2, y2, steps, 20).await?)
-        })
-        .await
+        self.held_drag(from, to, 0., seconds).await
     }
 
-    /// 按住再拖：按下后在起点按住 `hold` 秒（和 [`Self::long_press`] 一样每 100 毫秒重报一次位置），不抬起，接着
-    /// 像 [`Self::drag`] 一样移到终点抬起。拖动主屏幕图标、列表排序这类要先长按才能拖的
+    /// A segmented contact, with ordinary samples fenced and independently awaited release.
     pub async fn held_drag(&mut self, from: (f64, f64), to: (f64, f64), hold: f64, seconds: f64) -> Result<()> {
-        let (x1, y1) = self.hid_point(from)?;
-        let (x2, y2) = self.hid_point(to)?;
-        let held = gesture_time(hold)?;
         let moving = gesture_time(seconds)?;
-        let steps = ((moving.as_secs_f64() * 1000.0 / 20.0).round() as u32).max(10);
-        let d = held + moving + Duration::from_secs(10);
-        limit(ictl_l10n::text!("HID 按住拖动", "HID held drag"), d, async {
+        let held = gesture_time(hold)?;
+        self.hid_point(from)?;
+        self.hid_point(to)?;
+        let result = async {
+            self.touch(true, from.0, from.1).await?;
             let end = ictl_rt::time::Instant::now() + held;
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
-            // the finger is down: if this fails or times out from here on, closing the session lifts it
-            self.contact = Some((x1, y1));
             while ictl_rt::time::Instant::now() < end {
-                ictl_rt::time::sleep(Duration::from_millis(100).min(end - ictl_rt::time::Instant::now())).await;
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, x1, y1, None).await?;
+                ictl_rt::time::sleep(
+                    Duration::from_millis(100).min(end.saturating_duration_since(ictl_rt::time::Instant::now())),
+                )
+                .await;
+                self.touch(true, from.0, from.1).await?;
             }
-            // drag() starts with a contact at (x1, y1): the finger stays down from the hold into the move
-            self.touch.drag(x1, y1, x2, y2, steps, 20).await?;
-            self.contact = None;
+            let steps = ((moving.as_secs_f64() * 50.).round() as u32).max(10);
+            for i in 1..=steps {
+                ictl_rt::time::sleep(Duration::from_millis(20)).await;
+                let t = f64::from(i) / f64::from(steps);
+                self.touch(true, from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t).await?;
+            }
             Ok(())
-        })
-        .await
+        }
+        .await;
+        let released = self.release_current_contact().await;
+        result.and(released)
+    }
+
+    /// Only the contact already owned by this injection session, using its last recorded point.
+    pub async fn release_current_contact(&mut self) -> Result<()> {
+        if let Some((x, y)) = self.contact {
+            limit("Release old HID contact", Duration::from_millis(500), async {
+                self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None).await?;
+                Ok(())
+            })
+            .await?;
+            self.contact = None;
+        }
+        Ok(())
     }
 
     /// One sample of a finger that follows the user's pointer (the web viewer): `contact` true puts the finger at the
     /// point (the first one touches down, later ones move it), false lifts it there. iOS works out taps, long presses
     /// and the speed of a swipe from these samples and their timing, the same way as from a real finger
     pub async fn touch(&mut self, contact: bool, x: f64, y: f64) -> Result<()> {
+        if !contact {
+            return self.release_current_contact().await;
+        }
+        if contact {
+            ictl_execution_core::control::input_boundary()?;
+        }
         let (hx, hy) = self.hid_point((x, y))?;
         let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
@@ -276,31 +292,40 @@ impl HidSession {
     /// 长按：按下，按住 `seconds` 秒，抬起。按住时每 100 毫秒重报一次位置：只报一次的话，有的 App（微信）
     /// 会当成轻点（iCTRL 的做法）
     pub async fn long_press(&mut self, x: f64, y: f64, seconds: f64) -> Result<()> {
-        let (hx, hy) = self.hid_point((x, y))?;
         let held = gesture_time(seconds)?;
-        limit(ictl_l10n::text!("HID 长按", "HID long press"), held + Duration::from_secs(10), async {
+        self.hid_point((x, y))?;
+        let result = async {
+            self.touch(true, x, y).await?;
             let end = ictl_rt::time::Instant::now() + held;
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
-            self.contact = Some((hx, hy));
             while ictl_rt::time::Instant::now() < end {
-                ictl_rt::time::sleep(Duration::from_millis(100).min(end - ictl_rt::time::Instant::now())).await;
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_CONTACT, hx, hy, None).await?;
+                ictl_rt::time::sleep(
+                    Duration::from_millis(100).min(end.saturating_duration_since(ictl_rt::time::Instant::now())),
+                )
+                .await;
+                self.touch(true, x, y).await?;
             }
-            self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, hx, hy, None).await?;
-            self.contact = None;
             Ok(())
-        })
-        .await
+        }
+        .await;
+        let released = self.release_current_contact().await;
+        result.and(released)
     }
 
     pub async fn press(&mut self, button: Button) -> Result<()> {
+        ictl_execution_core::control::input_boundary()?;
         let (page, code, hold) = button.usage();
-        limit(ictl_l10n::text!("HID 按键", "HID key press"), Duration::from_secs(10), async {
-            self.indigo.send_button(page, code, ButtonState::Down).await?;
+        let down = limit("HID key Down", Duration::from_secs(10), async {
+            Ok(self.indigo.send_button(page, code, ButtonState::Down).await?)
+        })
+        .await;
+        if down.is_ok() {
             ictl_rt::time::sleep(Duration::from_millis(hold)).await;
+        }
+        let up = limit("Release HID key", Duration::from_millis(500), async {
             Ok(self.indigo.send_button(page, code, ButtonState::Up).await?)
         })
-        .await
+        .await;
+        down.and(up)
     }
 
     /// 只能输入美式键盘直接按得出的 ASCII；有不支持的字符时一个都不输
@@ -338,9 +363,11 @@ impl HidSession {
         let result = limit("Text key", budget.min(Duration::from_secs(2)), async {
             check()?;
             if paste {
+                ictl_execution_core::control::input_boundary()?;
                 self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
             }
             check()?;
+            ictl_execution_core::control::input_boundary()?;
             self.indigo.send_keyboard(key, ButtonState::Down).await?;
             Ok(())
         })
@@ -379,27 +406,35 @@ impl HidSession {
     }
 
     async fn command_shortcut(&mut self, key: u64, name: &str) -> Result<()> {
-        limit(name.to_owned(), Duration::from_secs(10), async {
+        ictl_execution_core::control::input_boundary()?;
+        let result = limit(name.to_owned(), Duration::from_secs(10), async {
             self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
-            let r = async {
-                self.indigo.send_keyboard(key, ButtonState::Down).await?;
-                self.indigo.send_keyboard(key, ButtonState::Up).await
-            }
-            .await;
-            // Release Cmd even when the key event failed.
-            let up = self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await;
-            r?;
-            Ok(up?)
+            ictl_execution_core::control::input_boundary()?;
+            self.indigo.send_keyboard(key, ButtonState::Down).await?;
+            Ok(())
         })
-        .await
+        .await;
+        // Both possible Down writes retain an independent release path on failure/revoke.
+        let key_up = limit("Release shortcut key", Duration::from_millis(250), async {
+            Ok(self.indigo.send_keyboard(key, ButtonState::Up).await?)
+        })
+        .await;
+        let command_up = limit("Release Command key", Duration::from_millis(250), async {
+            Ok(self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await?)
+        })
+        .await;
+        result.and(key_up).and(command_up)
     }
 
     async fn send_keys(&mut self, keys: Vec<(u64, bool)>) -> Result<()> {
         for (usage, shift) in keys {
+            ictl_execution_core::control::input_boundary()?;
             let pressed = async {
                 if shift {
+                    ictl_execution_core::control::input_boundary()?;
                     self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
                 }
+                ictl_execution_core::control::input_boundary()?;
                 self.indigo.send_keyboard(usage, ButtonState::Down).await?;
                 self.indigo.send_keyboard(usage, ButtonState::Up).await
             }
@@ -432,13 +467,7 @@ impl HidSession {
 
     /// 停止屏幕媒体流。必须调用：直接丢掉的话手机端一直挂着这个会话（见 [`crate::Tunnel`]）
     pub async fn close(mut self) {
-        if let Some((x, y)) = self.contact.take() {
-            let _ = ictl_rt::time::timeout(
-                Duration::from_millis(500),
-                self.touch.send_touchscreen(TOUCHSCREEN_STATE_RELEASE, x, y, None),
-            )
-            .await;
-        }
+        let _ = self.release_current_contact().await;
         if let Some(s) = self.stream.take() {
             s.stop().await;
         }

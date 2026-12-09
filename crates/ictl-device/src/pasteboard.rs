@@ -157,6 +157,19 @@ pub(crate) async fn write(adapter: &mut AdapterHandle, handshake: &mut RsdHandsh
     Ok(())
 }
 
+/// Ordinary clipboard staging rechecks after connecting; restore retains its owned cleanup path.
+pub(crate) async fn write_input(
+    adapter: &mut AdapterHandle,
+    handshake: &mut RsdHandshake,
+    items: &[Item],
+) -> Result<()> {
+    let mut w = Writer::connect_rsd(adapter, handshake).await?;
+    ictl_execution_core::control::input_boundary()?;
+    w.0.send_object(set_message(items), true).await?;
+    w.0.recv().await?;
+    Ok(())
+}
+
 /// 手机是否提供剪贴板服务
 pub(crate) fn supported(handshake: &RsdHandshake) -> bool {
     handshake.services.contains_key(SERVICE)

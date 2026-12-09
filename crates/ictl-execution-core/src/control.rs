@@ -1,0 +1,379 @@
+//! The control authority shared by admission, send reservation and handoff.
+//! A reservation covers the executor through its stopped receipt, not the lifetime of an HTTP waiter.
+use crate::context::{CancelHandle, ExecutionError};
+pub use crate::gesture::ContactRelease;
+use ictl_protocol::Delivery;
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    Actor,
+    Human,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlPhase {
+    #[default]
+    ActorOwned,
+    Quiescing,
+    HumanOwned,
+    Reobserving,
+    NeedsReconciliation,
+    Closed,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct ControlSnapshot {
+    pub phase: ControlPhase,
+    pub generation: u64,
+    pub in_flight: usize,
+}
+#[derive(Default)]
+struct State {
+    phase: ControlPhase,
+    generation: u64,
+    in_flight: usize,
+    unknown: bool,
+    reconcile_on_observation: bool,
+    contact: bool,
+    revoked: CancelHandle,
+}
+#[derive(Clone, Default)]
+pub struct ControlFence(Arc<Mutex<State>>);
+/// Host-created; never parsed from client JSON. The holder and generation cannot be refreshed in a queue.
+#[derive(Clone)]
+pub struct ControlLease {
+    fence: ControlFence,
+    generation: u64,
+    owner: Owner,
+    revoked: CancelHandle,
+}
+/// No async Drop: an abandoned executor is Unknown, never a stopped confirmation.
+pub struct InFlight {
+    fence: ControlFence,
+    finished: bool,
+}
+/// Captured before a trusted fresh read. Reads begun before an Unknown receipt cannot reconcile it.
+pub struct ControlObservation {
+    fence: ControlFence,
+    generation: u64,
+    revoked: CancelHandle,
+}
+impl State {
+    fn advance(&mut self) -> Result<(), ExecutionError> {
+        self.generation = self.generation.checked_add(1).ok_or(ExecutionError::ContextChanged)?;
+        self.revoked.cancel();
+        self.revoked = CancelHandle::default();
+        Ok(())
+    }
+    fn settle(&mut self) {
+        if self.phase == ControlPhase::Closed {
+            return;
+        }
+        if self.unknown {
+            self.phase = ControlPhase::NeedsReconciliation;
+        } else if self.phase == ControlPhase::Quiescing && self.in_flight == 0 && !self.contact {
+            self.phase = ControlPhase::HumanOwned;
+        }
+    }
+    fn owns(&self, owner: Owner) -> bool {
+        matches!(
+            (self.phase, owner),
+            (ControlPhase::ActorOwned, Owner::Actor) | (ControlPhase::HumanOwned, Owner::Human)
+        )
+    }
+}
+impl ControlFence {
+    pub fn snapshot(&self) -> ControlSnapshot {
+        let s = self.0.lock().unwrap();
+        ControlSnapshot { phase: s.phase, generation: s.generation, in_flight: s.in_flight }
+    }
+    pub fn lease(&self, owner: Owner) -> Result<ControlLease, ExecutionError> {
+        let s = self.0.lock().unwrap();
+        if !s.owns(owner) {
+            return Err(ExecutionError::ContextChanged);
+        }
+        Ok(ControlLease { fence: self.clone(), generation: s.generation, owner, revoked: s.revoked.clone() })
+    }
+    /// One linearization point with revocation; no lock is held over transport I/O.
+    pub fn start(&self, lease: &ControlLease) -> Result<InFlight, ExecutionError> {
+        self.start_continuation(lease, false)
+    }
+    pub fn start_continuation(&self, lease: &ControlLease, contact_sample: bool) -> Result<InFlight, ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if !Arc::ptr_eq(&self.0, &lease.fence.0)
+            || s.generation != lease.generation
+            || lease.revoked.is_cancelled()
+            || !s.owns(lease.owner)
+            || (s.contact && !contact_sample)
+        {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.in_flight = s.in_flight.checked_add(1).ok_or(ExecutionError::ContextChanged)?;
+        Ok(InFlight { fence: self.clone(), finished: false })
+    }
+    /// An opaque raw bridge cannot share a device or provide per-command/contact receipts.
+    pub fn start_exclusive(&self, lease: &ControlLease) -> Result<InFlight, ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if !Arc::ptr_eq(&self.0, &lease.fence.0)
+            || s.generation != lease.generation
+            || lease.revoked.is_cancelled()
+            || !s.owns(lease.owner)
+            || s.in_flight != 0
+            || s.contact
+        {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.contact = true;
+        s.in_flight = 1;
+        Ok(InFlight { fence: self.clone(), finished: false })
+    }
+    pub fn request_takeover(&self) -> Result<(), ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if !matches!(s.phase, ControlPhase::ActorOwned | ControlPhase::Reobserving) {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.advance()?;
+        s.phase = ControlPhase::Quiescing;
+        s.settle();
+        Ok(())
+    }
+    pub fn return_control(&self) -> Result<(), ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if !matches!(s.phase, ControlPhase::HumanOwned | ControlPhase::Quiescing)
+            || s.in_flight != 0
+            || s.contact
+            || s.unknown
+        {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.advance()?;
+        s.phase = ControlPhase::Reobserving;
+        Ok(())
+    }
+    /// Only trusted approval code may call this after checking executor stopped AND old contacts released.
+    /// A new observation is still required; this never retries unknown business input.
+    pub fn reconcile(&self, generation: u64) -> Result<(), ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if s.phase != ControlPhase::NeedsReconciliation || s.generation != generation || s.in_flight != 0 {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.advance()?;
+        s.unknown = false;
+        s.contact = false;
+        s.phase = ControlPhase::Reobserving;
+        Ok(())
+    }
+    pub fn observed(&self, generation: u64) -> bool {
+        self.mark_observed(generation, None)
+    }
+    pub fn observation(&self) -> ControlObservation {
+        let s = self.0.lock().unwrap();
+        ControlObservation { fence: self.clone(), generation: s.generation, revoked: s.revoked.clone() }
+    }
+    fn mark_observed(&self, generation: u64, read: Option<&CancelHandle>) -> bool {
+        let mut s = self.0.lock().unwrap();
+        if (s.phase == ControlPhase::Reobserving
+            || (s.phase == ControlPhase::NeedsReconciliation && s.reconcile_on_observation && read.is_some()))
+            && read.is_none_or(|read| !read.is_cancelled())
+            && s.generation == generation
+            && s.in_flight == 0
+            && !s.contact
+        {
+            s.unknown = false;
+            s.reconcile_on_observation = false;
+            s.phase = ControlPhase::ActorOwned;
+            true
+        } else {
+            false
+        }
+    }
+    /// Stops a task/owner without granting anyone else an uncertain executor.
+    pub fn revoke(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.phase == ControlPhase::Closed {
+            return;
+        }
+        if s.advance().is_err() {
+            s.phase = ControlPhase::Closed;
+            return;
+        }
+        s.reconcile_on_observation = false;
+        if s.in_flight > 0 || s.contact || s.unknown {
+            s.phase = ControlPhase::NeedsReconciliation;
+        } else if s.phase != ControlPhase::ActorOwned {
+            s.phase = ControlPhase::Reobserving;
+        }
+    }
+    /// A narrow old-contact cleanup reservation, never a grant for ordinary input.
+    pub fn cleanup_contact(&self) -> Result<InFlight, ExecutionError> {
+        let mut s = self.0.lock().unwrap();
+        if !s.contact || s.in_flight != 0 || s.phase == ControlPhase::Closed {
+            return Err(ExecutionError::ContextChanged);
+        }
+        s.in_flight = 1;
+        Ok(InFlight { fence: self.clone(), finished: false })
+    }
+    pub fn contact_held(&self) -> bool {
+        self.0.lock().unwrap().contact
+    }
+    pub fn close(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.revoked.cancel();
+        s.phase = ControlPhase::Closed;
+    }
+}
+impl ControlObservation {
+    /// Call only after validating fresh evidence and device identity; never for cached previews or readiness.
+    pub fn observed(self) -> bool {
+        self.fence.mark_observed(self.generation, Some(&self.revoked))
+    }
+}
+impl ControlLease {
+    /// Holder identity survives a same-generation write barrier. This grants no input permission.
+    pub fn current(&self) -> bool {
+        let s = self.fence.0.lock().unwrap();
+        s.generation == self.generation && s.phase != ControlPhase::Closed
+    }
+    pub fn check(&self) -> Result<(), ExecutionError> {
+        let s = self.fence.0.lock().unwrap();
+        if s.generation == self.generation && s.owns(self.owner) && !self.revoked.is_cancelled() {
+            Ok(())
+        } else {
+            Err(ExecutionError::ContextChanged)
+        }
+    }
+    pub fn cancellation(&self) -> CancelHandle {
+        self.revoked.clone()
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn owner(&self) -> Owner {
+        self.owner
+    }
+}
+impl InFlight {
+    pub fn finish(mut self, delivery: Delivery, release: ContactRelease) {
+        let mut s = self.fence.0.lock().unwrap();
+        s.in_flight -= 1;
+        if delivery == Delivery::Unknown || release == ContactRelease::Unknown {
+            if !s.unknown {
+                // The executor returned, but the action outcome is uncertain. A fresh, validated
+                // observation may reconcile it without revoking the same holder's identity.
+                s.reconcile_on_observation = s.phase == ControlPhase::ActorOwned;
+            }
+            s.unknown = true;
+            // Retire every queued input grant permanently, even if observation later clears the barrier.
+            s.revoked.cancel();
+            s.revoked = CancelHandle::default();
+        }
+        if release == ContactRelease::Released {
+            s.contact = false;
+        }
+        if release == ContactRelease::Held {
+            s.contact = true;
+        }
+        s.settle();
+        self.finished = true;
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut s = self.fence.0.lock().unwrap();
+            s.in_flight -= 1;
+            s.unknown = true;
+            s.reconcile_on_observation = false;
+            s.revoked.cancel();
+            s.revoked = CancelHandle::default();
+            s.settle();
+        }
+    }
+}
+#[cfg(test)]
+#[path = "control_tests.rs"]
+mod tests;
+
+/// Conservative stopped facts for the existing finite executor contract. Error text is never release proof.
+pub fn response_facts(req: &ictl_protocol::Request, response: &ictl_protocol::Response) -> (Delivery, ContactRelease) {
+    use ictl_protocol::{Request, Response, TouchPhase};
+    match response {
+        Response::Error { .. } => {
+            let delivery = response.delivery(req);
+            (delivery, if delivery == Delivery::NotSent { ContactRelease::NotNeeded } else { ContactRelease::Unknown })
+        }
+        _ if matches!(req, Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }) => {
+            (Delivery::Sent, ContactRelease::Held)
+        }
+        _ => (Delivery::Sent, ContactRelease::Released),
+    }
+}
+
+/// Per-executor projection of a host grant, carried through queues rather than reconstructed at dispatch.
+/// Remote grants remain in flight at the authority until the executor replies; cancellation revokes the projection.
+#[derive(Clone)]
+pub struct InputScope {
+    lease: Option<ControlLease>,
+    cancel: CancelHandle,
+    writable: bool,
+}
+tokio::task_local! { static INPUT_SCOPE: InputScope; }
+impl InputScope {
+    pub fn local(lease: ControlLease) -> Self {
+        Self { cancel: lease.cancellation(), lease: Some(lease), writable: true }
+    }
+    pub fn read_only() -> Self {
+        Self { lease: None, cancel: CancelHandle::default(), writable: false }
+    }
+    pub fn remote(cancel: CancelHandle, writable: bool) -> Self {
+        Self { lease: None, cancel, writable }
+    }
+    pub async fn run<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        INPUT_SCOPE.scope(self.clone(), work).await
+    }
+    pub fn current() -> Option<Self> {
+        INPUT_SCOPE.try_with(Clone::clone).ok()
+    }
+    pub fn revoked(&self) -> bool {
+        self.cancel.is_cancelled() || self.lease.as_ref().is_some_and(|lease| lease.check().is_err())
+    }
+    pub fn check(&self) -> Result<(), ExecutionError> {
+        if !self.writable || self.cancel.is_cancelled() {
+            return Err(ExecutionError::ContextChanged);
+        }
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        Ok(())
+    }
+}
+tokio::task_local! { static CLEANUP_SCOPE: (); }
+pub async fn cleanup_scope<T>(_permit: crate::gesture::CleanupPermit, work: impl std::future::Future<Output = T>) -> T {
+    CLEANUP_SCOPE.scope((), work).await
+}
+/// Check after connection preparation and immediately before ordinary raw input.
+pub fn input_boundary() -> std::io::Result<()> {
+    if CLEANUP_SCOPE.try_with(|()| ()).is_ok() {
+        return Ok(());
+    }
+    INPUT_SCOPE
+        .try_with(InputScope::check)
+        .unwrap_or(Ok(()))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+}
+
+/// Input-producing shell programs used by the Android/HDC adapters. Read-only probes stay available.
+pub fn shell_changes_device(command: &str) -> bool {
+    [
+        "input ",
+        "am start ",
+        "am force-stop ",
+        "am broadcast ",
+        "monkey ",
+        "ime ",
+        "uitest uiInput ",
+        "aa start ",
+        "aa force-stop ",
+    ]
+    .iter()
+    .any(|prefix| command.starts_with(prefix))
+}
