@@ -69,6 +69,9 @@ impl IosExecutor {
         overlays: bool,
         restart_stuck: bool,
     ) -> Result<AxScreen> {
+        if self.core.enabled {
+            self.core.text_readback = None;
+        }
         let t0 = Instant::now();
         let r = self.ax_snapshot_inner(wait, overlays, restart_stuck).await;
         self.timings.add("ax", t0);

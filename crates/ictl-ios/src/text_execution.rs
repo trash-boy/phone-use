@@ -1,0 +1,379 @@
+//! Browser iOS text mechanisms; focus/readback/submit policy lives in execution-core.
+use crate::{IosExecutor, abort::InputContext};
+use ictl_execution_core::{
+    context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock},
+    model::SensitiveValue,
+    text::{self, TextBackend, TextField, Unavailable, Verification},
+};
+use ictl_protocol::{Delivery, Outcome, Response};
+use std::time::Duration;
+
+pub(crate) fn unreadable(_: impl std::fmt::Display) -> ExecutionError {
+    ExecutionError::Backend("Text I/O unavailable".into())
+}
+pub(crate) async fn execute<B: TextBackend>(
+    backend: &mut B,
+    input: InputContext,
+    text: &str,
+    submit: bool,
+) -> Response {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, input.core_cancel(), Duration::from_secs(8));
+    let r = text::type_and_verify(backend, text, submit, &cx).await;
+    if let Some(code) = r.failure {
+        static OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = format!("{:016x}", OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let trace = ictl_protocol::TraceContext {
+            operation_id: id.clone(),
+            trace_id: id.clone(),
+            span_id: id,
+            ..Default::default()
+        };
+        let mut error = ictl_protocol::ExecutionError::new(code, r.delivery, r.stage, trace);
+        error.reason = Some(
+            match r.verification {
+                Verification::Verified => "verified",
+                Verification::Mismatch => "mismatch",
+                Verification::Unavailable(Unavailable::Secure) => "secure",
+                Verification::Unavailable(Unavailable::Unreadable) => "unreadable",
+                Verification::Unavailable(Unavailable::Incomplete) => "incomplete",
+                Verification::Unavailable(Unavailable::Ambiguous) => "ambiguous",
+                Verification::Unavailable(Unavailable::FocusChanged) => "focus_changed",
+            }
+            .into(),
+        );
+        let message = if code == ictl_protocol::ErrorCode::FieldUnreadable && r.delivery == Delivery::NotSent {
+            ictl_l10n::tr!(
+                "没有键盘或无法确认手机字段焦点，未输入文字",
+                "No keyboard or usable phone field focus; no text was typed"
+            )
+        } else {
+            ictl_l10n::tr!(
+                "输入未完成核验或提交；未重发文字，请观察屏幕后再操作",
+                "Text verification or submission did not complete; text was not retried. Inspect the screen before continuing"
+            )
+        };
+        return Response::Error {
+            message: message.into(),
+            retry_as_gesture: false,
+            failure: Some(ictl_protocol::ActionFailure { delivery: r.delivery, stage: r.stage }),
+            error: Some(Box::new(error)),
+        };
+    }
+    let n = text.chars().count();
+    let note = if r.verification == Verification::Verified {
+        ""
+    } else {
+        ictl_l10n::tr!(
+            "（无法核对输入框内容，请查看屏幕确认）",
+            " (field contents could not be verified; inspect the screen)"
+        )
+    };
+    Response::text_with(
+        ictl_l10n::trf!(
+            "已输入 {n} 个字符{note}{}",
+            "Typed {n} characters{note}{}",
+            if r.submitted { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
+        ),
+        Outcome {
+            field_verified: Some(r.verification == Verification::Verified),
+            delivery: Some(r.delivery),
+            ..Default::default()
+        },
+    )
+}
+
+fn native_field(screen: &ictl_device::ax::AxScreen, tree: &ictl_ui::Tree, epoch: u64) -> Option<TextField> {
+    let mut fields = screen.app.iter().filter(|f| {
+        f.focused
+            && f.enabled
+            && f.visible
+            && matches!(ictl_ax::node::kind(f), "TextField" | "TextView" | "SearchField" | "SecureTextField")
+    });
+    let field = fields.next();
+    let unique = fields.next().is_none();
+    field.filter(|_| unique).and_then(|f| {
+        let object = f.object?;
+        let reason = if ictl_ax::node::kind(f) == "SecureTextField" {
+            Some(Unavailable::Secure)
+        } else if !screen.app_complete || !screen.overlays_complete {
+            Some(Unavailable::Incomplete)
+        } else if !f.value_readable || screen.springboard_front || tree.alert().is_some() {
+            Some(Unavailable::Unreadable)
+        } else {
+            None
+        };
+        Some(TextField {
+            identity: format!("{object:?}"),
+            context: format!("{}:{}:{:?}", epoch, screen.app_pid, tree.screen),
+            value: reason.is_none().then(|| SensitiveValue::new(crate::text::shown_text(f).into())),
+            unavailable: reason.unwrap_or(Unavailable::Unreadable),
+        })
+    })
+}
+
+pub(crate) async fn native(host: &mut IosExecutor, text: &str, submit: bool) -> Response {
+    let input = host.input.clone();
+    execute(&mut NativeText { host, pending: None, before: None }, input, text, submit).await
+}
+struct NativeText<'a> {
+    host: &'a mut IosExecutor,
+    pending: Option<ictl_device::PendingRestore>,
+    before: Option<ictl_device::ax::AxScreen>,
+}
+impl NativeText<'_> {
+    async fn check_focus(&mut self, cx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
+        let before = self.before.as_ref().ok_or(ExecutionError::ContextChanged)?;
+        let field = before
+            .app
+            .iter()
+            .find(|f| {
+                f.focused
+                    && f.enabled
+                    && f.visible
+                    && matches!(ictl_ax::node::kind(f), "TextField" | "TextView" | "SearchField" | "SecureTextField")
+            })
+            .and_then(|f| f.object)
+            .ok_or(ExecutionError::ContextChanged)?;
+        let t = self.host.tunnel.as_mut().filter(|t| t.ax_open()).ok_or(ExecutionError::ContextChanged)?;
+        let result = cx
+            .run(async {
+                let ax = t.ax().await.map_err(unreadable)?;
+                let app = ax.frontmost_app().await.map_err(unreadable)?;
+                if app.pid != before.app_pid {
+                    return Err(ExecutionError::ContextChanged);
+                }
+                let attrs = ax.attributes(field).await.map_err(unreadable)?;
+                if attrs.int_key(ictl_ax::tree::attr::FOCUSED).and_then(ictl_ax::Obj::as_bool) != Some(true) {
+                    return Err(ExecutionError::ContextChanged);
+                }
+                Ok(())
+            })
+            .await;
+        if result.is_err() {
+            t.discard_ax();
+        }
+        result
+    }
+    async fn key(&mut self, paste: bool, cx: &ExecutionContext<'_>) -> Result<Delivery, ExecutionError> {
+        cx.checkpoint()?;
+        self.check_focus(cx).await?;
+        let input = &self.host.input;
+        let hid = self.host.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID unavailable"))?;
+        input.before_send().map_err(unreadable)?;
+        // Never race this future against cancellation: it explicitly awaits both key releases.
+        let result = hid
+            .text_key(paste, cx.remaining(), || {
+                cx.checkpoint().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))?;
+                input.check().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))
+            })
+            .await;
+        self.host.hid_used = Some(ictl_rt::Instant::now());
+        if result.is_err() {
+            input.unknown();
+            self.host.core.release_unknown = true;
+            return Ok(Delivery::Unknown);
+        }
+        input.sent();
+        Ok(Delivery::Sent)
+    }
+    async fn paste_prompt(&mut self, cx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
+        // Prompt inspection is mechanism work, not field verification. Never restart AX or rebind a field.
+        let before = self.before.as_ref().ok_or_else(|| unreadable("No focus snapshot"))?;
+        let start = cx.now();
+        let mut shown = None;
+        loop {
+            cx.checkpoint()?;
+            let t = self.host.tunnel.as_mut().ok_or_else(|| unreadable("Tunnel closed"))?;
+            let mut overlay = before.clone();
+            let result = cx
+                .run(async {
+                    let (elements, cutoff) = t.ax_overlays_report(before.app_pid).await;
+                    if cutoff.is_some() {
+                        return Err(unreadable("Incomplete overlays"));
+                    }
+                    overlay.overlays = elements;
+                    overlay.overlays_complete = true;
+                    Ok(())
+                })
+                .await;
+            if result.is_err() {
+                t.discard_ax();
+            }
+            result?;
+            let tree = cx.run(async { self.host.snapshot_tree(&overlay).await.map_err(unreadable) }).await?;
+            if let Some((x, y)) = crate::text::paste_allow(&tree) {
+                let since = shown.get_or_insert_with(|| cx.now());
+                if cx.now().saturating_sub(*since) < Duration::from_millis(800) {
+                    cx.sleep(Duration::from_millis(150)).await?;
+                    continue;
+                }
+                let rotation = cx.run(async { self.host.touch_rotation().await.map_err(unreadable) }).await?;
+                cx.checkpoint()?;
+                let input = self.host.input.clone();
+                let h = self.host.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID closed"))?;
+                h.rotation = rotation;
+                input.before_send().map_err(unreadable)?;
+                let down =
+                    ictl_rt::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.touch(true, x, y)).await;
+                let sent = matches!(down, Ok(Ok(())));
+                if sent {
+                    input.sent();
+                } else {
+                    input.unknown();
+                }
+                let pause = if sent {
+                    cx.sleep(Duration::from_millis(80)).await
+                } else {
+                    Err(unreadable("Prompt tap unknown"))
+                };
+                // Keep the clipboard tunnel and explicitly await the old contact's release, including on cancel.
+                let up = ictl_rt::time::timeout(Duration::from_millis(500), h.touch(false, x, y)).await;
+                if !matches!(up, Ok(Ok(()))) {
+                    self.host.core.release_unknown = true;
+                    input.unknown();
+                    return Err(unreadable("Prompt contact release unknown"));
+                }
+                pause?;
+                cx.sleep(Duration::from_millis(300)).await?;
+                return Ok(());
+            }
+            if cx.now().saturating_sub(start) >= Duration::from_millis(2500) {
+                return Ok(());
+            }
+            cx.sleep(Duration::from_millis(150)).await?;
+        }
+    }
+}
+impl TextBackend for NativeText<'_> {
+    fn literal_controls(&self) -> bool {
+        true
+    }
+    fn input_delivery(&self) -> Delivery {
+        self.host.input.delivery()
+    }
+    fn focus<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Option<TextField>, ExecutionError>> {
+        Box::pin(async move {
+            let result = cx
+                .run(async {
+                    self.host.ensure_unlocked().await.map_err(unreadable)?;
+                    let t = self.host.tunnel().await.map_err(unreadable)?;
+                    let screen =
+                        t.ax_screen(cx.remaining().min(crate::device::AX_WAIT), true).await.map_err(unreadable)?;
+                    let tree = self.host.snapshot_tree(&screen).await.map_err(unreadable)?;
+                    let result = native_field(&screen, &tree, self.host.core.text_epoch());
+                    self.host.core.text_readback = Some((ictl_rt::Instant::now(), tree));
+                    self.before = Some(screen);
+                    Ok(result)
+                })
+                .await;
+            if result.is_err()
+                && let Some(t) = self.host.tunnel.as_mut()
+            {
+                t.discard_ax();
+            }
+            result
+        })
+    }
+    fn insert<'a>(
+        &'a mut self,
+        text: &'a str,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+        Box::pin(async move {
+            self.host.core.text_readback = None;
+            cx.run(async { self.host.hid().await.map_err(unreadable).map(|_| ()) }).await?;
+            cx.checkpoint()?;
+            // Do not drop transaction I/O: the restore token must remain owned across partial writes.
+            self.pending = Some(
+                self.host
+                    .tunnel
+                    .as_mut()
+                    .unwrap()
+                    .prepare_text_paste(text, cx.remaining())
+                    .await
+                    .map_err(unreadable)?,
+            );
+            cx.checkpoint()?;
+            self.host
+                .tunnel
+                .as_mut()
+                .unwrap()
+                .stage_text_paste(self.pending.as_mut().unwrap(), cx.remaining())
+                .await
+                .map_err(unreadable)?;
+            cx.checkpoint()?;
+            let delivery = self.key(true, cx).await?;
+            if delivery == Delivery::Sent {
+                self.paste_prompt(cx).await?;
+            }
+            Ok(delivery)
+        })
+    }
+    fn cleanup(&mut self) -> LocalFuture<'_, Result<(), ExecutionError>> {
+        Box::pin(async move {
+            if let Some(pending) = self.pending.take() {
+                let t = self.host.tunnel.as_mut().ok_or_else(|| unreadable("Tunnel closed"))?;
+                if matches!(t.restore_text_paste(pending).await, ictl_device::ClipboardRestore::Failed(_)) {
+                    self.host.core.release_unknown = true;
+                    self.host.input.unknown();
+                    return Err(unreadable("Clipboard restore unknown"));
+                }
+            }
+            Ok(())
+        })
+    }
+    fn submit<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+        Box::pin(async move {
+            cx.run(async { self.host.hid().await.map_err(unreadable).map(|_| ()) }).await?;
+            self.host.core.text_readback = None;
+            self.key(false, cx).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_focus_keeps_secure_missing_and_truncated_values_unreadable() {
+        let field = ictl_ax::Element {
+            object: Some(ictl_ax::ObjectRef { pid: 42, id: 2, is_app: false }),
+            xc_type: 49,
+            focused: true,
+            enabled: true,
+            visible: true,
+            value_readable: true,
+            value: "canary".into(),
+            ..Default::default()
+        };
+        assert_eq!(ictl_ax::node::kind(&field), "TextField");
+        let mut screen = ictl_device::ax::AxScreen {
+            app: vec![field],
+            app_complete: true,
+            app_cutoff: None,
+            overlays: vec![],
+            overlays_complete: true,
+            overlays_cutoff: None,
+            app_pid: 42,
+            springboard_front: false,
+            at: ictl_rt::Instant::now(),
+        };
+        let tree = ictl_ui::Tree::default();
+        assert_eq!(native_field(&screen, &tree, 1).unwrap().value.unwrap().expose(), "canary");
+        screen.app[0].value_readable = false;
+        assert!(native_field(&screen, &tree, 1).unwrap().value.is_none());
+        screen.app[0].value_readable = true;
+        screen.app_complete = false;
+        assert_eq!(native_field(&screen, &tree, 1).unwrap().unavailable, Unavailable::Incomplete);
+        screen.app_complete = true;
+        screen.app[0].xc_type = 50;
+        assert_eq!(ictl_ax::node::kind(&screen.app[0]), "SecureTextField");
+        assert_eq!(native_field(&screen, &tree, 1).unwrap().unavailable, Unavailable::Secure);
+        screen.app.push(screen.app[0].clone());
+        assert!(native_field(&screen, &tree, 1).is_none(), "duplicate focus cannot bind a field");
+    }
+}

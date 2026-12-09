@@ -84,3 +84,57 @@ text/粘贴/readiness 全面能力协商、daemon 去重（M4）、全入口 lea
 - protocol 单测 32 项通过（含全部 4 项 env 契约及 Settle wire 兼容），MCP 单测 29 项通过。仅分别跳过已知需要沙箱外 Unix socket 的 `clients_wait_for_a_restarting_daemon_only`、`input_delivery_is_independent_of_field_and_screen_readback`；没有标为通过或修改 ignore。
 - `cargo clippy --workspace --all-targets -- -D warnings`、修改 crate 的 `cargo fmt --check`、`cargo check --locked --target wasm32-unknown-unknown -p ictl-web` 通过；`git diff --check` 通过，vendor diff 为空；未 commit。
 - 浏览器 iOS health / identity / polling Node 测试仍为 10/10。当前改动未重新生成 WASM/Node/viewer 构建产物，维护者先前的 263/263、48/48、Python OK 仅作为本轮修正前复验记录。
+
+# M3 第二个 PR：浏览器 iOS type_text（2026-12-09）
+
+分支 `feat/m3-ios-text`，基于第一切片；未 commit。本次仅迁移浏览器执行器的 `TypeText`，复用同一个 `PHONE_USE_IOS_EXECUTION_CORE` 开关及上述回切方式。`ReplaceText`、daemon iOS（M4）、Android text（M2b）、完整 owner/fence 与 WDA supervisor 均不在本 PR 范围，不宣称完整 v2。第一切片的历史验收记录保持原样。
+
+## 策略、提交与兼容差异
+
+- `ictl-execution-core::text::type_and_verify` 拥有焦点绑定、单次输入、显式清理、同字段回读与提交门控；`TextBackend` 和已有 `ScrollBackend`/`ContactBackend` 一样提供独立机制接缝，无 Send/Sync 要求、不 spawn 输入 future。iOS 继续在实际发送处使用 InputContext 检查取消；本 PR 不将它冒充完整 lease/fence 权限源。
+- 核验分类为 `Verified / Mismatch / Unavailable(reason)`。成功结果写既有 `outcome.field_verified`、`outcome.delivery`；失败写既有 `error.code/reason/delivery/stage` 和 `failure`，不拼 Rust Debug、输入值或 SDK 原错误。值只在 SensitiveValue 内存中比较；字段绑定本身也不实现 Debug。
+- 按 §5.4 / §16 默认，密码、掩码、缺值或不完整字段的 `submit=true` 在 preflight 返回 `SUBMIT_NOT_VERIFIED / NotSent`，不先输入。`submit=false` 可向已确认焦点的不可读字段输入，但 `field_verified=false`。无唯一手机字段焦点则拒绝输入。没有 `AllowUnverifiedSubmit` 或工具参数豁免。
+- 输入后不一致为 `FIELD_MISMATCH`；字段、前台或代次改变为 `CONTEXT_CHANGED`；回读失败、预算耗尽、取消和 Unknown 均不提交。输入已确认发送保留 Sent；未确认发送保留 Unknown，绝不重发文字。空文本不发文字，只有可读焦点通过核验才允许单独提交。
+- 无光标时只接受一次唯一、逐字相等的插入；原值已含文本、选区替换有歧义、重叠匹配、数字格式化、空白变换和掩码均不冒充 Verified。截断仍被检测；新路径不再执行旧 WDA 的缺尾自动补字，避免不确定时二次输入。WDA `/wda/keys` 可能把换行/Tab 当提交或切焦，因此含控制字符的文本在发送前拒绝；native 使用剪贴板字面文本。上述都是仅开关开启时的有意语义差异。
+- WDA 的真正字段焦点取代“键盘可见即能输入”的推断，因此硬件键盘隐藏屏幕键盘时仍可输入；没有字段焦点时即使键盘可见也拒绝。原取消回归测试改为提供可读焦点，让新旧路径都能进入输入，再保留原来的 Sent、仅一次输入和无 Return 断言；另外单测对照密码框旧路径两次 keys、新路径零次 keys，固定回切差异。
+
+## 机制、取消与成本
+
+native 保留 AX 原生对象绑定、粘贴读回检查、允许粘贴提示和剪贴板还原。AX 显式保留 value_readable，缺失／推断出的值不当成可读空串。每次键盘 chord 前再用原对象属性和 frontmost RPC 核对焦点，不在 AX 重连后重新认领旧字段。提示保留 2500ms 观察宽限与 800ms 可点击等待；失败不重启 axauditd，也不为继续输入更换目标。
+
+新剪贴板事务先取得可原样还原的全部内容；取不到则拒绝，不采用旧路线“无法还原仍粘贴”的降级。还原 token 在写入前即由适配器持有，部分写入、取消、键盘错误及 prompt 读取失败均走显式 awaited cleanup。仍按文字和 change count 避免覆盖用户期间新复制的内容；SET 是整项替换，不把丢失回执当成未写。正常读/写受剩余 8 秒总预算限制；清理独立于业务取消，剪贴板检查最多 5 秒、还原最多 10 秒。无法确认还原或释放则 Unknown 并禁写，关闭开关也不解除隔离；物理断线无法保证还原，须重连核对，不虚报清理成功。
+
+HID chord 的每个 Down 前检查取消，文本键与 Cmd 各自有独立 500ms Up 预算；一个 Up 失败/超时仍尝试另一个。允许粘贴的提示点击也显式等待 Up，保留原隧道用于还原，不在取消时丢弃整个输入 future。WDA 按完整原子 `/wda/keys` 处理，在途请求等待有界回执；绑定原 session generation 的单次发送不重建 session、不因 invalid session 或 Unknown 重发、不追加超预算健康请求。不能宣称取消中断了手机正在执行的 WDA 原子输入。
+
+| 路径 | 核验与额外 I/O（提交成本单列） |
+|---|---|
+| 普通 native append，submit=false/true | 正常两份 AX 字段快照（约 2R），prompt 的 overlay 探测与每个 chord 前的 frontmost/字段属性 RPC 另计；剪贴板正常 3 次读取、2 次写入，另有一次粘贴 chord；submit=true 再加一次焦点 guard 和 Return chord。无不一致修复输入。 |
+| 普通 WDA append，submit=false/true | 两次 targeted value 读取、4 次 active-element 检查；type/placeholder、前台前后检查、旋转和尺寸 RPC 另计；热 lock 状态下零 `/source`。text keys 一次，submit=true 再一次 Return keys。定向字段读取不能被宣传成零 I/O 或免费的核验。 |
+| 密码／不可读 preflight，submit=true | 一次逻辑焦点读取即拒绝，零文本／提交；密码值本身不读。 |
+| then=elements / observe | native 复用一秒内同一份输入后树，包括列表过滤；输入开始、提交、下一动作或独立新树读取使旧树失效。WDA 定向属性回读没有整页树，因此 then 的一份必要 source 成本另列，不为 type_text 新增双 dump。自动 settle 仍用第一切片证据预算，不为文本核验追加双树。 |
+| replace | 本 PR 没有迁移，不用 append 的两读宣称已满足清空核验；后续切片按 §5.4 单列约 3R。 |
+
+8 秒是初始总核验上限，不是延迟实测。§13.2 的 native/WDA 同机原路径对照、普通／密码／WebView 可读成功率、submit 的 2R（后续 replace 的 3R）、prompt/剪贴板/焦点 RPC、then 端到端 p50/p95 和取消到物理释放均**未验证**。没有真机样本，仍不满足默认切换条件；不能拿 fake 的 I/O 次数或时限代替成本验收。
+
+## 契约测试与验收条目
+
+先添加 FakeBackend 测试，实际观察到缺少 `crate::text` 的编译失败，再实现共享策略。覆盖正常核验、密码/无值/不完整、截断/不一致、选区与重复串歧义、焦点/前台/代次变化、粘贴前/剪贴板写后/输入后取消、await 释放与还原、cleanup 失败、Unknown 不重发、零预算和提交分类矩阵；断言正常两次、preflight 一次、Unknown 及取消无后续回读/提交。失败报告 Debug 不含合成秘密串。
+
+scripted WDA 覆盖新旧开关对照、两次 value/四次 focus/零 source、不可读 preflight、失焦、8 秒总截止和 50ms 取消、invalid session 不重发、Unknown 跨回切仍禁写，以及 TRACE 日志/错误中无输入、读回和恶意 SDK 秘密串。native fixture 覆盖唯一焦点、密码、缺值与截断；AX fixture 固定显式空串与缺值的区别。
+
+| §12 B 面 | 本 PR 证据／边界 |
+|---|---|
+| C05、焦点管理 | 前后同字段/前台/geometry/session 绑定、native 发送前属性 guard，失焦零提交；不使用 DOM focus 作为手机焦点。 |
+| C06 | 取消不自动恢复或重放输入；Unknown 禁后续写。技术重连与实际物理释放延迟仍未验证，不实现任务续跑。 |
+| I08–I10、V05 | 本 PR 无滚动/轨迹改动，沿用第一切片 B 面证据和未验证项；text 不追加 fling、回滚或恢复手势，取消后仅允许旧按键/触点释放和剪贴板清理。 |
+
+最终自动验证命令和结果见本节下方；vendor 不修改，不生成浏览器 WASM/Node/viewer 发布产物，不 commit。
+
+## 第二个 PR 最终自动验证
+
+- `PHONE_USE_IOS_EXECUTION_CORE=0 cargo test --locked -p ictl-execution-core -p ictl-ios -p ictl-web -p ictl-wda -p ictl-ax`：215 项通过（core 30、iOS 59、web 18、WDA 81、AX 27）；全部 doc tests 通过（0 项），无过滤/忽略。
+- `PHONE_USE_IOS_EXECUTION_CORE=1 cargo test --locked -p ictl-ios -p ictl-web`：iOS 59/59、web 18/18，doc tests 通过（0 项），无过滤/忽略。新测试显式切换路径，不依赖并行修改进程环境变量。
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过。
+- `cargo fmt -p ictl-ax -p ictl-device -p ictl-execution-core -p ictl-ios -p ictl-wda` 及同范围 `-- --check`：通过，只格式化修改 crate，不动 vendor。
+- `cargo check --locked --target wasm32-unknown-unknown -p ictl-web`、`git diff --check`：通过；vendor diff 为空，未 commit。
+- 本 PR 没有真机或浏览器端到端测试；上述结果不能代替 §13.2 的延迟、取消静止与可读性门槛。第一切片记录的旧 Node/viewer/Python 结果没有当作本 PR 的复验。

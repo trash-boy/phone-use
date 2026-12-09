@@ -29,6 +29,7 @@ mod screen;
 mod scroll;
 mod search;
 mod text;
+mod text_execution;
 mod timing;
 mod wda;
 
@@ -408,6 +409,7 @@ impl IosExecutor {
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
             self.core.stopped = None;
+            self.core.text_readback = None;
             self.look.start_action(&req);
             self.acted_at = Some(Instant::now());
             self.swiped = None;
@@ -523,6 +525,9 @@ impl IosExecutor {
             Request::LongPress { x, y, seconds } => self.long_press(x, y, seconds).await,
             Request::Swipe { from, to, seconds, hold } => self.swipe(from, to, seconds, hold, meta.watched).await,
             Request::TypeText { text, submit } => {
+                if self.core.enabled {
+                    return crate::text_execution::native(self, &text, submit).await;
+                }
                 outcome.field_verified = (!text.is_empty()).then_some(false);
                 self.type_text(&text, submit, &mut outcome.field_verified).await
             }

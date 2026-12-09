@@ -64,6 +64,7 @@ impl Host for IosExecutor {
     ) -> LocalFuture<'a, Result<Page, ExecutionError>> {
         Box::pin(async move {
             self.core.stopped = None;
+            self.core.text_readback = None;
             let result = cx
                 .run(async {
                     self.ensure_unlocked().await.map_err(error)?;

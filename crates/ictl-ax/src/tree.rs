@@ -91,6 +91,9 @@ pub struct Element {
     pub enabled: bool,
     pub selected: bool,
     pub focused: bool,
+    /// The raw value attribute was a string, including an explicitly empty one.
+    /// Missing values and values inferred from identifiers cannot verify text input.
+    pub value_readable: bool,
     pub visible: bool,
     pub remote: bool,
 }
@@ -142,6 +145,7 @@ pub fn element(
         label = text(a(attr::ATTRIBUTED_LABEL));
     }
     let mut value = text(a(attr::VALUE));
+    let mut value_readable = matches!(a(attr::VALUE), Some(Obj::Str(_)));
     let mut identifier = text(a(attr::IDENTIFIER));
     // Some apps carry the value in the identifier (Calculator's display: "StandardInputView;value:144")
     if let Some((name, v)) = identifier.split_once(";value:")
@@ -149,6 +153,7 @@ pub fn element(
     {
         if value.is_empty() {
             value = v.to_owned();
+            value_readable = false;
         }
         identifier = name.to_owned();
     }
@@ -174,6 +179,7 @@ pub fn element(
         enabled: flag(attr::ENABLED, true),
         selected: flag(attr::SELECTED, false),
         focused: flag(attr::FOCUSED, false),
+        value_readable,
         visible: flag(attr::VISIBLE, true),
         remote: flag(attr::IS_REMOTE, false),
     };
@@ -253,6 +259,23 @@ pub fn from_dump(list: &[Obj], kind: &str) -> Option<Pushed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_string_values_are_readable_for_text_verification() {
+        for (value, readable) in [(Some(Obj::Str(String::new())), true), (Some(Obj::Null), false), (None, false)] {
+            let mut entries = vec![];
+            if let Some(value) = value {
+                entries.push((attr::VALUE, value));
+            }
+            let (field, _) = element(None, &attrs(entries), None, 0);
+            assert_eq!(field.value_readable, readable);
+        }
+        let inferred = attrs(vec![
+            (attr::VALUE, Obj::Str(String::new())),
+            (attr::IDENTIFIER, Obj::Str("input;value:inferred".into())),
+        ]);
+        assert!(!element(None, &inferred, None, 0).0.value_readable);
+    }
 
     fn obj(pid: i64, id: u64) -> Obj {
         Obj::Object {

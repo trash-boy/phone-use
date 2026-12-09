@@ -86,6 +86,9 @@ impl InputContext {
         )
     }
     pub fn finish(&self, response: Response) -> Response {
+        if matches!(&response, Response::Error { error: Some(_), .. }) {
+            return response;
+        }
         if self.cancelled() { self.error().response() } else { response }
     }
 }

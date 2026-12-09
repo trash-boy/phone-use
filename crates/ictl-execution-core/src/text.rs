@@ -1,0 +1,212 @@
+//! Text policy: bind focus, insert once, await cleanup, reread the same field, then optionally submit.
+//! Input futures must never be raced/dropped by the host. Reads may be cancelled; input/cleanup must quiesce.
+use crate::{
+    context::{DeliveryTracker, ExecutionContext, ExecutionError, LocalFuture},
+    model::SensitiveValue,
+};
+use ictl_protocol::{Delivery, ErrorCode, FailureStage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    Secure,
+    Unreadable,
+    Incomplete,
+    Ambiguous,
+    FocusChanged,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    Verified,
+    Mismatch,
+    Unavailable(Unavailable),
+}
+
+/// No Debug implementation: backend identities and foregrounds are device content too.
+pub struct TextField {
+    pub identity: String,
+    /// Backend epoch, control/geometry generation and foreground; never a display label.
+    pub context: String,
+    pub value: Option<SensitiveValue>,
+    pub unavailable: Unavailable,
+}
+pub trait TextBackend {
+    fn focus<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Option<TextField>, ExecutionError>>;
+    /// One input attempt, no automatic repair/replay. Check cx at each non-atomic send boundary.
+    fn insert<'a>(
+        &'a mut self,
+        text: &'a str,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>>;
+    /// Await even after cancellation/failure; only release existing keys and restore our clipboard transaction.
+    /// Backend supplies an independent, bounded cleanup budget. Failure must quarantine further writes.
+    fn cleanup(&mut self) -> LocalFuture<'_, Result<(), ExecutionError>>;
+    fn submit<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery, ExecutionError>>;
+    fn input_delivery(&self) -> Delivery {
+        Delivery::NotSent
+    }
+    fn literal_controls(&self) -> bool {
+        false
+    }
+}
+#[derive(Debug)]
+pub struct TextReport {
+    pub verification: Verification,
+    pub delivery: Delivery,
+    pub submitted: bool,
+    pub failure: Option<ErrorCode>,
+    pub stage: FailureStage,
+}
+fn code(e: ExecutionError) -> ErrorCode {
+    match e {
+        ExecutionError::Cancelled => ErrorCode::Cancelled,
+        ExecutionError::BudgetExhausted => ErrorCode::DeadlineExceeded,
+        ExecutionError::ContextChanged => ErrorCode::ContextChanged,
+        _ => ErrorCode::FieldUnreadable, // SDK error text is intentionally discarded.
+    }
+}
+pub async fn type_and_verify<B: TextBackend>(
+    b: &mut B,
+    text: &str,
+    submit: bool,
+    cx: &ExecutionContext<'_>,
+) -> TextReport {
+    let mut r = TextReport {
+        verification: Verification::Unavailable(Unavailable::Unreadable),
+        delivery: Delivery::NotSent,
+        submitted: false,
+        failure: None,
+        stage: FailureStage::Preflight,
+    };
+    if !b.literal_controls() && text.chars().any(char::is_control) {
+        r.failure = Some(ErrorCode::UnsupportedParameter);
+        return r;
+    }
+    let result = async {
+        cx.checkpoint().map_err(code)?;
+        let before = b.focus(cx).await.map_err(code)?;
+        cx.checkpoint().map_err(code)?;
+        let before = before.ok_or(ErrorCode::FieldUnreadable)?;
+        if before.value.is_none() || before.value.as_ref().is_some_and(|v| masked(v.expose())) {
+            r.verification = Verification::Unavailable(if before.value.is_some() {
+                Unavailable::Secure
+            } else {
+                before.unavailable
+            });
+            if submit {
+                return Err(ErrorCode::SubmitNotVerified);
+            }
+        }
+        if !text.is_empty() {
+            cx.checkpoint().map_err(code)?;
+            r.stage = FailureStage::Send;
+            let sent = b.insert(text, cx).await;
+            let mut delivery = DeliveryTracker::default();
+            delivery.record(b.input_delivery());
+            if let Ok(d) = sent {
+                delivery.record(d);
+            }
+            r.delivery = delivery.finish();
+            // No cx.run here: cancellation must not drop cleanup or an in-flight paste/key sequence.
+            let cleaned = b.cleanup().await;
+            if cleaned.is_err() {
+                r.delivery = Delivery::Unknown;
+                return Err(ErrorCode::OperationNeedsReconciliation);
+            }
+            if r.delivery == Delivery::Unknown {
+                return Err(ErrorCode::DeliveryUnknown);
+            }
+            sent.map_err(code)?;
+            r.stage = FailureStage::Readback;
+            cx.checkpoint().map_err(code)?;
+        }
+        r.stage = FailureStage::Readback;
+        let after = if text.is_empty() { Some(before_value_copy(&before)) } else { b.focus(cx).await.map_err(code)? };
+        cx.checkpoint().map_err(code)?;
+        r.verification = verify(&before, after.as_ref(), text);
+        match r.verification {
+            Verification::Mismatch => return Err(ErrorCode::FieldMismatch),
+            Verification::Unavailable(Unavailable::FocusChanged) => return Err(ErrorCode::ContextChanged),
+            Verification::Unavailable(_) if submit => return Err(ErrorCode::SubmitNotVerified),
+            _ => {}
+        }
+        if submit {
+            cx.checkpoint().map_err(code)?;
+            r.stage = FailureStage::Send;
+            let sent = b.submit(cx).await;
+            let mut delivery = DeliveryTracker::default();
+            delivery.record(r.delivery);
+            delivery.record(b.input_delivery());
+            if let Ok(d) = sent {
+                delivery.record(d);
+            }
+            r.delivery = delivery.finish();
+            if b.cleanup().await.is_err() {
+                r.delivery = Delivery::Unknown;
+                return Err(ErrorCode::OperationNeedsReconciliation);
+            }
+            if r.delivery == Delivery::Unknown {
+                return Err(ErrorCode::DeliveryUnknown);
+            }
+            sent.map_err(code)?;
+            r.submitted = true;
+            cx.checkpoint().map_err(code)?;
+        }
+        Ok(())
+    }
+    .await;
+    r.failure = result.err();
+    if r.failure == Some(ErrorCode::ContextChanged) {
+        r.verification = Verification::Unavailable(Unavailable::FocusChanged);
+    }
+    r
+}
+fn before_value_copy(f: &TextField) -> TextField {
+    TextField {
+        identity: f.identity.clone(),
+        context: f.context.clone(),
+        value: f.value.clone(),
+        unavailable: f.unavailable,
+    }
+}
+fn verify(before: &TextField, after: Option<&TextField>, text: &str) -> Verification {
+    let Some(after) = after else {
+        return Verification::Unavailable(Unavailable::FocusChanged);
+    };
+    if before.identity != after.identity || before.context != after.context {
+        return Verification::Unavailable(Unavailable::FocusChanged);
+    }
+    let Some(old) = &before.value else {
+        return Verification::Unavailable(before.unavailable);
+    };
+    let Some(now) = &after.value else {
+        return Verification::Unavailable(after.unavailable);
+    };
+    let (old, now) = (old.expose(), now.expose());
+    if masked(old) || masked(now) {
+        return Verification::Unavailable(Unavailable::Secure);
+    }
+    if text.is_empty() {
+        return Verification::Verified;
+    }
+    // Without a cursor, accept only a unique exact insertion. Containment, masked/trimmed values and
+    // ambiguous selection replacements do not prove this operation inserted the text.
+    let insertions = now
+        .char_indices()
+        .filter(|(i, _)| now[*i..].starts_with(text))
+        .filter(|(i, _)| old.get(..*i) == now.get(..*i) && old.get(*i..) == now.get(*i + text.len()..))
+        .count();
+    match insertions {
+        1 => Verification::Verified,
+        2.. => Verification::Unavailable(Unavailable::Ambiguous),
+        _ if now.contains(text) && (old == now || !now.starts_with(old)) => {
+            Verification::Unavailable(Unavailable::Ambiguous)
+        }
+        _ => Verification::Mismatch,
+    }
+}
+fn masked(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|c| matches!(c, '•' | '●' | '◦' | '*'))
+}

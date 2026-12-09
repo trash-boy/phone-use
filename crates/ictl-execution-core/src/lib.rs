@@ -6,6 +6,7 @@ pub mod model;
 pub mod scroll;
 pub mod selector;
 pub mod settle;
+pub mod text;
 pub mod wait;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -15,3 +16,5 @@ pub mod test_support;
 mod m3_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod text_tests;
