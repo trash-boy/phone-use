@@ -167,6 +167,7 @@ impl IosExecutor {
                         message: e.message,
                         retry_as_gesture: phase == TouchPhase::Down,
                         failure: None,
+                        error: None,
                     });
                 }
             },
@@ -586,7 +587,10 @@ impl IosExecutor {
             && let Some(t) = self.tunnel.as_mut()
         {
             let r = Box::pin(t.restore_pasteboard(p)).await;
-            tracing::debug!("pasteboard after typing: {r:?}");
+            tracing::debug!(
+                event = "pasteboard_restore",
+                restored = matches!(r, ictl_device::ClipboardRestore::Restored)
+            );
         }
         result
     }

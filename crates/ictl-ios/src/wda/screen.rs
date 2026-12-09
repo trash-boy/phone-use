@@ -320,8 +320,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                         Ok(c) if c.locked => return Err(Error::from(observe::wait_locked())),
                         Ok(c) if !c.uncertain => return Ok(result),
                         Ok(_) => Waited::Covered,
-                        Err(e) => {
-                            tracing::debug!("lock state while waiting for {desc:?} to disappear: {e}");
+                        Err(_e) => {
+                            tracing::debug!(event = "wait_lock_read_failed");
                             Waited::Covered
                         }
                     },

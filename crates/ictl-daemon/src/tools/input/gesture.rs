@@ -189,6 +189,7 @@ impl Daemon {
                             message: wda_down(&g.state, g.info.as_ref()),
                             retry_as_gesture: true,
                             failure: None,
+                            error: None,
                         });
                     }
                     None => self.hid_touch_rotation(g).await.map_err(Response::error)?,
@@ -226,6 +227,7 @@ impl Daemon {
                         message: message.into(),
                         retry_as_gesture: phase == TouchPhase::Down,
                         failure: None,
+                        error: None,
                     });
                 }
             },

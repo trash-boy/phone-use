@@ -205,7 +205,6 @@ impl AndroidRelay {
             if kind != relay::REQUEST as u32
                 || id <= i.last_id
                 || text(&value, "deviceId") != device_id
-                || !truth(&get(&value, "request"))
                 || i.pending.len() >= 64
             {
                 return Err(error("Invalid Android command"));
@@ -219,6 +218,9 @@ impl AndroidRelay {
         }
         let this = self.clone();
         let request = get(&value, "request");
+        // Capture opaque input and trace before the Promise queue. Parsing belongs to execute_one:
+        // a bad request must answer its own ID, not tear down the relay and strand later work.
+        let trace = get(&value, "trace");
         // the language the gateway's caller reads (its texts come from the executor)
         let lang = get(&value, "lang");
         let timeout_ms =
@@ -229,8 +231,9 @@ impl AndroidRelay {
             let abort = abort.clone();
             let request = request.clone();
             let lang = lang.clone();
+            let trace = trace.clone();
             future_to_promise(async move {
-                this.execute_one(id, request, abort, lang, arrived, timeout_ms).await;
+                this.execute_one(id, request, abort, lang, arrived, timeout_ms, trace).await;
                 Ok(JsValue::UNDEFINED)
             })
             .into()
@@ -300,14 +303,18 @@ impl AndroidRelay {
         lang: JsValue,
         arrived: f64,
         timeout_ms: f64,
+        trace: JsValue,
     ) {
         let signal = get(&abort, "signal");
         let timed_out = Rc::new(RefCell::new(false));
         let timer_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
         let stop_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
         let started = js_sys::Date::now();
-        let mut result = abort_check(&signal).map(|_| JsValue::UNDEFINED);
-        if result.is_ok() {
+        let raw = serde_wasm_bindgen::from_value::<serde_json::Value>(request.clone()).unwrap_or_default();
+        let redactor = crate::diagnostics::ErrorRedactor::for_request(&raw);
+        let mut result = abort_check(&signal).and_then(|_| prepare_request(request, &trace));
+        if let Ok(request) = &result {
+            let request = request.clone();
             let timer_ref = timer_slot.clone();
             let stop_ref = stop_slot.clone();
             let abort_clone = abort.clone();
@@ -356,8 +363,28 @@ impl AndroidRelay {
             return;
         }
         let result = result.unwrap_or_else(|e| {
-            obj(&[("kind", "error".into()), ("message", message(&e).chars().take(1600).collect::<String>().into())])
+            if text(&e, "kind") == "error" {
+                e
+            } else {
+                obj(&[
+                    ("kind", "error".into()),
+                    ("message", redactor.message(&e.as_string().unwrap_or_else(|| message(&e))).into()),
+                ])
+            }
         });
+        if text(&result, "kind") == "error" {
+            set(&result, "message", &redactor.message(&text(&result, "message")).into());
+            let envelope = get(&result, "error");
+            if envelope.is_object() {
+                set(&envelope, "message", &redactor.message(&text(&envelope, "message")).into());
+            }
+        }
+        if result.is_object()
+            && let Ok(context) = serde_wasm_bindgen::from_value::<ictl_protocol::TraceContext>(trace)
+            && context.is_valid()
+        {
+            set(&result, "trace", &json(serde_json::to_value(context).unwrap()));
+        }
         // how long this page worked on it: the gateway takes it from its round trip to tell the network apart
         if result.is_object() {
             crate::js::set(&result, "browserMs", &(js_sys::Date::now() - started).round().into());
@@ -397,4 +424,55 @@ impl AndroidRelay {
             Err(e) => self.fail(e),
         }
     }
+}
+
+fn preflight_error(message: &str, trace: ictl_protocol::TraceContext) -> JsValue {
+    let mut error = ictl_protocol::ExecutionError::new(
+        ictl_protocol::ErrorCode::InvalidArgument,
+        ictl_protocol::Delivery::NotSent,
+        ictl_protocol::FailureStage::Preflight,
+        trace,
+    );
+    error.message = message.into();
+    json(serde_json::to_value(ictl_protocol::Response::execution_error(error)).unwrap())
+}
+fn prepare_request(request: JsValue, trace: &JsValue) -> Result<JsValue, JsValue> {
+    let context = if trace.is_undefined() || trace.is_null() {
+        None
+    } else {
+        let parsed: ictl_protocol::TraceContext = serde_wasm_bindgen::from_value(trace.clone())
+            .map_err(|_| preflight_error("Invalid trace context", Default::default()))?;
+        if !parsed.is_valid() {
+            return Err(preflight_error("Invalid trace context", Default::default()));
+        }
+        Some(parsed)
+    };
+    let mut value: serde_json::Value = serde_wasm_bindgen::from_value(request)
+        .map_err(|_| preflight_error("Invalid relay request", context.clone().unwrap_or_default()))?;
+    if !ictl_mcp::contract::legacy_parser_enabled() {
+        let parsed = ictl_mcp::contract::read_payload(
+            value.clone(),
+            &ictl_mcp::contract::ParseContext::new(
+                ictl_protocol::ArgPolicy::Compatible,
+                ictl_mcp::contract::TrustPolicy::Remote,
+            ),
+        )
+        .map_err(|error| {
+            json(
+                serde_json::to_value(ictl_protocol::Response::execution_error(
+                    error.envelope(context.clone().unwrap_or_default()),
+                ))
+                .unwrap(),
+            )
+        })?;
+        let watched = value.get("watched").cloned();
+        value = serde_json::to_value(parsed).unwrap();
+        if let Some(watched) = watched {
+            value["watched"] = watched;
+        }
+    }
+    if let Some(context) = context {
+        value["trace"] = serde_json::to_value(context).unwrap();
+    }
+    Ok(json(value))
 }

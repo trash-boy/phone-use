@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Restore the legacy remote button/tool/scheme restrictions across MCP and command parsing, preserve pool-only device selection, and accept optional null arguments as defaults in Strict mode.
+
+- Fix M1 native task-step dispatch, keep the Android relay queue alive after argument errors, restore field-specific diagnostics and useful redacted device errors, and label shared-read I/O ownership.
+
+- Centralize M1 tool conversion in `ictl-mcp::contract`, separate argument compatibility from URL trust, append conservative capability/error and operation/trace facts, carry trace through gateway jobs and relay queues, and remove SDK content from relay runtime logs. Temporary native rollback: `PHONE_USE_LEGACY_TOOL_PARSER=1`.
+
 - Release the local viewer's live finger when its page loses focus or disappears, and attempt cleanup when its touch source stops responding.
 
 - Enforce MCP human takeover and separate browser approval credentials; preserve remote action delivery/readback data, stop subsequent iOS inputs on cancellation, report degraded browser health, and search for exact Android/HarmonyOS scroll targets before contains matches.

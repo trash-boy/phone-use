@@ -252,6 +252,7 @@ impl Args<'_> {
 }
 
 /// 工具调用 → 守护进程请求。工具名是 MCP 的（`iphone_tap` 等）；批量、`then` 这些 MCP 自己处理的不在这里
+#[deprecated(note = "migration rollback only; tool conversion is owned by ictl-mcp::contract")]
 pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy) -> Result<Request, ToolArgError> {
     let mut a = Args { values: args, policy, used: Vec::new() };
     let req = match tool {
@@ -354,6 +355,7 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
 }
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use super::*;
     use serde_json::json;

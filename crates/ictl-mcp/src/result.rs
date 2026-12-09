@@ -68,33 +68,6 @@ pub fn wants_alert_check(req: &Request) -> bool {
     }
 }
 
-/// The shape of [`with_element_data`]' structured content, declared as `iphone_list_elements`' output schema (action
-/// tools give it with then=elements, but not always: a declared schema would oblige every result to carry it).
-/// `matched_count` and `truncated` are left out by a daemon older than them
-pub(crate) fn elements_output_schema() -> Map<String, Value> {
-    let element = json!({
-        "type": "object",
-        "properties": {
-            "type": {"type": "string"}, "label": {"type": "string"},
-            "x": {"type": "number"}, "y": {"type": "number"}, "width": {"type": "number"}, "height": {"type": "number"}
-        }
-    });
-    let v = json!({
-        "type": "object",
-        "properties": {
-            "type": {"const": "elements"},
-            "elements": {"type": "array", "items": element,
-                "description": "the elements listed, at most limit; x/y the top left corner in points"},
-            "matched_count": {"type": "integer", "description": "how many elements matched filter in this read, before limit"},
-            "truncated": {"type": "boolean", "description": "matched_count is more than limit: some weren't listed"},
-            "incomplete": {"type": "boolean", "description": "the accessibility walk stopped before reading the whole screen"},
-            "incomplete_reason": {"type": "string", "description": "why the accessibility walk was incomplete (element_limit, timeout, depth_limit, unreadable, overlays_incomplete)"}
-        },
-        "required": ["elements"]
-    });
-    v.as_object().cloned().unwrap_or_default()
-}
-
 pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protocol::Data>) -> CallToolResult {
     if let Some(data) = data {
         result.structured_content = serde_json::to_value(data).ok();
@@ -126,13 +99,16 @@ pub fn to_result(r: Response) -> CallToolResult {
             }
             result
         }
-        Response::Error { message, failure, .. } => {
+        Response::Error { message, failure, error, .. } => {
             let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
             if let Some(failure) = failure {
                 result.structured_content = Some(json!({
                     "delivery": failure.delivery, "stage": failure.stage,
                     "readback": {"settle": "not_requested", "screen": "not_requested"},
                 }));
+            }
+            if let Some(error) = error {
+                result.structured_content.get_or_insert_with(|| json!({}))["error"] = json!(error);
             }
             result
         }
@@ -216,6 +192,10 @@ where
         field: resp.field_readback(req),
         udid,
     });
+    let execution_error = match &resp {
+        Response::Error { error, .. } => error.clone(),
+        _ => None,
+    };
     let (text, failed, check, settle, data) = match resp {
         Response::Text { text, outcome, data } => (
             text,
@@ -232,7 +212,11 @@ where
         }
         other => return to_result(other),
     };
-    finish_action(text, failed, opts, check, settle, input, data, call).await
+    let mut result = finish_action(text, failed, opts, check, settle, input, data, call).await;
+    if let Some(error) = execution_error {
+        result.structured_content.get_or_insert_with(|| json!({}))["error"] = json!(error);
+    }
+    result
 }
 
 /// Assemble action delivery, data and optional observations for local and remote MCP clients.
@@ -345,4 +329,40 @@ where
         }
     }
     result
+}
+
+/// Append correlation and delivery without replacing existing structured result fields.
+pub fn with_execution_result(
+    mut result: CallToolResult,
+    trace: &protocol::TraceContext,
+    code: Option<protocol::ErrorCode>,
+) -> CallToolResult {
+    let data = result.structured_content.get_or_insert_with(|| json!({}));
+    if !data.is_object() {
+        return result;
+    }
+    data["operationId"] = json!(trace.operation_id);
+    data["trace"] = json!(trace);
+    // A read/tool success is not evidence that input was delivered.
+    let delivery =
+        data.get("delivery").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(Delivery::Unknown);
+    data["delivery"] = json!(delivery);
+    if result.is_error == Some(true) && data.get("error").is_none() {
+        let stage =
+            data.get("stage").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(FailureStage::Reply);
+        data["error"] = json!(protocol::ExecutionError::new(
+            code.unwrap_or(protocol::ErrorCode::OperationNeedsReconciliation),
+            delivery,
+            stage,
+            trace.clone()
+        ));
+    }
+    result
+}
+
+pub fn contract_error_result(error: &contract::ToolContractError, trace: &protocol::TraceContext) -> CallToolResult {
+    let mut result = CallToolResult::error(vec![ContentBlock::text(error.to_string())]);
+    result.structured_content =
+        Some(json!({"delivery":"not_sent","stage":"preflight","error":error.envelope(trace.clone())}));
+    with_execution_result(result, trace, Some(error.code))
 }

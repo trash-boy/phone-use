@@ -333,7 +333,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             };
             while let Ok(e) = log.next().await {
                 if let Some(signal) = lock(&state).observe(&e.filename, &e.message) {
-                    tracing::debug!("testmanagerd: {signal:?}: {}", e.message);
+                    tracing::debug!(event = "testmanagerd_signal", ?signal);
                 }
             }
         }));
@@ -700,5 +700,6 @@ fn touch_unsupported(phase: TouchPhase) -> Response {
         .into(),
         retry_as_gesture: matches!(phase, TouchPhase::Prepare | TouchPhase::Down),
         failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight }),
+        error: None,
     }
 }

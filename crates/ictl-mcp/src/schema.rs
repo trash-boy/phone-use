@@ -19,8 +19,41 @@ pub(crate) fn num(desc: &str) -> Value {
     json!({"type": "number", "description": desc})
 }
 
-pub(crate) fn schema(props: Value, required: &[&str]) -> Map<String, Value> {
-    let v = json!({"type": "object", "properties": props, "required": required});
+pub(crate) fn schema(mut props: Value, required: &[&str]) -> Map<String, Value> {
+    if let Some(props) = props.as_object_mut() {
+        for (name, spec) in props {
+            if spec["type"] == "string" {
+                spec["maxLength"] = json!(match name.as_str() {
+                    "app" | "device" => protocol::tools::MAX_APP,
+                    "url" => protocol::tools::MAX_URL,
+                    _ => protocol::tools::MAX_TEXT,
+                });
+            }
+            let bounds = match name.as_str() {
+                "x" | "y" | "width" | "height" | "from_x" | "from_y" | "to_x" | "to_y" => {
+                    Some((0., protocol::tools::MAX_COORDINATE))
+                }
+                "seconds" | "hold" | "then_settle" => Some((0., protocol::tools::MAX_GESTURE_SECONDS)),
+                "index" => Some((0., protocol::tools::MAX_INDEX as f64)),
+                "limit" => Some((0., protocol::tools::MAX_LIMIT as f64)),
+                "since" => {
+                    spec["type"] = json!("integer");
+                    Some((0., protocol::MAX_LOG_SECONDS as f64))
+                }
+                "timeout" => Some((0., protocol::tools::MAX_WAIT_SECONDS)),
+                _ => None,
+            };
+            if let Some((min, max)) = bounds {
+                let spec = spec.as_object_mut().unwrap();
+                spec.entry("minimum").or_insert(json!(min));
+                spec.entry("maximum").or_insert(json!(max));
+            }
+            if name == "width" || name == "height" {
+                spec["exclusiveMinimum"] = json!(0);
+            }
+        }
+    }
+    let v = json!({"type": "object", "properties": props, "required": required, "additionalProperties": false});
     v.as_object().cloned().unwrap_or_default()
 }
 
@@ -127,6 +160,28 @@ pub fn tools_with(dev: bool) -> Vec<Tool> {
     if dev {
         v.extend(dev_tools());
     }
+    // The batch step schemas come from the same tool properties, with then applying only at the root.
+    let mut step_schemas = Vec::new();
+    for tool in &v {
+        if !BATCH_TOOLS.contains(&tool.name.as_ref()) {
+            continue;
+        }
+        let mut input = (*tool.input_schema).clone();
+        let props = input["properties"].as_object_mut().unwrap();
+        for key in ["then", "then_filter", "then_region", "then_settle"] {
+            props.remove(key);
+        }
+        props.insert("tool".into(), json!({"type":"string","const":tool.name}));
+        input["required"].as_array_mut().unwrap().push(json!("tool"));
+        step_schemas.push(Value::Object(input));
+    }
+    step_schemas.push(json!({"type":"object","properties":{"tool":{"type":"string","const":"wait"},"seconds":{"type":"number","minimum":0,"maximum":5}},"required":["tool","seconds"],"additionalProperties":false}));
+    if let Some(batch) = v.iter_mut().find(|t| t.name == "iphone_batch") {
+        let schema = std::sync::Arc::make_mut(&mut batch.input_schema);
+        schema["properties"]["steps"]["items"] = json!({"oneOf":step_schemas});
+        schema["properties"]["steps"]["minItems"] = json!(1);
+        schema["properties"]["steps"]["maxItems"] = json!(BATCH_MAX_STEPS);
+    }
     v
 }
 
@@ -170,7 +225,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
                     "process": {"type": "string", "default": "", "description": ictl_l10n::tr!("App 的显示名或 Bundle ID,或进程名(如 SpringBoard);空为全部", "app display name or bundle ID, or a process name (e.g. SpringBoard); empty for all")},
                     "grep": {"type": "string", "default": "", "description": ictl_l10n::tr!("只要内容或子系统包含这段文字的行(不分大小写)", "only lines whose message or subsystem contains this text (case-insensitive)")},
                     "since": {"type": "number", "default": 60, "description": ictl_l10n::tr!("只看最近多少秒,最多 3600", "only the last this many seconds, at most 3600")},
-                    "limit": {"type": "integer", "default": 100, "description": ictl_l10n::tr!("最多返回多少行(最新的),1 到 1000", "at most this many lines (the newest), 1 to 1000")},
+                    "limit": {"type": "integer", "default": 100, "minimum": 1, "description": ictl_l10n::tr!("最多返回多少行(最新的),1 到 1000", "at most this many lines (the newest), 1 to 1000")},
                     "errors_only": {"type": "boolean", "default": false, "description": ictl_l10n::tr!("只看 Error 和 Fault 级别", "only Error and Fault levels")}
                 }),
                 &[],
@@ -241,7 +296,7 @@ pub(crate) fn dev_tools() -> Vec<Tool> {
                 json!({
                     "expression": {"type": "string", "description": ictl_l10n::tr!("要执行的 JavaScript 表达式", "the JavaScript expression to run")},
                     "target": {"type": "string", "default": "", "description": ictl_l10n::tr!("iphone_web_targets 列出的 id,或网址、标题里的一段文字;只有一个页面时可以不填", "an id from iphone_web_targets, or text in the page's URL or title; may be left out when there is only one page")},
-                    "timeout": {"type": "number", "default": 10, "description": ictl_l10n::tr!("最多等多少秒,最多 60", "maximum seconds to wait, at most 60")}
+                    "timeout": {"type": "number", "default": 10, "maximum": 60, "description": ictl_l10n::tr!("最多等多少秒,最多 60", "maximum seconds to wait, at most 60")}
                 }),
                 &["expression"],
             ),
@@ -576,4 +631,86 @@ then 在全部做完(或停下)后返回一次界面。", "Run several steps in 
             acting(ictl_l10n::tr!("批量操作", "Batch"), true, false),
         ),
     ]
+}
+
+/// The shape of [`with_element_data`]' structured content, declared as `iphone_list_elements`' output schema (action
+/// tools give it with then=elements, but not always: a declared schema would oblige every result to carry it).
+/// `matched_count` and `truncated` are left out by a daemon older than them
+pub(crate) fn elements_output_schema() -> Map<String, Value> {
+    let element = json!({
+        "type": "object",
+        "properties": {
+            "type": {"type": "string"}, "label": {"type": "string"},
+            "x": {"type": "number"}, "y": {"type": "number"}, "width": {"type": "number"}, "height": {"type": "number"}
+        }
+    });
+    let v = json!({
+        "type": "object",
+        "properties": {
+            "type": {"const": "elements"},
+            "elements": {"type": "array", "items": element,
+                "description": "the elements listed, at most limit; x/y the top left corner in points"},
+            "matched_count": {"type": "integer", "description": "how many elements matched filter in this read, before limit"},
+            "truncated": {"type": "boolean", "description": "matched_count is more than limit: some weren't listed"},
+            "incomplete": {"type": "boolean", "description": "the accessibility walk stopped before reading the whole screen"},
+            "incomplete_reason": {"type": "string", "description": "why the accessibility walk was incomplete (element_limit, timeout, depth_limit, unreadable, overlays_incomplete)"}
+        },
+        "required": ["elements"]
+    });
+    v.as_object().cloned().unwrap_or_default()
+}
+
+pub fn takeover_tool() -> Tool {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "description": ictl_l10n::tr!(
+                    "告诉操作者需要帮忙完成什么（例如：请输入短信验证码、完成刷脸/支付或账号登录）",
+                    "What the human should do on the phone (e.g. enter SMS code, complete Face ID / payment, or sign in)"
+                )
+            },
+            "timeout_seconds": {
+                "type": "number",
+                "default": 300.0,
+                "minimum": 1, "maximum": 600,
+                "description": ictl_l10n::tr!(
+                    "最长等待人工操作多少秒（默认 300，范围 1–600）",
+                    "Maximum seconds to wait for the human (default 300, range 1–600)"
+                )
+            },
+            "then": {
+                "type": "string",
+                "enum": ["none", "screenshot", "elements"],
+                "default": "screenshot",
+                "description": ictl_l10n::tr!(
+                    "人工交回后是否顺带返回最新屏幕（默认 screenshot）",
+                    "Whether to return the updated screen when the human hands control back (default screenshot)"
+                )
+            }
+        },
+        "required": ["reason"], "additionalProperties": false
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    Tool::new(
+        "phone_request_human_takeover",
+        ictl_l10n::tr!(
+            "遇到登录、短信/图形验证码、人脸识别、付款或敏感确认等必须由人手操作的步骤时调用。\
+             调用后会挂起等待，并在网页控制台高亮提示用户接管手机；用户在网页直接操作完手机并点击「交回给 AI」后，\
+             本工具立即返回（附带用户留言与最新屏幕），以便继续后续任务。",
+            "Pause and ask a human to operate the phone directly (for logins, SMS/CAPTCHA codes, Face ID, payments, or sensitive steps). \
+             The web console highlights the request and lets the human control the screen; once they click Resume, this tool returns with their optional note and the updated screen."
+        ),
+        schema,
+    )
+    .with_annotations(
+        ToolAnnotations::with_title("Request Human Takeover")
+            .read_only(false)
+            .destructive(false)
+            .idempotent(false)
+            .open_world(true),
+    )
 }

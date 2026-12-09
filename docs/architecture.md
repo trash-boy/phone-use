@@ -217,3 +217,42 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 网关（v2）不再启动原生守护进程，也不再设置 `ICTL_CAPTURE_POLICY` 或 `ICTL_AX_REQUEST_TIMEOUT_MS`：设备协议栈在用户浏览器里运行，网关只经会话 WebSocket 下发 `ictl_protocol::Request` 并取回结果（帧格式见 `docs/v2-browser-stack.md`）。
 
 这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
+
+### M1 tool contract rollout
+
+`ictl-mcp::contract` owns tool conversion, including host tools, batch and then fields. Native MCP uses Compatible types; remote model commands use Strict types. URL trust is selected independently by the authenticated host: Compatible never grants remote app/file URL schemes. Both modes reject unknown tool fields and treat optional tool arguments set to null as omitted; required null arguments return `Invalid <field>`. Compatible additionally reads string numbers/booleans and empty `then`. Native v1 Request payloads still ignore unknown optional metadata.
+
+`PHONE_USE_LEGACY_TOOL_PARSER=1` temporarily selects the previous native MCP/model-command/daemon parser paths. Unset (default) selects the shared contract. It does not disable P0 control, cancellation, deadline or approval checks. The WASM relay uses the contract with `ictl-mcp` default features disabled; `server` isolates rmcp, HTTP and native client code. Browser rollback requires the previous page build, rather than an environment variable in the page.
+
+M1 preserves v1 execution behavior. The parsed plan retains Auto versus Explicit then-settle intent, but the existing settle executor/default remains until its platform migration; this is not full execution semantics v2. Health/capability snapshots default to Unknown, carry per-capability TTL and epoch/revision, and are consumed as complete `health_updated` snapshots. Legacy ready/state events remain readable without inventing streaming-touch support. Initial probe/TTL constants are 2/10 seconds; browser background performance is not validated yet.
+
+MCP responses append `operationId`, `trace`, `delivery` and optional `error` to structured content, preserving existing geometry, elements, delivery/readback/stage and collection fields. Native traced daemon responses use the same optional facts on the existing flat Response wire format. Every MCP call receives a new server ID; these IDs provide correlation only, not cross-call or restart idempotency. No client `_meta` or query-operation tool is required. Legacy errors retain their user-facing message but receive a content-free conservative `OPERATION_NEEDS_RECONCILIATION` envelope; no message substring grants a retry. Runtime relay logs record lengths, durations, IDs and fixed error codes, never SDK error/timing strings or argument contents.
+
+Known parser differences for this migration:
+
+| Previous paths | M1 decision |
+|---|---|
+| Native MCP allowed some values beyond the remote parser's global bounds | Both tool modes use the same global bounds; local app URL schemes remain explicitly permitted. Empty app names are rejected before dispatch. |
+| Remote model parsing lacked selector/scroll/wait-disappeared fields advertised by MCP | Read the shared catalog fields; keep existing selector and wait execution behavior, including P0 fixes. |
+| Protocol Compatible ignored all extra tool keys | Tool keys now follow the catalog in both modes; legacy native Request wire metadata remains additive/ignored. |
+| Type policy also selected URL trust | Host-selected Local/Remote trust now controls URL schemes and developer-tool scope independently. |
+| Bare native `/command` and relay Requests have no MCP composition executor | The converter parses batch/then for MCP; native-only projections explicitly reject requested then readback instead of silently dropping it. No REST batch/then execution is added in M1. |
+
+M1 validation limits: parser/catalog and native error wire tests, real in-process HTTP MCP → Job → fake relay concurrency, shared-read links, revision/TTL rejection and content-free relay log formatting are covered. Daemon actor → device raw-span ancestry, exhaustive Apple/model failure log capture, background-browser probe timing and device performance still need follow-up validation; these are not claimed as passed. No M2+ execution strategy or REST composition executor is introduced here.
+
+
+M1 review corrections: a native `op` always takes precedence over `tool/args` (notably `task_step`); those fields describe host metadata, not a second device dispatch. Relay wire validation remains at the execution host, inside its serialized queue: malformed requests return a NotSent/Preflight error under their request ID, leave later work runnable, and still consume their ID. Device error messages retain useful diagnostics up to 1600 characters, after redacting the requested type/replace text and credential/pair-record values; this does not permit SDK payloads in runtime logs. Known schema fields and batch step numbers appear in argument errors; arbitrary unknown names and values do not.
+
+`device_requests/device_ms` in MCP runtime logs count owned I/O (`io_accounting=owned`), not every I/O a waiter benefits from. Ordinary MCP device calls bypass shared reads. For native shared captures, `traceLinks` preserves each trace and adds `shared`, `role` (owner/waiter) and `ioTraceId`; an explicit shared-waiter log explains zero owned I/O. The clipboard restore failure log still excludes its opaque SDK string: XPC HTTP/2 GOAWAY errors carry peer-provided raw debug data, which cannot be certified free of clipboard content.
+
+
+Remote trust audit (shared by MCP, `/command` and native relay validation):
+
+| Legacy boundary | Contract enforcement |
+|---|---|
+| `tool_to_request` button allowlist | Remote permits only `home`, `back`, `volume_up`, `volume_down`, `lock`; `power`, `enter`, `app_switch` remain local. Remote tool schemas show the same enum. Platform checks still reject `back` on iOS. |
+| Strict parser URL schemes | Remote permits only `http/https/tel/sms/mailto` in either argument mode; Local keeps valid app schemes. |
+| Gateway blocked/local tools | Remote rejects app logs, crash reports, install/uninstall, Web Inspector and local task confirmation, including native request payloads. Other local host operations (signing, unlock reset, task metadata/control, WDA forwarding) cannot enter via remote native payloads. Safe discovery/cached daemon diagnostics remain readable; human takeover remains the explicit remote MCP host workflow. |
+| Device endpoint selection guard | `RemoteScope::Device` is the default and cannot select another device. Only authenticated pool MCP supplies `RemoteScope::Pool`; tool arguments cannot grant it. |
+
+The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table compares the legacy Strict parser and gateway scope guard, then drives both gateway entry parsers without sockets. Optional-null handling is independent of argument coercion: `iphone_swipe.seconds: null` is the legacy 0.3-second default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.

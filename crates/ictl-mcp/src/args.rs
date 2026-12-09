@@ -112,7 +112,7 @@ pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, St
     Ok(protocol::ElementSelector { kind: (!kind.is_empty()).then_some(kind), id: (!id.is_empty()).then_some(id), mode })
 }
 
-pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
+pub(crate) fn legacy_to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
     let a = Args(args);
     Ok(match name {
         "iphone_status" => Request::Status,
@@ -239,6 +239,20 @@ pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, Stri
         }
         other => return Err(ictl_l10n::trf!("未知工具 {other}", "unknown tool {other}")),
     })
+}
+
+/// Compatibility API; the default path is the shared contract.
+pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
+    if contract::legacy_parser_enabled() {
+        return legacy_to_request(name, args);
+    }
+    contract::convert_tool_call(
+        name,
+        args,
+        &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+    )
+    .and_then(contract::ParsedInvocation::into_request)
+    .map_err(|e| e.to_string())
 }
 
 /// 操作后顺带返回什么

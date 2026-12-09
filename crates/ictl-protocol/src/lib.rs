@@ -5,6 +5,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod client;
 pub mod env;
+mod execution;
+pub use execution::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod paths;
 pub mod relay;
@@ -25,6 +27,7 @@ pub use response::*;
 pub use validate::{MAX_LOG_LINES, MAX_LOG_SECONDS, MAX_WAIT_MS, MAX_WEB_EVAL_MS, ValidationError, url_scheme};
 
 pub mod tools;
+#[allow(deprecated)] // exported for one migration window, without a reverse dependency
 pub use tools::{ArgPolicy, ToolArgError, tool_to_request};
 
 /// Optional numeric correlation ID for gateway and daemon diagnostics.

@@ -1,0 +1,196 @@
+[
+  {
+    "label": "legacy protocol button allowlist: power",
+    "tool": "iphone_press_button",
+    "args": {
+      "button": "power"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "press_button",
+      "button": "power"
+    }
+  },
+  {
+    "label": "legacy protocol button allowlist: enter",
+    "tool": "iphone_press_button",
+    "args": {
+      "button": "enter"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "press_button",
+      "button": "enter"
+    }
+  },
+  {
+    "label": "legacy protocol button allowlist: app_switch",
+    "tool": "iphone_press_button",
+    "args": {
+      "button": "app_switch"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "press_button",
+      "button": "app_switch"
+    }
+  },
+  {
+    "label": "legacy remote URL scheme: file",
+    "tool": "iphone_open_url",
+    "args": {
+      "url": "file:///etc/passwd"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "open_url",
+      "url": "file:///etc/passwd"
+    }
+  },
+  {
+    "label": "legacy remote URL scheme: prefs",
+    "tool": "iphone_open_url",
+    "args": {
+      "url": "prefs:root=General"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "open_url",
+      "url": "prefs:root=General"
+    }
+  },
+  {
+    "label": "legacy remote URL scheme: weixin",
+    "tool": "iphone_open_url",
+    "args": {
+      "url": "weixin://"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "open_url",
+      "url": "weixin://"
+    }
+  },
+  {
+    "label": "legacy remote URL scheme: javascript",
+    "tool": "iphone_open_url",
+    "args": {
+      "url": "javascript:alert(1)"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "open_url",
+      "url": "javascript:alert(1)"
+    }
+  },
+  {
+    "label": "legacy remote URL scheme: data",
+    "tool": "iphone_open_url",
+    "args": {
+      "url": "data:text/plain,secret"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "open_url",
+      "url": "data:text/plain,secret"
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_app_logs",
+    "tool": "iphone_app_logs",
+    "args": {},
+    "legacy": "protocol",
+    "native": {
+      "op": "app_logs",
+      "process": "",
+      "grep": "",
+      "since_secs": 60,
+      "limit": 100,
+      "errors_only": false
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_crash_reports",
+    "tool": "iphone_crash_reports",
+    "args": {},
+    "legacy": "protocol",
+    "native": {
+      "op": "crash_reports",
+      "filter": "",
+      "name": ""
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_install_app",
+    "tool": "iphone_install_app",
+    "args": {
+      "path": "/tmp/test.ipa"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "install_app",
+      "path": "/tmp/test.ipa"
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_uninstall_app",
+    "tool": "iphone_uninstall_app",
+    "args": {
+      "app": "com.test.app"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "uninstall_app",
+      "app": "com.test.app"
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_web_targets",
+    "tool": "iphone_web_targets",
+    "args": {},
+    "legacy": "protocol",
+    "native": {
+      "op": "web_targets"
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_web_eval",
+    "tool": "iphone_web_eval",
+    "args": {
+      "expression": "1"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "web_eval",
+      "target": "",
+      "expression": "1",
+      "timeout_ms": 1000
+    }
+  },
+  {
+    "label": "legacy gateway/local-only tool: iphone_confirm",
+    "tool": "iphone_confirm",
+    "args": {
+      "action": "Send",
+      "detail": "test"
+    },
+    "legacy": "protocol",
+    "native": {
+      "op": "task_confirm",
+      "action": "Send",
+      "detail": "test"
+    }
+  },
+  {
+    "label": "legacy gateway device endpoint cannot switch devices",
+    "tool": "iphone_select_device",
+    "args": {
+      "device": "other"
+    },
+    "legacy": "gateway_device_scope",
+    "native": {
+      "op": "select_device",
+      "device": "other"
+    }
+  }
+]

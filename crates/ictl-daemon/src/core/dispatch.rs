@@ -6,7 +6,22 @@ impl Daemon {
     // ------------------------------------------------------------------ 请求处理
 
     /// 处理一个控制请求。`queued_at`：请求到达的时间，用来放弃排队太久的操作
-    pub async fn handle(self: &Arc<Self>, req: Request, queued_at: Instant, mut ctx: CallCtx) -> Response {
+    pub async fn handle(self: &Arc<Self>, req: Request, queued_at: Instant, ctx: CallCtx) -> Response {
+        let trace = ctx.trace.clone();
+        use tracing::Instrument;
+        let scope = tracing::info_span!(
+            "execution",
+            trace_id = trace.as_ref().map(|t| t.trace_id.as_str()).unwrap_or(""),
+            operation_id = trace.as_ref().map(|t| t.operation_id.as_str()).unwrap_or("")
+        );
+        let response = self.handle_traced(req, queued_at, ctx).instrument(scope).await;
+        if let Some(trace) = trace {
+            tracing::info!(event = "execution_complete", trace_id = %trace.trace_id, operation_id = %trace.operation_id, error = matches!(response, Response::Error { .. }));
+        }
+        response
+    }
+
+    async fn handle_traced(self: &Arc<Self>, req: Request, queued_at: Instant, mut ctx: CallCtx) -> Response {
         // 不需要设备锁的请求
         if matches!(req, Request::Daemon) {
             let mut s = self.snap.borrow().clone();
@@ -935,8 +950,8 @@ pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Respo
         Response::Image { jpeg_base64, caption, geometry } => {
             Response::Image { jpeg_base64, caption: add(caption), geometry }
         }
-        Response::Error { message, retry_as_gesture, failure } => {
-            Response::Error { message: add(message), retry_as_gesture, failure }
+        Response::Error { message, retry_as_gesture, failure, error } => {
+            Response::Error { message: add(message), retry_as_gesture, failure, error }
         }
     }
 }

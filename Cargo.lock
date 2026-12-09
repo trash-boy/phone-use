@@ -2554,8 +2554,10 @@ dependencies = [
  "ictl-l10n",
  "ictl-protocol",
  "rmcp",
+ "serde",
  "serde_json",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -2664,6 +2666,7 @@ dependencies = [
  "ictl-hdc",
  "ictl-ios",
  "ictl-l10n",
+ "ictl-mcp",
  "ictl-protocol",
  "ictl-rt",
  "idevice",

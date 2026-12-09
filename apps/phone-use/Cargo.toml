@@ -14,7 +14,7 @@ ictl-l10n.workspace = true
 ictl-daemon.workspace = true
 ictl-device.workspace = true
 ictl-ax.workspace = true
-ictl-mcp.workspace = true
+ictl-mcp = { workspace = true, features = ["server"] }
 ictl-sign.workspace = true
 ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }

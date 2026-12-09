@@ -48,6 +48,7 @@ pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecor
 #[derive(Default)]
 pub struct CallCtx {
     pub diagnostic_id: Option<u64>,
+    pub trace: Option<ictl_protocol::TraceContext>,
     pub action_deadline: Option<crate::protocol::ActionDeadline>,
     /// 调用方断开时收到信号。还在排队等设备锁的请求就不执行了；
     /// 已经开始执行的照常做完（中途打断会留下改了一半的 WDA 设置）

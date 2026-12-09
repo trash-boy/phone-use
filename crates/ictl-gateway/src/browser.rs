@@ -61,6 +61,7 @@ struct Inner {
     next: AtomicU32,
     pending: Mutex<HashMap<u32, oneshot::Sender<Value>>>,
     state: watch::Sender<DeviceState>,
+    health: std::sync::Mutex<Option<(ictl_protocol::HealthSnapshot, std::time::Instant)>>,
     cancel: CancellationToken,
     /// The session this controller serves, for its log lines
     log_session: std::sync::OnceLock<String>,
@@ -84,6 +85,18 @@ fn tail(text: &str, limit: usize) -> String {
         start += 1;
     }
     text[start..].to_owned()
+}
+
+/// Content-free runtime diagnostics. Keep the formatter shared with the secret-string test.
+fn safe_request_log_detail(result: &Result<Value>) -> (&'static str, String) {
+    match result {
+        Ok(v) if v["kind"] == "image" => {
+            ("image", format!(" image_b64={}", v["jpeg_base64"].as_str().map_or(0, str::len)))
+        }
+        Ok(v) if v["kind"] == "text" => ("text", format!(" text_len={}", v["text"].as_str().map_or(0, str::len))),
+        Ok(_) => ("error", " code=OPERATION_NEEDS_RECONCILIATION".into()),
+        Err(_) => ("failed", " code=DELIVERY_UNKNOWN".into()),
+    }
 }
 
 impl BrowserController {
@@ -122,6 +135,7 @@ impl BrowserController {
             next: AtomicU32::new(1),
             pending: Mutex::new(HashMap::new()),
             state: watch::channel(initial).0,
+            health: std::sync::Mutex::new(None),
             cancel,
             log_session: std::sync::OnceLock::new(),
         }))
@@ -130,7 +144,35 @@ impl BrowserController {
         self.0.platform
     }
     pub fn state(&self) -> DeviceState {
-        self.0.state.borrow().clone()
+        let mut state = self.0.state.borrow().clone();
+        if state.ready()
+            && self.health().is_some_and(|(h, age)| {
+                ["screenshot", "coordinate_input"]
+                    .iter()
+                    .any(|id| h.capabilities.availability(id, age) != ictl_protocol::Availability::Available)
+            })
+        {
+            state.state = "degraded".into();
+        }
+        state
+    }
+    fn health(&self) -> Option<(ictl_protocol::HealthSnapshot, u64)> {
+        self.0.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref().map(|(h, at)| {
+            (h.clone(), if self.0.cancel.is_cancelled() { u64::MAX } else { at.elapsed().as_millis() as u64 })
+        })
+    }
+    fn health_projection(&self) -> ictl_protocol::HealthSnapshot {
+        let (mut health, age) = self.health().unwrap_or_default();
+        for entry in health.capabilities.entries.values_mut() {
+            if age >= entry.valid_for_ms {
+                entry.availability = ictl_protocol::Availability::Stale;
+            }
+        }
+        if age >= ictl_protocol::HEALTH_TTL_MS {
+            health.device = ictl_protocol::Availability::Stale;
+            health.transport = ictl_protocol::Availability::Stale;
+        }
+        health
     }
     pub fn subscribe(&self) -> watch::Receiver<DeviceState> {
         self.0.state.subscribe()
@@ -143,6 +185,7 @@ impl BrowserController {
         let closed = self.0.cancel.is_cancelled();
         json!({
             "ready": !closed && state.ready(),
+            "health": self.health_projection(),
             "daemon": if closed { json!("closed") } else { self.daemon(&state) },
             "setup": state.setup,
             "device": {"state":state.state,"message":state.message,"busy":state.busy,"busyReason":state.busy_reason,"detail":state.detail},
@@ -166,6 +209,14 @@ impl BrowserController {
         let platform = label(self.0.platform);
         if self.0.cancel.is_cancelled() || cancel.is_cancelled() {
             bail!("{platform} session closed");
+        }
+        if let Some((health, age)) = self.health()
+            && let Ok(typed) = serde_json::from_value::<ictl_protocol::Request>(request.clone())
+            && let Err(error) = ictl_mcp::contract::check_capabilities(&typed, &health.capabilities, age)
+        {
+            return Ok(serde_json::to_value(ictl_protocol::Response::execution_error(
+                error.envelope(crate::mcp::CallTrace::capture().context.clone()),
+            ))?);
         }
         // Status polling is answered from the last reported state, never from the device.
         if request["op"] == "daemon" {
@@ -191,10 +242,15 @@ impl BrowserController {
         }
         // `timeoutMs` is the gateway's wait (the browser may abandon the call after it);
         // `lang` asks for English reply text, which the task loop and agents expect.
-        let payload =
-            json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en"});
+        let payload = json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context});
         let started = std::time::Instant::now();
-        let op: String = request["op"].as_str().unwrap_or("?").chars().take(32).collect();
+        // Count dispatch attempts before waiting: a cancelled caller may finish while its queued worker unwinds.
+        let _ = crate::mcp::CALL_TRACE.try_with(|trace| trace.requests.fetch_add(1, Ordering::Relaxed));
+        let op = serde_json::from_value::<ictl_protocol::Request>(request.clone())
+            .ok()
+            .and_then(|r| serde_json::to_value(r).ok())
+            .and_then(|v| v["op"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
         let operation = async {
             self.0
                 .outbound
@@ -214,32 +270,7 @@ impl BrowserController {
         }
         // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the
         // kind and the image size; an error's text, which is the executor's own, shortened)
-        let (outcome, detail) = match &result {
-            Ok(v) => {
-                let kind = v["kind"].as_str().unwrap_or("?").to_owned();
-                let detail = match kind.as_str() {
-                    "image" => format!(" image_b64={}", v["jpeg_base64"].as_str().map_or(0, str::len)),
-                    "error" => format!(
-                        " error={:?}",
-                        v["message"].as_str().unwrap_or("").chars().take(160).collect::<String>()
-                    ),
-                    _ => format!(" text_len={}", v["text"].as_str().map_or(0, str::len)),
-                };
-                // the executor's stage timings (`png=1x3412 ax=2x380`): names and milliseconds only
-                let timing: String = v["timing"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '=' | ' '))
-                    .take(300)
-                    .collect();
-                let detail = if timing.is_empty() { detail } else { format!("{detail} timing=\"{timing}\"") };
-                (kind, detail)
-            }
-            Err(e) => {
-                ("failed".to_owned(), format!(" error={:?}", e.to_string().chars().take(160).collect::<String>()))
-            }
-        };
+        let (outcome, detail) = safe_request_log_detail(&result);
         // the browser says how long it worked on the request: the rest of the round trip is the network (gateway ⇄
         // browser, both ways) and the page's event loop
         let total = started.elapsed().as_millis() as u64;
@@ -264,9 +295,11 @@ impl BrowserController {
         // the MCP tool call this request answers, when there is one: it counts its own requests
         let call = crate::mcp::CALL_TRACE
             .try_with(|trace| {
-                trace.requests.fetch_add(1, Ordering::Relaxed);
                 trace.device_ms.fetch_add(total, Ordering::Relaxed);
-                format!(" call={}", trace.call)
+                format!(
+                    " call={} trace={} operation={}",
+                    trace.call, trace.context.trace_id, trace.context.operation_id
+                )
             })
             .unwrap_or_default();
         eprintln!(
@@ -323,6 +356,24 @@ impl BrowserController {
             _ => Err(anyhow!("Invalid device event")),
         };
         match event["type"].as_str() {
+            Some("health_updated") => {
+                let incoming: ictl_protocol::HealthSnapshot = serde_json::from_value(event["snapshot"].clone())
+                    .map_err(|_| anyhow!("Invalid health snapshot"))?;
+                if incoming.device_epoch != incoming.capabilities.device_epoch {
+                    bail!("Invalid health epoch");
+                }
+                let mut current = self.0.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                match current.as_mut() {
+                    Some((health, at)) => {
+                        if health.accept_full(incoming) {
+                            *at = std::time::Instant::now();
+                        }
+                    }
+                    None => {
+                        *current = Some((incoming, std::time::Instant::now()));
+                    }
+                }
+            }
             Some("ready") => {
                 let detail = detail(&event["detail"])?;
                 self.0.state.send_modify(|s| {
@@ -406,6 +457,71 @@ mod tests {
     }
     fn event(value: Value) -> Frame {
         Frame::json(relay::EVENT, 0, &json!({"deviceId":"android:ABC","event":value}))
+    }
+    #[tokio::test]
+    async fn m1_full_health_snapshots_reject_old_revisions_and_recheck_before_send() {
+        use ictl_protocol::{Availability, CapabilityState, HealthSnapshot, Support};
+        let (c, mut rx) = controller(Platform::Android);
+        assert_eq!(c.snapshot()["health"]["transport"], "unknown");
+        let mut health = HealthSnapshot {
+            device_epoch: 7,
+            revision: 2,
+            transport: Availability::Available,
+            device: Availability::Available,
+            ..Default::default()
+        };
+        health.capabilities.device_epoch = 7;
+        health.capabilities.revision = 2;
+        for id in ["screenshot", "coordinate_input"] {
+            health.capabilities.entries.insert(
+                id.into(),
+                CapabilityState {
+                    support: Support::Native,
+                    availability: Availability::Available,
+                    ..Default::default()
+                },
+            );
+        }
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":health}))).unwrap();
+        let mut old = health.clone();
+        old.revision = 1;
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":old}))).unwrap();
+        assert_eq!(c.snapshot()["health"]["revision"], 2);
+        old = health.clone();
+        old.device_epoch = 6;
+        old.capabilities.device_epoch = 6;
+        old.revision = 9;
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":old}))).unwrap();
+        assert_eq!(c.snapshot()["health"]["deviceEpoch"], 7);
+        c.0.health.lock().unwrap().as_mut().unwrap().1 = std::time::Instant::now() - Duration::from_secs(11);
+        assert_eq!(c.snapshot()["health"]["capabilities"]["entries"]["screenshot"]["availability"], "stale");
+        assert_eq!(c.snapshot()["ready"], false);
+        let response =
+            c.request(json!({"op":"tap","x":1,"y":2}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
+        assert_eq!(response["error"]["code"], "CAPABILITY_STALE");
+        assert_eq!(response["failure"]["delivery"], "not_sent");
+        health.revision = 3;
+        health.capabilities.revision = 3;
+        health.capabilities.entries.get_mut("coordinate_input").unwrap().support = Support::Unsupported;
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":health}))).unwrap();
+        let response =
+            c.request(json!({"op":"tap","x":1,"y":2}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
+        assert_eq!(response["error"]["code"], "UNSUPPORTED_CAPABILITY");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn m1_log_formatter_never_writes_sdk_errors_or_payload_content() {
+        for secret in ["token_SECRET", "password_SECRET", "approvalToken_SECRET", "type_text_SECRET"] {
+            for value in [
+                Ok(json!({"kind":"error","message":secret,"timing":secret})),
+                Ok(json!({"kind":"text","text":secret})),
+                Err(anyhow!(secret.to_owned())),
+            ] {
+                let (state, detail) = safe_request_log_detail(&value);
+                assert!(!format!("{state} {detail}").contains(secret));
+            }
+        }
     }
     #[tokio::test]
     async fn responses_bind_to_identity_and_id_and_use_native_response_types() {
