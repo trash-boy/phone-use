@@ -202,6 +202,11 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// Local generation, even if a restarted WDA reuses the same opaque session ID.
+    /// A generation that can accept a single prepared input, without creating or recovering a session.
+    pub fn prepared_session_generation(&self) -> Option<u64> {
+        self.session.as_ref().map(|_| self.session_generation)
+    }
+
     pub fn session_generation(&self) -> u64 {
         self.session_generation
     }

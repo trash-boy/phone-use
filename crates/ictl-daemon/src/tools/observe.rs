@@ -13,6 +13,7 @@ impl Daemon {
             g.dev.seen.saw_tree(&tree);
             return Ok(tree);
         }
+        g.dev.ios_core.stopped = None;
         let tree = match self.route(g) {
             Route::Wda(w) => w.tree().await?,
             Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,

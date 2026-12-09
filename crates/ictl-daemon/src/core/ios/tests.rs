@@ -1,0 +1,616 @@
+use super::*;
+use crate::core::tests::test_daemon;
+use ictl_wda::{
+    WdaClient, WdaRunner,
+    fake::{FakeLockScreen, Reply, ScriptedWda},
+    http::{DeviceTransport, Transport},
+};
+use idevice::{Idevice, IdeviceError, pairing_file::PairingFile, provider::IdeviceProvider};
+use serde_json::{Value, json};
+use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Clone)]
+enum Phone {
+    Scene(ScriptedWda, bool),
+    Locked(Arc<FakeLockScreen>),
+}
+struct Provider(Phone);
+impl std::fmt::Debug for Provider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("M4 fixture")
+    }
+}
+impl IdeviceProvider for Provider {
+    fn connect(&self, _: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        let (client, mut peer) = tokio::io::duplex(65536);
+        let phone = self.0.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = peer.read_u8().await else { return };
+                    header.push(byte);
+                }
+                let text = String::from_utf8(header).unwrap();
+                let mut words = text.split_whitespace();
+                let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase().strip_prefix("content-length:").map(|s| s.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                if peer.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let body = (length > 0).then_some(body);
+                let result = match &phone {
+                    Phone::Scene(w, dynamic) => {
+                        if *dynamic && path.contains("/source") {
+                            w.on(
+                                "GET",
+                                "/source",
+                                Reply::value(json!(xml(&[(
+                                    "Button",
+                                    &format!("Page {}", w.count("POST", "/actions")),
+                                    50
+                                )]))),
+                            );
+                        }
+                        w.send(method, path, body, Duration::from_secs(60)).await
+                    }
+                    Phone::Locked(lock) => (&**lock).send(method, path, body, Duration::from_secs(60)).await,
+                };
+                let Ok((status, bytes)) = result else { return };
+                let header = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    bytes.len()
+                );
+                if peer.write_all(header.as_bytes()).await.is_err() || peer.write_all(&bytes).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Box::pin(async { Ok(Idevice::new(Box::new(client), "m4")) })
+    }
+    fn label(&self) -> &str {
+        "m4"
+    }
+    fn get_pairing_file(&self) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+        Box::pin(async { Err(IdeviceError::UnexpectedResponse("HTTP fixture has no pairing".into())) })
+    }
+}
+fn xml(rows: &[(&str, &str, i64)]) -> String {
+    let rows: String = rows.iter().map(|(kind, label, y)| format!(r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#)).collect();
+    format!(
+        r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Settings" label="Settings" x="0" y="0" width="130" height="280"><XCUIElementTypeWindow type="XCUIElementTypeWindow" x="0" y="0" width="130" height="280">{rows}</XCUIElementTypeWindow></XCUIElementTypeApplication>"#
+    )
+}
+fn scripted() -> ScriptedWda {
+    let w = ScriptedWda::new();
+    for (method, path, value) in [
+        ("GET", "/status", json!({"ready":true})),
+        ("GET", "/wda/activeAppInfo", json!({"bundleId":"com.apple.Preferences"})),
+        ("GET", "/wda/screen", json!({"screenSize":{"width":130,"height":280},"scale":3})),
+        ("GET", "/orientation", json!("PORTRAIT")),
+        ("GET", "/rotation", json!({"x":0,"y":0,"z":0})),
+        ("GET", "/wda/locked", json!(false)),
+        ("GET", "/appium/settings", json!({"waitForIdleTimeout":10,"animationCoolOffTimeout":2})),
+        ("POST", "/appium/settings", json!({})),
+        ("POST", "/actions", Value::Null),
+        ("GET", "/source", json!(xml(&[("Button", "Wi-Fi", 50), ("Button", "Bluetooth", 100)]))),
+    ] {
+        w.on(method, path, Reply::value(value));
+    }
+    // Pixels are an independent cheap source: no /source is needed by settle.
+    use base64::Engine;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([4, 5, 6, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    w.on("GET", "/screenshot", Reply::value(json!(base64::engine::general_purpose::STANDARD.encode(png.into_inner()))));
+    w
+}
+fn info() -> ictl_device::DeviceInfo {
+    ictl_device::DeviceInfo {
+        udid: "M4".into(),
+        name: "iPhone".into(),
+        product_type: "iPhone13,1".into(),
+        product_version: "26.4.1".into(),
+    }
+}
+async fn connect(d: &Daemon, g: &mut Inner, phone: Phone, warm: bool) {
+    let provider = Arc::new(Provider(phone));
+    g.device = Some(ictl_device::Device::with_provider("M4", provider.clone()));
+    g.info = Some(info());
+    let crate::lease::Claim::Got(lease) =
+        crate::lease::try_claim(&d.cfg.devices_dir(), "M4", crate::lease::Holder::instance("m4")).unwrap()
+    else {
+        panic!("fixture lease")
+    };
+    g.lease = Some(lease);
+    g.runner = Some(WdaRunner::fake_alive());
+    let mut client = WdaClient::new(DeviceTransport::new(provider, 8100));
+    client.stay_quick();
+    if warm {
+        assert!(!client.locked().await.unwrap());
+    }
+    g.wda = Some(client);
+    d.tasks.device_is(Some("M4"));
+}
+fn facts(response: Response) -> Value {
+    let mut value = serde_json::to_value(response).unwrap();
+    if let Some(text) = value.get_mut("text") {
+        // Elapsed time belongs to the host transport, not the device fact.
+        if let Some(s) = text.as_str()
+            && (s.starts_with("Appeared:") || s.starts_with("Disappeared:"))
+        {
+            *text = s.rsplit_once(" (").map_or(s, |(s, _)| s).into();
+        }
+    }
+    value
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_wda_uses_m3_scenes_facts_and_source_counts() {
+    let scenes: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../ictl-ios/tests/fixtures/m3-scenes.json")).unwrap();
+    for (index, scene) in scenes.iter().enumerate() {
+        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
+        let dynamic = index >= 4;
+        let browser_wda = scripted();
+        let transport = DeviceTransport::new(Arc::new(Provider(Phone::Scene(browser_wda.clone(), dynamic))), 8100);
+        let mut browser =
+            ictl_ios::WdaExecutor::with_transport(transport, info(), None, Box::new(NativeCodec), Default::default());
+        assert!(browser.prepare().await);
+        browser.set_execution_core_enabled(true);
+        let before = browser_wda.count("GET", "/source");
+        let browser_response = ictl_l10n::scope(ictl_l10n::Lang::En, browser.handle(req.clone())).await;
+        let browser_reads = browser_wda.count("GET", "/source") - before;
+        assert_eq!(browser_reads, scene["source_reads"].as_u64().unwrap() as usize);
+        assert_eq!(browser_wda.count("POST", "/actions"), scene["actions"].as_u64().unwrap() as usize);
+        let (d, dir) = test_daemon(&format!("m4-scene-{index}"));
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        connect(&d, &mut g, Phone::Scene(w.clone(), dynamic), true).await;
+        let before = w.count("GET", "/source");
+        let response = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+        )
+        .await;
+        assert_eq!(facts(response), facts(browser_response), "{}", scene["name"]);
+        assert_eq!(w.count("GET", "/source") - before, browser_reads, "{} added a tree read", scene["name"]);
+        assert_eq!(w.count("POST", "/actions"), browser_wda.count("POST", "/actions"));
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_auto_unlock_uses_daemon_passcode_and_retains_unlock_note() {
+    let (d, dir) = test_daemon("m4-unlock");
+    let lock = Arc::new(FakeLockScreen::new("1234"));
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Locked(lock.clone()), false).await;
+    let code = d.cfg.passcode_file_for("M4");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    std::fs::write(code, "1234").unwrap();
+    let req = Request::WaitFor { text: "不存在".into(), timeout_ms: 30000, selector: Default::default() };
+    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(!lock.state().locked, "{response:?}");
+    assert_eq!(lock.state().digits_typed, 4);
+    let text = match response {
+        Response::Text { text, .. } => text,
+        Response::Error { message, .. } => message,
+        _ => panic!(),
+    };
+    assert!(text.contains("自动解锁") || text.contains("unlocked first"), "{text}");
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m4_missing_lease_refuses_before_unlock_or_device_reads() {
+    let (d, dir) = test_daemon("m4-lease");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    g.lease = None;
+    let crate::lease::Claim::Got(_other) =
+        crate::lease::try_claim(&d.cfg.devices_dir(), "M4", crate::lease::Holder::instance("other")).unwrap()
+    else {
+        panic!()
+    };
+    let before = w.requests().len();
+    let req = Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: Default::default() };
+    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(matches!(response, Response::Error {failure:Some(f),..} if f.delivery == Delivery::NotSent));
+    assert_eq!(w.requests().len(), before);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_scope_change_during_scroll_refuses_target_tap() {
+    let (d, dir) = test_daemon("m4-scope");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), true), true).await;
+    let task = d.tasks.open("m4", "test", Some("M4"), vec!["com.apple.Preferences".into()], None).unwrap();
+    let admission = crate::tasks::Admission::Actor(task);
+    let req = Request::TapElement {
+        text: "Page 1".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+        selector: Default::default(),
+    };
+    let w2 = w.clone();
+    let response = d
+        .dispatch_ios_core(&mut g, &req, &admission, false, &mut |_| {
+            if w2.count("POST", "/actions") > 0 {
+                w2.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"outside.scope"})));
+            }
+            true
+        })
+        .await;
+    assert!(matches!(response, Response::Error { .. }), "{response:?}");
+    assert_eq!(w.count("POST", "/actions"), 1, "no target tap after scope changed");
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn m4_routes_only_the_first_slice_and_retains_fallback() {
+    assert!(selected(true, &Request::Settle { max_ms: 400, automatic: true }));
+    for req in [
+        Request::TypeText { text: "x".into(), submit: false },
+        Request::ReplaceText { text: "x".into(), submit: false },
+        Request::Daemon,
+        Request::ListDevices,
+        Request::Swipe { from: (0., 0.), to: (0., 1.), seconds: 1., hold: 0. },
+    ] {
+        assert!(!selected(true, &req));
+    }
+    assert!(!selected(false, &Request::Settle { max_ms: 400, automatic: true }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_settle_has_browser_evidence_and_zero_extra_sources() {
+    for automatic in [false, true] {
+        let (d, dir) = test_daemon(&format!("m4-settle-{automatic}"));
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::Settle { max_ms: 400, automatic };
+        let locks = w.count("GET", "/wda/locked");
+        let before = w.count("GET", "/source");
+        let response = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+        )
+        .await;
+        assert_eq!(
+            w.count("GET", "/wda/locked"),
+            locks,
+            "settle retains the daemon's read-only behavior without extra unlock I/O"
+        );
+        assert_eq!(w.count("GET", "/source"), before);
+        let browser_wda = scripted();
+        let mut browser = ictl_ios::WdaExecutor::with_transport(
+            DeviceTransport::new(Arc::new(Provider(Phone::Scene(browser_wda.clone(), false))), 8100),
+            info(),
+            None,
+            Box::new(NativeCodec),
+            Default::default(),
+        );
+        assert!(browser.prepare().await);
+        browser.set_execution_core_enabled(true);
+        let before = browser_wda.count("GET", "/source");
+        let expected = ictl_l10n::scope(ictl_l10n::Lang::En, browser.handle(req)).await;
+        assert_eq!(browser_wda.count("GET", "/source"), before);
+        assert_eq!(facts(response), facts(expected));
+        assert_eq!(w.count("GET", "/screenshot"), 2);
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe() {
+    let (d, dir) = test_daemon("m4-cancel");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), true), true).await;
+    let req = Request::TapElement {
+        text: "Page 1".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+        selector: Default::default(),
+    };
+    let response = d
+        .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+            w.count("POST", "/actions") == 0
+        })
+        .await;
+    assert!(matches!(response, Response::Error { .. }), "{response:?}");
+    assert_eq!(response.delivery(&req), Delivery::Sent);
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert!(!g.dev.ios_core.release_unknown, "the atomic actions reply confirmed Up");
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_unknown_release_blocks_legacy_text_and_touch_too() {
+    let (d, dir) = test_daemon("m4-unknown");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), true), true).await;
+    w.on("POST", "/actions", Reply::timeout());
+    d.wda(&mut g).unwrap().begin_polling().await.unwrap();
+    let sessions = w.count("POST", "/session");
+    assert_eq!(sessions, 1, "fixture starts with one prepared session");
+    let req = Request::ScrollCollect(ictl_protocol::ScrollCollect {
+        down: true,
+        max_scrolls: 3,
+        limit: 50,
+        filter: String::new(),
+        until: "Page 1".into(),
+        x: None,
+    });
+    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert_eq!(response.delivery(&req), Delivery::Unknown);
+    assert!(g.dev.ios_core.release_unknown);
+    assert_eq!(w.count("POST", "/session"), sessions, "Unknown must not recreate a session to restore settings");
+    let before = w.requests().len();
+    drop(g);
+    for req in [
+        Request::TypeText { text: "Never sent".into(), submit: false },
+        Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 10., y: 10. },
+    ] {
+        let response = d.handle(req.clone(), Instant::now(), Default::default()).await;
+        assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
+    }
+    assert_eq!(w.requests().len(), before, "quarantine also applies to requests outside the M4 slice");
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+include!("../../../../ictl-ios/tests/fixtures/m3-native.rs");
+struct Native {
+    core: CoreState,
+    input: InputContext,
+    reads: usize,
+    scrolls: usize,
+}
+impl Host for Native {
+    fn input(&self) -> &InputContext {
+        &self.input
+    }
+    fn state(&mut self) -> &mut CoreState {
+        &mut self.core
+    }
+    fn read_page<'a>(
+        &'a mut self,
+        _: bool,
+        _: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Page, ExecutionError>> {
+        Box::pin(async move {
+            self.reads += 1;
+            let sample = ax_sample(if self.scrolls == 0 { &["Wi-Fi", "Bluetooth"] } else { &["Page 1"] });
+            let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
+            Ok(execution::native_page(
+                &mut self.core,
+                &source,
+                ictl_device::ScreenSize { width: 430., height: 932. },
+                &sample,
+                Knowledge::Known(false),
+            ))
+        })
+    }
+    fn search_input<'a>(
+        &'a mut self,
+        _: bool,
+        _: Option<f64>,
+        _: bool,
+        _: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move {
+            self.scrolls += 1;
+            Ok(())
+        })
+    }
+    fn capture<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+        self.probe_image(cx)
+    }
+    fn probe_image<'a>(&'a mut self, _: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+        Box::pin(async { Ok(Bitmap { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }) })
+    }
+    fn keep_stopped(&mut self, _: ictl_ui::Tree, _: ictl_protocol::SettleOutcome) {}
+}
+#[tokio::test(start_paused = true)]
+async fn m4_native_shared_backend_uses_m3_ax_and_scroll_expectations() {
+    let scenes: Vec<Value> =
+        serde_json::from_str(include_str!("../../../../ictl-ios/tests/fixtures/m3-scenes.json")).unwrap();
+    for (i, scene) in scenes.iter().enumerate() {
+        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
+        let mut host = Native { core: Default::default(), input: Default::default(), reads: 0, scrolls: 0 };
+        match req {
+            Request::WaitFor { text, timeout_ms, selector } => {
+                execution::wait(&mut host, &text, &selector, Duration::from_millis(timeout_ms), false).await.unwrap();
+            }
+            Request::WaitForDisappearance { text, timeout_ms, selector } => {
+                execution::wait(&mut host, &text, &selector, Duration::from_millis(timeout_ms), true).await.unwrap();
+            }
+            Request::TapElement { text, index, selector, scroll: Some(search), .. } => {
+                let report = execution::find(&mut host, &text, &selector, index, search).await.unwrap();
+                let matches = ictl_ui::find_matching(
+                    &report.page.tree.elements,
+                    ictl_look::observe::ui_selector(&text, &selector),
+                );
+                assert_eq!(matches[index].label, text);
+                assert_eq!(report.scrolls, if i == 2 { 0 } else { 1 });
+            }
+            Request::ScrollCollect(scan) => {
+                if i == 3 {
+                    assert!(ictl_ios::check_request(&Request::ScrollCollect(scan)).is_err());
+                    continue;
+                }
+                let (_, data) = execution::collect(&mut host, &scan).await.unwrap();
+                assert!(matches!(
+                    data,
+                    ictl_protocol::Data::ScrollCollection {
+                        stop_reason: ictl_protocol::ScrollStop::Found,
+                        scrolls: 1,
+                        ..
+                    }
+                ));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(
+            host.reads,
+            match i {
+                0..=2 => 1,
+                4 => 5,
+                5 => 3,
+                _ => unreachable!(),
+            },
+            "{} added an AX read",
+            scene["name"]
+        );
+    }
+    let mut host = Native { core: Default::default(), input: Default::default(), reads: 0, scrolls: 0 };
+    execution::settle_automatic(&mut host, Duration::from_millis(400)).await.unwrap();
+    assert_eq!(host.reads, 0);
+    assert_eq!(host.core.settle.unwrap().status, ictl_protocol::SettleStatus::Stable);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_valid_initial_collection_is_one_source_and_no_gesture() {
+    let (d, dir) = test_daemon("m4-initial-collection");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let before = w.count("GET", "/source");
+    let req = Request::ScrollCollect(ictl_protocol::ScrollCollect {
+        down: true,
+        max_scrolls: 3,
+        limit: 50,
+        filter: String::new(),
+        until: "Wi-Fi".into(),
+        x: None,
+    });
+    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(
+        matches!(
+            response,
+            Response::Text {
+                data: Some(ictl_protocol::Data::ScrollCollection {
+                    stop_reason: ictl_protocol::ScrollStop::Found,
+                    scrolls: 0,
+                    ..
+                }),
+                ..
+            }
+        ),
+        "{response:?}"
+    );
+    assert_eq!(w.count("GET", "/source") - before, 1);
+    assert_eq!(w.count("POST", "/actions"), 0);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn m4_connection_replacement_invalidates_the_admitted_host() {
+    let (d, dir) = test_daemon("m4-generation");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let req = Request::TapElement {
+        text: "Bluetooth".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+        selector: Default::default(),
+    };
+    let admission = crate::tasks::Admission::Free;
+    let scope = Scope {
+        d: &d,
+        admission: &admission,
+        request: &req,
+        unknown_approved: false,
+        connection_generation: g.dev.ios_connection_generation,
+    };
+    scope.recheck(&mut g).await.unwrap();
+    super::super::drop_tunnel(&mut g).await;
+    let before = w.requests().len();
+    assert_eq!(scope.recheck(&mut g).await, Err(ExecutionError::ContextChanged));
+    assert_eq!(w.requests().len(), before);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_settle_reuses_last_png_for_then_screenshot() {
+    let (d, dir) = test_daemon("m4-frame");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let req = Request::Settle { max_ms: 400, automatic: true };
+    d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert_eq!(w.count("GET", "/screenshot"), 2);
+    assert!(matches!(d.screenshot(&mut g, None).await, Ok(Response::Image { .. })));
+    assert_eq!(w.count("GET", "/screenshot"), 2, "then uses the already collected evidence frame");
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_bounded_remote_settle_never_requests_full_resolution_or_fallback() {
+    let dir = std::env::temp_dir().join(format!("m4-bounded-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = crate::config::Config::from_env(&dir);
+    cfg.capture_policy = crate::config::CapturePolicy::BoundedRemote;
+    let d = Daemon::new(cfg);
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let before = w.count("GET", "/source");
+    let req = Request::Settle { max_ms: 400, automatic: true };
+    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(
+        matches!(
+            response,
+            Response::Text {
+                outcome: Some(Outcome {
+                    settle: Some(ictl_protocol::SettleOutcome { status: ictl_protocol::SettleStatus::Unverified, .. }),
+                    ..
+                }),
+                ..
+            }
+        ),
+        "{response:?}"
+    );
+    assert_eq!(w.count("GET", "/screenshot"), 0);
+    assert_eq!(w.count("GET", "/source"), before);
+    assert!(g.tunnel.is_none());
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -23,7 +23,7 @@ impl Abort {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct InputContext {
+pub struct InputContext {
     abort: Arc<std::sync::Mutex<Abort>>,
     // 0: no input, 1: acknowledged, 2: an input is in flight or its reply was lost.
     delivery: Arc<AtomicU8>,

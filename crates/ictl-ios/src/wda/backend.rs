@@ -3,10 +3,7 @@ use crate::{
     abort::InputContext,
     execution::{CoreState, Host, Page},
 };
-use ictl_execution_core::{
-    context::{ExecutionContext, ExecutionError, LocalFuture},
-    model::Knowledge,
-};
+use ictl_execution_core::context::{ExecutionContext, ExecutionError, LocalFuture};
 use ictl_wda::http::Transport;
 use std::time::Duration;
 fn error(e: impl std::fmt::Display) -> ExecutionError {
@@ -62,35 +59,12 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
             let result = cx
                 .run(async {
                     self.ensure_unlocked().await.map_err(error)?;
-                    let (tree, source, view) = self.client.tree_source().await.map_err(error)?;
-                    if let Some(s) = tree.screen {
+                    let page = crate::execution::read_wda_page(&mut self.client, &mut self.core, verify_cover).await?;
+                    if let Some(s) = page.tree.screen {
                         self.screen = Some(s);
                     }
-                    let foreground = self.client.active_app().await.map_err(error)?;
-                    let cover = if verify_cover {
-                        match self.client.check_lock(None, true).await {
-                            Ok(c) if c.locked => return Err(error(ictl_look::observe::wait_locked())),
-                            Ok(c) if !c.uncertain => Knowledge::Known(false),
-                            _ => Knowledge::Unknown,
-                        }
-                    } else {
-                        // A swipe already passed the lock check. Classify its source without adding another
-                        // lockdown/XCTest probe; explicit disappearance waits still request the strict check.
-                        match ictl_look::observe::cover(&source, foreground == ictl_wda::client::SPRINGBOARD, &tree) {
-                            ictl_look::observe::Cover::None => Knowledge::Known(false),
-                            _ => Knowledge::Unknown,
-                        }
-                    };
-                    self.cache = Some((ictl_rt::Instant::now(), tree.clone()));
-                    self.look.seen.saw_tree(&tree);
-                    let mut observation = ictl_ui::Tree::of_structural(&source, view);
-                    observation.incomplete |= tree.incomplete;
-                    let mut page = self.core.page(
-                        tree,
-                        cover,
-                        Some(format!("{foreground}:wda-generation:{}", self.client.session_generation())),
-                    );
-                    page.observation = observation;
+                    self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
+                    self.look.seen.saw_tree(&page.tree);
                     Ok(page)
                 })
                 .await;
@@ -111,47 +85,26 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
                 return Err(error("Contact release unknown"));
             }
             let s = self.screen.ok_or_else(|| error("Screen geometry unknown"))?;
-            if x.is_some_and(|x| !x.is_finite() || x < 0. || x > s.width) {
-                return Err(error("x outside screen"));
-            }
-            let (mut from, mut to) = crate::search::search_stroke(s.width, s.height, down);
-            if small {
-                to.1 = from.1 + (to.1 - from.1) * 0.25;
-            }
-            if let Some(x) = x {
-                from.0 = x;
-                to.0 = x;
-            }
+            let (from, to) = crate::execution::search_points(s, down, x, small)?;
             self.input.bound(cx.remaining().min(Duration::from_millis(2500)));
-            // WDA owns an atomic W3C gesture containing pointerUp. Never drop it on local cancellation:
-            // await its acknowledgement (including Up), then stop the composition. Unknown never retries.
-            let r = ictl_rt::time::timeout(
-                cx.remaining().min(Duration::from_millis(2500)),
-                self.client.swipe(from, to, 1000),
-            )
-            .await;
-            self.input.unbound();
-            match r {
-                Ok(Ok(())) => cx.checkpoint(),
-                other => {
-                    let why = match other {
-                        Ok(Err(e)) => e.to_string(),
-                        Err(_) => {
-                            ictl_l10n::tr!("等待手势回执超时", "Timed out awaiting gesture acknowledgement").into()
-                        }
-                        Ok(Ok(())) => unreachable!(),
-                    };
-                    if self.input.delivery() == ictl_protocol::Delivery::NotSent {
-                        return Err(error(ictl_l10n::trf!("WDA 手势未发送：{why}", "WDA gesture not sent: {why}")));
-                    }
-                    self.input.unknown();
-                    self.core.release_unknown = true;
-                    Err(error(ictl_l10n::trf!(
-                        "WDA 手势释放状态未知：{why}；请重连并核对屏幕",
-                        "WDA gesture release unknown: {why}; reconnect and inspect the screen"
-                    )))
+            let prepared = cx
+                .run(async { self.client.set_idle_settings(ictl_wda::IdleSettings::NO_COOL_OFF).await.map_err(error) })
+                .await;
+            let result = match prepared {
+                Err(e) => Err(e),
+                Ok(()) => {
+                    crate::execution::wda_gesture(
+                        &mut self.client,
+                        &self.input,
+                        &mut self.core,
+                        &ictl_wda::client::swipe_steps(from, to, 1000),
+                        cx,
+                    )
+                    .await
                 }
-            }
+            };
+            self.input.unbound();
+            result
         })
     }
 }

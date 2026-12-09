@@ -958,3 +958,23 @@ async fn launch_readbacks_are_bounded_even_when_alert_session_creation_hangs() {
         );
     }
 }
+
+#[tokio::test]
+async fn prepared_actions_never_recover_or_replay_invalid_sessions() {
+    use crate::fake::{Reply, ScriptedWda};
+    let w = ScriptedWda::new();
+    let mut c = WdaClient::new(w.clone());
+    assert!(c.prepared_session_generation().is_none());
+    let steps = swipe_steps((10., 100.), (10., 50.), 1000);
+    assert!(matches!(c.actions_once(&steps, 0, Duration::from_secs(1)).await, Err(WdaError::BeforeInput(_))));
+    assert!(w.requests().is_empty());
+    c.session_id().await.unwrap();
+    let generation = c.prepared_session_generation().unwrap();
+    let sessions = w.count("POST", "/session");
+    w.on("POST", "/actions", Reply::Json(404, json!({"value":{"error":"invalid session id","message":"expired"}})));
+    assert!(c.actions_once(&steps, generation, Duration::from_secs(1)).await.is_err());
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert_eq!(w.count("POST", "/session"), sessions);
+    assert!(c.prepared_session_generation().is_none());
+    assert_eq!(w.count("GET", "/wda/activeAppInfo"), 0, "no follow-up health request");
+}

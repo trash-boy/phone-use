@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- The daemon now routes iOS native/WDA wait, settle and scroll search/collection through the M3 backend and policies when `PHONE_USE_IOS_EXECUTION_CORE=1`, retaining local leases, automatic unlock, scope checks, fallback and MCP facts. Text and the legacy paths remain unchanged; bounded capture, awaited contact cleanup and screenshot reuse are preserved. Disabled by default pending device validation.
+
 - Migrate browser iOS native/WDA `type_text` to shared focus/readback/submit policy under `PHONE_USE_IOS_EXECUTION_CORE`. Unreadable/password `submit=true` now rejects before typing; only verified input can submit. Await key release and clipboard restoration on cancellation, never retry unknown text delivery, and redact input/readback/SDK errors. The default remains off pending device cost baselines; legacy behavior is unchanged with the flag off.
 
 - Add an opt-in browser iOS native/WDA execution-core slice for wait, evidence-budgeted settle and scroll search/collection. Preserve hit protection, await search-contact release on cancellation, and never replay unknown delivery. Enable with `PHONE_USE_IOS_EXECUTION_CORE=1` natively or the same localStorage key set to `1` before reconnecting; device baselines are still unverified, so the default stays off. Bounded screenshot hashes report scoped stability, while scrolls retain stopped-list fallback/cache reuse and structured settle evidence. Daemon migration is deferred.

@@ -115,6 +115,13 @@ pub(crate) struct TapTarget<'a> {
     pub selector: &'a crate::protocol::ElementSelector,
 }
 
+pub(crate) struct TapResolution {
+    pub tree: Tree,
+    pub scrolls: u32,
+    pub back: u32,
+    pub at_end: bool,
+}
+
 impl Daemon {
     /// 边滑边找的一次慢滑（[`search_stroke`]），等停下后读一棵新树。`x`：在这个横坐标上滑（iPad 分栏界面的左栏），
     /// 不给就是屏幕正中
@@ -160,7 +167,6 @@ impl Daemon {
         let TapTarget { text, index, max_age, scroll, selector } = target;
         self.ensure_unlocked(g).await.map_err(Error::preflight)?;
         let sel = ui_selector(text, selector);
-        let target_desc = describe_selector(text, selector);
         let mut tree = self.tree(g, max_age).await.map_err(Error::preflight)?;
         // 屏幕上没有、又要边滑边找：慢滑一小段（不带惯性，不会把要找的甩过去）、等停下再读树，
         // 找到文字完全相同的或滑到底为止。一路上记下第一次看到包含它的是滑了几次的时候
@@ -217,6 +223,21 @@ impl Daemon {
             tree = target_at_rest_matching(tree, (sel, index), pace, async || self.tree(g, Duration::ZERO).await.ok())
                 .await;
         }
+        self.tap_resolved(g, target, TapResolution { tree, scrolls: scrolled, back, at_end }, may_continue, None).await
+    }
+
+    pub(crate) async fn tap_resolved(
+        &self,
+        g: &mut Inner,
+        target: TapTarget<'_>,
+        resolution: TapResolution,
+        may_continue: &mut dyn FnMut() -> bool,
+        scope: Option<crate::core::ios::Scope<'_>>,
+    ) -> crate::error::Result<(String, bool)> {
+        let TapTarget { text, index, scroll, selector, .. } = target;
+        let sel = ui_selector(text, selector);
+        let target_desc = describe_selector(text, selector);
+        let TapResolution { tree, scrolls: scrolled, back, at_end } = resolution;
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
             (n, _, b @ 1..) => ictl_l10n::trf!(
@@ -304,7 +325,11 @@ impl Daemon {
             g.elements_cache = None;
             return Ok((drift, true));
         }
-        self.tap_at(g, x, y).await?;
+        if let Some(scope) = scope {
+            self.ios_core_tap(g, (x, y), scope).await?;
+        } else {
+            self.tap_at(g, x, y).await?;
+        }
         let note = if matches.len() > 1 {
             ictl_l10n::trf!("(共匹配 {} 个,点的是第 {index} 个)", " ({} matches, tapped number {index})", matches.len())
         } else {

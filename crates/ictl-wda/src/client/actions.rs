@@ -150,6 +150,22 @@ impl<T: Transport> WdaClient<T> {
         self.post("/actions", actions_body(steps)).await.map(drop)
     }
 
+    /// Send one complete pointer gesture in the already observed session. Unknown delivery is never replayed.
+    /// Preparation and host authorization must finish before this method; there is no session recovery here.
+    pub async fn actions_once(&mut self, steps: &[PointerStep], generation: u64, budget: Duration) -> Result<()> {
+        let sid =
+            self.session.as_ref().filter(|_| self.session_generation == generation).ok_or_else(|| {
+                WdaError::BeforeInput(Box::new(WdaError::Unavailable("Gesture session changed".into())))
+            })?;
+        let started = Instant::now();
+        let result = self.send("POST", &format!("/session/{sid}/actions"), Some(actions_body(steps)), budget).await;
+        self.time("post_actions_once".into(), started);
+        if result.is_err() {
+            self.forget_session();
+        }
+        result.map(drop)
+    }
+
     /// home / volumeUp / volumeDown，走 XCTest 的 `XCUIDevice pressButton`。
     /// iPhone 12 mini（iOS 26.4.1）上 home 不起作用但照样报成功，见 [`Self::press_home_hid`]
     pub async fn press_button(&mut self, name: &str) -> Result<()> {

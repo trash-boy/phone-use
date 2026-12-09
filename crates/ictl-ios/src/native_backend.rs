@@ -83,11 +83,9 @@ impl Host for IosExecutor {
                         },
                         Cover::None => Knowledge::Known(false),
                     };
-                    self.cache = Some((ictl_rt::Instant::now(), tree.clone()));
-                    self.look.seen.saw_tree(&tree);
-                    let mut page = self.core.page(tree, cover, Some(format!("pid:{}", snap.app_pid)));
-                    page.observation = Tree::of_structural(&source, size);
-                    crate::device::apply_completeness(&mut page.observation, &snap);
+                    let page = crate::execution::native_page(&mut self.core, &source, size, &snap, cover);
+                    self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
+                    self.look.seen.saw_tree(&page.tree);
                     Ok(page)
                 })
                 .await;
@@ -115,17 +113,7 @@ impl Host for IosExecutor {
             let (from, to, rotation) = cx
                 .run(async {
                     let s = self.screen_now().await.map_err(error)?;
-                    if x.is_some_and(|x| !x.is_finite() || x < 0. || x > s.width) {
-                        return Err(error("x outside screen"));
-                    }
-                    let (mut from, mut to) = crate::search::search_stroke(s.width, s.height, down);
-                    if small {
-                        to.1 = from.1 + (to.1 - from.1) * 0.25;
-                    }
-                    if let Some(x) = x {
-                        from.0 = x;
-                        to.0 = x;
-                    }
+                    let (from, to) = crate::execution::search_points(s, down, x, small)?;
                     let rotation = self.touch_rotation().await.map_err(error)?;
                     self.hid().await.map_err(error)?;
                     Ok((from, to, rotation))

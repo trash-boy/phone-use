@@ -21,6 +21,111 @@ use std::{
     time::Duration,
 };
 
+pub type SearchPoints = ((f64, f64), (f64, f64));
+
+/// Shared low-inertia search geometry; end probes travel one quarter as far.
+pub fn search_points(
+    size: ictl_device::ScreenSize,
+    down: bool,
+    x: Option<f64>,
+    small: bool,
+) -> std::result::Result<SearchPoints, ExecutionError> {
+    if x.is_some_and(|x| !x.is_finite() || x < 0. || x > size.width) {
+        return Err(ExecutionError::Backend("x outside screen".into()));
+    }
+    let (mut from, mut to) = search::search_stroke(size.width, size.height, down);
+    if small {
+        to.1 = from.1 + (to.1 - from.1) * 0.25;
+    }
+    if let Some(x) = x {
+        from.0 = x;
+        to.0 = x;
+    }
+    Ok((from, to))
+}
+
+/// A prepared, authorized atomic WDA gesture. Both hosts await its bounded receipt through cancellation.
+/// Callers do readiness/settings and recheck scope before this send; no session recovery or replay is allowed.
+pub async fn wda_gesture<T: ictl_wda::http::Transport>(
+    client: &mut ictl_wda::WdaClient<T>,
+    input: &InputContext,
+    state: &mut CoreState,
+    steps: &[ictl_wda::client::PointerStep],
+    cx: &ExecutionContext<'_>,
+) -> std::result::Result<(), ExecutionError> {
+    cx.checkpoint()?;
+    let generation = client
+        .prepared_session_generation()
+        .ok_or_else(|| ExecutionError::Backend("Gesture session not prepared".into()))?;
+    input.before_send().map_err(|e| ExecutionError::Backend(e.to_string()))?;
+    let budget = cx.remaining().min(Duration::from_millis(2500));
+    let result = ictl_rt::time::timeout(budget, client.actions_once(steps, generation, budget)).await;
+    match result {
+        Ok(Ok(())) => {
+            input.sent();
+            cx.checkpoint()
+        }
+        _ => {
+            input.unknown();
+            state.release_unknown = true;
+            Err(ExecutionError::Backend(
+                ictl_l10n::tr!(
+                    "WDA 手势释放状态未知；请重连并核对屏幕",
+                    "WDA gesture release unknown; reconnect and inspect the screen"
+                )
+                .into(),
+            ))
+        }
+    }
+}
+
+/// Native hosts retain discovery/process caches; both routes project the same AX sample here.
+pub fn native_page(
+    state: &mut CoreState,
+    source: &ictl_ui::Source,
+    size: ictl_device::ScreenSize,
+    sample: &ictl_device::ax::AxScreen,
+    cover: Knowledge<bool>,
+) -> Page {
+    let mut tree = Tree::of(source, size);
+    crate::device::apply_completeness(&mut tree, sample);
+    tree.app_pid = Some(sample.app_pid);
+    let mut page = state.page(tree, cover, Some(format!("pid:{}", sample.app_pid)));
+    page.observation = Tree::of_structural(source, size);
+    crate::device::apply_completeness(&mut page.observation, sample);
+    page
+}
+
+/// One WDA source plus foreground/cover evidence, shared by browser and daemon host adapters.
+/// The caller bounds the whole read and owns unlock, cancellation transport and cache publication.
+pub async fn read_wda_page<T: ictl_wda::http::Transport>(
+    client: &mut ictl_wda::WdaClient<T>,
+    state: &mut CoreState,
+    verify_cover: bool,
+) -> std::result::Result<Page, ExecutionError> {
+    let backend_error = |e: ictl_wda::WdaError| ExecutionError::Backend(e.to_string());
+    let (tree, source, view) = client.tree_source().await.map_err(backend_error)?;
+    let foreground = client.active_app().await.map_err(backend_error)?;
+    let cover = if verify_cover {
+        match client.check_lock(None, true).await {
+            Ok(c) if c.locked => return Err(ExecutionError::Backend(observe::wait_locked())),
+            Ok(c) if !c.uncertain => Knowledge::Known(false),
+            _ => Knowledge::Unknown,
+        }
+    } else {
+        match observe::cover(&source, foreground == ictl_wda::client::SPRINGBOARD, &tree) {
+            observe::Cover::None => Knowledge::Known(false),
+            _ => Knowledge::Unknown,
+        }
+    };
+    let mut observation = Tree::of_structural(&source, view);
+    observation.incomplete |= tree.incomplete;
+    let mut page =
+        state.page(tree, cover, Some(format!("{foreground}:wda-generation:{}", client.session_generation())));
+    page.observation = observation;
+    Ok(page)
+}
+
 /// These requests own their preparation/readiness budget; the legacy global prepare must not run first.
 pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
     matches!(
@@ -34,7 +139,7 @@ pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
     )
 }
 
-pub(crate) struct CoreState {
+pub struct CoreState {
     pub enabled: bool,
     pub release_unknown: bool,
     stamp: ObservationStamp,
@@ -83,7 +188,7 @@ impl CoreState {
     }
 }
 #[derive(Clone)]
-pub(crate) struct Page {
+pub struct Page {
     pub tree: Tree,
     pub observation: Tree,
     pub cover: Knowledge<bool>,
@@ -200,7 +305,28 @@ pub(crate) fn snapshot(page: &Page, at: Duration) -> Snapshot {
             .collect(),
     }
 }
-pub(crate) trait Host {
+/// Mechanism and host services injected into the same iOS backend in browser and daemon.
+/// Futures stay local. Discovery, connection ownership and cache publication belong to the host.
+/// The default hooks preserve the browser's manual-unlock behavior in its mechanism adapter.
+pub trait Host {
+    fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
+        vec![settle::EvidenceSource::Screenshot]
+    }
+
+    fn ensure_unlocked<'a>(
+        &'a mut self,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+        Box::pin(async { Ok(()) })
+    }
+    /// Revalidate scope/lease after preparation and before the next mechanism operation.
+    fn recheck<'a>(
+        &'a mut self,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn input(&self) -> &InputContext;
     fn state(&mut self) -> &mut CoreState;
     fn read_page<'a>(
@@ -225,14 +351,23 @@ pub(crate) trait Host {
     ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>>;
     fn keep_stopped(&mut self, tree: Tree, proof: ictl_protocol::SettleOutcome);
 }
-pub(crate) struct Backend<'a, H> {
+pub struct Backend<'a, H> {
     host: &'a mut H,
     verify_cover: bool,
     last: Option<Page>,
 }
 impl<'a, H> Backend<'a, H> {
-    fn new(host: &'a mut H, verify_cover: bool) -> Self {
+    pub fn new(host: &'a mut H, verify_cover: bool) -> Self {
         Self { host, verify_cover, last: None }
+    }
+}
+impl<H: Host> Backend<'_, H> {
+    async fn authorize(&mut self, cx: &ExecutionContext<'_>) -> std::result::Result<(), ExecutionError> {
+        cx.checkpoint()?;
+        self.host.recheck(cx).await?;
+        self.host.ensure_unlocked(cx).await?;
+        self.host.recheck(cx).await?;
+        cx.checkpoint()
     }
 }
 impl<H: Host> DeviceBackend for Backend<'_, H> {
@@ -241,7 +376,7 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Snapshot, ExecutionError>> {
         Box::pin(async move {
-            let p = self.host.read_page(self.verify_cover, cx).await?;
+            let p = self.page(cx).await?;
             let s = snapshot(&p, cx.now());
             self.last = Some(p);
             Ok(s)
@@ -252,6 +387,7 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<ictl_execution_core::model::CapturedImage, ExecutionError>> {
         Box::pin(async move {
+            self.authorize(cx).await?;
             let b = self.host.capture(cx).await?;
             Ok(ictl_execution_core::model::CapturedImage {
                 rgba: b.rgba,
@@ -263,7 +399,7 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
         })
     }
     fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
-        vec![settle::EvidenceSource::Screenshot]
+        self.host.stability_sources()
     }
     fn stability_probe<'a>(
         &'a mut self,
@@ -271,6 +407,7 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Option<settle::StabilityEvidence>, ExecutionError>> {
         Box::pin(async move {
+            self.authorize(cx).await?;
             let image = self.host.probe_image(cx).await?;
             let fingerprint = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
                 .ok_or_else(|| ExecutionError::Backend("Invalid screenshot dimensions".into()))?;
@@ -301,7 +438,12 @@ impl<H: Host> ScrollBackend for Backend<'_, H> {
         &'a mut self,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>> {
-        self.host.read_page(self.verify_cover, cx)
+        Box::pin(async move {
+            self.authorize(cx).await?;
+            let page = self.host.read_page(self.verify_cover, cx).await?;
+            self.host.recheck(cx).await?;
+            Ok(page)
+        })
     }
     fn scroll<'a>(
         &'a mut self,
@@ -310,13 +452,16 @@ impl<H: Host> ScrollBackend for Backend<'_, H> {
         small: bool,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
-        self.host.search_input(down, x, small, cx)
+        Box::pin(async move {
+            self.authorize(cx).await?;
+            self.host.search_input(down, x, small, cx).await
+        })
     }
 }
 pub(crate) fn failure(host: &impl Host, error: ExecutionError) -> Error {
     Error::action(host.input().delivery(), FailureStage::Readback, error)
 }
-pub(crate) async fn wait<H: Host>(
+pub async fn wait<H: Host>(
     host: &mut H,
     text: &str,
     selector: &ElementSelector,
@@ -371,11 +516,11 @@ pub(crate) async fn wait<H: Host>(
         Err(e) => Err(failure(host, e)),
     }
 }
-pub(crate) async fn settle<H: Host>(host: &mut H, max: Duration) -> Result<String> {
+pub async fn settle<H: Host>(host: &mut H, max: Duration) -> Result<String> {
     let status = settle_policy(host, max, SettlePolicy::explicit(max)).await?;
     Ok(settle_text(status))
 }
-pub(crate) async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<String> {
+pub async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<String> {
     let budget = max.min(Duration::from_millis(400));
     let policy = if budget.is_zero() { SettlePolicy::explicit(budget) } else { SettlePolicy::automatic() };
     Ok(settle_text(settle_policy(host, budget, policy).await?))
@@ -414,6 +559,11 @@ fn outcome(report: &settle::SettleReport) -> ictl_protocol::SettleOutcome {
     }
 }
 async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolicy) -> Result<settle::SettleStatus> {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max.max(Duration::from_millis(1)));
+    if !max.is_zero() {
+        Backend::new(host, false).authorize(&cx).await.map_err(|e| failure(host, e))?;
+    }
     if !max.is_zero()
         && let Some((at, _, proof)) = &host.state().stopped
         && at.elapsed() < ictl_look::settle::SWIPED_TREE_FRESH
@@ -422,8 +572,6 @@ async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolic
         host.state().settle = Some(proof);
         return Ok(settle::SettleStatus::Stable);
     }
-    let clock = RuntimeClock::default();
-    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max.max(Duration::from_millis(1)));
     let r = settle::settle(&mut Backend::new(host, false), policy, &cx).await.map_err(|e| failure(host, e))?;
     host.state().settle = Some(outcome(&r));
     Ok(r.status)
@@ -466,7 +614,7 @@ pub(crate) fn unconfirmed_scroll_note() -> String {
     )
     .into()
 }
-pub(crate) async fn find<H: Host>(
+pub async fn find<H: Host>(
     host: &mut H,
     text: &str,
     selector: &ElementSelector,
@@ -480,12 +628,12 @@ pub(crate) async fn find<H: Host>(
         Duration::from_secs(u64::from(search.max).saturating_mul(8).saturating_add(5)),
     );
     // Refresh instead of carrying an unstamped cached page into a scroll search.
-    let first = host.read_page(true, &cx).await.map_err(|e| failure(host, e))?;
+    let first = Backend::new(host, true).page(&cx).await.map_err(|e| failure(host, e))?;
     scroll::find_with_scroll(&mut Backend::new(host, true), first, text, selector, index, search, &cx)
         .await
         .map_err(|e| failure(host, e))
 }
-pub(crate) async fn collect<H: Host>(host: &mut H, scan: &ScrollCollect) -> Result<(String, Data)> {
+pub async fn collect<H: Host>(host: &mut H, scan: &ScrollCollect) -> Result<(String, Data)> {
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(
         &clock,
@@ -553,33 +701,18 @@ mod tests {
         p.observation = Tree::of_structural(source, screen);
         p
     }
+    include!("../tests/fixtures/m3-native.rs");
     #[test]
     fn scripted_native_ax_matches_legacy_text_and_keeps_snapshot_local_identity() {
-        let ax = vec![
-            ictl_ax::Element { xc_type: 2, frame: Some((0., 0., 430., 932.)), ..Default::default() },
-            ictl_ax::Element {
-                xc_type: 9,
-                label: "Wi-Fi".into(),
-                identifier: "wifi".into(),
-                parent: Some(0),
-                frame: Some((10., 100., 200., 40.)),
-                visible: true,
-                enabled: true,
-                ..Default::default()
-            },
-            ictl_ax::Element {
-                xc_type: 9,
-                label: "Wi-Fi".into(),
-                identifier: "wifi-2".into(),
-                parent: Some(0),
-                frame: Some((10., 160., 200., 40.)),
-                visible: true,
-                enabled: true,
-                ..Default::default()
-            },
-        ];
-        let source = ictl_ax::node::to_node(&ax, &[], 430., 932., &Default::default(), false);
-        let p = page(&source);
+        let sample = ax_sample(&["Wi-Fi", "Wi-Fi"]);
+        let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
+        let p = native_page(
+            &mut CoreState::default(),
+            &source,
+            ictl_device::ScreenSize { width: 430., height: 932. },
+            &sample,
+            Knowledge::Known(false),
+        );
         let snapshot = snapshot(&p, Duration::ZERO);
         let selector = ElementSelector::default();
         let legacy = ictl_ui::find_shown_matching(&p.tree.elements, observe::ui_selector("Wi-Fi", &selector));

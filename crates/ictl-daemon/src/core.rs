@@ -36,6 +36,7 @@ pub const TICK: Duration = Duration::from_secs(10);
 pub const STALE: Duration = Duration::from_secs(30);
 
 mod dispatch;
+pub(crate) mod ios;
 mod persist;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -199,6 +200,10 @@ pub struct InstanceIdentity {
 /// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value
 #[derive(Default)]
 pub(crate) struct PerDevice {
+    pub ios_core: ictl_ios::execution::CoreState,
+    pub ios_input: ictl_ios::InputContext,
+    pub ios_connection_generation: u64,
+    pub ios_settled_frame: Option<(Instant, Vec<u8>, &'static str)>,
     pub display: Option<DisplayGeometry>,
     /// Last complete measurement; passive partial samples never extend this window.
     pub display_verified_at: Option<Instant>,
@@ -475,6 +480,9 @@ fn hid_closed(g: &mut Inner) {
 
 /// 丢掉隧道。一律走这里：先停 HID 媒体流再断（见 [`close_hid`]）
 pub(crate) async fn drop_tunnel(g: &mut Inner) {
+    g.dev.ios_connection_generation = g.dev.ios_connection_generation.wrapping_add(1);
+    g.dev.ios_core.invalidate();
+    g.dev.ios_settled_frame = None;
     g.dev.touch_rotation = None;
     g.dev.touch_updated = None;
     if let Some(t) = g.tunnel.take() {

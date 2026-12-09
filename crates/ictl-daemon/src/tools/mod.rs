@@ -7,7 +7,7 @@ mod native;
 mod observe;
 mod scroll;
 
-pub(crate) use input::{Stroke, TapTarget};
+pub(crate) use input::{Stroke, TapResolution, TapTarget};
 
 use std::time::{Duration, Instant};
 
@@ -363,39 +363,49 @@ impl Daemon {
         }
         self.ensure_unlocked(g).await?;
         let fetched = Instant::now();
-        let wda_png = match self.wda(g) {
-            Some(w) => {
-                w.capture_policy(
-                    self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
-                    self.cfg.low_latency,
-                );
-                let frame =
-                    if region.is_some() { w.screenshot_full_resolution().await } else { w.screenshot_png().await };
-                if bounded { Some(frame?) } else { frame.ok() }
+        let cached = g.dev.ios_settled_frame.take().filter(|(at, _, _)| {
+            !bounded
+                && region.is_none()
+                && g.dev.unlocked.is_none()
+                && at.elapsed() < ictl_look::settle::SETTLED_FRAME_FRESH
+        });
+        let (png, via) = if let Some((_, png, via)) = cached {
+            (png, via)
+        } else {
+            let wda_png = match self.wda(g) {
+                Some(w) => {
+                    w.capture_policy(
+                        self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
+                        self.cfg.low_latency,
+                    );
+                    let frame =
+                        if region.is_some() { w.screenshot_full_resolution().await } else { w.screenshot_png().await };
+                    if bounded { Some(frame?) } else { frame.ok() }
+                }
+                None => None,
+            };
+            // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
+            if wda_png.is_some() {
+                self.sample_display(g, false).await;
             }
-            None => None,
-        };
-        // 给短暂 WDA 掉线时的 HID 留一份近期方向；不把方向永久缓存到磁盘。
-        if wda_png.is_some() {
-            self.sample_display(g, false).await;
-        }
-        let (png, via) = match wda_png {
-            Some(p) => (p, "WDA"),
-            None => {
-                if bounded {
-                    return Err("WDA bounded capture unavailable; remote fallback forbidden".into());
+            match wda_png {
+                Some(p) => (p, "WDA"),
+                None => {
+                    if bounded {
+                        return Err("WDA bounded capture unavailable; remote fallback forbidden".into());
+                    }
+                    if !hid_supported(g.info.as_ref()) {
+                        return Err(wda_down(&g.state, g.info.as_ref()).into());
+                    }
+                    // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
+                    // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
+                    (
+                        self.hid_screenshot(g)
+                            .await
+                            .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
+                        if self.native(g) { "CoreDevice" } else { "HID" },
+                    )
                 }
-                if !hid_supported(g.info.as_ref()) {
-                    return Err(wda_down(&g.state, g.info.as_ref()).into());
-                }
-                // the picture comes from CoreDevice's screencaptureservice either way; driven natively that is the
-                // normal path, without it WDA is down and «HID» tells the agent so (taps say «via HID» too)
-                (
-                    self.hid_screenshot(g)
-                        .await
-                        .map_err(|e| ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}"))?,
-                    if self.native(g) { "CoreDevice" } else { "HID" },
-                )
             }
         };
         let screen = self.screen(g).await?;
