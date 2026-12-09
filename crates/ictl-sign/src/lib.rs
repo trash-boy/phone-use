@@ -959,7 +959,9 @@ mod tests {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 1024];
         let header_end = loop {
-            let n = stream.read(&mut tmp).await.unwrap();
+            let Ok(n) = stream.read(&mut tmp).await else {
+                return String::new();
+            };
             if n == 0 {
                 break buf.len();
             }
@@ -980,7 +982,9 @@ mod tests {
             })
             .unwrap_or(0);
         while buf.len() < header_end.saturating_add(content_len) {
-            let n = stream.read(&mut tmp).await.unwrap();
+            let Ok(n) = stream.read(&mut tmp).await else {
+                return String::new();
+            };
             if n == 0 {
                 break;
             }
@@ -1009,9 +1013,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let mut client_info_hits = 0usize;
-            for _ in 0..3 {
+            let mut handled = 0;
+            while handled < 3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let req = read_http_request_head(&mut stream).await;
+                let req = tokio::time::timeout(Duration::from_secs(1), read_http_request_head(&mut stream))
+                    .await
+                    .unwrap_or_default();
+                if !req.starts_with("GET /v3/client_info ") && !req.starts_with("POST /v3/get_headers ") {
+                    continue;
+                }
+                handled += 1;
                 if req.starts_with("GET /v3/client_info ") {
                     client_info_hits += 1;
                     if client_info_hits == 1 {
@@ -1068,9 +1079,16 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move {
                 // 3 attempts * (GET client_info + POST get_headers)
-                for _ in 0..6 {
+                let mut handled = 0;
+                while handled < 6 {
                     let Ok((mut stream, _)) = listener.accept().await else { break };
-                    let req = read_http_request_head(&mut stream).await;
+                    let req = tokio::time::timeout(Duration::from_secs(1), read_http_request_head(&mut stream))
+                        .await
+                        .unwrap_or_default();
+                    if !req.starts_with("GET /v3/client_info ") && !req.starts_with("POST /v3/get_headers ") {
+                        continue;
+                    }
+                    handled += 1;
                     if req.starts_with("GET /v3/client_info ") {
                         let ok = r#"{"client_info":"<MacBookPro13,3> <Mac OS X;10.12.6;16G29> <com.apple.AuthKit/1 (com.apple.dt.Xcode/3594.4.19)>","user_agent":"akd/1.0"}"#;
                         write_http_response(&mut stream, "200 OK", "application/json", ok).await;

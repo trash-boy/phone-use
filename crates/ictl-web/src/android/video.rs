@@ -256,8 +256,12 @@ impl Live {
             self.size = size;
             set(&self.canvas, "width", &size.0.into());
             set(&self.canvas, "height", &size.1.into());
+            set(&self.canvas, "__ictlFrameAt", &(-1.0e12).into());
         }
-        let _ = call(&self.context, "drawImage", &[source.clone(), 0.into(), 0.into()]);
+        if call(&self.context, "drawImage", &[source.clone(), 0.into(), 0.into()]).is_err() {
+            return None;
+        }
+        set(&self.canvas, "__ictlFrameAt", &now().into());
         let on_size = self.on_size.clone();
         (resized && on_size.is_function()).then_some(move || {
             let _ = apply(&on_size, &JsValue::NULL, &[size.0.into(), size.1.into()]);

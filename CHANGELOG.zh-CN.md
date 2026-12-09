@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增 U1 A 面离散交互安全：按设备点判定容差与滞回，补齐指针取消生命周期、有界输入队列、按传输回执更新且去重的 overlay，以及旧帧标记与禁写。Unknown 不重放，缺可信 density 时要求显式手势模式；假 TCP 服务器可忽略本机端口扫描。验证与尚待完成的真机检查见 [U1 验收记录](docs/design/u1-validation.md)。
+
 - 新增 M6a 浏览器 iOS/daemon 宿主 WDA supervisor：最多三次自动重启、1/2/4 秒退避、启动/探测有界，耗尽进入 Failed，须人工重试。旧会话/元素引用失效，保留 Unknown 写屏障且不重放动作；UI/MCP 接入带 revision 的 M1 健康/能力快照，网关任务恢复只等待 supervisor 和新观察。保留浏览器首次明确 Ready 门槛，之前不发送 iOS status，supervisor 健康不能提前建立就绪。见[验收及边界](docs/design/m6a-validation.md)。
 
 - 修复 M6a 浏览器 Android 任务首次只读 observe 被 JPEG 编码路径误判为无输入授权：分离图片读取的取消检查与原始输入的 fence 检查，保留只读禁写及取消语义。新增真实 relay/WASM 无 socket 回归，覆盖两个执行策略开关和有/无元素观察。

@@ -14,8 +14,11 @@ fn read_headers(stream: &mut TcpStream) -> std::io::Result<bool> {
             return Ok(false);
         }
         headers.push(byte[0]);
+        if headers.len() > 8192 {
+            return Ok(false);
+        }
     }
-    Ok(true)
+    Ok(headers.starts_with(b"POST / HTTP/1.1\r\n"))
 }
 
 #[tokio::test]
@@ -24,17 +27,21 @@ async fn apple_posts_use_fresh_connections_when_a_peer_rejects_keep_alive_reuse(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let (mut first, _) = listener.accept().unwrap();
-        assert!(read_headers(&mut first).unwrap());
+        let accept_post = || loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            if read_headers(&mut stream).unwrap_or(false) {
+                break stream;
+            }
+        };
+        let mut first = accept_post();
         first.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
 
         // Reproduce the observed peer closing a reused connection after receiving
         // the next request. A fresh connection receives a normal response.
-        if read_headers(&mut first).unwrap() {
+        if read_headers(&mut first).unwrap_or(false) {
             return;
         }
-        let (mut second, _) = listener.accept().unwrap();
-        assert!(read_headers(&mut second).unwrap());
+        let mut second = accept_post();
         second.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
     });
 

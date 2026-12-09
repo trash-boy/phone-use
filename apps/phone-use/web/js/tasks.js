@@ -458,6 +458,9 @@ function renderGuard() {
 }
 function renderManual() {
   const lock = guarded() || S.mode === 'detecting';
+  if (lock && (down || T.on || T.q.some(e => e.phase === 'down' || e.phase === 'move'))) {
+    cancelGestures(); show(tr('控制权已收回，已清空待发输入'), 'warn');
+  }
   const deviceUnavailable = lock || (S.mode === 'live' && !S.udid);
   $$('[data-key]').forEach(b => { b.disabled = deviceUnavailable; });
   typeEl.disabled = deviceUnavailable; $('#type-btn').disabled = deviceUnavailable; $('#type-submit').disabled = deviceUnavailable;

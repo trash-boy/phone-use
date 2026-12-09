@@ -128,22 +128,58 @@ function pointsPerPx() {
 const T = { q: [], busy: false, on: false, last: null, keep: 0, warm: 0, fails: 0, gesture: 0 };
 function touchSend(phase, p) {
   alertQuiet();
+  if (phase === 'prepare' && T.q.some(e => e.phase === 'prepare')) return;
+  if (phase === 'up') T.q = T.q.filter(e => e.gesture !== (T.contact?.gesture ?? T.gesture) || e.phase !== 'move');
   const tail = T.q[T.q.length - 1];
-  if (phase === 'move' && tail?.phase === 'move' && tail.gesture === T.gesture) tail.p = p;
-  else T.q.push({ phase, p, gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch });
-  touchPump();
+  if (phase === 'move' && tail?.phase === 'move' && tail.gesture === T.gesture) { tail.p = p; tail.queued = performance.now(); }
+  else {
+    if (phase === 'down' && T.q.filter(e => e.phase === 'down').length >= 4) {
+      T.on = false; clearInterval(T.keep); show(tr('输入缓冲达到4项上限，操作未发送'), 'warn'); return;
+    }
+    const origin = phase === 'up' && T.contact ? T.contact : { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch };
+    T.q.push({ phase, p, ...origin, queued: performance.now() });
+  }
+  if (phase === 'move') {
+    if (!T.moveTimer) T.moveTimer = setTimeout(() => { T.moveTimer = 0; touchPump(); }, 20);
+  } else {
+    clearTimeout(T.moveTimer); T.moveTimer = 0; touchPump();
+  }
 }
 async function touchPump() {
   if (T.busy) return;
   T.busy = true;
   while (T.q.length) {
+    const wait = (T.nextMoveAt || 0) - performance.now();
+    if (T.q[0].phase === 'move' && wait > 0) {
+      clearTimeout(T.moveTimer);
+      T.moveTimer = setTimeout(() => { T.moveTimer = 0; touchPump(); }, wait);
+      break;
+    }
     const e = T.q.shift(), t0 = performance.now();
+    if (e.phase === 'down' && t0 - e.queued > 250) {
+      T.q = T.q.filter(next => next.gesture !== e.gesture);
+      if (e.gesture === T.gesture) {
+        T.on = false; T.last = null; clearInterval(T.keep);
+        if (down?.gesture === e.gesture) { down = null; hideHoverDot(); }
+        if (W.on && W.gesture === e.gesture) { W.on = false; W.pend = { x: 0, y: 0 }; clearTimeout(W.idle); cancelAnimationFrame(W.raf); }
+      }
+      show(tr('排队超过250ms，操作未发送'), 'warn'); continue;
+    }
+    if (e.phase === 'move' && t0 - e.queued > 100) { cancelGestures(); show(tr('移动样本过期，已停止输入并释放手指'), 'warn'); continue; }
+    if (e.phase === 'move') T.nextMoveAt = t0 + 20;
     let v;
     try { v = await api('/api/touch', { phase: e.phase, x: e.p ? e.p.x : 0, y: e.p ? e.p.y : 0, view: e.view }, e.device); }
     catch (err) { v = { ok: false, message: String(err.message || err) }; }
     if (!v.ok && e.phase === 'down') {
       // Don't send moves from a failed press. Keep its release in case the reply was lost.
       T.q = T.q.filter(next => next.gesture !== e.gesture || next.phase !== 'move');
+    }
+    if (e.phase === 'move' && !v.ok) cancelGestures();
+    if (e.phase === 'up' && !v.ok) {
+      T.releaseUnknown = true;
+      T.q = T.q.filter(next => next.phase === 'up');
+      T.on = false; clearInterval(T.keep);
+      show(tr('手指释放结果未知，先核对；已清空待发输入'), 'warn');
     }
     if (e.epoch !== feedEpoch || e.gesture !== T.gesture) continue;
     if (e.phase === 'down' || e.phase === 'up') { S.rtt = Math.round(performance.now() - t0); renderFeed(); }
@@ -180,8 +216,11 @@ function touchWarm() {
   T.warm = Date.now(); touchSend('prepare', null);
 }
 function fingerDown(p) {
+  if (T.releaseUnknown) { show(tr('手指释放结果未知，请重新连接并先核对'), 'warn'); return null; }
   ++T.gesture; T.on = true; T.last = p;
+  T.contact = { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch };
   touchSend('down', p);
+  if (!T.on) return null;
   clearInterval(T.keep);
   T.keep = setInterval(() => { if (T.on && T.last) touchSend('move', T.last); }, 100);
   return T.gesture;
@@ -193,7 +232,7 @@ stage.addEventListener('pointerenter', touchWarm);
 for (const t of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel']) $('#sys-alert').addEventListener(t, ev => ev.stopPropagation());
 
 stage.addEventListener('pointerdown', ev => {
-  if (ev.button !== 0 || S.mode === 'detecting' || ev.target.closest('button, a, code')) return;
+  if (ev.isPrimary === false || ev.button !== 0 || S.mode === 'detecting' || ev.target.closest('button, a, code')) return;
   if (viewOnly()) return;
   if (guarded()) { nudgeGuard(); return; }
   const p = toPoints(ev.clientX, ev.clientY);
@@ -349,8 +388,12 @@ typeEl.addEventListener('keydown', ev => { if (ev.key === 'Enter' && !ev.isCompo
  * 实时画面
  * ================================================================ */
 function cancelGestures() {
-  down = null; W.on = false; W.pend = { x:0, y:0 };
+  const pointerId = down?.pointerId;
+  down = null;
+  if (pointerId != null && stage.hasPointerCapture?.(pointerId)) stage.releasePointerCapture(pointerId);
+  W.on = false; W.pend = { x:0, y:0 };
   clearTimeout(W.idle); cancelAnimationFrame(W.raf);
+  clearTimeout(T.moveTimer); T.moveTimer = 0;
   T.q = T.q.filter(e => e.phase === 'up');
   fingerUp(T.last);
   hideHoverDot();

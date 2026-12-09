@@ -33,7 +33,7 @@
 //!    `screen::LiveScreen`.
 
 use super::*;
-use crate::interaction::{Pointer, pointer_command};
+use crate::interaction::safety::{Event as InputEvent, Geometry, Interaction, Status};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,6 +220,14 @@ pub struct DeviceSession {
     pub frame: Memo<Frame>,
     /// An action (manual, chat, setup) is in flight for this session.
     pub busy: RwSignal<bool>,
+    pub input: RwSignal<Interaction>,
+    pub input_mode: RwSignal<String>,
+    pub frame_at: RwSignal<Option<f64>>,
+    pub frame_cutoff: RwSignal<f64>,
+    pub reconcile_after: RwSignal<Option<f64>>,
+    input_capture: StoredValue<Option<(JsValue, i32)>, LocalStorage>,
+    input_geometry: StoredValue<Option<Geometry>, LocalStorage>,
+    geometry_revision: StoredValue<u64, LocalStorage>,
     still: RwSignal<Option<Still>>,
     stream: RwSignal<String>,
     /// The page-local live screen's rate, as `"3.2 帧/秒"` (HarmonyOS reports it; empty otherwise)
@@ -323,6 +331,14 @@ impl DeviceSession {
             info,
             frame,
             busy,
+            input: RwSignal::new(Interaction { stale: true, ..Interaction::default() }),
+            input_mode: RwSignal::new("auto".into()),
+            frame_at: RwSignal::new(None),
+            frame_cutoff: RwSignal::new(0.0),
+            reconcile_after: RwSignal::new(None),
+            input_capture: StoredValue::new_local(None),
+            input_geometry: StoredValue::new_local(None),
+            geometry_revision: StoredValue::new_local(0),
             still,
             stream,
             live_rate,
@@ -337,6 +353,36 @@ impl DeviceSession {
             view.set(value_from_js(subscription.snapshot()));
             JsValue::UNDEFINED
         }));
+        let previous = StoredValue::new_local((String::new(), Value::Null, false));
+        Effect::new(move |_| {
+            let current = (
+                device.session.with(|s| string(s, "id")),
+                device.session.with(|s| {
+                    value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
+                }),
+                device.can_control(),
+            );
+            let old = previous.get_value();
+            if current != old {
+                device.cancel_input("连接或控制权改变");
+                if current.0 != old.0 {
+                    device.input_geometry.set_value(None);
+                    device.geometry_revision.update_value(|revision| *revision += 1);
+                    device.input.update(|s| {
+                        s.active = None;
+                        s.queue.clear();
+                        s.flight = None;
+                        s.overlays.clear();
+                        s.stale = true;
+                    });
+                }
+                if current.0 != old.0 || current.1 != old.1 || !current.2 {
+                    device.frame_at.set(None);
+                    device.frame_cutoff.set(now());
+                }
+                previous.set_value(current);
+            }
+        });
         device.watch();
         device
     }
@@ -352,6 +398,21 @@ impl DeviceSession {
         if !message.is_empty() {
             (self.report.get_value())(message);
         }
+    }
+    pub fn geometry_generation(self) -> u64 {
+        self.geometry_revision.get_value()
+    }
+    pub fn bind_geometry(self, mut geometry: Geometry) -> Geometry {
+        geometry.generation = 0;
+        if self.input_geometry.get_value() != Some(geometry) {
+            if self.input_geometry.get_value().is_some() {
+                self.cancel_input("画面几何改变");
+            }
+            self.geometry_revision.update_value(|revision| *revision += 1);
+            self.input_geometry.set_value(Some(geometry));
+        }
+        geometry.generation = self.geometry_generation();
+        geometry
     }
     pub fn session_id(self) -> String {
         self.session.with_untracked(|s| string(s, "id"))
@@ -373,7 +434,13 @@ impl DeviceSession {
         })
     }
     pub fn can_control(self) -> bool {
-        self.ready() && !self.task_running()
+        self.ready()
+            && !self.task_running()
+            && self.session.with(|s| {
+                s["mcpActivity"]["control"]["phase"]
+                    .as_str()
+                    .is_none_or(|phase| matches!(phase, "ActorOwned" | "HumanOwned"))
+            })
     }
     pub fn live(self) -> bool {
         matches!(self.frame.get(), Frame::Stream(_))
@@ -442,48 +509,97 @@ impl DeviceSession {
         let _ = self.client().disconnect();
     }
 
-    pub async fn tap(self, x: f64, y: f64) -> Result<(), String> {
-        self.command("iphone_tap", value!({"x": x, "y": y})).await
+    /// Single-flight discrete queue. The gateway/host owns any physical contact and its cleanup.
+    pub fn input_event(self, event: InputEvent) {
+        if matches!(event, InputEvent::Move { .. }) {
+            // Classification sees every sample; the 20ms frame tick publishes the latest overlay.
+            self.input.update_untracked(|s| s.apply(event));
+        } else {
+            self.input.update(|s| s.apply(event));
+        }
+        if self.input.with_untracked(|s| s.active.is_none()) {
+            self.release_capture();
+        }
     }
-    pub async fn long_press(self, x: f64, y: f64, seconds: f64) -> Result<(), String> {
-        self.command("iphone_long_press", value!({"x": x, "y": y, "seconds": seconds})).await
+    pub fn remember_capture(self, target: JsValue, id: i32) {
+        self.input_capture.set_value(Some((target, id)));
     }
-    pub async fn swipe(self, from: (f64, f64), to: (f64, f64), seconds: f64) -> Result<(), String> {
-        self.command(
-            "iphone_swipe",
-            value!({"from_x": from.0, "from_y": from.1, "to_x": to.0, "to_y": to.1, "seconds": seconds}),
-        )
-        .await
+    pub fn release_capture(self) {
+        let capture = self.input_capture.get_value();
+        self.input_capture.set_value(None);
+        if let Some((target, id)) = capture {
+            let _ = call(&target, "releasePointerCapture", &[id.into()]);
+        }
     }
-    /// Tap, long-press or swipe, classified from a pointer down/up pair.
-    pub async fn gesture(self, start: Pointer, end: Pointer) -> Result<(), String> {
-        let Some(command) = pointer_command(start, end) else {
-            return Ok(());
+    pub fn cancel_input(self, reason: &str) {
+        if self.input.with_untracked(|s| s.active.is_some() || !s.queue.is_empty() || s.flight.is_some()) {
+            self.input.update(|s| s.cancel(now(), reason));
+        }
+        self.release_capture();
+    }
+    pub fn pump_input(self) {
+        if self.busy.get_untracked() || !untrack(|| self.can_control()) {
+            return;
+        }
+        let op = self.input.with_untracked(|s| {
+            if s.flight.is_some() || s.blocked || s.stale { None } else { s.queue.first().cloned() }
+        });
+        let Some(op) = op else {
+            return;
         };
-        let done = self.send_gesture(&command).await;
-        // Android refuses coordinates from before the screen turned (nothing was sent): the live view already shows
-        // the turned screen, so a screenshot updates the coordinates and the gesture goes again
-        let turned = |e: &String| e.contains("方向或尺寸已变化") || e.contains("screen turned");
-        match done {
-            Err(e)
-                if turned(&e)
-                    && self.platform.get_untracked() == Some(Platform::Android)
-                    && self.stream.with_untracked(|u| u == LOCAL_LIVE) =>
-            {
-                self.screenshot().await?;
-                self.send_gesture(&command).await
-            }
-            other => other,
+        self.input_event(InputEvent::Dispatch { now: now() });
+        if self.input.with_untracked(|s| s.flight.as_ref().is_none_or(|f| f.id != op.id)) {
+            return;
         }
-    }
-    async fn send_gesture(self, command: &Value) -> Result<(), String> {
-        let args = &command["args"];
-        let n = |key: &str| args[key].as_f64().unwrap_or_default();
-        match command["tool"].as_str() {
-            Some("iphone_tap") => self.tap(n("x"), n("y")).await,
-            Some("iphone_long_press") => self.long_press(n("x"), n("y"), n("seconds")).await,
-            _ => self.swipe((n("from_x"), n("from_y")), (n("to_x"), n("to_y")), n("seconds")).await,
-        }
+        let session = self.session_id();
+        let control = self.session.with_untracked(|s| {
+            value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
+        });
+        spawn_local(async move {
+            self.run(move |client| {
+                if !self.is_current(&session)
+                    || !untrack(|| self.can_control())
+                    || self.session.with_untracked(|s| {
+                        value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
+                            != control
+                    })
+                    || self.input.with_untracked(|s| s.stale || s.blocked)
+                    || op.geometry.generation != self.geometry_generation()
+                {
+                    self.input_event(InputEvent::Reply { now: now(), id: op.id, status: Status::NotSent });
+                    return Promise::resolve(&JsValue::UNDEFINED);
+                }
+                let pending = client
+                    .command(op.command["tool"].as_str().unwrap_or_default().into(), json(op.command["args"].clone()));
+                future_to_promise(async move {
+                    let result = resolved(pending.into()).await;
+                    let status = match result.as_ref() {
+                        Ok(v) => crate::interaction::safety::receipt(&value_from_js(v.clone())),
+                        // A transport error after dispatch is never proof of NotSent.
+                        Err(e) => match text(e, "delivery").as_str() {
+                            "not_sent" => Status::NotSent,
+                            "sent" => Status::Sent,
+                            _ => Status::Unknown,
+                        },
+                    };
+                    self.input_event(InputEvent::Reply { now: now(), id: op.id, status });
+                    if status == Status::Unknown {
+                        self.report("操作结果未知，先核对；不会自动重试".into());
+                    }
+                    if status == Status::NotSent {
+                        self.report("操作未发送".into());
+                    }
+                    if status == Status::Sent
+                        && self.is_current(&session)
+                        && self.stream.with_untracked(|u| u != LOCAL_LIVE)
+                    {
+                        self.capture(session);
+                    }
+                    Ok(JsValue::UNDEFINED)
+                })
+            })
+            .await;
+        });
     }
     pub async fn press(self, button: Button) -> Result<(), String> {
         self.command("iphone_press_button", value!({"button": button.id()})).await
@@ -599,6 +715,8 @@ impl DeviceSession {
 
     /// Drop the shown frame and any image load still in flight.
     fn clear_frame(self) {
+        self.cancel_input("连接或画面已清除");
+        self.frame_at.set(None);
         self.frame_generation.update_value(|g| *g += 1);
         self.stream.set(String::new());
         if let Some(old) = self.still.get_untracked() {
@@ -625,6 +743,14 @@ impl DeviceSession {
         }
         self.frame_generation.update_value(|g| *g += 1);
         let generation = self.frame_generation.get_value();
+        let old_stamp = self.still.with_untracked(|s| s.as_ref().map(|s| s.meta["capturedAt"].clone()));
+        let received_at = if meta["frameFresh"] == false {
+            -1.0e12
+        } else if old_stamp.as_ref().is_some_and(|stamp| !stamp.is_null() && stamp == &meta["capturedAt"]) {
+            self.frame_at.get_untracked().unwrap_or(-1.0e12)
+        } else {
+            meta["localRequestedAt"].as_f64().unwrap_or_else(now) - meta["frameAgeMs"].as_f64().unwrap_or(0.0)
+        };
         let session_id = session_id.to_string();
         let blob = self.lean_screen(&session_id).then(|| self.client().screen_image());
         spawn_local(async move {
@@ -654,6 +780,7 @@ impl DeviceSession {
                 revoke(&old.src);
             }
             self.still.set(Some(Still { src, meta }));
+            self.frame_at.set(Some(received_at));
         });
     }
     /// Fire-and-forget capture used by the automatic refresh paths.
@@ -810,9 +937,14 @@ impl DeviceSession {
             );
             poll_stop.set_value(stop);
         });
-        let close = callback(move |_| {
-            self.disconnect();
-            stop_polling();
+        let close = callback(move |event| {
+            self.cancel_input("pagehide");
+            // A persisted page is suspended in BFCache, not leaving the session forever.
+            // Keep its picture/session for pageshow; ordinary cancellation never tears down pixels.
+            if !truth(&get(&event, "persisted")) {
+                self.disconnect();
+                stop_polling();
+            }
             JsValue::UNDEFINED
         });
         let _ = call(&global(), "addEventListener", &["pagehide".into(), close]);

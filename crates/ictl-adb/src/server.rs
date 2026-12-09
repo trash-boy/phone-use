@@ -172,24 +172,57 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             for (requests, reply) in script {
-                let (mut s, _) = listener.accept().await.unwrap();
-                for want in requests {
-                    let mut len = [0u8; 4];
-                    s.read_exact(&mut len).await.unwrap();
-                    let len = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
-                    let mut body = vec![0u8; len];
-                    s.read_exact(&mut body).await.unwrap();
-                    assert_eq!(String::from_utf8(body).unwrap(), want);
-                    if want.contains("missing") {
-                        s.write_all(b"FAIL0010device not found").await.unwrap();
-                        return;
+                'connection: loop {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    for want in &requests {
+                        let frame = tokio::time::timeout(Duration::from_millis(500), async {
+                            let mut len = [0u8; 4];
+                            s.read_exact(&mut len).await.ok()?;
+                            if !len.iter().all(u8::is_ascii_hexdigit) {
+                                return None;
+                            }
+                            let len = usize::from_str_radix(std::str::from_utf8(&len).ok()?, 16).ok()?;
+                            let mut body = vec![0u8; len];
+                            s.read_exact(&mut body).await.ok()?;
+                            String::from_utf8(body).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        let Some(frame) = frame else {
+                            continue 'connection;
+                        };
+                        // Unrelated local probes must not consume the scripted connection.
+                        if !frame.starts_with("host:") && !frame.starts_with("exec:") {
+                            continue 'connection;
+                        }
+                        assert_eq!(frame, *want);
+                        if want.contains("missing") {
+                            let _ = s.write_all(b"FAIL0010device not found").await;
+                            return;
+                        }
+                        if s.write_all(b"OKAY").await.is_err() {
+                            continue 'connection;
+                        }
                     }
-                    s.write_all(b"OKAY").await.unwrap();
+                    let _ = s.write_all(&reply).await;
+                    break;
                 }
-                s.write_all(&reply).await.unwrap();
             }
         });
         AdbServer::at("127.0.0.1", port)
+    }
+
+    #[tokio::test]
+    async fn scripted_fake_survives_non_adb_tcp_probes() {
+        let server = fake(vec![(vec!["host:devices-l"], b"0000".to_vec())]).await;
+        for bytes in [b"GET / HTTP/1.1\r\nUser-Agent: persona-ports\r\n\r\n".as_slice(), b"zzzz", b"0002\xff\xff"] {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port)).await.unwrap();
+            stream.write_all(bytes).await.unwrap();
+            let mut byte = [0];
+            let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await.unwrap();
+        }
+        assert!(server.devices().await.unwrap().is_empty());
     }
 
     #[tokio::test]

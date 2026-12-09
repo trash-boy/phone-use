@@ -903,7 +903,18 @@ impl Session {
             .ok_or_else(|| ApiError::new(404, "No captured screen"))
     }
     async fn cached_preview(&self) -> Value {
-        self.latest_screen.lock().await.as_ref().map(|s| s.image.clone()).unwrap_or(Value::Null)
+        self.latest_screen
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| {
+                let mut image = s.image.clone();
+                image["frameAgeMs"] = json!(s.at.elapsed().as_millis() as u64);
+                image["frameRevision"] = json!(s.revision);
+                image["frameFresh"] = json!(s.fresh);
+                image
+            })
+            .unwrap_or(Value::Null)
     }
     async fn work(self: Arc<Self>, mut jobs: mpsc::Receiver<Job>) {
         loop {
@@ -2167,6 +2178,27 @@ mod boundary_tests {
         assert_eq!(session.fleet_card().await["ready"], false);
         assert_eq!(session.controller.get().unwrap().snapshot()["ready"], false);
         assert_eq!(session.controller.get().unwrap().snapshot()["device"]["message"], "DDI unavailable");
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn u1_cached_preview_keeps_capture_identity_age_and_staleness() {
+        let (gateway, session, sent, _dir) = fixture().await;
+        *session.latest_screen.lock().await = Some(CapturedScreen {
+            revision: 7,
+            at: Instant::now() - Duration::from_secs(6),
+            fresh: false,
+            image: json!({"capturedAt":"original-capture","deviceId":"android:fixture"}),
+            jpeg: None,
+        });
+        for _ in 0..2 {
+            let image = session.cached_preview().await;
+            assert_eq!(image["capturedAt"], "original-capture");
+            assert_eq!(image["frameRevision"], 7);
+            assert_eq!(image["frameFresh"], false);
+            assert!(image["frameAgeMs"].as_u64().unwrap() >= 6000);
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
         gateway.close().await;
     }
 

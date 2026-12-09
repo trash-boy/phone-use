@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
+pub mod safety;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Point {
     pub x: f64,
     pub y: f64,
 }
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Rect {
     pub left: f64,
     pub top: f64,
@@ -19,6 +20,9 @@ pub struct Pointer {
     pub time: f64,
 }
 pub fn to_phone_point(x: f64, y: f64, rect: Rect, width: f64, height: f64) -> Option<Point> {
+    if ![x, y, rect.left, rect.top, rect.width, rect.height, width, height].iter().all(|n| n.is_finite()) {
+        return None;
+    }
     if !(width > 0.0 && height > 0.0 && rect.width > 0.0 && rect.height > 0.0) {
         return None;
     }
@@ -34,8 +38,8 @@ pub fn pointer_command(start: Pointer, end: Pointer) -> Option<serde_json::Value
     let from = start.point?;
     let to = end.point?;
     let seconds = ((end.time - start.time) / 1000.0).clamp(0.1, 10.0);
-    Some(if (end.x - start.x).hypot(end.y - start.y) < 8.0 {
-        if seconds < 0.5 {
+    Some(if (to.x - from.x).hypot(to.y - from.y) <= 8.0 {
+        if seconds < 0.5 || (to.x - from.x).hypot(to.y - from.y) > 6.0 {
             serde_json::json!({"tool":"iphone_tap","args":from})
         } else {
             serde_json::json!({"tool":"iphone_long_press","args":{"x":from.x,"y":from.y,"seconds":seconds}})

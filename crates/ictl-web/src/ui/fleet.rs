@@ -111,6 +111,8 @@ struct Fleet {
     frames: RwSignal<HashMap<String, (String, u64)>>,
     notice: RwSignal<Option<(bool, String)>>,
     sending: RwSignal<bool>,
+    updated_at: RwSignal<f64>,
+    clock: RwSignal<f64>,
 }
 
 impl Fleet {
@@ -128,10 +130,12 @@ impl Fleet {
     }
 
     async fn refresh(self) {
+        self.clock.set(now());
         let token = self.token.get_untracked();
         if token.is_empty() {
             return;
         }
+        let requested_at = now();
         match api(&token, "GET", "/api/fleet", None).await {
             Ok(fleet) => {
                 let devices = fleet["devices"].as_array().cloned().unwrap_or_default();
@@ -157,6 +161,7 @@ impl Fleet {
                         crate::fleet::needs_frame(Some(revision), downloaded).then(|| (id.to_owned(), revision))
                     })
                     .collect();
+                self.updated_at.set(requested_at);
                 self.devices.set(devices);
                 self.error.set(String::new());
                 for (id, revision) in stale {
@@ -256,11 +261,19 @@ pub fn FleetApp() -> impl IntoView {
         frames: RwSignal::new(HashMap::new()),
         notice: RwSignal::new(None),
         sending: RwSignal::new(false),
+        updated_at: RwSignal::new(0.0),
+        clock: RwSignal::new(now()),
     };
     spawn_local(async move {
         loop {
             f.refresh().await;
             wasmtimer::tokio::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+        }
+    });
+    spawn_local(async move {
+        loop {
+            f.clock.set(now());
+            wasmtimer::tokio::sleep(std::time::Duration::from_millis(250)).await;
         }
     });
     view! {
@@ -456,6 +469,11 @@ fn DeviceCard(f: Fleet, id: String) -> impl IntoView {
     view! {
         <article class="fleet-card" class:selected=selected class:offline=move || !ready()>
             <div class="fleet-frame">
+                <Show when=move || !f.error.with(String::is_empty) || !ready() || device.with(|d| {
+                    d["frameAgeMs"].as_f64().is_none_or(|age| age + f.clock.get() - f.updated_at.get() > 5000.0)
+                })>
+                    <span class="frame-stale" role="status">"过期 · 缓存画面"</span>
+                </Show>
                 {move || match frame() {
                     Some(url) => view! { <img src=url alt="手机画面" /> }.into_any(),
                     None => view! { <div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div> }.into_any(),

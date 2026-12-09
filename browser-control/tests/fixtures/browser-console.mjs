@@ -30,6 +30,7 @@ const fixture = (window.fixture = {
     deviceId: UID,
     imageBase64: canvas.toDataURL("image/jpeg").split(",")[1],
     caption: "Explicit fixture",
+    coordinateMapping: {offsetX:0,offsetY:0,scaleX:1,scaleY:1},
     timings: { screenshotMs: 123 },
     elementsError: "Fixture tree unavailable",
   },
@@ -150,10 +151,10 @@ const fetchImpl = async (url, options = {}) => {
       fixture.heldCommand = url;
       return new Promise(
         (resolve) =>
-          (releaseCommand = () => resolve(reply({ kind: "text", text: "{}" }))),
+          (releaseCommand = () => resolve(reply(fixture.commandReply || { kind: "text", text: "{}" }))),
       );
     }
-    return reply({ kind: "text", text: "{}" });
+    return reply(fixture.commandReply || { kind: "text", text: "{}" });
   }
   if (url.endsWith("/setup/input")) return reply({});
   if (url.endsWith("/setup")) {

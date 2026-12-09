@@ -179,3 +179,101 @@ test('a read-only page sends no finger and says so once in a while', () => {
   touchWarm();
   assert.equal(sent.length, 1);
 });
+
+function touchHarness(extra = {}) {
+  const clock = { time: 0, jobs: new Map(), seq: 0 }, sent = [], notices = [];
+  const context = { ...common, performance: { now: () => clock.time },
+    S: { display: { id: 'old-view' }, udid: 'old-device' },
+    T: { q: [], busy: false, on: true, gesture: 1, last: { x: 10, y: 20 } },
+    W: { on: false, pend: {}, idle: 0, raf: 0 }, down: { pointerId: 1 },
+    stage: {}, hoverDot: null, alertQuiet: noop, hideHoverDot: noop, loadInfo: noop,
+    clearInterval: noop, setInterval: () => 1, cancelAnimationFrame: noop,
+    setTimeout: (fn, ms) => { const id = ++clock.seq; clock.jobs.set(id, { fn, at: clock.time + ms }); return id; },
+    clearTimeout: id => clock.jobs.delete(id), show: text => notices.push(text),
+    api: async (_url, body, device) => { sent.push([body.phase, device, body.view]); return { ok: true }; }, ...extra };
+  const names = ['touchSend', 'touchPump', 'fingerDown', 'fingerMove', 'fingerUp', 'cancelGestures'];
+  const sources = names.map(name => {
+    const first = html.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]+`, 'm'))[0];
+    return first.endsWith('}') ? first : html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'))[0];
+  });
+  const api = runInNewContext(sources.join('\n') + '\n({' + names.join(',') + '})', context);
+  return { ...api, context, clock, sent, notices, async advance(ms) {
+    clock.time += ms;
+    for (const [id, job] of [...clock.jobs]) if (job.at <= clock.time) { clock.jobs.delete(id); job.fn(); }
+    await new Promise(resolve => setImmediate(resolve));
+  } };
+}
+
+test('1000Hz viewer moves remain latest-only and throttle at 50Hz; Up bypasses the throttle', async () => {
+  const h = touchHarness();
+  for (let i = 0; i < 1000; i++) h.touchSend('move', { x: i, y: 1 });
+  assert.equal(h.context.T.q.length, 1);
+  assert.equal(h.sent.length, 0);
+  await h.advance(20); assert.equal(h.sent.length, 1);
+  h.touchSend('move', { x: 1000, y: 1 });
+  await h.advance(1); assert.equal(h.sent.length, 1);
+  h.fingerUp({ x: 1000, y: 1 });
+  await h.advance(0);
+  assert.deepEqual(h.sent.map(s => s[0]), ['move', 'up']);
+  assert.equal(h.context.T.q.length, 0);
+});
+test('viewer discrete Down buffer caps at four and cancels to the original contact after view/device changes', async () => {
+  const h = touchHarness(); h.context.T.busy = true;
+  for (let i = 0; i < 5; i++) { h.context.T.gesture++; h.touchSend('down', { x: 1, y: 1 }); }
+  assert.equal(h.context.T.q.length, 4); assert.match(h.notices.at(-1), /上限/);
+  h.context.T.contact = { gesture: 1, device: 'old-device', view: 'old-view', epoch: 1 };
+  h.context.T.on = true; h.context.S.udid = 'new-device'; h.context.S.display.id = 'new-view';
+  h.cancelGestures(); assert.equal(h.context.T.q.length, 1);
+  h.context.T.busy = false; await h.touchPump();
+  assert.deepEqual(h.sent, [['up', 'old-device', 'old-view']]);
+});
+test('viewer unknown release clears ordinary input and blocks new Down', async () => {
+  const h = touchHarness({ api: async () => ({ ok: false }) });
+  h.context.T.q.push({ phase: 'up', gesture: 1, epoch: 1 }, { phase: 'down', gesture: 2, epoch: 1 });
+  await h.touchPump(); assert.equal(h.context.T.releaseUnknown, true);
+  assert.equal(h.context.T.q.length, 0);
+  assert.equal(h.fingerDown({ x: 1, y: 1 }), null);
+  assert.match(h.notices.at(-1), /未知/);
+});
+
+test('viewer feed disconnect releases the original contact before advancing the feed epoch', async () => {
+  const h = touchHarness({ S: { stream: 'ok', elements: [], elState: 'ok' }, firstFrameTimer: 0,
+    stopMjpegTurn: noop, stopVideo: noop, cv: {}, live: { style: {}, removeAttribute: noop }, marks: { replaceChildren: noop },
+    applyZoom: noop, showStageNote: noop, renderChips: noop, renderElements: noop, retryTimer: 0 });
+  h.context.T.contact = { gesture: 1, device: 'original-device', view: 'original-view', epoch: 1 };
+  const {feedError} = handlers(['feedError'], { ...h.context, cancelGestures: h.cancelGestures });
+  feedError(); await h.advance(0);
+  assert.deepEqual(h.sent, [['up', 'original-device', 'original-view']]);
+  assert.equal(h.context.T.on, false);
+});
+test('viewer task control revocation clears buffered Down and releases the active contact', async () => {
+  const h = touchHarness({ guarded: () => true, $$: () => [], $: () => ({}),
+    S: { mode: 'live', udid: 'old-device', display: { id: 'old-view' }, devices: [] },
+    typeEl: {}, deviceEl: {}, pickerSync: { device: noop }, activeTask: () => null });
+  h.context.T.busy = true;
+  h.context.T.q.push({ phase: 'down', gesture: 2 });
+  const {renderManual} = handlers(['renderManual'], { ...h.context, cancelGestures: h.cancelGestures });
+  renderManual(); assert.equal(h.context.T.q.length, 1); assert.equal(h.context.T.q[0].phase, 'up');
+  h.context.T.busy = false; await h.touchPump();
+  assert.deepEqual(h.sent.map(e => e[0]), ['up']);
+});
+test('viewer read-only revocation cancels an already pressed contact while cleanup remains allowed', async () => {
+  const h = touchHarness({ document: { documentElement: { toggleAttribute: noop } }, $: () => ({}),
+    frame: { toggleAttribute: noop, dataset: {} }, feedId: '', loadDeviceState: noop,
+    S: { mode: 'live', udid: 'old-device', display: { id: 'old-view' }, devices: [] } });
+  const {applyInfo} = handlers(['applyInfo'], { ...h.context, cancelGestures: h.cancelGestures });
+  applyInfo({udid:'old-device',display:{id:'old-view'},login:{role:'view',name:'viewer'}});
+  await h.advance(0);
+  assert.equal(h.context.S.readOnly, true);
+  assert.deepEqual(h.sent.map(e => e[0]), ['up']);
+});
+
+test('expired unsent viewer Down cannot be followed by keepalive Move or an unnecessary Up', async () => {
+  const h = touchHarness();
+  h.context.T.q.push({phase:'down',gesture:1,epoch:1,queued:0}, {phase:'move',gesture:1,epoch:1,queued:0}, {phase:'up',gesture:1,epoch:1,queued:0});
+  h.clock.time = 251;
+  await h.touchPump(); h.fingerMove({x:1,y:2}); await h.advance(100);
+  assert.equal(h.context.T.on, false);
+  assert.deepEqual(h.sent, []);
+  assert.match(h.notices.at(-1), /250ms/);
+});
