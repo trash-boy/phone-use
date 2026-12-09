@@ -19,7 +19,8 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
     });
     let respond = move |approved: bool| {
         let id = takeover.with_untracked(|t| string(t, "id"));
-        if id.is_empty() || submitting.get_untracked() {
+        if id.is_empty() || submitting.get_untracked() || c.device.recovery_review.get_untracked() || !c.device.ready()
+        {
             return;
         }
         let text = note.get_untracked().trim().to_string();
@@ -38,7 +39,7 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
     };
     view! {
         <Show when=move || !takeover.with(Value::is_null)>
-            <section class="takeover" role="alert" aria-labelledby="takeover-title">
+            <section class="takeover" role="status" aria-live="polite" aria-atomic="true" tabindex="-1" aria-labelledby="takeover-title">
                 <div class="takeover-text">
                     <span class="badge warn">"外部 AI 请求人工接管"</span>
                     <h2 id="takeover-title">{move || takeover.with(|t| string(t, "reason"))}</h2>
@@ -61,7 +62,7 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
                         disabled=move || submitting.get()
                         on:input=move |e| note.set(event_target_value(&e))
                     />
-                    <button class="button primary" type="submit" disabled=move || submitting.get()>
+                    <button class="button primary" type="submit" disabled=move || submitting.get() || c.device.recovery_review.get() || !c.device.ready()>
                         "已完成，交回给 AI"
                     </button>
                     <button class="button secondary" type="button" disabled=move || submitting.get() on:click=move |_| respond(false)>
@@ -88,10 +89,14 @@ fn status_label(status: &str) -> String {
 pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> impl IntoView {
     let events = Memo::new(move |_| {
         c.device.session.with(|s| {
-            s["mcpActivity"]["events"]
-                .as_array()
-                .map(|events| events.iter().rev().take(30).cloned().collect::<Vec<_>>())
-                .unwrap_or_default()
+            keyed_rows(
+                "mcp:log",
+                &[s["id"].as_str().unwrap_or_default()],
+                s["mcpActivity"]["events"]
+                    .as_array()
+                    .map(|events| events.iter().rev().take(30).cloned().collect())
+                    .unwrap_or_default(),
+            )
         })
     });
     view! {
@@ -102,7 +107,7 @@ pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> imp
                     class="button secondary small"
                     on:click=move |_| {
                         if let Some(dialog) = dialog.get() {
-                            let _ = dialog.show_modal();
+                            open_dialog(&dialog.into());
                         }
                     }
                 >
@@ -119,26 +124,18 @@ pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> imp
                     </div>
                 }
             >
-                <ol class="mcp-list">
-                    <For
-                        each=move || events.get()
-                        key=|event| format!("{}-{}", event["id"], event["status"])
-                        children=move |event| {
-                            let status = string(&event, "status");
-                            let error = string(&event, "error");
-                            let duration = event["durationMs"].as_u64().map(|ms| format!(" · {ms} ms")).unwrap_or_default();
-                            view! {
-                                <li class="mcp-item">
-                                    <span class=format!("mcp-status {status}")>{status_label(&status)}</span>
-                                    <div>
-                                        <strong>{string(&event, "summary")}</strong>
-                                        <span class="mcp-meta"><code>{string(&event, "tool")}</code>{duration}</span>
-                                        {(!error.is_empty()).then(|| view! { <p class="mcp-error">{error}</p> })}
-                                    </div>
-                                </li>
-                            }
-                        }
-                    />
+                <ol class="mcp-list" role="log" aria-live="polite" data-reading-direction="newest" data-reading-key=move || c.device.info.with(|i| if i.device_id.is_empty() { String::new() } else { format!("{}/mcp",i.device_id) })>
+                    <For each={move || events.get().into_iter().map(|e| string(&e,"_key")).collect::<Vec<_>>()} key=|id| id.clone() children=move |id| {
+                        let row_id=id.clone();
+                        let event=Memo::new(move |_| events.with(|es| es.iter().find(|e| e["_key"]==row_id).cloned().unwrap_or(Value::Null)));
+                        view! { <li class="mcp-item" data-item-key=id>
+                            <span class=move || format!("mcp-status {}",event.with(|e| string(e,"status")))>{move || status_label(&event.with(|e| string(e,"status")))}</span>
+                            <div><strong>{move || event.with(|e| string(e,"summary"))}</strong>
+                                <span class="mcp-meta"><code>{move || event.with(|e| string(e,"tool"))}</code>{move || event.with(|e| e["durationMs"].as_u64().map(|ms| format!(" · {ms} ms")).unwrap_or_default())}</span>
+                                <p class="mcp-error">{move || event.with(|e| string(e,"error"))}</p>
+                            </div>
+                        </li> }
+                    } />
                 </ol>
             </Show>
         </section>
@@ -191,7 +188,7 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
             <header class="dialog-header">
                 <h2 id="connect-ai-title">"连接外部 AI"</h2>
                 <form method="dialog">
-                    <button class="icon-button" aria-label="关闭" type="submit"><Icon name="close" /></button>
+                    <button class="icon-button" aria-label="关闭" autofocus type="submit"><Icon name="close" /></button>
                 </form>
             </header>
             <p class="muted">

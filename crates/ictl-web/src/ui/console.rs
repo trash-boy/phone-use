@@ -98,6 +98,7 @@ impl Console {
             toasts,
             next_toast,
         };
+        watch_principal(console.token, Some(device));
         console.watch_config();
         console.watch_build();
         console
@@ -146,6 +147,7 @@ impl Console {
     }
     /// Connect a phone with the current token. Call from the click handler.
     pub fn connect(self, platform: Platform) {
+        self.device.recovery_visible.set(true);
         let pending = self.device.connect(platform, self.token.get_untracked(), self.base.get_untracked());
         spawn_local(async move {
             // The client reports its own failures in `view.error` (LinkState::Error).
@@ -180,7 +182,7 @@ impl Console {
     }
     pub fn confirm(self, approved: bool) {
         let task = self.device.task.get_untracked();
-        if task["confirmation"].is_null() {
+        if task["confirmation"].is_null() || self.device.recovery_review.get_untracked() || !self.device.ready() {
             return;
         }
         spawn_local(self.device.run(move |client| {

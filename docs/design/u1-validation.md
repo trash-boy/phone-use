@@ -66,3 +66,56 @@ Fake TCP 巡检还发现 ictl-adb scripted server 有同类 hex unwrap，已改�
 - U1 三项测试使用手机尺寸，覆盖 Pending、Unknown 提示和旧帧标记时的无横向溢出。控制区/select 可收缩、提示可换行、空提示不占行，SVG 明确裁剪至 viewport；原手机布局测试等待默认 flex-basis 动画实际到达 58%/30%，保留可用画面高度、面板边界、无横向溢出与展开位置全部断言。
 
 修订后的 Chrome 文件仍须维护者在沙箱外连续至少三次全过才算稳定；本地仅记录可运行的 Node/WASM、格式和 Rust 检查，不预报 Chrome 通过。
+
+## U1 PR 2：A 面状态连续性（2026-12-09）
+
+分支 `feat/u1-continuity`，未 commit。接续 PR 1；只补 §13.4 U1 的 A 面连续性，不实现 O8 逻辑会话续接、离线输入重放或 U2 键盘流。
+
+### 身份、阅读与焦点
+
+- fleet 卡片 key 为平台+稳定设备 ID，认证组件构成 principal 边界；session ID、ready、frame revision 是响应式状态。快照反序不改变已有卡片顺序，新设备追加，移除只移除对应节点；会话更新撤销旧 session 选择及帧缓存资格。相同 session 的 frame revision 不回退，过期响应不提交到新主体/已删除的 session。任务步骤、MCP 日志和合并 feed 使用稳定 ID，状态变化只更新行内内容；feed 的任务 ID 仅进入步骤身份，不进入 MCP 事件身份。
+- chat/MCP/fleet 日志使用 item ID+相对容器 offset 锚定；64 CSS px 近最新端 follow（chat 在底端，逆序日志在顶端），离开后追加、prepend、行变高不主动跳到最新，提示“新增N条”。恢复等待真实行呈现，原 ID 不在时尝试最近 20 个前驱；均不存在则安全默认，不把旧 scrollTop 套给新任务。ResizeObserver 跟踪可变行高，移除节点时解除观察；浏览器原生 overflow-anchor 关闭，避免双重补偿。
+- 屏幕保留既有稳定 aspect-ratio 容器及同一 image 节点，加载完成后绑定像素/几何；只对新像素做 80ms 淡入。新的淡入取消旧动画并接续当前透明度；reduce=0；卡片/步骤重排直接布局，无等待动画的输入锁。
+- 接管和步骤确认继续是 inline `role=status` / `aria-live=polite`，不自动换 tab、不自动聚焦/批准。现有“连接外部 AI”才是 modal：安全关闭按钮 autofocus、Tab/Shift+Tab 环绕、Escape 原生关闭，显式返回原触发元素且 preventScroll。canvas/image 可聚焦并关联“键盘归浏览器”说明；未开启全局键盘转发，聊天 IME 保护保留。
+
+### 恢复/保留契约
+
+| 场景 | 恢复内容 | 控制与任务 |
+|---|---|---|
+| 同标签刷新或重连 | 认证后按主体/设备/列表恢复锚点、tab、面板展开；只恢复存在的 item 身份 | 显示“正在重连…”→hello→能力→重新观察→“已恢复，请先核对”；新帧前禁输入，核对后仍校验服务器 owner/fence；不自动续跑 |
+| 浏览器关闭/重启 | 新会话默认无 UI 上下文；若浏览器自身恢复 sessionStorage，仅恢复同一认证主体的非秘密偏好 | 不恢复 USB/session/contact/lease/confirmation；用户重新连接、新观察、核对 |
+| 网关重启/401/404/断开 | 列表阅读锚点仍在当前 tab；旧 session 不自动复活 | 核心新建 session/epoch；旧输入不重放，L0/O8 保证未扩展 |
+| 临时请求失败/WDA readiness 丢失 | 显式等待当前阶段，保留允许的阅读位置 | 恢复计时重新开始，新观察/人工核对；前台或 online 立即只读刷新，单路一在途，不等待 30s 退避 |
+| 配额满/隐私模式/损坏或未知 schema | 丢弃无效状态，保持页面内默认行为 | 不影响取消或 fence，不从存储解锁操作 |
+| 登出/更换主体 | 清除当前主体状态/内存列表及帧；不同主体命名空间隔离 | 不恢复旧批准、选择或输入 |
+
+新状态包仅写 `sessionStorage`：schema v1、UTF-8 100KB/主体、最多 80 个列表、20 个前驱、200ms 节流；仅白名单 tab/布局/ID/offset/follow/“曾连接”布尔值。主体命名空间是 origin+会话随机盐+凭据的 SHA-256 摘要，凭据原文不入包、摘要不可用于认证；未提供服务器 principal ID 的现有协议用此隔离 UI。未新增 localStorage 偏好，也未改变原有用户主动勾选的记住 token 路径。截图/树/草稿/附言/密码/验证码、contact、批准与待发输入均不序列化。
+
+阶段测量使用本页 `performance.now()`，UI 显示从本次恢复起算的累计点：重连开始、通过 relay connected 快照核验 hello 设备身份、ready 能力/兼容快照、解码后新观察、通过本地核对与控制门后的可操作。USB chooser descriptor 另记 usbHello，**不冒充 relay hello**。旧协议 ready 不是实时触摸能力声明。新观察→可操作的核对/授权等待单列，不计技术预算；截图可看不等于任务恢复。冷 WDA/USB 授权、真实系统核对/contact 释放仍由宿主完成，不以 DOM 状态证明。
+
+### 本次自动化与未验证项
+
+| §12 条目 / 面 / 路线 | 覆盖与样本 | 结果 |
+|---|---|---|
+| V06/Q07 A，Rust 纯逻辑 | 顺序反转、新增、session/ready 改变、同 epoch 旧 revision | Pass；包含在 ictl-web 25 项单测中 |
+| C04/C06/Q08 A，Rust 纯逻辑 | 恢复阶段与 64 种证据组合；缺 hello/能力/新帧/授权或待核对均不可 actionable | Pass；仅状态证据测试 |
+| C02/C03/Q04 A，Node 纯逻辑 | 身份/前驱/失配；schema/JSON/配额/秘密白名单/非法 offset | Pass，3 项 |
+| C06/Q06 A，Node/WASM | 30s 退避前回前台/online 立即刷新；重复唤醒不重叠；清理移除监听器和计时器 | Pass；包含在 59 项 Node/WASM 契约中 |
+| V06/V07/V09/C01–C05 A，Chrome DOM | 6 个独立 page 场景：步骤节点/inline 焦点、modal Tab/Escape/返回、prepend/变高/刷新锚点、fleet 反序/换 session、转屏旧 pointerUp/reduce、隐私存储/接管 aria-live | 已编写、语法检查通过；按任务环境约束未启动 Chrome，不能记 Pass |
+| V04/C01/C02/C05 A，真实浏览器/辅助技术 | 连续 100 次变化 offset≤2px、焦点保持、动画中断≤1rAF、读屏顺序、移动布局 | 未验证 |
+| C06/§12.6 A，本地/直连/gateway/WDA | 暖恢复目标本地/直连 p95≤3s、gateway≤5s；冷 WDA、人等待单列 | 四路线 p50/p95/成功率均未验证；DOM 打点不是 SLA 达标证据 |
+| Q01–Q08 A | 保留视频失败→截图、Unknown 禁重放、fence 与旧帧拦截；本次增加主体/迟到快照隔离与恢复证据门 | 现有逻辑回归通过；离线 USB 直达 O6c、完整 durable/O8、真实释放仍按 PR 1/M6a 留待验证 |
+
+本次命令：`cargo test --locked -p ictl-web --lib`；`cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo clippy --locked -p ictl-web --target wasm32-unknown-unknown -- -D warnings`；`cargo fmt -p ictl-web -- --check`；`sh browser-control/scripts/build-wasm.sh`；`npm --prefix browser-control run build:assets`；`node --test browser-control/tests/{u1-continuity,u1-interaction,browser-client,polling,task-actions,rust-ui,wasm-runtime}.test.mjs`；`node --check browser-control/tests/browser-ui.test.mjs`。vendor 既有警告保留，未修改 vendor。
+
+维护者在可启动 Chrome 的环境运行 `npm --prefix browser-control run test:browser`，按 PR 1 的要求至少连续三次全过；补四路线恢复实测与读屏检查后再升级相应条目。当前不宣布完整 U1 或 34 项全部验收通过。
+
+## PR 2 key 身份复验修订（2026-12-09）
+
+维护者沙箱外复验：clippy、fmt、workspace Rust、viewer 55 项、Python 均通过；Node 361 项中第 39 项连续两次失败，其余 5 个新浏览器场景通过。失败暴露了消息/步骤 DOM 锚点共用原始 ID 的实现缺陷，不能仅缩小 locator 后算通过。
+
+- 新增统一纯逻辑 key 工厂，独立编码身份段，渲染 key、行查找、`data-item-key` 三处使用同一个 `_key`。消息 `chat:msg:id:<messageId>`、步骤 `chat:step:<taskId>:id:<stepId>`；旧步骤只允许稳定 domain number 回退，禁止数组索引。操作卡片按 task+前序会话边界标识，首步前插/重排不更换父卡片、不重建已有步骤。
+- MCP 生产协议的 ID 是 session 内的 **u64**；修复原字符串读取将数字 ID 变成空字符串的问题。面板日志 `mcp:log:<sessionId>:seq:<id>`，fleet 卡片/步骤/日志、聚合 feed、overlay、toast 分别使用独立命名空间；日志包含 session，步骤包含 task 和所属设备。字符串/数字 ID 类型、实体类型、列表、任务、设备、会话及 ID 内的分隔符均不能互相别名。无可识别身份、缺少 scope 或快照内身份重复的行不以空/重复 key 渲染；设备列表也排除缺失/重复物理身份。
+- 第 39 项使用精确实体 key，覆盖同一原始 ID 同时用于消息与步骤、首步前插/步骤重排/追加、消息重排/追加、数字日志状态更新/重排/追加，并逐 key 保存/比对 DOM 引用和检查全局锚点唯一性。fleet 场景进一步覆盖两设备复用相同 task/step/log ID、卡片内部及 feed 重排/追加时节点保持、重连沿用卡片而重新建立 session 日志身份。阅读恢复场景同步采用新的消息 key。
+
+新增纯逻辑回归覆盖命名空间/类型/分隔符冲突、首步变化与分组恒常性、无效/重复身份及设备身份歧义；ictl-web 共 29 项通过。重跑 native/WASM Clippy、fmt、WASM build、前端打包及 59 项 Node/WASM 契约；Chrome 在当前沙箱未启动，等待维护者连续三次复验，不预报修订后的浏览器 Pass。

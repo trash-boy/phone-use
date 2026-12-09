@@ -126,6 +126,9 @@ async function connect(page, platform = "ios", capture = true) {
   await waitForStatus(page, "可以控制");
   if (capture && platform === "ios") {
     await page.getByRole('button', {name: '刷新屏幕', exact: true}).click();
+    await page.waitForFunction(() => document.querySelector('.phone-frame')?.dataset.frameState === 'fresh');
+    const review = page.getByRole('button', {name:'已核对新画面',exact:true});
+    if (await review.isVisible()) await review.click();
     await waitForScreenReady(page);
   }
 }
@@ -1038,4 +1041,200 @@ test('U1 expired screenshot remains visible, marked stale and cannot authorize a
   const point = await screenPoint(page);
   await page.mouse.click(point.x, point.y);
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 0);
+});
+
+test('U1 continuity: keyed steps/log updates keep nodes and inline notices never steal focus', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.locator('#task-instruction').fill('fixture');
+  await page.getByRole('button', {name:'发送',exact:true}).click();
+  const stepKey='chat:step:task:id:step';
+  const step2Key='chat:step:task:id:step-2';
+  const messageKey='chat:msg:id:step'; // Deliberately reuse the backend step ID in another entity type.
+  const groupKey='chat:operations:task:chat%3Amsg%3Aid%3Auser-task';
+  await page.locator(`[data-item-key="${stepKey}"]`).waitFor({state:'attached'});
+  await page.evaluate(() => {
+    fixture.manualConversation=true;
+    const first=fixture.state.conversation.find(m=>m.id==='step');
+    fixture.state.conversation=[
+      fixture.state.conversation.find(m=>m.id==='user-task'),
+      {...first,number:1},
+      {...first,id:'step-2',number:2,text:'second step'},
+      {id:'step',role:'assistant',kind:'message',text:'same raw ID, separate message'},
+      {id:'tail',role:'assistant',kind:'message',text:'tail'},
+    ];
+  });
+  const group=page.locator(`[data-item-key="${groupKey}"]`);
+  await group.locator('summary').click();
+  await page.locator(`[data-item-key="${step2Key}"]`).waitFor();
+  for (const key of [stepKey,step2Key,messageKey,groupKey]) assert.equal(await page.locator(`[data-item-key="${key}"]`).count(),1);
+  await page.evaluate(keys => {
+    window.keyedNodes=new Map(keys.map(key=>[key,document.querySelector(`[data-item-key="${key}"]`)]));
+    fixture.state.conversation.find(m=>m.kind==='action' && m.id==='step').state='executing';
+  },[stepKey,step2Key,messageKey,groupKey]);
+  await page.locator('#task-instruction').focus();
+  await page.waitForFunction(key => document.querySelector(`[data-item-key="${key}"] .step-state`)?.textContent.includes('操作中'),stepKey);
+  await page.evaluate(() => {
+    const rows=fixture.state.conversation;
+    const first=rows.find(m=>m.kind==='action' && m.id==='step');
+    const second=rows.find(m=>m.kind==='action' && m.id==='step-2');
+    fixture.state.conversation=[
+      rows.find(m=>m.id==='user-task'),
+      {...first,id:'step-0',number:0,text:'prepended step'},second,first,
+      {...first,id:'step-3',number:3,text:'appended step'},
+      rows.find(m=>m.id==='tail'),rows.find(m=>m.kind==='message' && m.id==='step'),
+      {id:'appended',role:'assistant',kind:'message',text:'appended message'},
+    ];
+  });
+  const stepOrder=['step-0','step-2','step','step-3'].map(id=>`chat:step:task:id:${id}`);
+  await page.waitForFunction(keys => JSON.stringify([...document.querySelectorAll('.step-list li')].map(n=>n.dataset.itemKey))===JSON.stringify(keys),stepOrder);
+  await page.locator('[data-item-key="chat:msg:id:appended"]').waitFor();
+  assert.equal(await group.locator('details').evaluate(n=>n.open),true,'a new first step does not replace the folded card');
+  assert.equal(await page.evaluate(() => [...keyedNodes].every(([key,node])=>node===document.querySelector(`[data-item-key="${key}"]`))),true);
+  assert.equal(await page.evaluate(() => document.activeElement.id),'task-instruction');
+  assert.equal(await page.locator('.confirmation').getAttribute('aria-live'),'polite');
+  await page.evaluate(() => { fixture.state.mcpActivity={revision:1,events:[{id:1,status:'running',tool:'iphone_screenshot',summary:'observe'},{id:2,status:'ok',tool:'iphone_screenshot',summary:'second'}],takeover:null}; });
+  await openTab(page,'MCP 活动');
+  const session=await page.evaluate(()=>fixture.state.id);
+  const logKey=`mcp:log:${session}:seq:1`, log2Key=`mcp:log:${session}:seq:2`;
+  await page.locator(`[data-item-key="${logKey}"]`).waitFor();
+  await page.locator(`[data-item-key="${log2Key}"]`).waitFor();
+  await page.evaluate(keys => {
+    window.logNodes=new Map(keys.map(key=>[key,document.querySelector(`[data-item-key="${key}"]`)]));
+    const [first,second]=fixture.state.mcpActivity.events;
+    fixture.state.mcpActivity.events=[second,{...first,status:'ok'},{...first,id:3,summary:'appended log'}];
+    fixture.state.mcpActivity.revision=2;
+  },[logKey,log2Key]);
+  await page.waitForFunction(keys => JSON.stringify([...document.querySelectorAll('.mcp-item')].map(n=>n.dataset.itemKey))===JSON.stringify(keys),[3,1,2].map(id=>`mcp:log:${session}:seq:${id}`));
+  await page.waitForFunction(key=>document.querySelector(`[data-item-key="${key}"] .mcp-status`)?.textContent==='完成',logKey);
+  assert.equal(await page.evaluate(() => [...logNodes].every(([key,node])=>node===document.querySelector(`[data-item-key="${key}"]`))),true);
+  assert.equal(await page.locator('[data-item-key]').evaluateAll(nodes=>new Set(nodes.map(n=>n.dataset.itemKey)).size===nodes.length),true,'all rendered entity namespaces are distinct');
+});
+
+test('U1 continuity: modal traps both Tab directions, Escape returns to its trigger', async t => {
+  const page = await pageFor(t);
+  const trigger = page.getByRole('button', {name:'连接外部 AI',exact:true}).first();
+  await trigger.click();
+  await page.locator('dialog[open]').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), '关闭');
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await page.evaluate(() => document.querySelector('dialog[open]').contains(document.activeElement)), true);
+  for (let i=0;i<6;i++) await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.querySelector('dialog[open]').contains(document.activeElement)), true);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => !document.querySelector('dialog[open]'));
+  assert.equal(await trigger.evaluate(n => n === document.activeElement), true);
+});
+
+test('U1 continuity: reading anchor survives prepends, height changes and refresh; reduced motion is immediate', async t => {
+  const page = await pageFor(t, true, {reducedMotion:true});
+  await connect(page);
+  await page.evaluate(() => { fixture.state.conversation = Array.from({length:60}, (_,i) => ({id:`read-${i}`,role:'user',kind:'message',text:`Line ${i}\n`.repeat(4)})); });
+  await page.locator('[data-item-key="chat:msg:id:read-59"]').waitFor();
+  const list = page.locator('.chat-messages');
+  await list.evaluate(n => { n.scrollTop = n.scrollHeight / 2; n.dispatchEvent(new Event('scroll')); });
+  await page.waitForFunction(() => document.querySelector('.chat-messages')?.dataset.readingFollow === 'false');
+  const anchor = await list.evaluate(n => { const a = [...n.querySelectorAll(':scope > [data-item-key]')].find(a => a.getBoundingClientRect().bottom > n.getBoundingClientRect().top); window.readAnchor = a; return {id:a.dataset.itemKey, offset:a.getBoundingClientRect().top-n.getBoundingClientRect().top}; });
+  await page.evaluate(() => { fixture.state.conversation.unshift({id:'prepended',role:'user',kind:'message',text:'new\n'.repeat(20)}); fixture.state.conversation[1].text += 'changed\n'.repeat(30); });
+  await page.locator('[data-item-key="chat:msg:id:prepended"]').waitFor();
+  await page.waitForFunction(a => { const n = document.querySelector(`[data-item-key="${a.id}"]`), l = document.querySelector('.chat-messages'); return Math.abs(n.getBoundingClientRect().top-l.getBoundingClientRect().top-a.offset)<=2; }, anchor);
+  assert.equal(await page.evaluate(() => readAnchor === document.querySelector(`[data-item-key="${readAnchor.dataset.itemKey}"]`)), true);
+  await page.waitForFunction(() => document.querySelector('.chat-messages')?.dataset.readingSaved === 'true');
+  await page.reload();
+  await page.locator('#access-token').waitFor();
+  await signIn(page);
+  await page.locator('[data-recovery-stage="reconnect"]').waitFor();
+  await connect(page);
+  await page.evaluate(() => { fixture.state.conversation = Array.from({length:60}, (_,i) => ({id:`read-${i}`,role:'user',kind:'message',text:`Line ${i}\n`.repeat(4)})); });
+  await page.waitForFunction(a => document.querySelector('.chat-messages')?.dataset.readingRestored === 'true' && Math.abs(document.querySelector(`[data-item-key="${a.id}"]`).getBoundingClientRect().top-document.querySelector('.chat-messages').getBoundingClientRect().top-a.offset)<=2, anchor);
+  assert.equal(await page.locator('[data-recovery-stage]').getAttribute('aria-live'), 'polite');
+  assert.equal(await page.locator('.sheet-handle').evaluate(n => getComputedStyle(n).animationDuration), '0s');
+});
+
+test('U1 continuity: fleet reorder and a new session preserve card identity and selection stays revoked', async t => {
+  const page = await browser.newPage(); t.after(() => page.close());
+  const step=(id,number,at)=>({id,number,tool:'iphone_screenshot',reason:id,state:'succeeded',startedAt:`2026-12-09T00:00:${at}Z`});
+  const log=(id,at)=>({id,tool:'iphone_screenshot',summary:`log ${id}`,status:'ok',startedAt:`2026-12-09T00:00:${at}Z`});
+  let devices = [{id:'s1',deviceId:'d1',platform:'ios',productName:'one',ready:true},{id:'s2',deviceId:'d2',platform:'ios',productName:'two',ready:true}].map(d=>({...d,
+    task:{id:'task',state:'completed',instruction:'inspect',steps:[step('step',1,'10'),step('step-2',2,'20')]},
+    mcpActivity:{events:[log(1,'05'),log(2,'06')]},
+  }));
+  await page.route('**/api/fleet', r => r.fulfill({json:{devices}}));
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token','fixture-controller'));
+  await page.goto(base + '/console');
+  await page.locator('.fleet-card').nth(1).waitFor();
+  const card=page.locator('[data-device-key="fleet:device:ios:d1"]');
+  await card.locator('.fleet-mcp summary').click();
+  await card.getByRole('checkbox').check();
+  const keys=['fleet:step:ios:d1:task:id:step','fleet:step:ios:d1:task:id:step-2',
+    'fleet:log:ios:d1:s1:seq:1','fleet:log:ios:d1:s1:seq:2',
+    'feed:step:ios:d1:task:id:step','feed:log:ios:d1:s1:seq:1'];
+  for(const key of keys) { await page.locator(`[data-item-key="${key}"]`).waitFor(); assert.equal(await page.locator(`[data-item-key="${key}"]`).count(),1); }
+  await page.evaluate(keys=>{
+    window.cards=[...document.querySelectorAll('.fleet-card')];
+    window.fleetRows=new Map(keys.map(key=>[key,document.querySelector(`[data-item-key="${key}"]`)]));
+  },keys);
+  const [first,second]=devices;
+  devices=[{...first,task:{...first.task,steps:[first.task.steps[1],step('step-3',3,'30'),step('step',1,'40')]},
+    mcpActivity:{events:[first.mcpActivity.events[1],first.mcpActivity.events[0],log(3,'50')]}},second];
+  await page.waitForFunction(expected=>JSON.stringify([...document.querySelectorAll('[data-device-key="fleet:device:ios:d1"] .fleet-steps li')].map(n=>n.dataset.itemKey))===JSON.stringify(expected),['step','step-3','step-2'].map(id=>`fleet:step:ios:d1:task:id:${id}`));
+  await page.waitForFunction(()=>document.querySelector('.fleet-feed-list li')?.dataset.itemKey==='feed:log:ios:d1:s1:seq:3');
+  await page.locator('[data-item-key="fleet:log:ios:d1:s1:seq:3"]').waitFor();
+  await page.waitForFunction(keys=>JSON.stringify([...document.querySelectorAll('[data-device-key="fleet:device:ios:d1"] .fleet-mcp li')].map(n=>n.dataset.itemKey))===JSON.stringify(keys),[3,1,2].map(id=>`fleet:log:ios:d1:s1:seq:${id}`));
+  assert.equal(await page.evaluate(()=>[...fleetRows].every(([key,node])=>node===document.querySelector(`[data-item-key="${key}"]`))),true,'card steps/logs and aggregate feed reuse each entity after reorder and append');
+  assert.equal(await page.locator('[data-item-key]').evaluateAll(nodes=>new Set(nodes.map(n=>n.dataset.itemKey)).size===nodes.length),true,'the same task/step/log IDs on two phones have distinct namespaces');
+  devices = [{...devices[1],ready:false},{...devices[0],id:'s3'}];
+  await page.waitForFunction(() => document.querySelector('[data-session-id="s3"]') && document.querySelector('[data-item-key="fleet:log:ios:d1:s3:seq:1"]'));
+  assert.equal(await page.evaluate(() => cards[0] === document.querySelector('[data-session-id="s3"]')), true);
+  assert.deepEqual(await page.locator('.fleet-card').evaluateAll(ns => ns.map(n => n.dataset.sessionId)), ['s3','s2']);
+  assert.equal(await card.getByRole('checkbox').isChecked(),false);
+  assert.equal(await page.evaluate(() => document.activeElement===cards[0].querySelector('input')),true);
+  assert.equal(await page.locator('[data-item-key="fleet:log:ios:d1:s1:seq:1"]').count(),0);
+  assert.equal(await page.evaluate(()=>fleetRows.get('fleet:log:ios:d1:s1:seq:1')===document.querySelector('[data-item-key="fleet:log:ios:d1:s3:seq:1"]')),false,'a new session cannot reuse a previous session numeric log identity');
+});
+
+test('U1 continuity: geometry commits on decoded pixels in the same container; reduced motion has no frame animation', async t => {
+  const page=await pageFor(t,true,{reducedMotion:true});
+  await connect(page);
+  await page.evaluate(() => { window.frameNode=document.querySelector('.phone-frame'); window.imageNode=document.querySelector('img.phone-screen'); });
+  const image=page.locator('img.phone-screen');
+  const box=await image.boundingBox();
+  await page.mouse.move(box.x+box.width/2,box.y+box.height/2); await page.mouse.down();
+  await page.waitForFunction(() => document.querySelector('.phone-frame')?.dataset.activePointer);
+  await page.evaluate(() => {
+    const c=document.createElement('canvas'); c.width=200;c.height=100;
+    c.getContext('2d').fillRect(0,0,200,100);
+    fixture.image.imageBase64=c.toDataURL('image/jpeg').split(',')[1]; fixture.freezeImage=true;
+  });
+  const source=await image.getAttribute('src');
+  await page.getByRole('button',{name:'刷新屏幕',exact:true}).evaluate(n=>n.click());
+  await page.waitForFunction(src => { const n=document.querySelector('img.phone-screen'); return n.src!==src && n.complete && n.naturalWidth===200 && document.querySelector('.phone-frame')?.dataset.inputState==='ready'; },source);
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => frameNode===document.querySelector('.phone-frame') && imageNode===document.querySelector('img.phone-screen')),true);
+  assert.equal(await image.evaluate(n=>n.getAnimations().length),0);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c=>c.url?.endsWith('/command')).length),0,'old pointerUp never becomes a new-geometry tap');
+  await page.locator('#task-instruction').focus();
+  await page.keyboard.type('keyboard remains in browser'); await page.keyboard.press('Escape');
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c=>c.url?.endsWith('/command')).length),0);
+});
+
+test('U1 continuity: storage contains only UI context and inline takeover keeps browser focus', async t => {
+  const page=await pageFor(t);
+  await connect(page);
+  await page.locator('#task-instruction').fill('SECRET-DRAFT-DO-NOT-STORE');
+  await page.locator('#task-instruction').focus();
+  await page.evaluate(() => { fixture.state.mcpActivity={revision:1,events:[],takeover:{id:'takeover1',reason:'Please verify'}}; });
+  await page.locator('.takeover').waitFor();
+  assert.equal(await page.evaluate(() => document.activeElement.id),'task-instruction');
+  assert.equal(await page.locator('.takeover').getAttribute('aria-live'),'polite');
+  await page.waitForFunction(() => Object.keys(sessionStorage).some(k=>k.startsWith('phone-use.ui.v1.') && JSON.parse(sessionStorage.getItem(k)).connected));
+  const stored=await page.evaluate(() => JSON.stringify({...sessionStorage}));
+  assert.equal(stored.includes('SECRET-DRAFT-DO-NOT-STORE'),false);
+  assert.equal(stored.includes('explicit-fixture-controller'),false);
+  assert.equal(stored.includes('explicit-fixture-token'),false);
+  assert.equal(stored.includes('imageBase64'),false);
+  await openTab(page,'设备');
+  await page.getByRole('button',{name:'退出登录',exact:true}).click();
+  await page.locator('#access-token').waitFor();
+  await page.waitForFunction(() => !Object.keys(sessionStorage).some(k=>k.startsWith('phone-use.ui.v1.')));
 });

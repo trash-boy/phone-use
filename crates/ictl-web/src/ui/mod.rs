@@ -26,6 +26,7 @@ mod screen;
 mod session;
 mod stage;
 
+use crate::continuity::{item_key, keyed_rows};
 use crate::{BrowserClient, actions::create_task_actions, js::*, polling::start_session_polling};
 use console::{Console, Tab};
 use icons::Icon;
@@ -34,6 +35,35 @@ use leptos::prelude::*;
 use serde_json::{Value, json as value};
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
+
+#[wasm_bindgen(module = "/src/ui/continuity.mjs")]
+extern "C" {
+    #[wasm_bindgen(js_name = startContinuity)]
+    fn start_continuity();
+    #[wasm_bindgen(js_name = setPrincipal)]
+    fn set_principal(token: &str) -> Promise;
+    #[wasm_bindgen(js_name = rememberConnection)]
+    fn remember_connection();
+    #[wasm_bindgen(js_name = openDialog)]
+    fn open_dialog(dialog: &JsValue);
+    #[wasm_bindgen(js_name = fadeFrame)]
+    fn fade_frame(image: &JsValue);
+}
+
+fn watch_principal(token: RwSignal<String>, d: Option<session::DeviceSession>) {
+    Effect::new(move |_| {
+        let token = token.get();
+        let pending = set_principal(&token);
+        spawn_local(async move {
+            if resolved(pending.into()).await.is_ok_and(|v| truth(&v))
+                && let Some(d) = d
+            {
+                d.recovery_review.set(true);
+                d.recovery_visible.set(true);
+            }
+        });
+    });
+}
 
 fn value_from_js(value: JsValue) -> Value {
     serde_wasm_bindgen::from_value(value).unwrap_or(Value::Null)
@@ -64,6 +94,7 @@ pub fn mount(options: JsValue) -> Result<(), JsValue> {
         .ok_or_else(|| error("Missing #root"))?
         .dyn_into::<web_sys::HtmlElement>()?;
     // `/console`: the fleet console (every phone, the controller token); anything else: the device workbench
+    start_continuity();
     let path = text(&get(&global(), "location"), "pathname");
     if path == "/console" || path.starts_with("/console/") {
         leptos::mount::mount_to(root, move || view! { <fleet::FleetApp /> }).forget();
@@ -89,12 +120,6 @@ fn Workspace(c: Console) -> impl IntoView {
     let d = c.device;
     let mcp_dialog = NodeRef::<leptos::html::Dialog>::new();
     let mcp_count = Memo::new(move |_| d.session.with(|s| s["mcpActivity"]["events"].as_array().map_or(0, Vec::len)));
-    // A takeover request needs the human: bring the MCP tab forward.
-    Effect::new(move |_| {
-        if d.session.with(|s| !s["mcpActivity"]["takeover"].is_null()) {
-            c.tab.set(Tab::Mcp);
-        }
-    });
     let tab_button = move |tab: Tab, label: &'static str, icon: &'static str| {
         view! {
             <button
@@ -142,7 +167,7 @@ fn Workspace(c: Console) -> impl IntoView {
                         aria-label="连接外部 AI"
                         on:click=move |_| {
                             if let Some(dialog) = mcp_dialog.get() {
-                                let _ = dialog.show_modal();
+                                open_dialog(&dialog.into());
                             }
                         }
                     >
@@ -163,6 +188,7 @@ fn Workspace(c: Console) -> impl IntoView {
                     }>"刷新页面"</button>
                 </div>
             </Show>
+            <RecoveryNotice c />
             <mcp::TakeoverBanner c />
             <main class="workspace" id="workspace" tabindex="-1">
                 <stage::Stage c />
@@ -211,7 +237,7 @@ fn tab_id(tab: Tab) -> &'static str {
 fn Toasts(c: Console) -> impl IntoView {
     view! {
         <div class="toasts" aria-live="polite">
-            <For each=move || c.toasts.get() key=|t| t.id let:toast>
+            <For each=move || c.toasts.get() key=|t| item_key("toast", &[&t.id.to_string()]) let:toast>
                 <div class="toast" class:error=toast.error role=if toast.error { "alert" } else { "status" }>
                     <Icon name=if toast.error { "info" } else { "check" } />
                     <p>{toast.text.clone()}</p>
@@ -229,5 +255,47 @@ fn Toasts(c: Console) -> impl IntoView {
                 </div>
             </For>
         </div>
+    }
+}
+
+#[component]
+fn RecoveryNotice(c: Console) -> impl IntoView {
+    let d = c.device;
+    let stage = move || {
+        crate::continuity::RecoveryEvidence {
+            connected: d.occupied() && !d.view.with(|v| v["phase"] == "selecting"),
+            hello: d.view.with(|v| v["recoveryTimings"]["hello"].is_number()),
+            capabilities: d.ready(),
+            fresh: !d.input.with(|s| s.stale),
+            review: d.recovery_review.get(),
+            authorized: d.control_available() && !d.input.with(|s| s.blocked),
+        }
+        .phase()
+        .id()
+    };
+
+    view! {
+        <Show when=move || d.recovery_visible.get()>
+            <section class="recovery-notice" role="status" aria-live="polite" aria-atomic="true"
+                data-recovery-stage=stage>
+                <span>{move || match stage() {
+                    "reconnect" => "正在重连…请连接设备；仅恢复阅读上下文",
+                    "hello" => "正在重连…等待 hello 身份",
+                    "capabilities" => "正在重连…等待能力快照",
+                    "observe" => "正在重新观察…旧画面不可操作",
+                    "review" => "已恢复，请先核对；任务不会自动续跑",
+                    _ => "新观察已核对；可操作性仍受控制权约束",
+                }}</span>
+                <small>{move || d.recovery_timing_text()}</small>
+                <Show when=move || stage() == "review" && d.recovery_review.get() && d.control_available() && !d.input.with(|s|s.blocked)>
+                    <button class="button secondary small" on:click=move |_| {
+                        if d.control_available() && !d.input.with(|s| s.stale || s.blocked)
+                            && d.frame_at.get().is_some_and(|at| at >= d.frame_cutoff.get()) {
+                            d.recovery_review.set(false);
+                        }
+                    }>"已核对新画面"</button>
+                </Show>
+            </section>
+        </Show>
     }
 }

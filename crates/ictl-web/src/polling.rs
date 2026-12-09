@@ -20,8 +20,8 @@ struct Polling {
     timers: Vec<JsValue>,
     /// Consecutive failures per loop; reset on the first success.
     failures: [u32; 2],
-    /// A loop that found the tab hidden waits for `visibilitychange` instead of a timer.
-    paused: [bool; 2],
+    in_flight: [bool; 2],
+    event_target: JsValue,
     document: JsValue,
     on_visibility: JsValue,
 }
@@ -59,7 +59,6 @@ fn later(state: Rc<RefCell<Polling>>, preview: bool) {
     }
     if state.borrow().hidden() {
         // Background tabs do not poll; `visibilitychange` resumes immediately.
-        state.borrow_mut().paused[slot(preview)] = true;
         return;
     }
     let weak = Rc::downgrade(&state);
@@ -80,6 +79,9 @@ fn later(state: Rc<RefCell<Polling>>, preview: bool) {
     state.borrow_mut().timers.push(id);
 }
 fn tick(state: Rc<RefCell<Polling>>, preview: bool) {
+    if !state.borrow().current() || state.borrow().in_flight[slot(preview)] {
+        return;
+    }
     if state.borrow().hidden() {
         // A timer that fires after the tab was hidden does not issue a request.
         later(state, preview);
@@ -93,12 +95,14 @@ fn tick(state: Rc<RefCell<Polling>>, preview: bool) {
             return;
         }
         if state.borrow().ready() {
+            state.borrow_mut().in_flight[1] = true;
             call(&client, "screen", &[])
         } else {
             later(state, preview);
             return;
         }
     } else {
+        state.borrow_mut().in_flight[0] = true;
         call(&client, "refresh", &[])
     };
     spawn_local(async move {
@@ -106,6 +110,7 @@ fn tick(state: Rc<RefCell<Polling>>, preview: bool) {
             Ok(v) => resolved(v).await,
             Err(e) => Err(e),
         };
+        state.borrow_mut().in_flight[slot(preview)] = false;
         let options = state.borrow().options.clone();
         match result {
             Ok(image) => {
@@ -132,9 +137,9 @@ fn tick(state: Rc<RefCell<Polling>>, preview: bool) {
         later(state, preview);
     });
 }
-fn listen(document: &JsValue, method: &str, listener: &JsValue) {
+fn listen(document: &JsValue, method: &str, event: &str, listener: &JsValue) {
     if get(document, method).is_function() {
-        let _ = call(document, method, &["visibilitychange".into(), listener.clone()]);
+        let _ = call(document, method, &[event.into(), listener.clone()]);
     }
 }
 #[wasm_bindgen(js_name=startSessionPolling)]
@@ -145,6 +150,10 @@ pub fn start_session_polling(client: JsValue, options: JsValue) -> JsValue {
         d if d.is_undefined() => get(&global(), "document"),
         d => d,
     };
+    let event_target = match get(&options, "eventTarget") {
+        e if e.is_undefined() => global(),
+        e => e,
+    };
     let state = Rc::new(RefCell::new(Polling {
         client,
         options,
@@ -152,25 +161,37 @@ pub fn start_session_polling(client: JsValue, options: JsValue) -> JsValue {
         stopped: false,
         timers: vec![],
         failures: [0; 2],
-        paused: [false; 2],
+        in_flight: [false; 2],
+        event_target: event_target.clone(),
         document: document.clone(),
         on_visibility: JsValue::UNDEFINED,
     }));
     let weak = Rc::downgrade(&state);
     let on_visibility = callback(move |_| {
         let Some(state) = weak.upgrade() else { return JsValue::UNDEFINED };
-        if state.borrow().stopped || state.borrow().hidden() {
+        if !state.borrow().current() || state.borrow().hidden() {
             return JsValue::UNDEFINED;
         }
-        let resume = std::mem::take(&mut state.borrow_mut().paused);
-        for (index, paused) in resume.into_iter().enumerate() {
-            if paused {
-                tick(state.clone(), index == 1);
-            }
+        let (timers, unschedule) = {
+            let mut s = state.borrow_mut();
+            let cancel = get(&s.options, "unschedule");
+            (std::mem::take(&mut s.timers), if cancel.is_function() { cancel } else { get(&global(), "clearTimeout") })
+        };
+        for timer in timers {
+            let _ = apply(&unschedule, &global(), &[timer]);
+        }
+        let client = state.borrow().client.clone();
+        if get(&client, "beginRecovery").is_function() && !state.borrow().in_flight[0] {
+            let _ = call(&client, "beginRecovery", &[]);
+        }
+        tick(state.clone(), false);
+        if truth(&get(&state.borrow().options, "screenshots")) {
+            tick(state.clone(), true);
         }
         JsValue::UNDEFINED
     });
-    listen(&document, "addEventListener", &on_visibility);
+    listen(&document, "addEventListener", "visibilitychange", &on_visibility);
+    listen(&event_target, "addEventListener", "online", &on_visibility);
     state.borrow_mut().on_visibility = on_visibility;
     tick(state.clone(), false);
     if truth(&get(&state.borrow().options, "screenshots")) {
@@ -180,10 +201,10 @@ pub fn start_session_polling(client: JsValue, options: JsValue) -> JsValue {
         let (timers, document, listener) = {
             let mut s = state.borrow_mut();
             s.stopped = true;
-            s.paused = [false; 2];
             (std::mem::take(&mut s.timers), s.document.clone(), s.on_visibility.clone())
         };
-        listen(&document, "removeEventListener", &listener);
+        listen(&document, "removeEventListener", "visibilitychange", &listener);
+        listen(&state.borrow().event_target, "removeEventListener", "online", &listener);
         let unschedule = get(&state.borrow().options, "unschedule");
         let unschedule = if unschedule.is_function() { unschedule } else { get(&global(), "clearTimeout") };
         for timer in timers {

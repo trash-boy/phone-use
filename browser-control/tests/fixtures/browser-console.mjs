@@ -67,6 +67,7 @@ const sdk = {
   closeDeviceRelayTarget: async () => {},
 };
 function recordTask() {
+  if (fixture.manualConversation) return;
   const task = fixture.state.task;
   if (!task) return;
   const conversation = fixture.state.conversation;

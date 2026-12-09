@@ -91,7 +91,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                         {move || if d.live() { "停止实时" } else { "实时画面" }}
                     </button>
                 </Show>
-                <button class="icon-button" aria-label="刷新屏幕" title="刷新屏幕" disabled=disabled on:click=refresh>
+                <button class="icon-button" aria-label="刷新屏幕" title="刷新屏幕" disabled=move || !d.ready() || d.busy.get() on:click=refresh>
                     <Icon name="refresh" />
                 </button>
             </div>
