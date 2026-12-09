@@ -224,6 +224,21 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 `PHONE_USE_LEGACY_TOOL_PARSER=1` temporarily selects the previous native MCP/model-command/daemon parser paths. Unset (default) selects the shared contract. It does not disable P0 control, cancellation, deadline or approval checks. The WASM relay uses the contract with `ictl-mcp` default features disabled; `server` isolates rmcp, HTTP and native client code. Browser rollback requires the previous page build, rather than an environment variable in the page.
 
+### M2a：Android selector/wait 实验切片
+
+`ictl-execution-core` 是设计 §3/S1 已批准的唯一新增执行 crate，只依赖 protocol、rt 和本地 future 工具。
+`DeviceBackend::snapshot` 和 `LocalFuture` 无 Send/Sync 要求，core 不 spawn、不读环境变量、不建立 socket。
+daemon 使用既有 foreign Actor 的 LocalSet；`phone-use-node` 也使用 current-thread + LocalSet；浏览器在页面线程执行同一个 `ictl-adb` 适配器。
+cx 只保存总截止时间与取消；binding、permit 和 trace 独立，delivery 在栈内累计并通过 WaitReport 返回。
+M2a 只有读取及 selector 排序，permit 是后续输入的接缝，尚未接入发送 fence，不宣称输入生命周期或 v2 已完成。
+
+默认保留旧 selector/wait。本机 daemon/node 在启动前设置 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器控制台执行
+`localStorage.setItem("PHONE_USE_ANDROID_EXECUTION_CORE", "1")` 后重连 Android，或构造 `AndroidCommands({ ..., executionCore: true })`。
+切回时先静止队列，本机移除环境变量并重启，浏览器删除同名 localStorage 项并重连；每个执行器实例固定其选择。
+精确组内应用 index，不越界回退包含组；EditText 不作为文本等待证据，显式结构等待可等待输入框。
+新路径零预算不发 I/O，消失必须完整、原始非空且可排除覆盖；多窗口尚不能排除全屏覆盖时保持 InsufficientEvidence。
+Android 真机性能基线仍未验证，阻塞默认切换；测试和未验证矩阵见 [M2a 验收记录](design/m2a-validation.md)。
+
 M1 preserves v1 execution behavior. The parsed plan retains Auto versus Explicit then-settle intent, but the existing settle executor/default remains until its platform migration; this is not full execution semantics v2. Health/capability snapshots default to Unknown, carry per-capability TTL and epoch/revision, and are consumed as complete `health_updated` snapshots. Legacy ready/state events remain readable without inventing streaming-touch support. Initial probe/TTL constants are 2/10 seconds; browser background performance is not validated yet.
 
 MCP responses append `operationId`, `trace`, `delivery` and optional `error` to structured content, preserving existing geometry, elements, delivery/readback/stage and collection fields. Native traced daemon responses use the same optional facts on the existing flat Response wire format. Every MCP call receives a new server ID; these IDs provide correlation only, not cross-call or restart idempotency. No client `_meta` or query-operation tool is required. Legacy errors retain their user-facing message but receive a content-free conservative `OPERATION_NEEDS_RECONCILIATION` envelope; no message substring grants a retry. Runtime relay logs record lengths, durations, IDs and fixed error codes, never SDK error/timing strings or argument contents.

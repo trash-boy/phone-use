@@ -23,6 +23,8 @@ serde_json.workspace = true
 ictl-protocol.workspace = true
 ictl-l10n.workspace = true
 ictl-rt.workspace = true
+ictl-execution-core.workspace = true
+quick-xml.workspace = true
 tokio = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 

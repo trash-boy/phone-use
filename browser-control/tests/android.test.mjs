@@ -4,6 +4,51 @@ import { AndroidCommands, androidUID, inputViewport, quote } from "../web/androi
 import { AndroidRelay, encodeFrame, decodeFrame } from "../web/android/relay.mjs";
 import { encodeFrame as nodeEncode, decodeFrame as nodeDecode } from "./support/relay-protocol.mjs";
 import { BrowserClient } from "../web/client.mjs";
+import { readFileSync } from "node:fs";
+const m2aCases = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2a.json", import.meta.url), "utf8"));
+for (const scenario of m2aCases) test(`M2a shared native/WASM: ${scenario.name}`, async () => {
+  const outputs = [];
+  for (const executionCore of [false, true]) {
+    const { adapter, state, shell } = fixture({ executionCore });
+    state.tree = () => scenario.xml;
+    if (scenario.noViewport) state.screen = "";
+    const response = await adapter.execute(scenario.request, signal(), "en");
+    outputs.push(response);
+    if (executionCore || scenario.parity) {
+      assert.equal(response.kind, scenario.kind);
+      if (scenario.text) assert.ok((response.text ?? response.message).includes(scenario.text), JSON.stringify(response));
+      assert.deepEqual(shell().filter(c => c.startsWith("input tap")), scenario.tap ? [`${scenario.tap} 2>&1`] : []);
+    }
+  }
+  if (scenario.parity) {
+    assert.equal(outputs[0].kind, outputs[1].kind);
+    assert.equal(outputs[0].text, outputs[1].text);
+    assert.equal(outputs[0].message, outputs[1].message);
+    assert.deepEqual(outputs[0].outcome, outputs[1].outcome);
+  }
+});
+test("M2a cancellation stops a pending read and the plain-dump fallback", async () => {
+  const controller = new AbortController(), calls = [];
+  const { adapter } = fixture({ executionCore: true, shell: async (command) => {
+    calls.push(command);
+    controller.abort();
+    return new Promise(() => {});
+  } });
+  await assert.rejects(adapter.execute({ op: "wait_for", text: "Target", timeout_ms: 1000 }, controller.signal));
+  assert.equal(calls.length, 1);
+});
+test("M2a total budget bounds a shell that ignores its timeout", async () => {
+  const calls = [];
+  const { adapter } = fixture({ executionCore: true, shell: async (command, _signal, timeout) => {
+    calls.push([command, timeout]);
+    return new Promise(() => {});
+  } });
+  const result = await adapter.execute({ op: "wait_for", text: "Target", timeout_ms: 10 }, signal(), "en");
+  assert.equal(result.kind, "error");
+  assert.equal(result.failure.delivery, "not_sent");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0][1] <= 10);
+});
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 const signal = () => new AbortController().signal;
 const xml = '<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]"><node text="搜索 &amp; 设置" content-desc="中文" resource-id="com.android.settings:id/search" class="android.widget.TextView" enabled="true" bounds="[10,20][210,120]"/><node text="hidden" visible-to-user="false" bounds="[0,0][1,1]"/></node></hierarchy>';

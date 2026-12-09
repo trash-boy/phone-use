@@ -85,6 +85,8 @@ pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
 pub const LEGACY_TOOL_PARSER: &str = "PHONE_USE_LEGACY_TOOL_PARSER";
+/// Experimental shared Android selector/wait; disabled until the device baseline passes.
+pub const ANDROID_EXECUTION_CORE: &str = "PHONE_USE_ANDROID_EXECUTION_CORE";
 pub const DEV_TOOLS: &str = "PHONE_USE_DEV_TOOLS";
 
 // notifications
@@ -188,6 +190,7 @@ pub const ALL: &[Var] = &[
     var(EVENT_LOG_DIR, Kind::Dev, false),
     var(FIXTURE_WDA_SIGN, Kind::Dev, false),
     var(LEGACY_TOOL_PARSER, Kind::Experiment, false),
+    var(ANDROID_EXECUTION_CORE, Kind::Experiment, false),
 ];
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a

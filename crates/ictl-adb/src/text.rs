@@ -257,11 +257,14 @@ pub struct UiNode {
     pub id: String,
     /// The class's last part (`Button` for `android.widget.Button`)
     pub kind: String,
+    /// Full platform class; retained before the legacy short kind projection.
+    pub raw_type: String,
     pub x: f64,
     pub y: f64,
     pub right: f64,
     pub bottom: f64,
     pub enabled: bool,
+    pub enabled_known: bool,
     pub clickable: bool,
     /// Takes focus (a text field, empty ones included)
     pub focusable: bool,
@@ -385,11 +388,13 @@ fn ui_node(body: &str) -> Option<UiNode> {
         desc: short(get("content-desc"), 1024),
         id: short(get("resource-id"), 512),
         kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
+        raw_type: class,
         x,
         y,
         right,
         bottom,
         enabled: get("enabled") != "false",
+        enabled_known: attrs.iter().any(|(key, _)| *key == "enabled"),
         clickable: get("clickable") == "true",
         focusable: get("focusable") == "true",
     })

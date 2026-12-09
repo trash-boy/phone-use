@@ -135,6 +135,82 @@ fn run<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap().block_on(f)
 }
 
+#[test]
+fn m2a_shared_native_wasm_fixtures_and_legacy_differential() {
+    let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2a.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        run(async {
+            let mut outputs = vec![];
+            for enabled in [false, true] {
+                let shell = FakeShell::default()
+                    .on("uiautomator dump", case["xml"].as_str().unwrap())
+                    .on("dumpsys input", if case["noViewport"] == true { "" } else { PORTRAIT })
+                    .on("screencap -p", png(1080, 2400));
+                let mut ex = AndroidExecutor::new("m2a", shell, FakeImages::default());
+                ex.set_execution_core_enabled(enabled);
+                let response = serde_json::to_value(ex.handle_json(case["request"].clone()).await).unwrap();
+                if enabled || case["parity"] == true {
+                    assert_eq!(response["kind"], case["kind"], "{}: {response}", case["name"]);
+                    if let Some(text) = case["text"].as_str() {
+                        assert!(
+                            response["text"].as_str().or_else(|| response["message"].as_str()).unwrap().contains(text),
+                            "{case}: {response}"
+                        );
+                    }
+                    let taps: Vec<_> = ran(&ex).into_iter().filter(|c| c.starts_with("input tap")).collect();
+                    let expected: Vec<_> = case["tap"].as_str().map(|s| format!("{s} 2>&1")).into_iter().collect();
+                    assert_eq!(taps, expected, "{}", case["name"]);
+                }
+                outputs.push(response);
+            }
+            if case["parity"] == true {
+                // Error facts are additive in the new path; compare the legacy user-visible result too.
+                assert_eq!(outputs[0]["kind"], outputs[1]["kind"], "{}", case["name"]);
+                assert_eq!(outputs[0]["text"], outputs[1]["text"], "{}", case["name"]);
+                assert_eq!(outputs[0]["message"], outputs[1]["message"], "{}", case["name"]);
+                assert_eq!(outputs[0]["outcome"], outputs[1]["outcome"], "{}", case["name"]);
+            }
+        });
+    }
+}
+
+#[test]
+fn m2a_cancellation_and_budget_stop_fallback_and_further_reads() {
+    use ictl_execution_core::context::CancelHandle;
+    struct ControlledShell {
+        cancel: CancelHandle,
+        cancel_on_read: bool,
+        calls: RefCell<Vec<Duration>>,
+    }
+    impl Shell for ControlledShell {
+        async fn exec(&self, _command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            self.calls.borrow_mut().push(timeout);
+            if self.cancel_on_read {
+                self.cancel.cancel();
+                Ok(Vec::new())
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+    for cancel_on_read in [false, true] {
+        run(async {
+            let cancel = CancelHandle::default();
+            let shell = ControlledShell { cancel: cancel.clone(), cancel_on_read, calls: RefCell::default() };
+            let mut ex = AndroidExecutor::new("controlled", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            ex.set_wait_cancel(cancel);
+            let result = ex.handle_json(json!({"op":"wait_for","text":"Target","timeout_ms":10})).await;
+            assert!(matches!(result, Response::Error { .. }), "{result:?}");
+            assert!(
+                matches!(result, Response::Error { failure: Some(f), .. } if f.delivery == ictl_protocol::Delivery::NotSent)
+            );
+            assert_eq!(ex.shell().calls.borrow().len(), 1, "no plain-dump fallback after cancellation/deadline");
+            assert!(ex.shell().calls.borrow()[0] <= Duration::from_millis(10));
+        });
+    }
+}
+
 fn ran(ex: &AndroidExecutor<FakeShell, FakeImages>) -> Vec<String> {
     ex.shell().ran.borrow().clone()
 }
