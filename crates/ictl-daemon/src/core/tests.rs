@@ -488,6 +488,24 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[tokio::test]
+async fn live_touch_source_expiry_releases_even_with_video_and_recent_hid_activity() {
+    let (d, dir) = test_daemon("live-touch-expiry");
+    let mut g = d.inner.lock().await;
+    g.dev.touch_rotation = Some(Rotation::Portrait);
+    g.dev.touch_updated = Some(Instant::now());
+    g.screen_viewers = 1;
+    g.hid_used = Some(Instant::now());
+    d.release_expired_touch(&mut g).await;
+    assert!(g.dev.touch_rotation.is_some(), "a live source keeps its finger");
+    g.dev.touch_updated = Some(Instant::now() - Duration::from_millis(501));
+    d.release_expired_touch(&mut g).await;
+    assert!(g.dev.touch_rotation.is_none(), "video cannot keep a dead source pressed");
+    let result = d.touch(&mut g, crate::protocol::TouchPhase::Move, 20., 50., None).await;
+    assert!(result.is_err(), "a late Move cannot resurrect an expired contact");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// 批量执行要求的设备不是正在控制的那台（例如拔线后改控了另一台）：不执行
 #[tokio::test]
 async fn request_for_another_device_is_refused() {

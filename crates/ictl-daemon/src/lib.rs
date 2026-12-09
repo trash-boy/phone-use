@@ -219,6 +219,20 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
     let android = daemon.spawn_discovery();
+    let touch_watchdog = tokio::task::spawn_local({
+        let daemon = daemon.clone();
+        async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                // Same lock as injection: an old Move can never arrive after this release.
+                if let Ok(mut g) = daemon.inner.try_lock() {
+                    daemon.release_expired_touch(&mut g).await;
+                }
+            }
+        }
+    });
 
     let mut tick = tokio::time::interval(core::TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -290,6 +304,8 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
+    touch_watchdog.abort();
+    let _ = touch_watchdog.await;
     android.abort();
     let _ = android.await;
     let _ = sessions.await;

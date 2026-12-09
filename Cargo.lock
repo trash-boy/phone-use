@@ -2410,6 +2410,7 @@ dependencies = [
  "ictl-hdc",
  "ictl-l10n",
  "ictl-look",
+ "ictl-mcp",
  "ictl-protocol",
  "ictl-sign",
  "ictl-ui",

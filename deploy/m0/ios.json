@@ -1,0 +1,10 @@
+{
+  "platform": "ios", "route": "native", "device": "REPLACE_UDID",
+  "socket": "/REPLACE/ctl.sock",
+  "model": "REPLACE_MODEL", "os": "REPLACE_OS", "build": "REPLACE_GIT_SHA_AND_PROFILE",
+  "transport": "local daemon/USB", "page": "REPLACE_TEST_PAGE", "complexity": "ordinary",
+  "foreground": true, "video": false, "temperature": "warm", "samples": 30,
+  "wait_text": "REPLACE_VISIBLE_STATIC_LABEL", "absent_text": "M0_ABSENT_7b1e83",
+  "allow_test_tap": false, "allow_auto_unlock": false,
+  "scenarios": ["screenshot", "tree", "focus_tree", "settle", "wait_appeared", "wait_disappeared", "wait_timeout", "cancel"]
+}

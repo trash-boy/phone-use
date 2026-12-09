@@ -234,11 +234,11 @@ stage.addEventListener('pointermove', ev => {
 });
 function endPointer(ev, cancelled) {
   if (!down || ev.pointerId !== down.pointerId) return;
+  if (cancelled) { cancelGestures(); return; }
   const start = down; down = null;
   if (!dims()) { cancelGestures(); return; }
   hoverDot?.classList.remove('pressed');
   if (start.live && !start.legacy) { fingerUp(toPoints(ev.clientX, ev.clientY, true)); return; }
-  if (cancelled) return;
   const end = toPoints(ev.clientX, ev.clientY), held = (performance.now() - start.t) / 1000;
   if (!start.p) { show(dims() ? tr('这个位置在画面外面') : tr('还不知道屏幕尺寸，稍后再试'), 'err'); return; }
   if (Math.hypot(ev.clientX - start.cx, ev.clientY - start.cy) < 8) userGesture(held < 0.5 ? 'tap' : 'long_press', start.p, null, held, start.cx, start.cy);
@@ -246,6 +246,10 @@ function endPointer(ev, cancelled) {
 }
 stage.addEventListener('pointerup', ev => endPointer(ev, false));
 stage.addEventListener('pointercancel', ev => { endPointer(ev, true); hideHoverDot(); });
+stage.addEventListener('lostpointercapture', ev => endPointer(ev, true));
+window.addEventListener('blur', () => cancelGestures());
+window.addEventListener('pagehide', () => cancelGestures());
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelGestures(); });
 
 /* ---------- 滚轮、触控板：在画面上滚动就滚动设备上的页面，不用按住鼠标 ----------
  * 实时手指：在光标处按下（离屏幕边缘太近就挪进来，免得变成回主屏、下拉通知的手势），按滚动量移动，

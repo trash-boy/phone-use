@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Release the local viewer's live finger when its page loses focus or disappears, and attempt cleanup when its touch source stops responding.
+
 - Enforce MCP human takeover and separate browser approval credentials; preserve remote action delivery/readback data, stop subsequent iOS inputs on cancellation, report degraded browser health, and search for exact Android/HarmonyOS scroll targets before contains matches.
 
 - Fix gateway MCP authentication with static hosting, graceful shutdown, Apple sign-in cancellation and signing cache publication; refresh missed fleet frames, prefer exact Android/HarmonyOS element matches, keep rotated HarmonyOS coordinates invalid until a new screenshot, stop uploading browser pairing records, and stamp release images with their source revision.
