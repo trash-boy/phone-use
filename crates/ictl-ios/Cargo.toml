@@ -16,6 +16,7 @@ default = []
 native-codec = ["dep:image"]
 
 [dependencies]
+ictl-execution-core.workspace = true
 ictl-ax.workspace = true
 ictl-device.workspace = true
 ictl-l10n.workspace = true

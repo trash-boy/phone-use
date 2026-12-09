@@ -306,6 +306,7 @@ pub struct LockCheck {
 }
 
 pub struct WdaClient<T> {
+    session_generation: u64,
     bounded_capture: bool,
     low_latency: bool,
     transport: T,

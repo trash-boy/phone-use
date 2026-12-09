@@ -8,17 +8,17 @@ use crate::error::{Error, Result};
 use ictl_protocol::{Delivery, FailureStage, Response};
 
 #[derive(Clone, Default)]
-pub struct Abort(Arc<AtomicBool>);
+pub struct Abort(ictl_execution_core::context::CancelHandle);
 
 impl Abort {
     pub fn new() -> Self {
         Self::default()
     }
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.cancel();
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.is_cancelled()
     }
 }
 
@@ -27,12 +27,38 @@ pub(crate) struct InputContext {
     abort: Arc<std::sync::Mutex<Abort>>,
     // 0: no input, 1: acknowledged, 2: an input is in flight or its reply was lost.
     delivery: Arc<AtomicU8>,
+    unknown: Arc<AtomicBool>,
+    bound: Arc<std::sync::Mutex<Option<ictl_rt::time::Instant>>>,
 }
 
 impl InputContext {
     pub fn reset(&self, abort: Abort) {
         *self.abort.lock().unwrap() = abort;
         self.delivery.store(0, Ordering::SeqCst);
+        self.unknown.store(false, Ordering::SeqCst);
+        *self.bound.lock().unwrap() = None;
+    }
+    pub fn core_cancel(&self) -> ictl_execution_core::context::CancelHandle {
+        self.abort.lock().unwrap().0.clone()
+    }
+    pub fn bound(&self, budget: std::time::Duration) {
+        *self.bound.lock().unwrap() = Some(ictl_rt::time::Instant::now() + budget);
+    }
+    pub fn unbound(&self) {
+        *self.bound.lock().unwrap() = None;
+    }
+    pub fn unknown(&self) {
+        self.unknown.store(true, Ordering::SeqCst);
+    }
+    pub fn delivery(&self) -> Delivery {
+        if self.unknown.load(Ordering::SeqCst) {
+            return Delivery::Unknown;
+        }
+        match self.delivery.load(Ordering::SeqCst) {
+            0 => Delivery::NotSent,
+            1 => Delivery::Sent,
+            _ => Delivery::Unknown,
+        }
     }
     pub fn cancelled(&self) -> bool {
         self.abort.lock().unwrap().cancelled()
@@ -49,11 +75,7 @@ impl InputContext {
         self.delivery.store(1, Ordering::SeqCst);
     }
     fn error(&self) -> Error {
-        let delivery = match self.delivery.load(Ordering::SeqCst) {
-            0 => Delivery::NotSent,
-            1 => Delivery::Sent,
-            _ => Delivery::Unknown,
-        };
+        let delivery = self.delivery();
         Error::action(
             delivery,
             if delivery == Delivery::NotSent { FailureStage::Preflight } else { FailureStage::Reply },
@@ -83,6 +105,16 @@ impl<T: ictl_wda::http::Transport> ictl_wda::http::Transport for CancellableTran
         body: Option<Vec<u8>>,
         timeout: std::time::Duration,
     ) -> std::io::Result<(u16, Vec<u8>)> {
+        let timeout = if let Some(deadline) = *self.input.bound.lock().unwrap() {
+            self.input.check().map_err(|e| std::io::Error::new(std::io::ErrorKind::Interrupted, e.message))?;
+            let left = deadline.saturating_duration_since(ictl_rt::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "Execution budget exhausted"));
+            }
+            timeout.min(left)
+        } else {
+            timeout
+        };
         let route = path.strip_prefix("/session/").and_then(|p| p.find('/').map(|i| &p[i..])).unwrap_or(path);
         let input = method == "POST"
             && route != "/session"

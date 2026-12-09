@@ -2525,6 +2525,7 @@ dependencies = [
  "base64 0.23.1",
  "ictl-ax",
  "ictl-device",
+ "ictl-execution-core",
  "ictl-l10n",
  "ictl-look",
  "ictl-protocol",

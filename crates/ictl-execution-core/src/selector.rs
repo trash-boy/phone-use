@@ -65,8 +65,11 @@ pub fn rank_matches(
                 }
                 // Field provenance is preserved. Editable input text is never wait evidence.
                 // Preserve legacy tap targeting; editable values never become text-wait evidence.
-                let value =
-                    if matches!(purpose, MatchPurpose::Tap) { n.value.as_ref().map(|v| v.expose()) } else { None };
+                let value = if matches!(purpose, MatchPurpose::Tap) || n.editable == Knowledge::Known(false) {
+                    n.value.as_ref().map(|v| v.expose())
+                } else {
+                    None
+                };
                 let fields = [n.label.as_deref(), n.description.as_deref(), n.identifier.as_deref(), value];
                 fields
                     .into_iter()

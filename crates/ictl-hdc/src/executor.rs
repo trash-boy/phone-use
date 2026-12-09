@@ -199,7 +199,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             Request::LaunchApp { app } => self.op_launch_app(&app, abort).await,
             Request::TerminateApp { app } => self.op_terminate_app(&app, abort).await,
             Request::OpenUrl { url } => self.op_open_url(&url, abort).await,
-            Request::Settle { max_ms } => {
+            Request::Settle { max_ms, .. } => {
                 self.sleep(max_ms.min(400), abort).await?;
                 Ok(Response::text("画面已稳定"))
             }

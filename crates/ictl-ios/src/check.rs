@@ -154,7 +154,7 @@ mod tests {
     fn arguments_are_checked_like_the_daemon() {
         assert!(check_request(&Request::Tap { x: f64::NAN, y: 0.0, count: 1 }).is_err());
         assert!(check_request(&Request::Tap { x: 1.0, y: 0.0, count: 11 }).is_err());
-        assert!(check_request(&Request::Settle { max_ms: 30_001 }).is_err());
+        assert!(check_request(&Request::Settle { max_ms: 30_001, automatic: false }).is_err());
         assert!(check_request(&Request::Swipe { from: (0.0, 0.0), to: (1.0, 1.0), seconds: 6.0, hold: 5.0 }).is_err());
         assert!(check_request(&Request::Swipe { from: (0.0, 0.0), to: (1.0, 1.0), seconds: 0.3, hold: 2.0 }).is_ok());
         assert!(check_request(&Request::LongPress { x: 1.0, y: 1.0, seconds: -1.0 }).is_err());

@@ -6,7 +6,8 @@
 //! text through the pasteboard, apps and links through CoreDevice AppService, the lock state through lockdown. All
 //! timing is [`ictl_rt`]'s, so it runs on wasm32 as natively. Pixels are the host's ([`ImageCodec`]).
 //!
-//! One request at a time (`&mut self`); a request is cancelled by dropping its future. Between requests the host
+//! One request at a time (`&mut self`); cancellation uses [`Abort`] and the host awaits completion, including
+//! the shared search gesture's explicit contact release. Dropping an in-flight gesture is not cancellation. Between requests the host
 //! calls [`IosExecutor::maintain`] when [`IosExecutor::next_maintenance`] says, which closes the HID session (and
 //! the screen video it carries) once input has stopped and no live viewer watches.
 //!
@@ -19,9 +20,11 @@ mod check;
 mod codec;
 mod device;
 mod error;
+mod execution;
 mod idle;
 mod imaging;
 mod look;
+mod native_backend;
 mod screen;
 mod scroll;
 mod search;
@@ -91,6 +94,7 @@ struct Swiped {
 }
 
 pub struct IosExecutor {
+    core: execution::CoreState,
     input: abort::InputContext,
     device: Device,
     info: DeviceInfo,
@@ -148,6 +152,7 @@ impl IosExecutor {
             ));
         }
         let mut me = Self {
+            core: execution::CoreState::default(),
             input: abort::InputContext::default(),
             device,
             info,
@@ -180,6 +185,17 @@ impl IosExecutor {
     /// Whether it is ready
     pub async fn prepare(&mut self) -> bool {
         self.state = State::Preparing;
+        if self.core.enabled {
+            use execution::Host;
+            use ictl_execution_core::context::{ExecutionContext, RuntimeClock};
+            let clock = RuntimeClock::default();
+            let cx = ExecutionContext::new(&clock, self.input.core_cancel(), device::AX_WAIT);
+            self.state = match self.read_page(false, &cx).await {
+                Ok(_) => State::Ready,
+                Err(e) => State::Error(e.to_string()),
+            };
+            return self.state == State::Ready;
+        }
         let r = async {
             let t = self.tunnel().await?;
             if !t.ax_supported() {
@@ -246,6 +262,10 @@ impl IosExecutor {
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }
+    /// Fixed for the life of the browser session; switch only with an idle request queue.
+    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
+        self.core.enabled = enabled;
+    }
 
     /// How many live viewers watch the screen video. While any does, the HID session (which carries the video)
     /// stays open
@@ -275,7 +295,7 @@ impl IosExecutor {
     /// Housekeeping between requests: closes the HID session once it has been idle ([`Options::hid_idle`]) with no
     /// live viewer
     pub async fn maintain(&mut self) {
-        if self.state != State::Ready {
+        if self.state != State::Ready && !(self.core.enabled && self.screen.is_some()) {
             self.prepare().await;
         }
         if self.hid_due(Instant::now()) == Due::Now
@@ -345,6 +365,11 @@ impl IosExecutor {
 
     pub async fn handle_with_abort(&mut self, req: Request, meta: Meta, abort: Abort) -> Response {
         self.input.reset(abort);
+        self.core.settle = None;
+        if self.core.release_unknown && req.is_device_action() {
+            return Response::error("Contact release unknown; reconnect and reconcile before sending input")
+                .with_failure(Delivery::Unknown, FailureStage::Preflight);
+        }
         if let Err(e) = self.input.check() {
             return e.response();
         }
@@ -360,7 +385,19 @@ impl IosExecutor {
             Plan::Local => return self.local(&req),
             Plan::Read | Plan::Act => {}
         }
-        if self.state != State::Ready && !self.prepare().await {
+        let independent = self.core.enabled
+            && self.screen.is_some()
+            && matches!(
+                req,
+                Request::Screenshot { .. }
+                    | Request::Tap { .. }
+                    | Request::TapSequence { .. }
+                    | Request::LongPress { .. }
+                    | Request::Swipe { .. }
+                    | Request::Touch { .. }
+            );
+        let budgeted = self.core.enabled && execution::owns_budget(&req);
+        if self.state != State::Ready && !independent && !budgeted && !self.prepare().await {
             let State::Error(e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("手机还没准备好:{e}", "The phone isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
@@ -370,6 +407,7 @@ impl IosExecutor {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
+            self.core.stopped = None;
             self.look.start_action(&req);
             self.acted_at = Some(Instant::now());
             self.swiped = None;
@@ -517,7 +555,13 @@ impl IosExecutor {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::Settle { max_ms } => self.settle(Duration::from_millis(max_ms)).await,
+            Request::Settle { max_ms, automatic } => {
+                if self.core.enabled && automatic {
+                    crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
+                } else {
+                    self.settle(Duration::from_millis(max_ms)).await
+                }
+            }
             Request::AlertCheck => self.alert().await.map(|(text, alert)| {
                 data = Some(Data::Alert { text: alert });
                 text
@@ -530,6 +574,7 @@ impl IosExecutor {
             }
             other => return Response::error(format!("unexpected request {other:?}")),
         };
+        outcome.settle = self.core.settle.take();
         r.map(|t| Response::text_data(t, outcome, data)).unwrap_or_else(Error::response)
     }
 }

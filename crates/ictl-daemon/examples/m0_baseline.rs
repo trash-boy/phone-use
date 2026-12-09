@@ -186,7 +186,7 @@ fn request(c: &Config, name: &str) -> Result<Request> {
         "screenshot_png" => Request::Screenshot { region: Some(c.png_region.context("png_region required")?) },
         "video_frames" | "wda_source" | "wda_focus" | "wda_png" => Request::Status, // Dedicated read-only transports below.
         "tree" | "focus_tree" => elements(),
-        "settle" => Request::Settle { max_ms: 400 },
+        "settle" => Request::Settle { max_ms: 400, automatic: false },
         "wait_appeared" => Request::WaitFor { text: c.wait_text.clone(), timeout_ms: 5000, selector },
         "wait_disappeared" => Request::WaitForDisappearance { text: c.absent_text.clone(), timeout_ms: 5000, selector },
         "wait_timeout" | "cancel" => Request::WaitFor { text: c.absent_text.clone(), timeout_ms: 5000, selector },
@@ -576,7 +576,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
                     let result = ictl_mcp::finish_response(
                         &req,
                         r,
-                        ThenOpts { then, settle_ms: ictl_mcp::THEN_SETTLE_MS },
+                        ThenOpts { then, settle_ms: ictl_mcp::THEN_SETTLE_MS, settle_auto: true },
                         true,
                         Some(&c.device),
                         |req| {

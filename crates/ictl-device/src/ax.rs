@@ -122,6 +122,13 @@ impl Tunnel {
         }
     }
 
+    /// Discard a failed/cancelled AX connection without another device RPC. Session destruction synchronously
+    /// aborts its reader; independent screenshot/HID connections remain open.
+    pub fn discard_ax(&mut self) {
+        self.springboard_app = None;
+        self.ax = None;
+    }
+
     /// The screen's elements as they are now: a walk of the frontmost app's tree, and (with `overlays`)
     /// SpringBoard's elements over the app. `wait` bounds a session's opening and the first request (an app that just came up builds its
     /// accessibility tree first)

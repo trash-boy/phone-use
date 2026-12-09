@@ -137,6 +137,39 @@ pub struct Outcome {
     /// A replacement can verify the desired value without sending any input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// Stability is evidence scoped; pixel stability alone does not verify app/focus/target identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settle: Option<SettleOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleOutcome {
+    pub status: SettleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SettleScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<SettleReason>,
+    pub samples: u32,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleStatus {
+    Stable,
+    Unverified,
+    TimedOut,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleScope {
+    Pixels,
+    Tree,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleReason {
+    NoCheapEvidence,
+    BudgetExceeded,
+    Disabled,
 }
 
 /// What [`Request::Status`], [`Request::ListElements`], [`Request::ListApps`] and [`Request::AlertCheck`] report, as

@@ -224,6 +224,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// until two reads in a row are alike and nothing is loading, at most `max`; a screen with few elements by its
     /// picture. Says whether the screen changed since before the action, and notes an alert
     pub(super) async fn settle(&mut self, max: Duration) -> Result<String> {
+        if self.core.enabled {
+            return crate::execution::settle(self, max).await;
+        }
         let t0 = Instant::now();
         let seed = self.swiped.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.tree);
         if let Some(left) = self.acted_at.and_then(|t| REACT.checked_sub(t.elapsed()))
@@ -266,6 +269,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// (at most [`SCROLL_SETTLE`]): two reads in a row with the elements in the same place along the swipe. Says
     /// when it was still moving; keeps the read that saw it stop for the next look at the screen. Ends polling mode
     pub(super) async fn scrolled(&mut self, vertical: bool) -> String {
+        if self.core.enabled {
+            return crate::execution::settle_after_scroll(self)
+                .await
+                .unwrap_or_else(|_| crate::execution::unconfirmed_scroll_note());
+        }
         let t0 = Instant::now();
         let r: Result<(bool, bool, Tree)> = async {
             let mut prev = self.read_tree().await?;
@@ -305,6 +313,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         timeout: Duration,
         disappeared: bool,
     ) -> Result<String> {
+        if self.core.enabled {
+            return crate::execution::wait(self, text, selector, timeout, disappeared).await;
+        }
         self.ensure_unlocked().await?;
         let t0 = Instant::now();
         let sel = observe::ui_selector(text, selector);

@@ -1,0 +1,622 @@
+//! iOS mechanism adapters retain Tree hit protection; traversal, wait and evidence budgets belong to core.
+use crate::{
+    abort::InputContext,
+    error::{Error, Result},
+    search,
+};
+use ictl_execution_core::{
+    context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock, TraceContext},
+    model::{
+        DeviceBackend, Knowledge, NodeKey, ObservationStamp, Rect, SensitiveValue, Snapshot, SnapshotQuality, UiNode,
+    },
+    scroll::{self, ScrollBackend, ScrollPage, ViewportFingerprint},
+    settle::{self, SettlePolicy},
+    wait,
+};
+use ictl_look::observe;
+use ictl_protocol::{Data, ElementSelector, FailureStage, ScrollCollect, ScrollSearch, ScrollStop};
+use ictl_ui::{Element, TapPoint, Tree};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
+
+/// These requests own their preparation/readiness budget; the legacy global prepare must not run first.
+pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
+    matches!(
+        req,
+        ictl_protocol::Request::WaitFor { .. }
+            | ictl_protocol::Request::WaitForDisappearance { .. }
+            | ictl_protocol::Request::Settle { .. }
+            | ictl_protocol::Request::ScrollCollect(_)
+            | ictl_protocol::Request::TapElement { scroll: Some(_), .. }
+    )
+}
+
+pub(crate) struct CoreState {
+    pub enabled: bool,
+    pub release_unknown: bool,
+    stamp: ObservationStamp,
+    geometry: Option<(u64, u64)>,
+    pub settle: Option<ictl_protocol::SettleOutcome>,
+    pub stopped: Option<(ictl_rt::Instant, Tree, ictl_protocol::SettleOutcome)>,
+    probe_sequence: u64,
+    probe_dimensions: Option<(u32, u32)>,
+}
+impl Default for CoreState {
+    fn default() -> Self {
+        static EPOCH: AtomicU64 = AtomicU64::new(1);
+        Self {
+            enabled: cfg!(not(target_arch = "wasm32"))
+                && std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1"),
+            release_unknown: false,
+            stamp: ObservationStamp { device_epoch: EPOCH.fetch_add(1, Ordering::Relaxed), ..Default::default() },
+            geometry: None,
+            settle: None,
+            stopped: None,
+            probe_sequence: 0,
+            probe_dimensions: None,
+        }
+    }
+}
+impl CoreState {
+    pub fn invalidate(&mut self) {
+        self.stamp.device_epoch += 1;
+        self.geometry = None;
+        self.stopped = None;
+    }
+    pub fn page(&mut self, tree: Tree, cover: Knowledge<bool>, foreground: Option<String>) -> Page {
+        let geometry = tree.screen.map(|s| (s.width.to_bits(), s.height.to_bits()));
+        if self.geometry != geometry {
+            self.stamp.geometry_generation += 1;
+            self.geometry = geometry;
+        }
+        self.stamp.revision += 1;
+        Page { observation: tree.clone(), tree, cover, foreground, stamp: self.stamp }
+    }
+}
+#[derive(Clone)]
+pub(crate) struct Page {
+    pub tree: Tree,
+    pub observation: Tree,
+    pub cover: Knowledge<bool>,
+    pub foreground: Option<String>,
+    pub stamp: ObservationStamp,
+}
+fn key(e: &Element) -> String {
+    format!("{:?}", (&e.kind, &e.name, &e.label, &e.value))
+}
+impl ScrollPage for Page {
+    type Row = Element;
+    fn context_identity(&self) -> Option<String> {
+        Some(format!(
+            "{}:{}:{}:{}:{:?}",
+            self.foreground.as_ref()?,
+            self.stamp.device_epoch,
+            self.stamp.control_generation,
+            self.stamp.geometry_generation,
+            self.tree.screen?
+        ))
+    }
+    fn fingerprint(&self) -> Option<ViewportFingerprint> {
+        if self.tree.incomplete
+            || self.tree.loading
+            || self.tree.elements.is_empty()
+            || self.cover != Knowledge::Known(false)
+        {
+            return None;
+        }
+        let foreground = self.foreground.as_ref()?;
+        let screen = self.tree.screen?;
+        let mut rows = vec![format!(
+            "{foreground}:{}:{}:{}:{screen:?}",
+            self.stamp.device_epoch, self.stamp.control_generation, self.stamp.geometry_generation
+        )];
+        rows.extend(
+            crate::scroll::visible_page(&self.tree, true)
+                .into_iter()
+                .map(|e| format!("{}:{:?}:{:?}:{:?}", key(e), e.center, e.size, e.visible)),
+        );
+        Some(ViewportFingerprint(rows))
+    }
+    fn reachable(&self, text: &str, selector: &ElementSelector, index: usize, exact: bool) -> bool {
+        let sel = observe::ui_selector(text, selector);
+        if exact { search::reachable_exact(&self.tree, sel, index) } else { search::reachable(&self.tree, sel, index) }
+    }
+    fn target_identity(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<String> {
+        self.fingerprint()?;
+        let candidates = ictl_ui::find_matching(&self.tree.elements, observe::ui_selector(text, selector));
+        let e = *candidates.get(index)?;
+        let identity = key(e);
+        if self.tree.elements.iter().filter(|other| key(other) == identity).count() != 1 {
+            return None;
+        }
+        let at = self.tree.elements.iter().position(|other| std::ptr::eq(e, other))?;
+        Some(format!(
+            "{:?}:{identity}:{:?}:{:?}:{:?}",
+            self.foreground,
+            e.visible,
+            at.checked_sub(1).map(|i| key(&self.tree.elements[i])),
+            self.tree.elements.get(at + 1).map(key)
+        ))
+    }
+    fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Element> {
+        let before = before.map(|p| crate::scroll::visible_page(&p.tree, scan.down)).unwrap_or_default();
+        crate::scroll::new_rows(&before, &crate::scroll::visible_page(&self.tree, scan.down))
+            .into_iter()
+            .filter(|e| e.matches_filter(&scan.filter.to_lowercase()))
+            .cloned()
+            .collect()
+    }
+    fn contains(&self, scan: &ScrollCollect) -> bool {
+        crate::scroll::visible_match(&crate::scroll::visible_page(&self.tree, scan.down), &scan.until.to_lowercase())
+            .is_some()
+    }
+}
+
+pub(crate) fn snapshot(page: &Page, at: Duration) -> Snapshot {
+    Snapshot {
+        stamp: page.stamp,
+        captured_at: at,
+        raw_node_count: page.observation.raw_node_count,
+        quality: if page.tree.incomplete { SnapshotQuality::Partial } else { SnapshotQuality::Complete },
+        full_screen_cover: page.cover,
+        nodes: page
+            .observation
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let editable = matches!(e.kind.as_str(), "TextField" | "SecureTextField" | "TextView" | "SearchField");
+                UiNode {
+                    key: NodeKey(i as u32),
+                    order: i as u32,
+                    role: None,
+                    raw_type: format!("XCUIElementType{}", e.kind),
+                    type_aliases: vec![e.kind.clone()],
+                    label: Some(e.label.clone()),
+                    value: (!e.value.is_empty()).then(|| SensitiveValue::new(e.value.clone())),
+                    description: None,
+                    identifier: (!e.name.is_empty()).then(|| e.name.clone()),
+                    identifier_aliases: vec![],
+                    editable: Knowledge::Known(editable),
+                    enabled: Knowledge::Unknown,
+                    visible: Knowledge::Known(true),
+                    covered: if matches!(page.observation.tap_point(e), TapPoint::Covered { .. }) {
+                        Knowledge::Known(true)
+                    } else {
+                        Knowledge::Unknown
+                    },
+                    bounds: Rect { x: e.visible.x, y: e.visible.y, width: e.visible.w, height: e.visible.h },
+                }
+            })
+            .collect(),
+    }
+}
+pub(crate) trait Host {
+    fn input(&self) -> &InputContext;
+    fn state(&mut self) -> &mut CoreState;
+    fn read_page<'a>(
+        &'a mut self,
+        verify_cover: bool,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>>;
+    fn search_input<'a>(
+        &'a mut self,
+        down: bool,
+        x: Option<f64>,
+        small: bool,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>>;
+    fn capture<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>>;
+    fn probe_image<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>>;
+    fn keep_stopped(&mut self, tree: Tree, proof: ictl_protocol::SettleOutcome);
+}
+pub(crate) struct Backend<'a, H> {
+    host: &'a mut H,
+    verify_cover: bool,
+    last: Option<Page>,
+}
+impl<'a, H> Backend<'a, H> {
+    fn new(host: &'a mut H, verify_cover: bool) -> Self {
+        Self { host, verify_cover, last: None }
+    }
+}
+impl<H: Host> DeviceBackend for Backend<'_, H> {
+    fn snapshot<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<Snapshot, ExecutionError>> {
+        Box::pin(async move {
+            let p = self.host.read_page(self.verify_cover, cx).await?;
+            let s = snapshot(&p, cx.now());
+            self.last = Some(p);
+            Ok(s)
+        })
+    }
+    fn screenshot<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<ictl_execution_core::model::CapturedImage, ExecutionError>> {
+        Box::pin(async move {
+            let b = self.host.capture(cx).await?;
+            Ok(ictl_execution_core::model::CapturedImage {
+                rgba: b.rgba,
+                width: b.width,
+                height: b.height,
+                stamp: self.host.state().stamp,
+                captured_at: cx.now(),
+            })
+        })
+    }
+    fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
+        vec![settle::EvidenceSource::Screenshot]
+    }
+    fn stability_probe<'a>(
+        &'a mut self,
+        _source: settle::EvidenceSource,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<Option<settle::StabilityEvidence>, ExecutionError>> {
+        Box::pin(async move {
+            let image = self.host.probe_image(cx).await?;
+            let fingerprint = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
+                .ok_or_else(|| ExecutionError::Backend("Invalid screenshot dimensions".into()))?;
+            cx.checkpoint()?;
+            let state = self.host.state();
+            let dimensions = (image.width, image.height);
+            if state.probe_dimensions.is_some_and(|old| old != dimensions) {
+                state.stamp.geometry_generation += 1;
+                state.stopped = None;
+            }
+            state.probe_dimensions = Some(dimensions);
+            state.probe_sequence += 1;
+            Ok(Some(settle::StabilityEvidence {
+                sequence: state.probe_sequence,
+                captured_at: cx.now(),
+                stamp: state.stamp,
+                foreground: Knowledge::Unknown,
+                fingerprint,
+                reliable: true,
+                loading: Knowledge::Unknown,
+            }))
+        })
+    }
+}
+impl<H: Host> ScrollBackend for Backend<'_, H> {
+    type Page = Page;
+    fn page<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>> {
+        self.host.read_page(self.verify_cover, cx)
+    }
+    fn scroll<'a>(
+        &'a mut self,
+        down: bool,
+        x: Option<f64>,
+        small: bool,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+        self.host.search_input(down, x, small, cx)
+    }
+}
+pub(crate) fn failure(host: &impl Host, error: ExecutionError) -> Error {
+    Error::action(host.input().delivery(), FailureStage::Readback, error)
+}
+pub(crate) async fn wait<H: Host>(
+    host: &mut H,
+    text: &str,
+    selector: &ElementSelector,
+    timeout: Duration,
+    disappeared: bool,
+) -> Result<String> {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), timeout);
+    static OPERATION: AtomicU64 = AtomicU64::new(1);
+    let id = format!("{:016x}-{:016x}", host.state().stamp.device_epoch, OPERATION.fetch_add(1, Ordering::Relaxed));
+    let trace = TraceContext { trace_id: id.clone(), span_id: id.clone(), operation_id: id, ..Default::default() };
+    let mut backend = Backend::new(host, disappeared);
+    let r = wait::wait_for(&mut backend, text, !disappeared, selector, &cx, &trace).await;
+    let last = backend.last.take();
+    match r.result {
+        Ok(found) => {
+            let desc = observe::describe_selector(text, selector);
+            if disappeared {
+                Ok(ictl_l10n::trf!(
+                    "已消失「{desc}」({:.1} 秒)",
+                    "Disappeared: \"{desc}\" ({:.1} s)",
+                    cx.now().as_secs_f64()
+                ))
+            } else {
+                let description = last
+                    .as_ref()
+                    .and_then(|p| p.observation.elements.get(found.index.expect("appeared has a match")))
+                    .map(Element::describe)
+                    .unwrap_or_default();
+                Ok(ictl_l10n::trf!(
+                    "已出现 {}({:.1} 秒)",
+                    "Appeared: {} ({:.1} s)",
+                    description,
+                    cx.now().as_secs_f64()
+                ))
+            }
+        }
+        Err(ExecutionError::BudgetExhausted) => {
+            let desc = observe::describe_selector(text, selector);
+            let why = if r.evidence == wait::WaitEvidence::InsufficientEvidence {
+                observe::Waited::Unread
+            } else if disappeared {
+                observe::Waited::Present
+            } else {
+                observe::Waited::NotAppeared
+            };
+            Err(failure(
+                host,
+                ExecutionError::Backend(observe::wait_timeout(&desc, !selector.is_empty(), timeout, why)),
+            ))
+        }
+        Err(e) => Err(failure(host, e)),
+    }
+}
+pub(crate) async fn settle<H: Host>(host: &mut H, max: Duration) -> Result<String> {
+    let status = settle_policy(host, max, SettlePolicy::explicit(max)).await?;
+    Ok(settle_text(status))
+}
+pub(crate) async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<String> {
+    let budget = max.min(Duration::from_millis(400));
+    let policy = if budget.is_zero() { SettlePolicy::explicit(budget) } else { SettlePolicy::automatic() };
+    Ok(settle_text(settle_policy(host, budget, policy).await?))
+}
+fn settle_text(status: settle::SettleStatus) -> String {
+    match status {
+        settle::SettleStatus::Stable => ictl_l10n::tr!("画面已停止变化", "The picture has stopped changing").into(),
+        _ => {
+            ictl_l10n::tr!("未能在等待预算内确认画面稳定", "Could not confirm a stable picture within the wait budget")
+                .into()
+        }
+    }
+}
+fn outcome(report: &settle::SettleReport) -> ictl_protocol::SettleOutcome {
+    use ictl_protocol::{SettleOutcome, SettleReason, SettleScope, SettleStatus};
+    let (status, reason) = match report.status {
+        settle::SettleStatus::Stable => (SettleStatus::Stable, None),
+        settle::SettleStatus::TimedOut => (SettleStatus::TimedOut, Some(SettleReason::BudgetExceeded)),
+        settle::SettleStatus::Unverified(reason) => (
+            SettleStatus::Unverified,
+            Some(match reason {
+                settle::Unverified::NoCheapEvidence => SettleReason::NoCheapEvidence,
+                settle::Unverified::BudgetExceeded => SettleReason::BudgetExceeded,
+                settle::Unverified::Disabled => SettleReason::Disabled,
+            }),
+        ),
+    };
+    SettleOutcome {
+        status,
+        reason,
+        scope: report.source.map(|source| match source {
+            settle::EvidenceSource::Screenshot | settle::EvidenceSource::Frame => SettleScope::Pixels,
+            settle::EvidenceSource::AxSnapshot | settle::EvidenceSource::Tree => SettleScope::Tree,
+        }),
+        samples: report.samples,
+    }
+}
+async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolicy) -> Result<settle::SettleStatus> {
+    if !max.is_zero()
+        && let Some((at, _, proof)) = &host.state().stopped
+        && at.elapsed() < ictl_look::settle::SWIPED_TREE_FRESH
+    {
+        let proof = *proof;
+        host.state().settle = Some(proof);
+        return Ok(settle::SettleStatus::Stable);
+    }
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max.max(Duration::from_millis(1)));
+    let r = settle::settle(&mut Backend::new(host, false), policy, &cx).await.map_err(|e| failure(host, e))?;
+    host.state().settle = Some(outcome(&r));
+    Ok(r.status)
+}
+
+/// Automatic pixels have a 400ms incremental budget. Preserve the old stopped-list guarantee/cache,
+/// using one fresh tree after visual confirmation or bounded target-at-rest checks otherwise.
+pub(crate) async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String> {
+    let status = settle_policy(host, Duration::from_millis(400), SettlePolicy::automatic()).await?;
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), Duration::from_millis(2500));
+    if status == settle::SettleStatus::Stable {
+        // This is the same necessary list read the legacy swipe performed, available to then/observe.
+        if let Ok(page) = host.read_page(false, &cx).await {
+            let proof = host.state().settle.expect("settle recorded its evidence");
+            host.keep_stopped(page.tree, proof);
+        }
+        return Ok(String::new());
+    }
+    match scroll::landed(&mut Backend::new(host, false), &cx).await {
+        Ok(page) => {
+            let proof = ictl_protocol::SettleOutcome {
+                status: ictl_protocol::SettleStatus::Stable,
+                scope: Some(ictl_protocol::SettleScope::Tree),
+                reason: None,
+                samples: 2,
+            };
+            host.state().settle = Some(proof);
+            host.keep_stopped(page.tree, proof);
+            Ok(String::new())
+        }
+        Err(ExecutionError::Cancelled) => Err(failure(host, ExecutionError::Cancelled)),
+        Err(_) => Ok(unconfirmed_scroll_note()),
+    }
+}
+pub(crate) fn unconfirmed_scroll_note() -> String {
+    ictl_l10n::tr!(
+        "\n尚未确认列表停止，请观察画面后再操作",
+        "\nThe list has not been confirmed at rest; inspect the picture before acting again"
+    )
+    .into()
+}
+pub(crate) async fn find<H: Host>(
+    host: &mut H,
+    text: &str,
+    selector: &ElementSelector,
+    index: usize,
+    search: ScrollSearch,
+) -> Result<scroll::SearchReport<Page>> {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(
+        &clock,
+        host.input().core_cancel(),
+        Duration::from_secs(u64::from(search.max).saturating_mul(8).saturating_add(5)),
+    );
+    // Refresh instead of carrying an unstamped cached page into a scroll search.
+    let first = host.read_page(true, &cx).await.map_err(|e| failure(host, e))?;
+    scroll::find_with_scroll(&mut Backend::new(host, true), first, text, selector, index, search, &cx)
+        .await
+        .map_err(|e| failure(host, e))
+}
+pub(crate) async fn collect<H: Host>(host: &mut H, scan: &ScrollCollect) -> Result<(String, Data)> {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(
+        &clock,
+        host.input().core_cancel(),
+        Duration::from_secs(u64::from(scan.max_scrolls).saturating_mul(8).saturating_add(5)),
+    );
+    let r = scroll::scroll_collect(&mut Backend::new(host, true), scan, &cx).await.map_err(|e| failure(host, e))?;
+    Ok(collection(r, scan))
+}
+fn collection(r: scroll::CollectionReport<Page>, scan: &ScrollCollect) -> (String, Data) {
+    let tree = r.page.tree;
+    let why = match r.reason {
+        ScrollStop::Found => ictl_l10n::tr!("找到目标", "found the target"),
+        ScrollStop::Limit => ictl_l10n::tr!("已达到行数上限", "row limit reached"),
+        ScrollStop::End => ictl_l10n::tr!("滚动后可见内容没有变化", "visible content stayed the same after scrolling"),
+        ScrollStop::MaxScrolls => ictl_l10n::tr!("已达到滚动次数上限", "scroll limit reached"),
+        ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
+    };
+    let mut text = ictl_l10n::trf!(
+        "滑动 {} 次，收集 {} 行，{why}",
+        "Scrolled {} times, collected {} rows, {why}",
+        r.scrolls,
+        r.rows.len()
+    );
+    let matched =
+        crate::scroll::visible_match(&crate::scroll::visible_page(&tree, scan.down), &scan.until.to_lowercase())
+            .and_then(|e| {
+                let point = match tree.tap_point(e) {
+                    TapPoint::Center(p) | TapPoint::Moved { at: p, .. } => p,
+                    TapPoint::Covered { .. } => return None,
+                };
+                text += &format!("\n{} @({},{})", e.describe_text(), point.0, point.1);
+                Some(Box::new(ictl_protocol::ScrollMatch {
+                    element: ictl_protocol::ElementData {
+                        x: e.visible.x,
+                        y: e.visible.y,
+                        width: e.visible.w,
+                        height: e.visible.h,
+                        ..observe::element_data(e)
+                    },
+                    point,
+                }))
+            });
+    let rows = r
+        .rows
+        .into_iter()
+        .map(|e| {
+            text.push('\n');
+            text += &e.describe_text();
+            ictl_protocol::ScrollRow { kind: e.kind, label: e.label, name: e.name, value: e.value }
+        })
+        .collect();
+    text += &observe::snapshot_note(None, &tree);
+    (text, Data::ScrollCollection { stop_reason: r.reason, scrolls: r.scrolls, rows, matched })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ictl_device::ScreenSize;
+    use ictl_execution_core::selector::{MatchPurpose, rank_matches};
+    fn page(source: &ictl_ui::Source) -> Page {
+        let screen = ScreenSize { width: 430., height: 932. };
+        let mut p = CoreState::default().page(Tree::of(source, screen), Knowledge::Known(false), Some("app".into()));
+        p.observation = Tree::of_structural(source, screen);
+        p
+    }
+    #[test]
+    fn scripted_native_ax_matches_legacy_text_and_keeps_snapshot_local_identity() {
+        let ax = vec![
+            ictl_ax::Element { xc_type: 2, frame: Some((0., 0., 430., 932.)), ..Default::default() },
+            ictl_ax::Element {
+                xc_type: 9,
+                label: "Wi-Fi".into(),
+                identifier: "wifi".into(),
+                parent: Some(0),
+                frame: Some((10., 100., 200., 40.)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+            ictl_ax::Element {
+                xc_type: 9,
+                label: "Wi-Fi".into(),
+                identifier: "wifi-2".into(),
+                parent: Some(0),
+                frame: Some((10., 160., 200., 40.)),
+                visible: true,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let source = ictl_ax::node::to_node(&ax, &[], 430., 932., &Default::default(), false);
+        let p = page(&source);
+        let snapshot = snapshot(&p, Duration::ZERO);
+        let selector = ElementSelector::default();
+        let legacy = ictl_ui::find_shown_matching(&p.tree.elements, observe::ui_selector("Wi-Fi", &selector));
+        let ranked = rank_matches(&snapshot, "Wi-Fi", &selector, MatchPurpose::Wait).unwrap();
+        assert_eq!(ranked.indices.len(), legacy.len());
+        assert_eq!(legacy.len(), 2);
+        assert_ne!(snapshot.nodes[ranked.indices[0]].key, snapshot.nodes[ranked.indices[1]].key);
+        assert_eq!(snapshot.nodes[ranked.indices[0]].raw_type, "XCUIElementTypeButton");
+        assert_eq!(
+            snapshot.nodes[ranked.indices[0]].enabled,
+            Knowledge::Unknown,
+            "the common tree does not carry enabled"
+        );
+    }
+    #[test]
+    fn structural_empty_field_is_retained_and_its_value_is_not_text_wait_evidence() {
+        let source = ictl_ui::Source::from_xml(
+            r#"<App><TextField x="10" y="100" width="200" height="40"/><TextField value="Needle" x="10" y="160" width="200" height="40"/></App>"#,
+        );
+        let p = page(&source);
+        let snapshot = snapshot(&p, Duration::ZERO);
+        let selector = ElementSelector { kind: Some("XCUIElementTypeTextField".into()), ..Default::default() };
+        assert_eq!(rank_matches(&snapshot, "", &selector, MatchPurpose::Wait).unwrap().indices.len(), 2);
+        assert!(
+            rank_matches(&snapshot, "Needle", &ElementSelector::default(), MatchPurpose::Wait)
+                .unwrap()
+                .indices
+                .is_empty()
+        );
+        assert_eq!(snapshot.raw_node_count, 3);
+    }
+    #[test]
+    fn reused_label_is_ambiguous_and_front_or_geometry_change_invalidates_fingerprint() {
+        let source = ictl_ui::Source::from_xml(
+            r#"<App><Button label="Repeat" x="10" y="100" width="200" height="40"/><Button label="Repeat" x="10" y="160" width="200" height="40"/></App>"#,
+        );
+        let p = page(&source);
+        assert!(p.target_identity("Repeat", &ElementSelector::default(), 0).is_none());
+        let mut next = p.clone();
+        next.foreground = Some("another app".into());
+        assert_ne!(p.context_identity(), next.context_identity());
+        assert_ne!(p.fingerprint(), next.fingerprint());
+        next = p.clone();
+        next.stamp.geometry_generation += 1;
+        assert_ne!(p.fingerprint(), next.fingerprint());
+    }
+}

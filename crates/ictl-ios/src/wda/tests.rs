@@ -65,7 +65,7 @@ async fn ready(w: &ScriptedWda) -> WdaExecutor<ScriptedWda> {
 }
 
 /// A request in English, as the gateway sends it
-async fn run(e: &mut WdaExecutor<ScriptedWda>, req: Request) -> Response {
+async fn run<T: Transport + Clone + 'static>(e: &mut WdaExecutor<T>, req: Request) -> Response {
     let mut v = serde_json::to_value(&req).unwrap();
     v["lang"] = "en".into();
     e.handle_json(v).await
@@ -470,6 +470,252 @@ async fn cancelled_scroll_search_sends_no_more_swipes_or_target_tap() {
         assert_eq!(transport.inputs.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert_eq!(transport.wda.count("POST", "/actions"), 2);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_scripted_wait_and_initial_scroll_matches_preserve_legacy_results() {
+    for req in [
+        Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: ElementSelector::default() },
+        Request::WaitForDisappearance { text: "Absent".into(), timeout_ms: 1000, selector: ElementSelector::default() },
+        Request::TapElement {
+            text: "Bluetooth".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+            selector: ElementSelector::default(),
+        },
+        Request::ScrollCollect(ictl_protocol::ScrollCollect {
+            down: true,
+            max_scrolls: 0,
+            limit: 50,
+            filter: String::new(),
+            until: String::new(),
+            x: None,
+        }),
+    ] {
+        let mut results = Vec::new();
+        for enabled in [false, true] {
+            let w = wda();
+            let mut e = ready(&w).await;
+            e.set_execution_core_enabled(enabled);
+            let r = run(&mut e, req.clone()).await;
+            results.push((serde_json::to_value(r).unwrap(), w.count("POST", "/actions")));
+        }
+        assert_eq!(results[0], results[1], "{req:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_scripted_scroll_search_and_collect_preserve_legacy_results() {
+    for req in [
+        Request::TapElement {
+            text: "Page 1".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+            selector: ElementSelector::default(),
+        },
+        Request::ScrollCollect(ictl_protocol::ScrollCollect {
+            down: true,
+            max_scrolls: 3,
+            limit: 50,
+            filter: String::new(),
+            until: "Page 1".into(),
+            x: None,
+        }),
+    ] {
+        let mut results = Vec::new();
+        for enabled in [false, true] {
+            let transport =
+                CancelAfterInputs { wda: wda(), abort: crate::Abort::new(), inputs: Arc::default(), after: usize::MAX };
+            let mut e = WdaExecutor::with_transport(
+                transport.clone(),
+                info(),
+                None,
+                Box::new(NativeCodec),
+                WdaOptions::default(),
+            );
+            assert!(e.prepare().await);
+            e.set_execution_core_enabled(enabled);
+            results.push((
+                serde_json::to_value(run(&mut e, req.clone()).await).unwrap(),
+                transport.wda.count("POST", "/actions"),
+            ));
+        }
+        assert_eq!(results[0], results[1], "{req:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_pixel_settle_does_not_read_source_and_reuses_its_last_screenshot() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    w.on("GET", "/source", Reply::Hang);
+    let start = ictl_rt::time::Instant::now();
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"], "stable");
+    assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["scope"], "pixels");
+    assert_eq!(text(&r), "The picture has stopped changing");
+    assert!(start.elapsed() <= Duration::from_millis(400));
+    assert_eq!(w.count("GET", "/source"), 0);
+    assert_eq!(w.count("GET", "/screenshot"), 2);
+    assert!(matches!(run(&mut e, Request::Screenshot { region: None }).await, Response::Image { .. }));
+    assert_eq!(w.count("GET", "/screenshot"), 2, "reuse decoded pixels; no third screenshot");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_slow_screenshots_fall_back_to_stopped_tree_and_observe_reuses_it() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    w.on("GET", "/screenshot", Reply::Hang);
+    let start = ictl_rt::time::Instant::now();
+    let r = run(&mut e, Request::Swipe { from: (65., 200.), to: (65., 60.), seconds: 0.3, hold: 0. }).await;
+    assert_eq!(text(&r), "Swiped (65,200) → (65,60)");
+    let value = serde_json::to_value(&r).unwrap();
+    assert_eq!(value["outcome"]["settle"]["status"], "stable");
+    assert_eq!(value["outcome"]["settle"]["scope"], "tree");
+    assert!(!e.client.stalled(), "a local screenshot budget must not poison source/input health");
+    assert_eq!(e.client.unanswered(), 0);
+    assert!(start.elapsed() <= Duration::from_millis(2900));
+    let reads = w.count("GET", "/source");
+    assert_eq!(reads, 2);
+    run(&mut e, Request::Observe { limit: 50, snapshot_timeout_ms: 5000 }).await;
+    assert_eq!(w.count("GET", "/source"), reads, "the fallback's stopped list was reused");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_unverified_is_structured_and_localized_when_both_evidence_paths_time_out() {
+    for lang in ["en", "zh"] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        w.on("GET", "/screenshot", Reply::Hang);
+        w.on("GET", "/source", Reply::Hang);
+        let start = ictl_rt::time::Instant::now();
+        let r = e
+            .handle_json(json!({"op":"swipe","from":[65.,200.],"to":[65.,60.],"seconds":0.3,"hold":0.,"lang":lang}))
+            .await;
+        let value = serde_json::to_value(&r).unwrap();
+        assert_eq!(value["outcome"]["settle"]["status"], "unverified");
+        assert_eq!(value["outcome"]["settle"]["reason"], "budget_exceeded");
+        let t = text(&r);
+        assert!(!t.contains("Unverified") && !t.contains("BudgetExceeded"), "{t}");
+        assert!(t.contains(if lang == "en" { "not been confirmed at rest" } else { "尚未确认列表停止" }), "{t}");
+        assert!(start.elapsed() <= Duration::from_millis(2900));
+        assert_eq!(w.count("GET", "/source"), 1);
+        assert_eq!(w.count("POST", "/actions"), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_stopped_tree_is_reused_by_explicit_settle_without_extra_io() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    run(&mut e, Request::Swipe { from: (65., 200.), to: (65., 60.), seconds: 0.3, hold: 0. }).await;
+    let sources = w.count("GET", "/source");
+    let captures = w.count("GET", "/screenshot");
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"], "stable");
+    assert_eq!(w.count("GET", "/source"), sources);
+    assert_eq!(w.count("GET", "/screenshot"), captures);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_default_then_budget_is_400ms_while_explicit_settle_keeps_its_maximum() {
+    for automatic in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        w.on("GET", "/screenshot", Reply::Hang);
+        let start = ictl_rt::time::Instant::now();
+        let r = run(&mut e, Request::Settle { max_ms: 1500, automatic }).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 400 } else { 1500 }));
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"],
+            if automatic { "unverified" } else { "timed_out" }
+        );
+        assert_eq!(w.count("GET", "/source"), 0, "then readback owns its own necessary source read");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_wait_source_timeout_is_inside_budget_and_cancellation_wakes_hanging_read() {
+    for cancel in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        w.on("GET", "/source", Reply::Hang);
+        e.state = State::Error(WdaProblem::Stuck, "source unavailable".into());
+        let statuses = w.count("GET", "/status");
+        w.on("GET", "/status", Reply::Hang);
+        let abort = crate::Abort::new();
+        let signal = abort.clone();
+        let req = Request::WaitFor { text: "Absent".into(), timeout_ms: 500, selector: ElementSelector::default() };
+        let start = ictl_rt::time::Instant::now();
+        let work = e.handle_with_abort(req.clone(), crate::Meta::default(), abort);
+        let trigger = async move {
+            if cancel {
+                ictl_rt::time::sleep(Duration::from_millis(50)).await;
+                signal.cancel();
+            }
+        };
+        let (r, ()) = tokio::join!(work, trigger);
+        assert!(matches!(r, Response::Error { .. }));
+        assert_eq!(r.delivery(&req), Delivery::NotSent);
+        assert!(start.elapsed() <= Duration::from_millis(if cancel { 50 } else { 500 }));
+        assert_eq!(w.count("GET", "/source"), 1);
+        assert_eq!(w.count("POST", "/actions"), 0);
+        assert_eq!(w.count("GET", "/status"), statuses, "no unbudgeted readiness probe before wait");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_cancelled_atomic_wda_scroll_awaits_up_and_never_sends_next_input() {
+    let abort = crate::Abort::new();
+    let transport = CancelAfterInputs { wda: wda(), abort: abort.clone(), inputs: Arc::default(), after: 1 };
+    let mut e =
+        WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await);
+    e.set_execution_core_enabled(true);
+    let req = Request::TapElement {
+        text: "Absent".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 5 }),
+        selector: ElementSelector::default(),
+    };
+    let r = e.handle_with_abort(req.clone(), crate::Meta::default(), abort).await;
+    assert!(matches!(r, Response::Error { .. }));
+    assert_eq!(r.delivery(&req), Delivery::Sent);
+    assert_eq!(transport.wda.count("POST", "/actions"), 1);
+    assert!(!e.core.release_unknown, "the acknowledged atomic body includes pointerUp");
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    w.on("POST", "/actions", Reply::interrupted());
+    let req = Request::TapElement {
+        text: "Absent".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 5 }),
+        selector: ElementSelector::default(),
+    };
+    let r = run(&mut e, req.clone()).await;
+    assert!(matches!(r, Response::Error { .. }));
+    assert_eq!(r.delivery(&req), Delivery::Unknown);
+    assert_eq!(w.count("POST", "/actions"), 1);
+    e.set_execution_core_enabled(false);
+    let req = Request::Tap { x: 1., y: 1., count: 1 };
+    let r = run(&mut e, req.clone()).await;
+    assert_eq!(r.delivery(&req), Delivery::Unknown);
+    assert_eq!(w.count("POST", "/actions"), 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -5,6 +5,72 @@ fn args(v: Value) -> Map<String, Value> {
 }
 
 #[tokio::test]
+async fn pixel_settle_status_survives_mcp_and_unverified_does_not_block_then_screenshot() {
+    let proof = protocol::SettleOutcome {
+        status: protocol::SettleStatus::Unverified,
+        scope: None,
+        reason: Some(protocol::SettleReason::BudgetExceeded),
+        samples: 0,
+    };
+    for then in [false, true] {
+        let req = Request::Swipe { from: (1., 2.), to: (1., 100.), seconds: 1., hold: 0. };
+        let response = Response::text_with("Swiped", protocol::Outcome { settle: Some(proof), ..Default::default() });
+        let opts = if then {
+            parse_then(&args(json!({"then":"screenshot","then_settle":0.4}))).unwrap()
+        } else {
+            parse_then(&Map::new()).unwrap()
+        };
+        let result = finish_response(&req, response, opts, false, None, |request| async move {
+            match request {
+                Request::Settle { .. } => Response::text_with(
+                    "Could not confirm a stable picture",
+                    protocol::Outcome { settle: Some(proof), ..Default::default() },
+                ),
+                Request::Screenshot { .. } => {
+                    Response::Image { jpeg_base64: String::new(), caption: "screen".into(), geometry: None }
+                }
+                _ => panic!("unexpected followup"),
+            }
+        })
+        .await;
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["settle"]["status"], "unverified");
+        if then {
+            assert_eq!(data["readback"]["settle_evidence"]["reason"], "budget_exceeded");
+            assert_eq!(data["readback"]["screen"], "ok");
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_and_explicit_then_settle_intent_reaches_the_device_request() {
+    for automatic in [false, true] {
+        let opts = parse_then(&args(if automatic {
+            json!({"then":"screenshot"})
+        } else {
+            json!({"then":"screenshot","then_settle":1.5})
+        }))
+        .unwrap();
+        let req = Request::Tap { x: 1., y: 2., count: 1 };
+        let result = finish_response(&req, Response::text("Tapped"), opts, false, None, |request| async move {
+            match request {
+                Request::Settle { max_ms, automatic: sent } => {
+                    assert_eq!(max_ms, 1500);
+                    assert_eq!(sent, automatic);
+                    Response::text("picture checked")
+                }
+                Request::Screenshot { .. } => {
+                    Response::Image { jpeg_base64: String::new(), caption: "screen".into(), geometry: None }
+                }
+                _ => panic!("unexpected followup"),
+            }
+        })
+        .await;
+        assert_eq!(result.structured_content.unwrap()["readback"]["screen"], "ok");
+    }
+}
+
+#[tokio::test]
 async fn input_delivery_is_independent_of_field_and_screen_readback() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let socket = PathBuf::from(format!("/tmp/ictl-single-input-{}.sock", std::process::id()));
@@ -448,7 +514,10 @@ fn then_is_offered_on_actions_only() {
         assert!(!has_then(n), "{n}");
     }
     let then = |v: Value| parse_then(&args(v)).map(|o| o.then);
-    assert_eq!(parse_then(&Map::new()).unwrap(), ThenOpts { then: Then::None, settle_ms: THEN_SETTLE_MS });
+    assert_eq!(
+        parse_then(&Map::new()).unwrap(),
+        ThenOpts { then: Then::None, settle_ms: THEN_SETTLE_MS, settle_auto: true }
+    );
     assert_eq!(then(json!({"then": "elements", "then_filter": "设置"})).unwrap(), Then::Elements("设置".into()));
     assert_eq!(then(json!({"then": "screenshot"})).unwrap(), Then::Screenshot(None));
     assert_eq!(

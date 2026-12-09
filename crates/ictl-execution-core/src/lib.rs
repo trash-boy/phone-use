@@ -1,12 +1,17 @@
-//! Local, transport-independent execution policy. M2a owns selector and read-only wait only.
+//! Local, transport-independent selector, wait, evidence settle and scroll traversal policy.
 //! Backends and their futures may be !Send; the owning actor awaits them without spawning.
 pub mod context;
+pub mod gesture;
 pub mod model;
+pub mod scroll;
 pub mod selector;
+pub mod settle;
 pub mod wait;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 
+#[cfg(test)]
+mod m3_tests;
 #[cfg(test)]
 mod tests;

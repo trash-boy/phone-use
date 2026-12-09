@@ -801,7 +801,7 @@ impl Daemon {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::Settle { max_ms } => self.settle(g, Duration::from_millis(max_ms)).await,
+            Request::Settle { max_ms, .. } => self.settle(g, Duration::from_millis(max_ms)).await,
             Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text

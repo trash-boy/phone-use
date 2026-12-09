@@ -256,8 +256,24 @@ impl<T: Transport> WdaClient<T> {
                 "Full-resolution capture is unsupported under bounded-remote policy".into(),
             ));
         }
+        Self::decode_screenshot(self.get("/screenshot").await?)
+    }
+
+    /// Optional, short-budget visual evidence. A local 200ms probe timeout is not evidence that XCTest is
+    /// stuck: bypass long-request health probes/counters, preserving independent source/input readiness.
+    pub async fn screenshot_probe(&self, budget: Duration) -> Result<Vec<u8>> {
+        if self.bounded_capture {
+            return Err(WdaError::Unavailable(
+                "Full-resolution probe is unsupported under bounded-remote policy".into(),
+            ));
+        }
+        let mut reply = self.send("GET", "/screenshot", None, budget).await?;
+        Self::decode_screenshot(reply["value"].take())
+    }
+
+    fn decode_screenshot(value: Value) -> Result<Vec<u8>> {
         // base64 约 11MB：从 JSON 里直接拿走字符串，原地去掉换行，不再另外复制
-        let Value::String(mut b64) = self.get("/screenshot").await? else {
+        let Value::String(mut b64) = value else {
             return Err(WdaError::Unavailable(ictl_l10n::text!(
                 "截图响应不是字符串",
                 "screenshot response is not a string"
@@ -334,11 +350,17 @@ impl<T: Transport> WdaClient<T> {
 
     /// 元素树，带上「谁盖住谁」「有没有加载圈」等信息
     pub async fn tree(&mut self) -> Result<elements::Tree> {
+        self.tree_source().await.map(|(tree, _, _)| tree)
+    }
+
+    /// The same read with its source, for execution observations that retain unlabelled structure.
+    pub async fn tree_source(&mut self) -> Result<(elements::Tree, elements::Source, elements::View)> {
         let view = self.view().await?;
         self.move_detection_point(view.screen).await;
-        let mut tree = elements::parse_tree(&self.source_xml().await?, view);
+        let source = elements::Source::from_xml(&self.source_xml().await?);
+        let mut tree = elements::Tree::of(&source, view);
         tree.incomplete |= SNAPSHOT_LEVELS[self.snapshot_read].children.is_some();
-        Ok(tree)
+        Ok((tree, source, view))
     }
 
     /// 把 WDA 判断前台 App 的点（appium setting `activeAppDetectionPoint`）挪到 [`detection_point`]，每个客户端做一次。

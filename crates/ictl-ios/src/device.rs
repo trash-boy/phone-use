@@ -44,6 +44,7 @@ impl IosExecutor {
 
     /// Drops the tunnel (stuck, or the phone went away); the next request opens a new one
     pub(crate) async fn drop_tunnel(&mut self) {
+        self.core.invalidate();
         if let Some(t) = self.tunnel.take() {
             t.close().await;
         }

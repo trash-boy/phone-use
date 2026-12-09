@@ -12,6 +12,7 @@
 //! modules [`crate::IosExecutor`] uses, so the answers read alike. One request at a time (`&mut self`).
 
 mod actions;
+mod backend;
 mod screen;
 #[cfg(test)]
 mod tests;
@@ -86,6 +87,7 @@ struct Swiped {
 }
 
 pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
+    pub(crate) core: crate::execution::CoreState,
     client: WdaClient<CancellableTransport<T>>,
     input: InputContext,
     /// For a new client once WDA was launched again (its stall count starts over)
@@ -184,6 +186,10 @@ impl WdaExecutor<DeviceTransport> {
 }
 
 impl<T: Transport + Clone + 'static> WdaExecutor<T> {
+    /// Switch only while idle; the browser snapshots its localStorage flag when connecting.
+    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
+        self.core.enabled = enabled;
+    }
     /// An executor on any transport to WDA (a test's fake, another host's). `device`: for the app list and the
     /// passcode prompt; without it those say they can't. Starts `preparing`: call [`Self::prepare`] or
     /// [`Self::wait_ready`]
@@ -196,6 +202,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     ) -> Self {
         let input = InputContext::default();
         Self {
+            core: crate::execution::CoreState::default(),
             client: fast_client(CancellableTransport { transport: transport.clone(), input: input.clone() }),
             input,
             transport,
@@ -227,6 +234,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     pub async fn prepare(&mut self) -> bool {
         self.state = State::Preparing;
         if self.client.stalled() {
+            self.core.invalidate();
             // launched again since (or still stuck: then it stalls again)
             self.client =
                 fast_client(CancellableTransport { transport: self.transport.clone(), input: self.input.clone() });
@@ -452,6 +460,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
 
     pub async fn handle_with_abort(&mut self, req: Request, meta: Meta, abort: Abort) -> Response {
         self.input.reset(abort);
+        self.core.settle = None;
+        if self.core.release_unknown && req.is_device_action() {
+            return Response::error("Contact release unknown; reconnect and reconcile before sending input")
+                .with_failure(Delivery::Unknown, FailureStage::Preflight);
+        }
         if let Err(e) = self.input.check() {
             return e.response();
         }
@@ -471,7 +484,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         if let Request::Touch { phase, .. } = req {
             return touch_unsupported(phase);
         }
-        if !matches!(req, Request::Status) && self.state != State::Ready && !self.prepare().await {
+        let budgeted = self.core.enabled && crate::execution::owns_budget(&req);
+        if !matches!(req, Request::Status) && self.state != State::Ready && !budgeted && !self.prepare().await {
             let State::Error(_, e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("WDA 还没准备好:{e}", "WDA isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
@@ -479,6 +493,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
+            self.core.stopped = None;
             self.look.start_action(&req);
             self.acted_at = Some(Instant::now());
             self.swiped = None;
@@ -655,7 +670,13 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::Settle { max_ms } => self.settle(Duration::from_millis(max_ms)).await,
+            Request::Settle { max_ms, automatic } => {
+                if self.core.enabled && automatic {
+                    crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
+                } else {
+                    self.settle(Duration::from_millis(max_ms)).await
+                }
+            }
             Request::AlertCheck => self.alert().await.map(|(text, alert)| {
                 data = Some(Data::Alert { text: alert });
                 text
@@ -668,6 +689,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
             other => return Response::error(format!("unexpected request {other:?}")),
         };
+        outcome.settle = self.core.settle.take();
         r.map(|t| Response::text_data(t, outcome, data)).unwrap_or_else(Error::response)
     }
 }

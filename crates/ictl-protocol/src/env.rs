@@ -87,6 +87,8 @@ pub const LANG: &str = ictl_l10n::ENV;
 pub const LEGACY_TOOL_PARSER: &str = "PHONE_USE_LEGACY_TOOL_PARSER";
 /// Experimental shared Android selector/wait; disabled until the device baseline passes.
 pub const ANDROID_EXECUTION_CORE: &str = "PHONE_USE_ANDROID_EXECUTION_CORE";
+/// Experimental browser iOS wait/settle/search; disabled until device baselines pass.
+pub const IOS_EXECUTION_CORE: &str = "PHONE_USE_IOS_EXECUTION_CORE";
 pub const DEV_TOOLS: &str = "PHONE_USE_DEV_TOOLS";
 
 // notifications
@@ -191,6 +193,7 @@ pub const ALL: &[Var] = &[
     var(FIXTURE_WDA_SIGN, Kind::Dev, false),
     var(LEGACY_TOOL_PARSER, Kind::Experiment, false),
     var(ANDROID_EXECUTION_CORE, Kind::Experiment, false),
+    var(IOS_EXECUTION_CORE, Kind::Experiment, false),
 ];
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a

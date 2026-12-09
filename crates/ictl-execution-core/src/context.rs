@@ -1,4 +1,14 @@
-use std::{cell::Cell, fmt, future::Future, pin::Pin, rc::Rc, task::Poll, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 
 use futures_util::{
     future::{Either, poll_fn, select},
@@ -34,20 +44,20 @@ impl Clock for RuntimeClock {
 
 #[derive(Default)]
 struct CancelState {
-    cancelled: Cell<bool>,
+    cancelled: AtomicBool,
     wake: AtomicWaker,
 }
 
 /// Local control handle, updated outside the actor's ordinary work queue.
 #[derive(Clone, Default)]
-pub struct CancelHandle(Rc<CancelState>);
+pub struct CancelHandle(Arc<CancelState>);
 impl CancelHandle {
     pub fn cancel(&self) {
-        self.0.cancelled.set(true);
+        self.0.cancelled.store(true, Ordering::SeqCst);
         self.0.wake.wake();
     }
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled.get()
+        self.0.cancelled.load(Ordering::SeqCst)
     }
     async fn cancelled(&self) {
         poll_fn(|cx| {
@@ -103,6 +113,13 @@ impl<'a> ExecutionContext<'a> {
     }
     pub fn now(&self) -> Duration {
         self.clock.now()
+    }
+    pub fn child(&self, budget: Duration) -> ExecutionContext<'_> {
+        ExecutionContext::new(self.clock, self.cancel.clone(), budget.min(self.remaining()))
+    }
+    /// Only used for releasing an existing contact; ordinary work keeps the original cancellation.
+    pub(crate) fn cleanup(&self) -> ExecutionContext<'_> {
+        ExecutionContext::new(self.clock, CancelHandle::default(), Duration::from_millis(500))
     }
     /// Bounds the entire operation, including backend fallback reads. Dropping a read is not input delivery.
     pub async fn run<T>(&self, future: impl Future<Output = Result<T, ExecutionError>>) -> Result<T, ExecutionError> {
