@@ -249,7 +249,7 @@ pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// One element of a `uiautomator dump`, in the display's pixels
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct UiNode {
     pub text: String,
     pub desc: String,
@@ -268,8 +268,25 @@ pub struct UiNode {
     pub clickable: bool,
     /// Takes focus (a text field, empty ones included)
     pub focusable: bool,
+    pub focused: Option<bool>,
+    pub password: Option<bool>,
+    /// False for missing values, local truncation and explicit upstream truncation markers.
+    pub text_complete: bool,
+    pub identity_complete: bool,
+    pub package: String,
+    /// Explicit multi-window ID, when supplied by uiautomator.
+    pub window: Option<String>,
 }
 
+impl std::fmt::Debug for UiNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiNode")
+            .field("focused", &self.focused)
+            .field("password", &self.password)
+            .field("text_complete", &self.text_complete)
+            .finish_non_exhaustive()
+    }
+}
 impl UiNode {
     /// What an agent calls it: its text, else its description, else its id's name
     pub fn label(&self) -> &str {
@@ -297,16 +314,17 @@ pub fn ui_nodes(xml: &str) -> Option<UiDump> {
                 let layer = attribute(body, "layer").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let kind = attribute(body, "type").unwrap_or_default();
                 let area = attribute(body, "bounds").and_then(bounds);
-                (layer, kind, area, content)
+                (layer, kind, area, content, attribute(body, "id"))
             })
             .collect();
         windows.sort_by_key(|window| std::cmp::Reverse(window.0));
         let mut nodes = Vec::new();
         let mut occluders: Vec<(i32, [f64; 4])> = Vec::new();
-        for (layer, kind, area, content) in windows {
+        for (layer, kind, area, content, window_id) in windows {
             let mut window_nodes = node_bodies(content).filter_map(ui_node).peekable();
             let has_content = window_nodes.peek().is_some();
-            for node in window_nodes {
+            for mut node in window_nodes {
+                node.window = window_id.map(decode_xml);
                 let cx = (node.x + node.right) / 2.0;
                 let cy = (node.y + node.bottom) / 2.0;
                 // System bars stay available even when an application window overlaps their bounds.
@@ -383,8 +401,25 @@ fn ui_node(body: &str) -> Option<UiNode> {
     }
     let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
     let class = get("class");
+    let value = get("text");
+    let flag = |name: &str| match get(name).as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
     Some(UiNode {
-        text: short(get("text"), 1024),
+        text_complete: attrs.iter().any(|(n, _)| *n == "text")
+            && value.chars().count() <= 1024
+            && flag("text-truncated") != Some(true)
+            && flag("truncated") != Some(true)
+            && !value.ends_with('…')
+            && !value.ends_with("..."),
+        identity_complete: get("resource-id").chars().count() <= 512,
+        focused: flag("focused"),
+        password: flag("password"),
+        package: get("package"),
+        window: None,
+        text: short(value, 1024),
         desc: short(get("content-desc"), 1024),
         id: short(get("resource-id"), 512),
         kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
@@ -394,10 +429,93 @@ fn ui_node(body: &str) -> Option<UiNode> {
         right,
         bottom,
         enabled: get("enabled") != "false",
-        enabled_known: attrs.iter().any(|(key, _)| *key == "enabled"),
+        enabled_known: flag("enabled").is_some(),
         clickable: get("clickable") == "true",
         focusable: get("focusable") == "true",
     })
+}
+
+/// Text input uses every raw node, including hidden/occluded duplicates. A partial XML document cannot bind focus.
+pub(crate) fn focused_node(xml: &str) -> Option<UiNode> {
+    use quick_xml::{Reader, events::Event};
+    let mut reader = Reader::from_str(xml);
+    let (mut depth, mut root, mut count) = (0usize, false, 0usize);
+    let mut nodes = Vec::new();
+    let mut windows = Vec::new();
+    let mut identities = Vec::new();
+    loop {
+        match reader.read_event().ok()? {
+            event @ (Event::Start(_) | Event::Empty(_)) => {
+                let empty = matches!(event, Event::Empty(_));
+                let (Event::Start(tag) | Event::Empty(tag)) = event else { unreachable!() };
+                // Reject malformed/duplicate attributes and invalid entities, rather than inferring missing flags.
+                for attr in tag.attributes() {
+                    attr.ok()?.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?;
+                }
+                let body = tag.attributes_raw();
+                root |= tag.name().as_ref() == "hierarchy" || tag.name().as_ref() == "displays";
+                if tag.name().as_ref() == "display" && attribute(body, "id") != Some("0") {
+                    return None;
+                }
+                if tag.name().as_ref() == "window" && !empty {
+                    windows.push(attribute(body, "id").map(decode_xml));
+                }
+                if tag.name().as_ref() == "node" {
+                    count += 1;
+                    if count >= 5000 {
+                        return None;
+                    }
+                    identities.push((
+                        attribute(body, "resource-id").map(decode_xml).unwrap_or_default(),
+                        windows.last().cloned().flatten(),
+                    ));
+                    if let Some(mut node) = ui_node(body) {
+                        node.window = windows.last().cloned().flatten();
+                        nodes.push(node);
+                    } else if attribute(body, "focused") == Some("true") {
+                        return None;
+                    }
+                }
+                if !empty {
+                    depth += 1;
+                }
+            }
+            Event::End(tag) => {
+                depth = depth.checked_sub(1)?;
+                if tag.name().as_ref() == "window" {
+                    windows.pop();
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    if !root || depth != 0 {
+        return None;
+    }
+    let focused: Vec<_> = nodes.iter().filter(|n| n.focused == Some(true)).collect();
+    let [field] = focused.as_slice() else {
+        return None;
+    };
+    if !field.enabled || !field.enabled_known || !field.editable() {
+        return None;
+    }
+    let mut field = (*field).clone();
+    if identities.iter().filter(|(id, window)| *id == field.id && *window == field.window).count() != 1
+        || nodes.iter().any(|n| n.editable() && n.focused.is_none())
+    {
+        field.identity_complete = false;
+    }
+    if xml.contains("<displays") && field.window.is_none() {
+        field.identity_complete = false;
+    }
+    Some(field)
+}
+
+impl UiNode {
+    pub(crate) fn editable(&self) -> bool {
+        matches!(self.kind.as_str(), "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView")
+    }
 }
 
 #[cfg(test)]

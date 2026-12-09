@@ -8,6 +8,7 @@ struct FakeBackend {
     inputs: usize,
     submits: usize,
     cleanups: usize,
+    clears: usize,
     clipboard_dirty: bool,
     held: bool,
     cancel: CancelHandle,
@@ -31,6 +32,7 @@ impl FakeBackend {
             inputs: 0,
             submits: 0,
             cleanups: 0,
+            clears: 0,
             clipboard_dirty: false,
             held: false,
             cancel: CancelHandle::default(),
@@ -41,8 +43,23 @@ impl FakeBackend {
     }
 }
 impl TextBackend for FakeBackend {
+    fn clear_key<'a>(
+        &'a mut self,
+        _: ClearKey,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+        Box::pin(async move {
+            cx.checkpoint()?;
+            self.clears += 1;
+            self.held = true;
+            if self.cancel_at == Some("clear") {
+                self.cancel.cancel();
+            }
+            Ok(self.delivery)
+        })
+    }
     fn input_delivery(&self) -> Delivery {
-        if self.inputs > 0 { self.delivery } else { Delivery::NotSent }
+        if self.inputs > 0 || self.clears > 0 { self.delivery } else { Delivery::NotSent }
     }
     fn focus<'a>(
         &'a mut self,
@@ -214,4 +231,59 @@ async fn cleanup_failure_quarantines_before_any_readback_or_submit() {
     assert_eq!(r.failure, Some(ictl_protocol::ErrorCode::OperationNeedsReconciliation));
     assert_eq!((b.reads, b.inputs, b.submits, b.cleanups), (1, 1, 0, 1));
     assert!(!format!("{r:?}").contains("canary"));
+}
+
+#[tokio::test]
+async fn append_without_submit_can_skip_readback_but_never_claim_verification() {
+    let clock = FakeClock::default();
+    let mut b = FakeBackend::new(Some("secret-canary"));
+    let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+    let r = type_with_policy(&mut b, "secret-canary", false, false, false, &cx).await;
+    assert!(r.failure.is_none());
+    assert_ne!(r.verification, Verification::Verified);
+    assert_eq!((b.reads, b.inputs, b.submits, b.cleanups), (1, 1, 0, 1));
+}
+
+#[tokio::test]
+async fn replace_confirms_clear_before_inserting_and_uses_three_reads() {
+    for submit in [false, true] {
+        let clock = FakeClock::default();
+        let mut b = FakeBackend::new(None);
+        b.fields = [field(Some("old")), field(Some("")), field(Some("new"))].into();
+        let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+        let r = type_with_policy(&mut b, "new", submit, true, true, &cx).await;
+        assert_eq!(r.verification, Verification::Verified);
+        assert_eq!((b.reads, b.clears, b.inputs, b.submits), (3, 2, 1, usize::from(submit)));
+        assert!(!b.held);
+    }
+    for after in [field(Some("old")), field(None), None] {
+        let clock = FakeClock::default();
+        let mut b = FakeBackend::new(None);
+        b.fields = [field(Some("old")), after].into();
+        let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+        let r = type_with_policy(&mut b, "new", true, true, true, &cx).await;
+        assert!(r.failure.is_some());
+        assert_eq!(r.delivery, Delivery::Sent);
+        assert_eq!((b.reads, b.clears, b.inputs, b.submits), (2, 2, 0, 0));
+    }
+}
+
+#[tokio::test]
+async fn replace_cancel_and_unknown_stop_after_clear_and_await_release() {
+    for unknown in [false, true] {
+        let clock = FakeClock::default();
+        let mut b = FakeBackend::new(None);
+        b.fields = [field(Some("old"))].into();
+        if unknown {
+            b.delivery = Delivery::Unknown;
+        } else {
+            b.cancel_at = Some("clear");
+        }
+        let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+        let r = type_with_policy(&mut b, "new", true, true, true, &cx).await;
+        assert!(r.failure.is_some());
+        assert_eq!(r.delivery, if unknown { Delivery::Unknown } else { Delivery::Sent });
+        assert_eq!((b.reads, b.clears, b.inputs, b.submits, b.cleanups), (1, 1, 0, 0, 1));
+        assert!(!b.held);
+    }
 }

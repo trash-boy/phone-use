@@ -69,6 +69,25 @@ impl BrowserHost {
     fn check(&self) -> anyhow::Result<()> {
         abort_check(&self.signal()).map_err(js_error)
     }
+    async fn paste_impl(&self, text: &str, check_after: bool) -> anyhow::Result<bool> {
+        let controller = self.option("controller");
+        if !get(&controller, "setClipboard").is_function() {
+            return Ok(false);
+        }
+        self.check()?;
+        let sequence = self.0.clipboard_sequence.get();
+        self.0.clipboard_sequence.set(sequence + 1);
+        let message = obj(&[
+            ("sequence", js_sys::BigInt::from(sequence).into()),
+            ("content", text.into()),
+            ("paste", true.into()),
+        ]);
+        invoke(&controller, "setClipboard", &[message]).await.map_err(js_error)?;
+        if check_after {
+            self.check()?;
+        }
+        Ok(true)
+    }
 }
 
 impl Shell for BrowserHost {
@@ -89,20 +108,33 @@ impl Shell for BrowserHost {
 
     /// scrcpy's clipboard paste: any text, acknowledged by the phone
     async fn paste(&self, text: &str) -> anyhow::Result<bool> {
+        self.paste_impl(text, true).await
+    }
+
+    async fn paste_for_text(&self, text: &str, timeout: Duration) -> anyhow::Result<bool> {
+        ictl_rt::time::timeout(timeout, self.paste_impl(text, false))
+            .await
+            .map_err(|_| anyhow!("Android text paste receipt timed out"))?
+    }
+
+    async fn key_for_text(&self, code: u32, timeout: Duration) -> anyhow::Result<bool> {
         let controller = self.option("controller");
-        if !get(&controller, "setClipboard").is_function() {
+        if !get(&controller, "injectKeyCode").is_function() {
             return Ok(false);
         }
         self.check()?;
-        let sequence = self.0.clipboard_sequence.get();
-        self.0.clipboard_sequence.set(sequence + 1);
-        let message = obj(&[
-            ("sequence", js_sys::BigInt::from(sequence).into()),
-            ("content", text.into()),
-            ("paste", true.into()),
-        ]);
-        invoke(&controller, "setClipboard", &[message]).await.map_err(js_error)?;
-        self.check()?;
+        let down = json(serde_json::json!({"keyCode":code,"repeat":0,"metaState":0,"action":0}));
+        let pressed =
+            ictl_rt::time::timeout(timeout, invoke(&controller, "injectKeyCode", std::slice::from_ref(&down))).await;
+        let up = copy(&down);
+        set(&up, "action", &1.into());
+        // Always attempt and await Up, including failed/lost Down receipts and aborts.
+        // The independent cleanup deadline cannot be blocked by the request's AbortSignal.
+        ictl_rt::time::timeout(Duration::from_millis(500), invoke(&controller, "injectKeyCode", &[up]))
+            .await
+            .map_err(|_| anyhow!("Android key release unknown"))?
+            .map_err(js_error)?;
+        pressed.map_err(|_| anyhow!("Android key Down receipt unknown"))?.map_err(js_error)?;
         Ok(true)
     }
 

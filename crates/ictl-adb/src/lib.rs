@@ -42,6 +42,17 @@ pub trait Shell {
         async { Ok(false) }
     }
 
+    /// Bounded atomic text paste. Errors mean unknown delivery, never permission to retry.
+    fn paste_for_text(&self, text: &str, _timeout: Duration) -> impl Future<Output = anyhow::Result<bool>> {
+        self.paste(text)
+    }
+
+    /// Core text key path. Hosts must await release independently of business cancellation;
+    /// a release timeout/error is Unknown and quarantines further writes.
+    fn key_for_text(&self, code: u32, _timeout: Duration) -> impl Future<Output = anyhow::Result<bool>> {
+        self.key(code)
+    }
+
     /// Presses and releases an Android key code. `Ok(false)`: `input keyevent` is used instead
     fn key(&self, _code: u32) -> impl Future<Output = anyhow::Result<bool>> {
         async { Ok(false) }
