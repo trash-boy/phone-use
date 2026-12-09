@@ -189,7 +189,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let mut backend = Backend { executor: self, delivery: DeliveryTracker::default(), binding: None };
         let report = policy::type_with_policy(&mut backend, value, submit, replace, submit || replace, &cx).await;
         if report.delivery == Delivery::Unknown {
-            backend.executor.core_text_unknown = true;
+            backend.executor.core_input_unknown = true;
         }
         if report.failure.is_some() || !matches!(report.verification, Verification::Verified) {
             backend.executor.core_text_snapshot = None;
@@ -244,6 +244,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         )
     }
     pub(super) fn take_text_snapshot(&mut self) -> Option<String> {
-        self.core_text_snapshot.take().filter(|(at, _)| at.elapsed() <= Duration::from_secs(1)).map(|(_, xml)| xml)
+        self.core_text_snapshot
+            .take()
+            .or_else(|| self.core_stopped.take())
+            .filter(|(at, _)| at.elapsed() <= Duration::from_secs(1))
+            .map(|(_, xml)| xml)
     }
 }

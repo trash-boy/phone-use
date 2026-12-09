@@ -4,7 +4,7 @@
 //! One device is one session: `POST /api/sessions` (the gateway's access token) gives a relay URL and a session
 //! token; the WebSocket opened with them carries the relay's frames ([`ictl_protocol::relay`]). The node says hello
 //! (the device), then answers each request (an `ictl_protocol::Request`) with a result (an `ictl_protocol::Response`),
-//! one at a time; a cancel drops the request in progress, or a queued one. When the socket closes the gateway ends the session: staying
+//! one at a time; a cancel signals and awaits opted-in core input cleanup; legacy and queued requests may be dropped. When the socket closes the gateway ends the session: staying
 //! connected means a new session ([`Node::serve`] again).
 
 use std::collections::VecDeque;
@@ -26,6 +26,10 @@ pub trait Device {
     fn identity(&self) -> Value;
     /// The answer to one request (a request frame's `request`: JSON tagged by `op`)
     fn handle(&mut self, request: Value) -> impl Future<Output = Response>;
+    /// Core inputs must quiesce before another request or relay session can own the device.
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        None
+    }
 
     /// Where the last request's time went (`screencap=1x1800 jpeg=1x60`), for the gateway's log
     fn take_timing(&mut self) -> String {
@@ -51,6 +55,9 @@ impl AndroidDevice {
 }
 
 impl<S: ictl_adb::Shell, I: ictl_adb::Images> AndroidDevice<S, I> {
+    pub fn execution_core_enabled(&self) -> bool {
+        self.executor.execution_core_enabled()
+    }
     pub fn new(serial: &str, model: &str, shell: S, images: I) -> Self {
         Self { executor: ictl_adb::AndroidExecutor::new(serial, shell, images), model: model.to_owned() }
     }
@@ -74,10 +81,26 @@ impl<S: ictl_adb::Shell, I: ictl_adb::Images> Device for AndroidDevice<S, I> {
         self.executor.handle_json(request).await
     }
 
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        self.executor.prepare_cancellation()
+    }
+
     fn take_timing(&mut self) -> String {
         self.executor.take_timing()
     }
 }
+
+async fn quiesce(
+    cancel: Option<&ictl_adb::execution_core::context::CancelHandle>,
+    work: impl Future<Output = Response>,
+) {
+    if let Some(cancel) = cancel {
+        cancel.cancel();
+        let _ = work.await;
+    }
+}
+#[cfg(test)]
+mod gesture_tests;
 
 /// Where the gateway is and the access token that may create sessions on it
 #[derive(Clone)]
@@ -214,18 +237,29 @@ impl Node {
             let request = payload["request"].clone();
             let mut pongs = Vec::new();
             let response = {
+                let cancellation = device.prepare_cancellation();
                 let work = ictl_l10n::scope(lang, device.handle(request));
                 tokio::pin!(work);
                 loop {
                     tokio::select! {
-                        _ = &mut stop => return Ok(()),
+                        _ = &mut stop => {
+                            quiesce(cancellation.as_ref(), &mut work).await;
+                            return Ok(());
+                        },
                         response = &mut work => break Some(response),
-                        message = stream.next() => match incoming(message, &mut last_id)? {
-                            Incoming::Request(id, payload) => queue.push_back((id, payload)),
-                            Incoming::Cancel(c) if c == id => break None,
-                            Incoming::Cancel(c) => queue.retain(|(q, _)| *q != c),
-                            Incoming::Ping(p) => pongs.push(p),
-                            Incoming::Ready | Incoming::Nothing => {}
+                        message = stream.next() => match incoming(message, &mut last_id) {
+                            Err(error)=>{
+                                quiesce(cancellation.as_ref(), &mut work).await;
+                                return Err(error);
+                            }
+                            Ok(Incoming::Request(id, payload)) => queue.push_back((id, payload)),
+                            Ok(Incoming::Cancel(c)) if c == id => {
+                                quiesce(cancellation.as_ref(), &mut work).await;
+                                break None;
+                            },
+                            Ok(Incoming::Cancel(c)) => queue.retain(|(q, _)| *q != c),
+                            Ok(Incoming::Ping(p)) => pongs.push(p),
+                            Ok(Incoming::Ready | Incoming::Nothing) => {}
                         },
                     }
                 }

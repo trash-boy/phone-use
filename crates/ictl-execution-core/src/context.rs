@@ -115,7 +115,11 @@ impl<'a> ExecutionContext<'a> {
         self.clock.now()
     }
     pub fn child(&self, budget: Duration) -> ExecutionContext<'_> {
-        ExecutionContext::new(self.clock, self.cancel.clone(), budget.min(self.remaining()))
+        ExecutionContext {
+            clock: self.clock,
+            cancel: self.cancel.clone(),
+            deadline: self.clock.now().saturating_add(budget).min(self.deadline),
+        }
     }
     /// Only used for releasing an existing contact; ordinary work keeps the original cancellation.
     pub(crate) fn cleanup(&self) -> ExecutionContext<'_> {
@@ -141,11 +145,14 @@ impl<'a> ExecutionContext<'a> {
         result
     }
     pub async fn sleep(&self, duration: Duration) -> Result<(), ExecutionError> {
-        self.run(async {
-            self.clock.sleep(duration.min(self.remaining())).await;
-            Ok(())
-        })
-        .await
+        self.checkpoint()?;
+        // One timer is sufficient: the requested sleep is already capped to the remaining deadline.
+        // Registering another deadline for every short poll compounds timers on WASM's shared wheel.
+        let sleep = self.clock.sleep(duration.min(self.remaining()));
+        match select(sleep, Box::pin(self.cancel.cancelled())).await {
+            Either::Left(_) => self.checkpoint(),
+            Either::Right(_) => Err(ExecutionError::Cancelled),
+        }
     }
 }
 

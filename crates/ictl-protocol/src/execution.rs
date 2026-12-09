@@ -228,6 +228,8 @@ pub struct ExecutionError {
     pub operation_id: String,
     pub trace_id: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effect_delivery: Option<Delivery>,
 }
 impl ExecutionError {
     /// Fixed diagnostics only. Recovery never grants permission to replay an input.
@@ -263,6 +265,7 @@ impl ExecutionError {
             operation_id: trace.operation_id,
             trace_id: trace.trace_id,
             reason: None,
+            side_effect_delivery: None,
         }
     }
     /// Legacy messages are intentionally not copied or guessed from free text.

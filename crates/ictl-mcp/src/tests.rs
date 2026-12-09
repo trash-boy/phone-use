@@ -775,3 +775,59 @@ fn errors_become_tool_errors_with_text() {
     assert_eq!(sc["coordinate_scale"], 1.0);
     assert!(to_request("iphone_nope", &Map::new()).is_err());
 }
+
+#[tokio::test]
+async fn m2b_scroll_side_delivery_survives_success_error_and_collection() {
+    let req = Request::TapElement {
+        text: "Target".into(),
+        index: 0,
+        max_age_ms: 0,
+        scroll: Some(protocol::ScrollSearch { max: 3, down: true }),
+        selector: Default::default(),
+    };
+    let mut error = protocol::ExecutionError::new(
+        protocol::ErrorCode::Cancelled,
+        Delivery::NotSent,
+        FailureStage::Readback,
+        Default::default(),
+    );
+    error.side_effect_delivery = Some(Delivery::Sent);
+    for response in [
+        Response::text_with(
+            "No target",
+            protocol::Outcome {
+                tapped_nothing: true,
+                delivery: Some(Delivery::NotSent),
+                side_effect_delivery: Some(Delivery::Sent),
+                ..Default::default()
+            },
+        ),
+        Response::Error {
+            message: "Cancelled".into(),
+            retry_as_gesture: false,
+            failure: Some(protocol::ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Readback }),
+            error: Some(Box::new(error)),
+        },
+    ] {
+        let result = finish_response(&req, response, parse_then(&Map::new()).unwrap(), false, None, |_| async {
+            panic!("no followup")
+        })
+        .await;
+        let facts = result.structured_content.unwrap();
+        assert_eq!(facts["delivery"], "not_sent");
+        assert_eq!(facts["side_effect_delivery"], "sent");
+    }
+    let result = to_result(Response::Text {
+        text: "collected".into(),
+        outcome: Some(protocol::Outcome { delivery: Some(Delivery::Sent), ..Default::default() }),
+        data: Some(protocol::Data::ScrollCollection {
+            stop_reason: protocol::ScrollStop::End,
+            scrolls: 3,
+            rows: vec![],
+            matched: None,
+        }),
+    });
+    let facts = result.structured_content.unwrap();
+    assert_eq!(facts["delivery"], "sent");
+    assert_eq!(facts["stop_reason"], "end");
+}

@@ -57,7 +57,8 @@ const viewport = (orientation = 0, w = 1080, h = 2400) => `  Viewport INTERNAL: 
 const draws = [];
 globalThis.OffscreenCanvas = class {
   constructor(width, height) { this.size = [width, height]; }
-  getContext() { return { drawImage: (...args) => draws.push(args) }; }
+  getContext() { return { drawImage: (...args) => { this.sample = args[0]; draws.push(args); },
+    getImageData: () => ({data:new Uint8ClampedArray(64*64*4).fill(this.sample?.pixel ?? 0)}) }; }
   async convertToBlob() { return { size: 3, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer }; }
 };
 const video = (frames = { n: 0 }) => ({ mailbox: {}, snapshot: async () => {
@@ -73,6 +74,7 @@ function fixture(overrides = {}) {
     shell: async (command) => {
       calls.push(["shell", command]);
       if (command.startsWith("dumpsys input")) return state.screen;
+      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
       if (command.startsWith("uiautomator")) return state.tree();
       return "";
     }, ...overrides });
@@ -639,4 +641,113 @@ test("M2b acknowledged paste cancellation retains Sent rather than quarantining 
   assert.equal(reads,1);
   assert.equal((await adapter.execute({op:"press_button",button:"back"},signal(),"en")).kind,"text");
   assert.deepEqual(keys,[4,4]);
+});
+
+const m2bGestureCases=JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b-gesture.json",import.meta.url),"utf8"));
+for(const c of m2bGestureCases)test(`M2b gesture native/WASM: ${c.name}`,async()=>{
+  for(const executionCore of [false,true]){
+    if(!executionCore&&!c.parity&&!c.legacyTap)continue;
+    let reads=0;const commands=[];
+    const {adapter}=fixture({executionCore,shell:async(command)=>{
+      commands.push(command);
+      if(command.startsWith("dumpsys input"))return viewport();
+      if(command.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if(command.startsWith("uiautomator")){
+        if(command.includes("--windows"))return "";
+        return c.trees[Math.min(reads++,c.trees.length-1)];
+      }
+      return "";
+    }});
+    const r=await adapter.execute(c.request,signal(),"en");
+    const expected=!executionCore&&c.legacyTap?c.legacyTap:c.tap;
+    assert.deepEqual(commands.filter(s=>s.startsWith("input tap")),expected?[`${expected} 2>&1`]:[],JSON.stringify(r));
+    if(executionCore){
+      assert.equal(commands.filter(s=>s.startsWith("input swipe")).length,c.scrolls,JSON.stringify(r));
+      if(c.code){assert.equal(r.error.code,c.code);assert.equal(r.failure.delivery,"not_sent");assert.equal(r.error.sideEffectDelivery,"sent");}
+      else assert.equal(r.kind,"text",JSON.stringify(r));
+      if(c.stop){assert.equal(r.data.stop_reason,c.stop);assert.deepEqual(r.data.rows.map(r=>r.label),c.rows);}
+      if(c.miss)assert.equal(r.outcome.tapped_nothing,true);
+      assert.ok(commands.filter(s=>s.startsWith("input swipe")).every(s=>s.endsWith("1000 2>&1")));
+    }
+  }
+});
+
+function evidenceVideo(mode="stable"){
+  let n=0;
+  return {get reads(){return n;},mailbox:{epoch:1,error:null,get latest(){
+    n++;return {sequence:mode==="old"?1:n,epoch:1,capturedAt:performance.now(),width:576,height:1280,canvas:{pixel:mode==="changing"?n:1}};
+  }}};
+}
+test("M2b automatic settle hashes new mailbox frames with zero dumps; old frames do not prove stability",async()=>{
+  for(const mode of ["stable","old","changing"]){
+    const stream=evidenceVideo(mode);const commands=[];
+    const {adapter}=fixture({executionCore:true,video:stream,shell:async c=>{commands.push(c);throw Error("settle must not run shell");}});
+    const at=performance.now();
+    const r=await adapter.execute({op:"settle",max_ms:1500,automatic:true},signal(),"en");
+    assert.equal(r.outcome.settle.status,mode==="stable"?"stable":"unverified",JSON.stringify(r));
+    assert.equal(r.outcome.settle.scope,"pixels");
+    assert.equal(commands.length,0);
+    assert.ok(performance.now()-at<800,"400ms policy plus CI scheduling margin");
+  }
+});
+test("M2b automatic settle without cheap evidence returns immediately with no shell",async()=>{
+  const {adapter,shell}=fixture({executionCore:true,video:null});
+  const r=await adapter.execute({op:"settle",max_ms:1500,automatic:true},signal(),"en");
+  assert.equal(r.outcome.settle.reason,"no_cheap_evidence");assert.equal(shell().length,0);
+});
+test("M2b swipe then automatic settle reuses its proof without a second probe budget",async()=>{
+  const stream=evidenceVideo();const commands=[];
+  const {adapter}=fixture({executionCore:true,video:stream,shell:async c=>{
+    commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
+    if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";return "";
+  }});
+  const r=await adapter.execute({op:"swipe",from:[50,100],to:[50,300],seconds:1,hold:0},signal(),"en");
+  assert.equal(r.outcome.settle.status,"stable",JSON.stringify(r));const n=stream.reads;
+  const next=await adapter.execute({op:"settle",max_ms:1500,automatic:true},signal(),"en");
+  assert.equal(next.outcome.settle.status,"stable");assert.equal(stream.reads,n);
+  assert.equal(commands.filter(c=>c.startsWith("uiautomator")).length,0);
+});
+test("M2b long press cancellation awaits isolated UP before allowing another request",async()=>{
+  const abort=new AbortController();const commands=[];let complete=false,release;const gate=new Promise(resolve=>release=resolve);
+  const {adapter,calls}=fixture({executionCore:true,shell:async(c,s)=>{
+    commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
+    if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+    if(c.startsWith("input swipe")){abort.abort();await turn();complete=true;assert.equal(s.aborted,false);}
+    if(c.startsWith("input motionevent UP")){assert.equal(complete,true);assert.equal(s.aborted,false);await gate;}
+    return "";
+  }});
+  let ended=false;const first=adapter.execute({op:"long_press",x:50,y:100,seconds:2},abort.signal).finally(()=>ended=true);
+  const rejected=assert.rejects(first);await turn();await turn();
+  const next=adapter.execute({op:"press_button",button:"back"},signal(),"en");await turn();
+  assert.equal(ended,false);assert.equal(calls.filter(c=>c[0]==="key").length,0);release();
+  await rejected;assert.equal((await next).kind,"text");
+  assert.equal(commands.filter(c=>c.startsWith("input swipe")).length,1);
+  assert.equal(commands.filter(c=>c.startsWith("input motionevent UP")).length,1);
+});
+test("M2b unknown gesture and release never replay or open the next input",async()=>{
+  for(const failure of ["gesture","up","up-timeout"]){
+    const abort=new AbortController();const commands=[];let releaseSignal;
+    const {adapter}=fixture({executionCore:true,shell:async(c,s)=>{
+      commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
+      if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if(c.startsWith("input swipe")){
+        if(failure==="gesture")throw Error("sdk-secret-canary");
+        abort.abort();
+      }
+      if(c.startsWith("input motionevent UP")){
+        assert.equal(s.aborted,false);
+        if(failure==="up")throw Error("release-secret-canary");
+        if(failure==="up-timeout"){releaseSignal=s;await new Promise(()=>{});}
+      }
+      return "";
+    }});
+    if(failure==="gesture"){
+      const r=await adapter.execute({op:"long_press",x:50,y:100,seconds:1},abort.signal,"en");
+      assert.equal(r.failure.delivery,"unknown");assert.ok(!JSON.stringify(r).includes("canary"));
+    }else await assert.rejects(adapter.execute({op:"long_press",x:50,y:100,seconds:1},abort.signal));
+    if(failure==="up-timeout")assert.equal(releaseSignal.aborted,true);
+    assert.equal((await adapter.execute({op:"press_button",button:"home"},signal(),"en")).kind,"error");
+    assert.equal(commands.filter(c=>c.startsWith("input swipe")).length,1);
+    assert.equal(commands.filter(c=>c.startsWith("input motionevent UP")).length,1);
+  }
 });

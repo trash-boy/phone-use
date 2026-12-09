@@ -128,7 +128,11 @@ const MULTI_WINDOW: &str = r#"<?xml version="1.0"?><displays><display id="0">
 </window></display></displays>"#;
 
 fn phone() -> FakeShell {
-    FakeShell::default().on("screencap -p", png(1080, 2400)).on("uiautomator dump", XML).on("dumpsys input", PORTRAIT)
+    FakeShell::default()
+        .on("screencap -p", png(1080, 2400))
+        .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+        .on("uiautomator dump", XML)
+        .on("dumpsys input", PORTRAIT)
 }
 
 fn run<F: std::future::Future>(f: F) -> F::Output {
@@ -143,6 +147,7 @@ fn m2a_shared_native_wasm_fixtures_and_legacy_differential() {
             let mut outputs = vec![];
             for enabled in [false, true] {
                 let shell = FakeShell::default()
+                    .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
                     .on("uiautomator dump", case["xml"].as_str().unwrap())
                     .on("dumpsys input", if case["noViewport"] == true { "" } else { PORTRAIT })
                     .on("screencap -p", png(1080, 2400));
@@ -352,6 +357,7 @@ fn merged_windows_feed_element_actions_and_use_display_geometry() {
     run(async {
         let shell = FakeShell::default()
             .on("--windows", MULTI_WINDOW)
+            .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
             .on("dumpsys input", "Viewport INTERNAL: displayId=0 orientation=1 logicalFrame=[0, 0, 3048, 2032]");
         let mut ex = AndroidExecutor::new("pad", shell, FakeImages::default());
         let r = ex.handle_json(json!({"op": "list_elements", "filter": "", "limit": 10})).await;
@@ -443,7 +449,13 @@ fn taps_an_element_by_text_id_or_description() {
             .await;
         let Response::Text { outcome: Some(o), .. } = &r else { panic!("{r:?}") };
         assert!(o.tapped_nothing);
-        assert_eq!(ran(&ex).iter().filter(|c| c.starts_with("input swipe 540 1728 540 672")).count(), 2);
+        if ex.execution_core_enabled() {
+            let calls = ran(&ex);
+            assert_eq!(calls.iter().filter(|c| c.starts_with("input swipe 540 1620 540 780 1000")).count(), 1);
+            assert_eq!(calls.iter().filter(|c| c.starts_with("input swipe 540 1620 540 1410 1000")).count(), 1);
+        } else {
+            assert_eq!(ran(&ex).iter().filter(|c| c.starts_with("input swipe 540 1728 540 672")).count(), 2);
+        }
     });
 }
 
@@ -662,7 +674,10 @@ fn auto_prefers_exact_text_description_and_id_before_contains() {
             let xml = format!(
                 r#"<hierarchy><node {field}="Cancel subscription" enabled="true" bounds="[0,0][100,100]"/><node {field}="Cancel" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#
             );
-            let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+            let shell = FakeShell::default()
+                .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                .on("uiautomator dump", xml)
+                .on("dumpsys input", PORTRAIT);
             let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
             let r = ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0})).await;
             assert!(ran(&ex).iter().any(|c| c.starts_with("input tap 50 250")), "{field}: {r:?}");
@@ -681,9 +696,11 @@ fn auto_prefers_exact_text_description_and_id_before_contains() {
 #[test]
 fn scroll_search_defers_contains_until_exact_search_finishes() {
     run(async {
-        let xml =
-            r#"<hierarchy><node text="Cancel subscription" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#;
-        let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+        let xml = search_page("Cancel subscription", 200);
+        let shell = FakeShell::default()
+            .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+            .on("uiautomator dump", xml.as_bytes().to_vec())
+            .on("dumpsys input", PORTRAIT);
         let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
         let r =
             ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}})).await;
@@ -697,7 +714,10 @@ fn scroll_search_defers_contains_until_exact_search_finishes() {
 fn wait_for_ignores_text_in_editable_fields() {
     run(async {
         let xml = r#"<hierarchy><node class="android.widget.EditText" text="Saved" enabled="true" bounds="[0,200][100,300]"/></hierarchy>"#;
-        let shell = FakeShell::default().on("uiautomator dump", xml).on("dumpsys input", PORTRAIT);
+        let shell = FakeShell::default()
+            .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+            .on("uiautomator dump", xml)
+            .on("dumpsys input", PORTRAIT);
         let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
         let r = ex.handle_json(json!({"op":"wait_for","text":"Saved","timeout_ms":0})).await;
         assert!(matches!(r, Response::Error { .. }), "{r:?}");
@@ -730,6 +750,7 @@ fn scroll_search_prefers_later_exact_and_backtracks_only_without_one() {
         ] {
             let shell = FakeShell { dumps: RefCell::new(pages.into()), ..FakeShell::default() };
             let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+            ex.set_execution_core_enabled(false); // Legacy allows extra rollback gestures; core total max is tested separately.
             let r = ex
                 .handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}))
                 .await;
@@ -748,10 +769,7 @@ fn scroll_search_prefers_later_exact_and_backtracks_only_without_one() {
 #[test]
 fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
     run(async {
-        let shell = FakeShell {
-            dumps: RefCell::new(vec![search_page("Cancel subscription", 400)].into()),
-            ..FakeShell::default()
-        };
+        let shell = FakeShell { dumps: RefCell::new(vec![search_page("Cancel subscription", 400)].into()), ..phone() };
         let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
         ex.handle_json(json!({"op":"tap_element","text":"Cancel","index":0,"selector":{"mode":"contains"},"scroll":{"down":true,"max":2}})).await;
         assert!(!ran(&ex).iter().any(|c| c.starts_with("input swipe")));
@@ -1052,3 +1070,6 @@ fn m2b_native_ascii_and_adbkeyboard_verify_before_shell_enter() {
         });
     }
 }
+
+#[path = "gesture_tests.rs"]
+mod gesture_tests;

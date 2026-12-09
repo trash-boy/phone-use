@@ -17,6 +17,8 @@ use crate::{Display, Images, Rect, Shell};
 
 #[path = "core.rs"]
 mod core;
+#[path = "gesture_execution.rs"]
+mod gesture_execution;
 #[path = "text_execution.rs"]
 mod text_execution;
 
@@ -166,7 +168,8 @@ struct Shot {
     ms: u64,
 }
 
-/// One Android device: answers requests one at a time (`&mut self`); a request is cancelled by dropping its future
+/// One Android device: answers requests one at a time (`&mut self`). Core inputs must be signalled and awaited
+/// through cleanup (`prepare_cancellation` / `set_wait_cancel`); only legacy requests may be cancelled by dropping.
 pub struct AndroidExecutor<S, I> {
     shell: S,
     images: I,
@@ -177,7 +180,9 @@ pub struct AndroidExecutor<S, I> {
     /// Where the current request's time went: (stage, times, ms)
     timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
     core_enabled: bool,
-    core_text_unknown: bool,
+    core_input_unknown: bool,
+    core_stopped: Option<(ictl_rt::Instant, String)>,
+    core_settle_cache: Option<(ictl_rt::Instant, ictl_protocol::SettleOutcome)>,
     core_text_snapshot: Option<(ictl_rt::Instant, String)>,
     core_cancel: ictl_execution_core::context::CancelHandle,
     core_trace: Option<Box<ictl_protocol::TraceContext>>,
@@ -204,8 +209,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             windows_dump: AtomicBool::new(true),
             timings: Default::default(),
             core_enabled,
-            core_text_unknown: false,
+            core_input_unknown: false,
             core_text_snapshot: None,
+            core_stopped: None,
+            core_settle_cache: None,
             core_cancel: Default::default(),
             core_trace: None,
             core_revision: 0,
@@ -215,10 +222,27 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
     }
 
-    /// Experimental selector/wait/text policy. Keep disabled until the Android device baseline passes.
+    pub fn execution_core_enabled(&self) -> bool {
+        self.core_enabled
+    }
+
+    /// Experimental selector/wait/text/gesture policy. Keep disabled until the Android device baseline passes.
     pub fn set_execution_core_enabled(&mut self, enabled: bool) {
         self.core_enabled = enabled;
         self.core_text_snapshot = None;
+        self.core_stopped = None;
+        self.core_settle_cache = None;
+    }
+
+    /// Native actor seam: cancel the current core operation, then await its future to release resources.
+    /// Legacy hosts retain their existing cancellation behavior when this returns None.
+    pub fn prepare_cancellation(&mut self) -> Option<ictl_execution_core::context::CancelHandle> {
+        if !self.core_enabled {
+            return None;
+        }
+        let cancel = ictl_execution_core::context::CancelHandle::default();
+        self.core_cancel = cancel.clone();
+        Some(cancel)
     }
 
     /// Local control signal for the next/current core operation; no Send requirement or queue round trip.
@@ -310,7 +334,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         if let Err(e) = req.validate(ictl_protocol::ArgPolicy::Strict) {
             return Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        if self.core_text_unknown && req.is_device_action() {
+        if self.core_input_unknown && req.is_device_action() {
             return Response::error(ictl_l10n::tr!(
                 "安卓输入投递状态待核对，暂时禁止继续输入",
                 "Android input delivery requires reconciliation"
@@ -319,6 +343,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
         if !matches!(req, Request::ListElements { .. } | Request::Observe { .. } | Request::Settle { .. }) {
             self.core_text_snapshot = None;
+            self.core_stopped = None;
+            self.core_settle_cache = None;
         }
         match self.handle_inner(req).await {
             Ok(r) => r,
@@ -327,6 +353,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn handle_inner(&mut self, req: Request) -> Result<Response> {
+        if self.core_enabled && gesture_execution::handles(&req) {
+            return Ok(self.gesture_core(req).await);
+        }
         Ok(match req {
             Request::Daemon => {
                 let screen = self.view.map(|v| {

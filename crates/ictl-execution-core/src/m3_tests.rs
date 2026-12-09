@@ -391,3 +391,62 @@ async fn incomplete_or_loading_viewports_cannot_prove_end() {
     assert!(matches!(scroll::scroll_collect(&mut b, &scan(5), &cx).await, Err(ExecutionError::BudgetExhausted)));
     assert_eq!(b.strokes, [false]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn finite_atomic_gesture_awaits_receipt_then_cleanup_without_replay() {
+    use crate::gesture::{AtomicGesture, AtomicGestureBackend, atomic_gesture};
+    struct Atomic {
+        cancel: CancelHandle,
+        mode: &'static str,
+        events: Vec<&'static str>,
+        delivery: Delivery,
+    }
+    impl AtomicGestureBackend for Atomic {
+        fn execute<'a>(
+            &'a mut self,
+            _: AtomicGesture,
+            _: &'a ExecutionContext<'_>,
+        ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+            Box::pin(async move {
+                self.events.push("send");
+                self.cancel.cancel();
+                tokio::task::yield_now().await;
+                self.events.push("receipt");
+                self.delivery = if self.mode == "unknown" { Delivery::Unknown } else { Delivery::Sent };
+                Ok(self.delivery)
+            })
+        }
+        fn input_delivery(&self) -> Delivery {
+            self.delivery
+        }
+        fn release<'a>(&'a mut self, _: CleanupPermit, _: (f64, f64)) -> LocalFuture<'a, Result<(), ExecutionError>> {
+            Box::pin(async move {
+                self.events.push("up");
+                if self.mode == "hang" {
+                    std::future::pending::<()>().await;
+                }
+                tokio::task::yield_now().await;
+                self.events.push("released");
+                Ok(())
+            })
+        }
+    }
+    for mode in ["cancel", "unknown", "hang"] {
+        let clock = crate::context::RuntimeClock::default();
+        let cancel = CancelHandle::default();
+        let cx = ExecutionContext::new(&clock, cancel.clone(), ms(2000));
+        let mut b = Atomic { cancel, mode, events: vec![], delivery: Delivery::NotSent };
+        let r = atomic_gesture(&mut b, AtomicGesture::Stroke { from: (1., 1.), to: (1., 1.), duration: ms(1000) }, &cx)
+            .await;
+        assert!(r.result.is_err());
+        assert_eq!(r.delivery, if mode == "cancel" { Delivery::Sent } else { Delivery::Unknown });
+        assert_eq!(r.release, if mode == "hang" { ContactRelease::Unknown } else { ContactRelease::Released });
+        assert_eq!(
+            b.events,
+            if mode == "hang" { vec!["send", "receipt", "up"] } else { vec!["send", "receipt", "up", "released"] }
+        );
+        if mode == "hang" {
+            assert_eq!(clock.now(), ms(500));
+        }
+    }
+}
