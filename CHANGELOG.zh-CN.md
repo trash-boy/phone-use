@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+- 恢复 HarmonyOS 开关开启时的默认长按和兼容拖动，通过系统固定 longClick/drag 执行，附本地化说明与 system_fixed_hold 结果；不兼容自定义时长才拒绝并给出替代。
+
+- 新增默认关闭的 HarmonyOS 共享内核适配（`PHONE_USE_HDC_EXECUTION_CORE`）：native/WASM 复用 selector/wait、证据 settle、文本门控和有限点击，取消等待原子回执，未知投递跨回切仍禁写。补齐可表达的 M5 成功路径：速度换算有限慢滑、共享滚动查找/收集、视口落定指纹、终点探测与有界回滚；不可表达时长/可变 hold 在输入前拒绝。上游 dump 缺经验证的密码来源，自动提交继续门控；真机基线、实时流与原生元素 API 仍未验证。
+
 - 在 `PHONE_USE_ANDROID_EXECUTION_CORE` 下完成 Android gesture/scroll/settle 切片：native/WASM 共用有限原子手势、落定视口指纹及终点滞回；自动落定在 400ms 内比较新视频像素哈希、不读 UI 树，并复用证据供 then 回读。取消时等待当前有限 OS 手势和独立 500ms UP 清理，Unknown 不重发且禁写；native daemon/node 取消或断连时保留执行 future 至收尾。搜索使用一秒低惯性轨迹，回滚／小探测计入总上限，不可精确实现的可变 hold 明确拒绝。关闭开关保留旧路径；真机基线及完整 v2 尚未验证。
 
 - 新增默认关闭的 M2b Android 文本切片：解析 focused/password/值完整性，native 与 WASM 共用 append/replace 核验策略。开启 `PHONE_USE_ANDROID_EXECUTION_CORE=1` 后仅可读且核验成功的字段能提交；密码／未知字段的提交请求在输入前拒绝，replace 确认清空，Unknown 禁止后续写入且不重发。普通不提交 append 只读一次焦点树并报告未核验；核验 append/replace 通常读 2/3 次树，另计窗口守卫。浏览器取消后仍等待按键 Up，独立清理期限 500ms。手势／滚动／settle 迁移及真机性能验收留待后续。

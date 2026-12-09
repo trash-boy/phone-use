@@ -80,6 +80,9 @@ pub fn to_result(r: Response) -> CallToolResult {
     match r {
         Response::Text { text, data, outcome } => {
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
+            if outcome.is_some_and(|o| o.system_fixed_hold) {
+                result.structured_content.get_or_insert_with(|| json!({}))["system_fixed_hold"] = json!(true);
+            }
             if let Some(side) = outcome.and_then(|o| o.side_effect_delivery) {
                 result.structured_content.get_or_insert_with(|| json!({}))["side_effect_delivery"] = json!(side);
             }
@@ -211,6 +214,7 @@ where
         Response::Error { error, .. } => error.as_ref().and_then(|e| e.side_effect_delivery),
         _ => None,
     };
+    let system_fixed_hold = matches!(&resp, Response::Text {outcome:Some(outcome),..} if outcome.system_fixed_hold);
     let primary_settle = match &resp {
         Response::Text { outcome, .. } => outcome.and_then(|o| o.settle),
         _ => None,
@@ -232,6 +236,9 @@ where
         other => return to_result(other),
     };
     let mut result = finish_action(text, failed, opts, check, settle, input, data, call).await;
+    if system_fixed_hold {
+        result.structured_content.get_or_insert_with(|| json!({}))["system_fixed_hold"] = json!(true);
+    }
     if let Some(settle) = primary_settle {
         result.structured_content.get_or_insert_with(|| json!({}))["settle"] = json!(settle);
     }

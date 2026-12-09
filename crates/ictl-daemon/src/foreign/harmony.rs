@@ -78,6 +78,9 @@ impl HarmonyExecutor {
 }
 
 impl Executor for HarmonyExecutor {
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        self.device().ok().and_then(|device| device.prepare_cancellation())
+    }
     async fn handle(&mut self, request: Request) -> Response {
         let mut device = match self.device() {
             Ok(d) => d,
@@ -97,6 +100,9 @@ impl Executor for HarmonyExecutor {
 }
 
 impl<T: ictl_hdc::Transport + 'static, H: Host + 'static> Executor for HdcDevice<T, H> {
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        HdcDevice::prepare_cancellation(self)
+    }
     async fn handle(&mut self, request: Request) -> Response {
         let request = match serde_json::to_value(request) {
             Ok(r) => r,

@@ -17,6 +17,8 @@ use crate::{Request, url_scheme};
 pub const MAX_COORDINATE: f64 = 100_000.0;
 /// 长按、滑动的时长上限（秒），同守护进程的检查
 pub const MAX_GESTURE_SECONDS: f64 = 10.0;
+/// MCP and shared tool parser default; the Request DTO does not retain omission provenance.
+pub const DEFAULT_LONG_PRESS_SECONDS: f64 = 1.0;
 /// 列元素最多列多少个
 pub const MAX_LIMIT: u64 = 1000;
 pub const MAX_INDEX: u64 = 10_000;
@@ -291,7 +293,7 @@ pub fn tool_to_request(tool: &str, args: &Map<String, Value>, policy: ArgPolicy)
         "iphone_long_press" => Request::LongPress {
             x: a.coordinate("x")?,
             y: a.coordinate("y")?,
-            seconds: a.number_in("seconds", Some(1.0), MAX_GESTURE_SECONDS)?,
+            seconds: a.number_in("seconds", Some(DEFAULT_LONG_PRESS_SECONDS), MAX_GESTURE_SECONDS)?,
         },
         "iphone_swipe" => Request::Swipe {
             from: (a.coordinate("from_x")?, a.coordinate("from_y")?),

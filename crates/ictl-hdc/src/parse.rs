@@ -107,6 +107,7 @@ pub struct LayoutNode {
     /// Bounds (x, y, width, height) of the innermost clickable ancestor or this node itself.
     pub clickable_area: Option<(f64, f64, f64, f64)>,
     pub focused: bool,
+    pub enabled: Option<bool>,
     pub editable: bool,
     /// The node or an ancestor is a popup layer
     pub in_overlay: bool,
@@ -140,6 +141,9 @@ pub struct Layout {
     pub reports_focus: bool,
     /// A web view is on screen (its fields may not appear in the tree)
     pub has_web: bool,
+    /// Structural validity of the received JSON tree, not global window coverage.
+    pub core_complete: bool,
+    pub core_windows: Vec<String>,
 }
 
 fn attr<'a>(attrs: &'a serde_json::Map<String, Value>, key: &str) -> &'a str {
@@ -165,7 +169,16 @@ impl Layout {
                 .map(|(x, y, w, h)| (x + w, y + h)),
             ..Layout::default()
         };
+        fn complete(node: &Value) -> bool {
+            node.get("attributes")
+                .and_then(Value::as_object)
+                .is_some_and(|a| a.get("bounds").and_then(Value::as_str).and_then(parse_bounds).is_some())
+                && node.get("children").is_none_or(|c| c.as_array().is_some_and(|nodes| nodes.iter().all(complete)))
+        }
+        layout.core_complete = complete(root);
         layout.walk(root, None, false);
+        layout.core_windows.sort();
+        layout.core_windows.dedup();
         layout
     }
 
@@ -174,6 +187,9 @@ impl Layout {
         if let Some(attrs) = node.get("attributes").and_then(Value::as_object) {
             let visible = attrs.get("visible").and_then(Value::as_str) != Some("false");
             let kind = attr(attrs, "type");
+            if attrs.contains_key("hostWindowId") || attrs.contains_key("bundleName") {
+                self.core_windows.push(format!("{}:{}", attr(attrs, "hostWindowId"), attr(attrs, "bundleName")));
+            }
             self.reports_focus |= attrs.contains_key("focused");
             let bounds = attrs.get("bounds").and_then(Value::as_str).and_then(parse_bounds);
             if visible && let Some((x, y, width, height)) = bounds {
@@ -212,6 +228,12 @@ impl Layout {
                     in_clickable: clickable_area.is_some(),
                     clickable_area,
                     focused: flag(attrs, "focused"),
+                    enabled: attrs.get("enabled").and_then(|v| match v {
+                        Value::Bool(v) => Some(*v),
+                        Value::String(v) if v == "true" => Some(true),
+                        Value::String(v) if v == "false" => Some(false),
+                        _ => None,
+                    }),
                     editable,
                     in_overlay,
                 });

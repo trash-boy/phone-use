@@ -214,6 +214,8 @@ struct FakeUi {
     layout: Value,
     layouts: std::collections::VecDeque<Value>,
     field: String,
+    input_abort: Option<Abort>,
+    input_error: bool,
     digits_only: bool,
     select_all: bool,
     selected: bool,
@@ -273,6 +275,12 @@ impl FakeUi {
         if !cmd.starts_with("uitest uiInput") {
             return None;
         }
+        if let Some(abort) = &self.input_abort {
+            abort.abort();
+        }
+        if self.input_error {
+            return Some(b"error: receipt uncertain".to_vec());
+        }
         for part in cmd.split("; ") {
             let part = part.trim_start_matches("uitest uiInput ");
             if let Some(text) = part.strip_prefix("text '").and_then(|t| t.strip_suffix('\'')) {
@@ -295,6 +303,7 @@ async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
     let (tx, rx) = mpsc::unbounded();
     let key = HdcKeypair::generate(2048).unwrap();
     let dev = HdcDevice::new("harmony:MATE70PRO".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
+    dev.set_execution_core_enabled(false);
     let seen = Rc::new(RefCell::new(Vec::new()));
     spawn_daemon(dev.clone(), rx, seen.clone(), 0, true);
     dev.connect(5000, &Abort::new()).await.expect("HDC handshake");
@@ -1048,5 +1057,535 @@ fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
         assert_eq!(r["kind"], "text", "{r}");
         assert!(!commands.iter().any(|c| c.contains("uiInput swipe")));
         assert!(commands.iter().any(|c| c.contains("uiInput click")));
+    });
+}
+
+#[test]
+fn m5_missing_evidence_and_duration_fail_closed() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        for request in [
+            json!({"op":"type_text","text":"secret","submit":true}),
+            json!({"op":"replace_text","text":"secret","submit":true}),
+            json!({"op":"long_press","x":10,"y":10,"seconds":4.0}),
+            json!({"op":"swipe","from":[10,10],"to":[20,20],"seconds":1.0}),
+            json!({"op":"swipe","from":[10,10],"to":[20,20],"seconds":61.0}),
+        ] {
+            let response = dev.execute(request, &Abort::new()).await;
+            assert_eq!(response["kind"], "error", "{response}");
+            assert_eq!(response["failure"]["delivery"], "not_sent", "{response}");
+        }
+        assert!(clicks(&seen).is_empty());
+        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput")));
+        let response = dev.execute(json!({"op":"settle","max_ms":400}), &Abort::new()).await;
+        assert_eq!(response["outcome"]["settle"]["status"], "unverified", "{response}");
+        assert!(!seen.borrow().iter().any(|c| c.contains("dumpLayout") && c.contains("settle")));
+    });
+}
+
+#[test]
+fn m5_rotation_rejection_is_not_consumed() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let abort = Abort::new();
+        dev.execute(json!({"op":"screenshot"}), &abort).await;
+        script(FakeUi {
+            layout: json!({"attributes":{"type":"root","bounds":"[0,0][2720,1260]"}}),
+            ..Default::default()
+        });
+        dev.execute(json!({"op":"list_elements","filter":"","limit":20}), &abort).await;
+        for _ in 0..2 {
+            let r = dev.execute(json!({"op":"tap","x":50,"y":50}), &abort).await;
+            assert_eq!(r["kind"], "error", "{r}");
+        }
+        assert!(clicks(&seen).is_empty());
+    });
+}
+
+#[test]
+fn m5_text_focus_cover_and_readability_are_not_inferred() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        for (focused, overlay) in [(None, false), (Some(false), false), (Some(true), false), (Some(true), true)] {
+            let mut field =
+                json!({"attributes":{"type":"TextInput","id":"field","text":"","bounds":"[100,200][500,300]"}});
+            if let Some(focus) = focused {
+                field["attributes"]["focused"] = json!(focus);
+            }
+            let mut children = vec![field];
+            if overlay {
+                children.push(json!({"attributes":{"type":"Dialog","bounds":"[0,0][1260,2720]"}}));
+            }
+            script(FakeUi {
+                layout: json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":children}),
+                ..Default::default()
+            });
+            seen.borrow_mut().clear();
+            for op in ["type_text", "replace_text"] {
+                let r = dev.execute(json!({"op":op,"text":"private-canary","submit":true}), &Abort::new()).await;
+                assert_eq!(r["kind"], "error", "{r}");
+                assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+                assert!(!r.to_string().contains("private-canary"));
+            }
+            assert!(!seen.borrow().iter().any(|c| c.contains("uiInput")));
+            let r = dev.execute(json!({"op":"type_text","text":"abc","submit":false}), &Abort::new()).await;
+            assert_eq!(r["kind"], if focused == Some(true) && !overlay { "text" } else { "error" }, "{r}");
+            if r["kind"] == "text" {
+                assert_eq!(r["outcome"]["field_verified"], false);
+            }
+        }
+    });
+}
+
+#[test]
+fn m5_wait_missing_cover_and_settle_do_not_invent_evidence() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        script(FakeUi { layout: calculator(vec![]), ..Default::default() });
+        let r =
+            dev.execute(json!({"op":"wait_for_disappearance","text":"missing","timeout_ms":30}), &Abort::new()).await;
+        assert_eq!(r["kind"], "error", "{r}");
+        seen.borrow_mut().clear();
+        let r = dev.execute(json!({"op":"settle","max_ms":400}), &Abort::new()).await;
+        assert_eq!(r["outcome"]["settle"]["status"], "unverified", "{r}");
+        assert!(seen.borrow().is_empty());
+        let abort = Abort::new();
+        abort.abort();
+        let r = dev.execute(json!({"op":"tap","x":1,"y":1}), &abort).await;
+        assert_eq!(r["error"]["code"], "CANCELLED", "{r}");
+        assert!(seen.borrow().is_empty());
+    });
+}
+
+#[test]
+fn m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
+        let abort = Abort::new();
+        script(FakeUi { input_abort: Some(abort.clone()), ..Default::default() });
+        let r = dev.execute(json!({"op":"tap","x":20,"y":20,"count":3}), &abort).await;
+        assert_eq!(r["error"]["code"], "CANCELLED", "{r}");
+        assert_eq!(r["failure"]["delivery"], "sent", "{r}");
+        assert_eq!(clicks(&seen).len(), 1);
+        script(FakeUi { input_error: true, ..Default::default() });
+        let r = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
+        assert_eq!(r["failure"]["delivery"], "unknown", "{r}");
+        let sent = clicks(&seen).len();
+        for enabled in [true, false] {
+            dev.set_execution_core_enabled(enabled);
+            let r = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
+            assert_eq!(r["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{r}");
+        }
+        assert_eq!(clicks(&seen).len(), sent);
+        assert!(
+            dev.execution_core_capabilities().entries["gesture.live_touch"].support
+                == ictl_protocol::Support::Unsupported
+        );
+    });
+}
+
+#[test]
+fn m5_shared_selector_prefers_exact_and_wait_excludes_input_value() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        script(FakeUi {
+            layout: calculator(vec![
+                json!({"attributes":{"type":"Button","text":"Cancel subscription","bounds":"[10,1700][100,1800]"}}),
+                json!({"attributes":{"type":"Button","text":"Cancel","bounds":"[10,1800][100,1900]"}}),
+                json!({"attributes":{"type":"TextInput","text":"private-canary","bounds":"[10,1900][100,2000]"}}),
+            ]),
+            ..Default::default()
+        });
+        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":0}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 55 1850"]);
+        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":1}), &Abort::new()).await;
+        assert_eq!(r["outcome"]["tapped_nothing"], true, "{r}");
+        let r = dev.execute(json!({"op":"wait_for","text":"private-canary","timeout_ms":30}), &Abort::new()).await;
+        assert_eq!(r["kind"], "error", "{r}");
+        let r = dev
+            .execute(json!({"op":"wait_for","text":"","selector":{"kind":"TextInput"},"timeout_ms":100}), &Abort::new())
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+    });
+}
+
+#[test]
+fn m5_host_cancel_handle_is_consumed_per_operation() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let cancel = dev.prepare_cancellation().unwrap();
+        cancel.cancel();
+        let r = dev.execute(json!({"op":"tap","x":1,"y":1}), &Abort::new()).await;
+        assert_eq!(r["error"]["code"], "CANCELLED", "{r}");
+        assert!(clicks(&seen).is_empty());
+        let r = dev.execute(json!({"op":"tap","x":1,"y":1}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        dev.set_execution_core_enabled(false);
+        assert!(dev.prepare_cancellation().is_none());
+    });
+}
+
+#[test]
+fn m5_finite_slow_swipe_uses_requested_duration_without_clamping() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
+        // Native screenshot scale is 2720 / 1280: these endpoints span exactly 680 native px.
+        let r = dev.execute(json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert!(seen.borrow().iter().any(|c| c == "uitest uiInput swipe 212 213 212 893 680"), "{:?}", seen.borrow());
+        let sends = seen.borrow().iter().filter(|c| c.contains("uiInput")).count();
+        for request in [
+            json!({"op":"long_press","x":100,"y":100,"seconds":4.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":0.5}),
+            json!({"op":"swipe","from":[100,100],"to":[100,101],"seconds":1.0}),
+            json!({"op":"swipe","from":[0,100],"to":[0,420],"seconds":1.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":10.1}),
+        ] {
+            let r = dev.execute(request, &Abort::new()).await;
+            assert_eq!(r["kind"], "error", "{r}");
+            assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        }
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput")).count(), sends);
+    });
+}
+
+#[test]
+fn m5_shared_scroll_reaches_later_exact_and_collects_to_end() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let first = search_page("Cancel subscription", 1800);
+        let last = search_page("Cancel", 2000);
+        script(FakeUi {
+            layouts: vec![first, last.clone(), last.clone(), last.clone(), last].into(),
+            ..Default::default()
+        });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":3}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert!(seen.borrow().iter().any(|c| c.ends_with("click 200 2050")), "{:?}", seen.borrow());
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 1);
+        script(FakeUi { layout: search_page("Row", 1800), ..Default::default() });
+        seen.borrow_mut().clear();
+        let r = dev
+            .execute(
+                json!({"op":"scroll_collect","down":true,"filter":"Row","until":"","max_scrolls":5,"limit":20}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["data"]["stop_reason"], "end", "{r}");
+        assert_eq!(r["data"]["scrolls"], 3, "{r}");
+        assert_eq!(r["data"]["rows"].as_array().unwrap().len(), 1, "{r}");
+        let commands: Vec<_> = seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).cloned().collect();
+        assert_eq!(commands.len(), 3);
+        assert_ne!(commands[0], commands[1]);
+    });
+}
+
+#[test]
+fn m5_scroll_waits_out_rebound_and_preserves_duplicate_rows() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let a = search_page("Before", 1800);
+        let transient = search_page("Cancel", 1700);
+        let landed = search_page("Cancel", 2000);
+        script(FakeUi {
+            layouts: vec![a, transient, landed.clone(), landed.clone(), landed.clone(), landed].into(),
+            ..Default::default()
+        });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 2050"]);
+        let page = |ids: &[&str]| json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":ids.iter().enumerate().map(|(i,id)|json!({"attributes":{"type":"Text","text":"Same","id":id,"bounds":format!("[100,{}][300,{}]",1000+i*100,1100+i*100)}})).collect::<Vec<_>>()});
+        let next = page(&["b", "c"]);
+        script(FakeUi { layouts: vec![page(&["a", "b"]), next.clone(), next].into(), ..Default::default() });
+        let r = dev
+            .execute(
+                json!({"op":"scroll_collect","down":true,"filter":"Same","until":"","max_scrolls":1,"limit":20}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["data"]["stop_reason"], "max_scrolls", "{r}");
+        let names: Vec<_> = r["data"]["rows"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["a", "b", "c"]);
+    });
+}
+
+#[test]
+fn m5_scroll_cancellation_and_unknown_do_not_restore_or_click() {
+    local(async {
+        for uncertain in [false, true] {
+            let (dev, seen) = connected().await;
+            dev.set_execution_core_enabled(true);
+            let abort = Abort::new();
+            script(FakeUi {
+                layout: search_page("Cancel subscription", 1800),
+                input_abort: (!uncertain).then(|| abort.clone()),
+                input_error: uncertain,
+                ..Default::default()
+            });
+            let r = dev
+                .execute(json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":8}}), &abort)
+                .await;
+            assert_eq!(r["kind"], "error", "{r}");
+            assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+            assert_eq!(r["error"]["sideEffectDelivery"], if uncertain { "unknown" } else { "sent" }, "{r}");
+            assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 1);
+            assert!(clicks(&seen).is_empty());
+            if uncertain {
+                let r = dev.execute(json!({"op":"tap","x":10,"y":10}), &Abort::new()).await;
+                assert_eq!(r["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{r}");
+            }
+        }
+    });
+}
+
+#[test]
+fn m5_scroll_contains_restores_only_after_endpoint_and_within_limit() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let partial = search_page("Cancel subscription", 1800);
+        let other = search_page("Other", 2000);
+        let mut pages = vec![partial.clone()];
+        pages.extend(std::iter::repeat_n(other, 8)); // 4 strokes, each with two fresh landed samples
+        pages.extend(std::iter::repeat_n(partial, 4)); // one reverse stroke and final identity recheck
+        script(FakeUi { layouts: pages.into(), ..Default::default() });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":8}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        let swipes: Vec<_> = seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).cloned().collect();
+        assert_eq!(swipes.len(), 5, "{r}: {swipes:?}");
+        assert!(swipes[0].contains("1836 630 884"), "{swipes:?}");
+        assert!(swipes[4].contains("884 630 1836"), "{swipes:?}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 1850"]);
+    });
+}
+
+#[test]
+fn m5_dump_focus_text_without_password_provenance_never_submits() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        for password in [None, Some(true), Some(false)] {
+            let mut field = json!({"attributes":{"type":"TextInput","id":"field","accessibilityId":"42","hostWindowId":"7","bundleName":"com.huawei.hmos.settings","focused":"true","text":"existing","bounds":"[100,200][500,300]"}});
+            if let Some(password) = password {
+                field["attributes"]["password"] = json!(password);
+            }
+            script(FakeUi {
+                layout: json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":[field]}),
+                ..Default::default()
+            });
+            let r =
+                dev.execute(json!({"op":"type_text","text":"new-private-canary","submit":true}), &Abort::new()).await;
+            assert_eq!(r["error"]["code"], "SUBMIT_NOT_VERIFIED", "{r}");
+            assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+            assert!(!r.to_string().contains("private-canary"));
+        }
+        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput")));
+    });
+}
+
+#[test]
+fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let mut page = search_page("Same", 1800);
+        page["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"attributes":{"type":"Button","text":"Same","bounds":"[100,2000][300,2100]"}}));
+        script(FakeUi { layout: page, ..Default::default() });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"missing","index":0,"scroll":{"down":true,"max":3}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "error", "{r}");
+        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput")));
+        let mut first = search_page("Before", 1800);
+        first["attributes"]["hostWindowId"] = json!("1");
+        let mut changed = search_page("Cancel", 2000);
+        changed["attributes"]["hostWindowId"] = json!("2");
+        script(FakeUi { layouts: vec![first, changed].into(), ..Default::default() });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":3}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["error"]["code"], "CONTEXT_CHANGED", "{r}");
+        assert_eq!(r["error"]["sideEffectDelivery"], "sent", "{r}");
+        assert!(clicks(&seen).is_empty());
+    });
+}
+
+#[test]
+fn m5_fixed_system_hold_restores_default_long_press_and_drag() {
+    local(async {
+        use ictl_protocol::{ArgPolicy, Request, tools};
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        // Check the retained rollback parser too; MCP contract defaults are tested in ictl-mcp.
+        #[allow(deprecated)]
+        let implicit = tools::tool_to_request(
+            "iphone_long_press",
+            json!({"x":100,"y":100}).as_object().unwrap(),
+            ArgPolicy::Strict,
+        );
+        // Tool parsing must preserve the real MCP default, rather than inventing an absent-seconds wire DTO.
+        let implicit = implicit.unwrap();
+        assert_eq!(implicit, Request::LongPress { x: 100., y: 100., seconds: 1. });
+        for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
+            for seconds in [1., 1.25, 1.5, 1.75] {
+                let r = ictl_l10n::scope(
+                    lang,
+                    dev.execute(json!({"op":"long_press","x":100,"y":100,"seconds":seconds}), &Abort::new()),
+                )
+                .await;
+                assert_eq!(r["kind"], "text", "{r}");
+                assert_eq!(r["outcome"]["system_fixed_hold"], true, "{r}");
+                assert!(
+                    r["text"].as_str().unwrap().contains(if lang == ictl_l10n::Lang::Zh {
+                        "系统固定长按时长"
+                    } else {
+                        "system-fixed hold duration"
+                    }),
+                    "{r}"
+                );
+            }
+        }
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput longClick")).count(), 8);
+        let r = dev
+            .execute(json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.0}), &Abort::new())
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(r["outcome"]["system_fixed_hold"], true, "{r}");
+        assert!(seen.borrow().iter().any(|c| c == "uitest uiInput drag 212 213 212 893 680"));
+        seen.borrow_mut().clear();
+        for request in [
+            json!({"op":"long_press","x":100,"y":100,"seconds":4.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":4.0}),
+        ] {
+            let r = dev.execute(request, &Abort::new()).await;
+            assert_eq!(r["error"]["code"], "UNSUPPORTED_PARAMETER", "{r}");
+            assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+            assert!(r["error"]["reason"].as_str().unwrap().contains("1"), "{r}");
+        }
+        assert!(seen.borrow().is_empty());
+    });
+}
+
+#[test]
+fn m5_fixed_hold_keeps_legacy_and_awaited_receipt_behavior() {
+    local(async {
+        for enabled in [false, true] {
+            let (dev, seen) = connected().await;
+            dev.set_execution_core_enabled(enabled);
+            for request in [
+                json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
+                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
+            ] {
+                let r = dev.execute(request, &Abort::new()).await;
+                assert_eq!(r["kind"], "text", "{r}");
+                assert_eq!(r["outcome"]["system_fixed_hold"], if enabled { json!(true) } else { Value::Null }, "{r}");
+            }
+            assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput longClick")).count(), 1);
+            assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput drag")).count(), 1);
+        }
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let abort = Abort::new();
+        script(FakeUi { layout: calculator(vec![]), input_abort: Some(abort.clone()), ..Default::default() });
+        let r = dev.execute(json!({"op":"long_press","x":100,"y":100,"seconds":1.0}), &abort).await;
+        assert_eq!(r["error"]["code"], "CANCELLED", "{r}");
+        assert_eq!(r["failure"]["delivery"], "sent", "{r}");
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput")).count(), 1);
+        seen.borrow_mut().clear();
+        let r = dev
+            .execute(json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":9.0,"hold":1.0}), &Abort::new())
+            .await;
+        assert_eq!(r["error"]["code"], "UNSUPPORTED_PARAMETER", "{r}");
+        assert!(seen.borrow().is_empty());
+    });
+}
+
+#[test]
+fn m5_coordinate_gestures_keep_legacy_zero_dump_cost() {
+    local(async {
+        let mut input_sequences = Vec::new();
+        for enabled in [false, true] {
+            let (dev, seen) = connected().await;
+            dev.set_execution_core_enabled(enabled);
+            // A screenshot coordinate space, as in normal subsequent no-then input requests.
+            dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
+            // A broken layout must not disable coordinate-only gestures.
+            script(FakeUi { layout: json!(null), ..Default::default() });
+            for request in [
+                json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
+                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}),
+                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
+            ] {
+                seen.borrow_mut().clear();
+                let r = dev.execute(request, &Abort::new()).await;
+                assert_eq!(r["kind"], "text", "{r}");
+                assert_eq!(seen.borrow().iter().filter(|c| c.contains("dumpLayout")).count(), 0, "{:?}", seen.borrow());
+                assert_eq!(seen.borrow().iter().filter(|c| c.starts_with("aa dump")).count(), 0, "{:?}", seen.borrow());
+                input_sequences.push(seen.borrow().clone());
+            }
+        }
+        assert_eq!(&input_sequences[..3], &input_sequences[3..]);
+    });
+}
+
+#[test]
+fn m5_execution_messages_follow_request_language() {
+    local(async {
+        let (dev, _) = connected().await;
+        dev.set_execution_core_enabled(true);
+        dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
+        for language in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
+            for (request, zh, en) in [
+                (json!({"op":"tap","x":100,"y":100}), "已点击", "Tapped"),
+                (json!({"op":"tap_sequence","points":[[100,100]]}), "已完成连续点击", "Tap sequence completed"),
+                (json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}), "已慢滑", "Swiped"),
+                (json!({"op":"tap_element","text":"missing","index":0}), "没有匹配元素", "No matching element"),
+                (json!({"op":"settle","max_ms":400}), "稳定性未核验", "Stability unverified"),
+            ] {
+                let r = ictl_l10n::scope(language, dev.execute(request, &Abort::new())).await;
+                assert_eq!(r["kind"], "text", "{r}");
+                assert!(
+                    r["text"].as_str().unwrap().starts_with(if language == ictl_l10n::Lang::Zh { zh } else { en }),
+                    "{r}"
+                );
+            }
+        }
     });
 }

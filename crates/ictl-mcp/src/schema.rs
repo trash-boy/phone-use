@@ -439,7 +439,7 @@ WDA 不可用时改用 CoreDevice HID(iOS 27 起;结果里注明「经 HID」)�
                 with_then(json!({
                     "x": num(ictl_l10n::tr!("x(点)", "x (points)")),
                     "y": num(ictl_l10n::tr!("y(点)", "y (points)")),
-                    "seconds": {"type": "number", "default": 1.0, "description": ictl_l10n::tr!("按住几秒,默认 1", "seconds to hold, default 1")}
+                    "seconds": {"type": "number", "default": protocol::tools::DEFAULT_LONG_PRESS_SECONDS, "description": ictl_l10n::tr!("按住几秒,默认 1", "seconds to hold, default 1")}
                 })),
                 &["x", "y"],
             ),
