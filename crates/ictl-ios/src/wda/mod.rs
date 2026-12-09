@@ -713,6 +713,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.checked_at = None;
         }
         let r = self.input.finish(r);
+        let r = if self.core.release_unknown { ictl_execution_core::control::release_unknown_response(r) } else { r };
         if let Some(flight) = host_flight {
             let (delivery, release) = ictl_execution_core::control::response_facts(&request, &r);
             flight.finish(delivery, release);

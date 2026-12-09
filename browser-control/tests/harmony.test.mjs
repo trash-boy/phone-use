@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from "node:test";
 import assert from "node:assert/strict";
 import wasm from "../web/wasm.mjs";
@@ -44,7 +45,7 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true, onInput = null }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
@@ -107,6 +108,15 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
         push(frame(sessionId, channel, 10, screen));
         push(frame(sessionId, channel, 2, Uint8Array.of(0)));
         return;
+      }
+      if (cmd.startsWith("uitest uiInput") && onInput) {
+        const complete = () => {
+          push(frame(sessionId, channel, 10, enc.encode("ok\n")));
+          push(frame(sessionId, channel, 2, Uint8Array.of(0)));
+        };
+        const result = await onInput(cmd, complete);
+        if (result === null) return;
+        out = result ?? out;
       }
       if (cmd.includes("dumpLayout")) out = JSON.stringify(layout);
       else if (cmd === "aa dump -l") out = "Mission ID #1\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n";
@@ -376,4 +386,35 @@ test("HarmonyDevice falls back to one screenshot after another where the capture
     delete globalThis.createImageBitmap;
     await harmony.close();
   }
+});
+
+const x1Fixture = JSON.parse(readFileSync(new URL('../../crates/ictl-execution-core/tests/fixtures/x1.json', import.meta.url), 'utf8'));
+for (const c of x1Fixture.cancellation) test(`X1 HDC/WASM cancellation: ${c.name}`, { timeout: 60000 }, async () => {
+  const abort = new AbortController(); let completeLate;
+  const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720), streams: false, onInput: async (_cmd, complete) => {
+    if (['cancel', 'duplicate'].includes(c.fault)) abort.abort();
+    if (c.fault === 'duplicate') abort.abort();
+    if (c.fault === 'lost') return 'error: receipt uncertain';
+    if (['timeout', 'late'].includes(c.fault)) { completeLate = complete; return null; }
+    return 'ok';
+  }});
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO', executionCore: true });
+  try {
+    // ensure_view only needs the original JPEG dimensions; drawing errors do not invent coordinates.
+    await harmony.execute({ op: 'screenshot' }, new AbortController().signal);
+    if (c.fault === 'before') abort.abort();
+    const work = harmony.execute({ op: 'tap', x: 20, y: 20, count: 3 }, abort.signal);
+    if (['before', 'cancel', 'duplicate'].includes(c.fault)) await assert.rejects(work);
+    else {
+      const r = await work;
+      assert.equal(r.failure.delivery, c.delivery, JSON.stringify(r));
+    }
+    assert.equal(phone.commands.filter(s => s.startsWith('uitest uiInput')).length, c.writes);
+    if (completeLate) { completeLate(); await new Promise(resolve => setImmediate(resolve)); }
+    if (c.blocked) {
+      const r = await harmony.execute({ op: 'tap', x: 20, y: 20 }, new AbortController().signal);
+      assert.equal(r.error.code, 'OPERATION_NEEDS_RECONCILIATION');
+      assert.equal(phone.commands.filter(s => s.startsWith('uitest uiInput')).length, 1);
+    }
+  } finally { await harmony.close(); }
 });

@@ -247,6 +247,12 @@ impl<H: Host> Clock for HostClock<'_, H> {
 fn node_identity(n: &crate::parse::LayoutNode) -> String {
     format!("{:?}", (&n.kind, &n.ids, if n.editable { "" } else { &n.label }))
 }
+fn track_node(n: &crate::parse::LayoutNode) -> ictl_execution_core::identity::TrackNode {
+    ictl_execution_core::identity::TrackNode {
+        identifier: n.ids.first().cloned().unwrap_or_default(),
+        key: node_identity(n),
+    }
+}
 #[derive(Clone)]
 struct Page {
     layout: Layout,
@@ -306,6 +312,12 @@ impl ScrollPage for Page {
         let i = rank_matches(&self.snapshot, text, selector, MatchPurpose::Tap).ok()?.select_index(index)?;
         let n = &self.layout.nodes[i];
         let key = node_identity(n);
+        if !ictl_execution_core::identity::unique_target(
+            &self.layout.nodes.iter().map(track_node).collect::<Vec<_>>(),
+            i,
+        ) {
+            return None;
+        }
         if self.layout.nodes.iter().filter(|n| node_identity(n) == key).count() != 1 {
             return None;
         }
@@ -328,15 +340,11 @@ impl ScrollPage for Page {
         let old = &old[head..old.len() - tail];
         let moving = &page[head..page.len() - tail];
         // Adjacent sequence overlap preserves distinct equal labels and fixed headers.
-        let overlap = (1..=old.len().min(moving.len()))
-            .rev()
-            .find(|&n| {
-                old[old.len() - n..]
-                    .iter()
-                    .zip(&moving[..n])
-                    .all(|(a, b)| !a.ids.is_empty() && node_identity(a) == node_identity(b))
-            })
-            .unwrap_or(0);
+        let overlap = ictl_execution_core::identity::overlap(
+            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+        )
+        .unwrap_or(0);
         moving[overlap..]
             .iter()
             .filter(|n| scan.filter.is_empty() || n.label.to_lowercase().contains(&scan.filter.to_lowercase()))
@@ -355,6 +363,21 @@ impl ScrollPage for Page {
                 .nodes
                 .iter()
                 .any(|n| !n.editable && n.label.to_lowercase().contains(&scan.until.to_lowercase()))
+    }
+    fn identity_frame(&self, at: Duration) -> Option<ictl_execution_core::identity::IdentityFrame> {
+        Some(ictl_execution_core::identity::IdentityFrame {
+            context: self.context_identity()?,
+            revision: self.snapshot.stamp.revision,
+            at,
+            nodes: self.layout.nodes.iter().map(track_node).collect(),
+        })
+    }
+    fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
+        rank_matches(&self.snapshot, text, selector, MatchPurpose::Tap).ok()?.select_index(index)
+    }
+    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> Result<()> {
+        let nodes = |p: &Self| p.visible_rows(scan.down).into_iter().map(track_node).collect::<Vec<_>>();
+        ictl_execution_core::identity::overlap(&nodes(before), &nodes(self)).map(|_| ())
     }
 }
 /// uitest CLI uses integer native pixels and integer px/s; allow at most 5ms quantization error.
@@ -933,7 +956,7 @@ pub(crate) async fn execute<T: Transport, H: Host>(dev: &HdcDevice<T, H>, req: R
     let result = b.dispatch(req, &cx).await;
     let side = b.side.finish();
     let primary = if target_operation { b.target.finish() } else { b.last };
-    match result {
+    let response = match result {
         Ok(mut r) => {
             if let Response::Text { outcome, .. } = &mut r {
                 let facts = outcome.get_or_insert_with(Outcome::default);
@@ -951,7 +974,7 @@ pub(crate) async fn execute<T: Transport, H: Host>(dev: &HdcDevice<T, H>, req: R
                 match e {
                     ExecutionError::Cancelled => ErrorCode::Cancelled,
                     ExecutionError::BudgetExhausted => ErrorCode::DeadlineExceeded,
-                    ExecutionError::ContextChanged => ErrorCode::ContextChanged,
+                    ExecutionError::ContextChanged | ExecutionError::AmbiguousIdentity => ErrorCode::ContextChanged,
                     ExecutionError::InvalidSelector => ErrorCode::InvalidArgument,
                     _ => ErrorCode::UnsupportedCapability,
                 },
@@ -965,5 +988,10 @@ pub(crate) async fn execute<T: Transport, H: Host>(dev: &HdcDevice<T, H>, req: R
             }
             r
         }
+    };
+    if dev.0.state.borrow().input_unknown {
+        ictl_execution_core::control::release_unknown_response(response)
+    } else {
+        response
     }
 }

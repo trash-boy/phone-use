@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add X1 cross-platform interaction safety: audit all 36 requirement/route cells, bind awaited contact cleanup to its old gesture, keep release timeouts fenced across fresh observations, and reject ambiguous adjacent-snapshot identities/row merges. Share cancellation, late-receipt and lifecycle fixtures across native, WDA, daemon, Android/WASM, HDC and the browser; experiment defaults stay off. See [validation and remaining device checks](docs/design/x1-validation.md).
+
 - Fix U1 entity keys across chat messages, task steps, numeric MCP log sequences and fleet/feed lists. Scope and escape identities consistently, preserve folded cards when their first step changes, and extend DOM continuity regressions to reorder/append and cross-session ID reuse.
 
 - Add U1 A-side continuity: preserve fleet/step/log DOM identity, anchor reading positions and restore non-secret per-principal session preferences, expose reconnect/observation/review timing, and keep modal focus contained and returned. Fresh observations and human review gate recovered controls; no input, token, image or approval is stored or replayed. Browser/device validation remains pending; see [U1 validation](docs/design/u1-validation.md).

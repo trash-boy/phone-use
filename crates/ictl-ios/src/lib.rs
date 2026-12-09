@@ -431,7 +431,8 @@ impl IosExecutor {
         {
             self.state = State::Error(message.clone());
         }
-        self.input.finish(r)
+        let r = self.input.finish(r);
+        if self.core.release_unknown { ictl_execution_core::control::release_unknown_response(r) } else { r }
     }
 
     /// What is answered without the phone

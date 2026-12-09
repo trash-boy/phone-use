@@ -278,7 +278,7 @@ impl InFlight {
     pub fn finish(mut self, delivery: Delivery, release: ContactRelease) {
         let mut s = self.fence.0.lock().unwrap();
         s.in_flight -= 1;
-        if delivery == Delivery::Unknown || release == ContactRelease::Unknown {
+        if delivery == Delivery::Unknown || matches!(release, ContactRelease::Unknown | ContactRelease::Unreported) {
             if !s.unknown {
                 // The executor returned, but the action outcome is uncertain. A fresh, validated
                 // observation may reconcile it without revoking the same holder's identity.
@@ -294,6 +294,11 @@ impl InFlight {
         }
         if release == ContactRelease::Held {
             s.contact = true;
+        }
+        if release == ContactRelease::Unknown {
+            // Even the first Down may have reached the device. Pixels are not release proof.
+            s.contact = true;
+            s.reconcile_on_observation = false;
         }
         s.settle();
         self.finished = true;
@@ -320,15 +325,49 @@ mod tests;
 pub fn response_facts(req: &ictl_protocol::Request, response: &ictl_protocol::Response) -> (Delivery, ContactRelease) {
     use ictl_protocol::{Request, Response, TouchPhase};
     match response {
-        Response::Error { .. } => {
-            let delivery = response.delivery(req);
-            (delivery, if delivery == Delivery::NotSent { ContactRelease::NotNeeded } else { ContactRelease::Unknown })
+        Response::Error { error, .. } => {
+            let mut delivery = crate::context::DeliveryTracker::default();
+            delivery.record(response.delivery(req));
+            if let Some(side) = error.as_ref().and_then(|e| e.side_effect_delivery) {
+                delivery.record(side);
+            }
+            let delivery = delivery.finish();
+            let release = if error.as_ref().and_then(|e| e.reason.as_deref()) == Some(CONTACT_RELEASE_UNKNOWN) {
+                ContactRelease::Unknown
+            } else if delivery == Delivery::NotSent {
+                ContactRelease::NotNeeded
+            } else if matches!(req, Request::Touch { .. }) {
+                ContactRelease::Unknown
+            } else {
+                ContactRelease::Unreported
+            };
+            (delivery, release)
         }
         _ if matches!(req, Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }) => {
             (Delivery::Sent, ContactRelease::Held)
         }
         _ => (Delivery::Sent, ContactRelease::Released),
     }
+}
+
+pub const CONTACT_RELEASE_UNKNOWN: &str = "contact_release_unknown";
+
+/// Carry a backend's explicit release failure through existing error metadata. This is set only
+/// by migrated mechanisms, never inferred from error prose or ordinary business outcome Unknown.
+pub fn release_unknown_response(mut response: ictl_protocol::Response) -> ictl_protocol::Response {
+    use ictl_protocol::{ErrorCode, ExecutionError, FailureStage, Response, TraceContext};
+    if let Response::Error { error, failure, .. } = &mut response {
+        let e = error.get_or_insert_with(|| {
+            Box::new(ExecutionError::new(
+                ErrorCode::OperationNeedsReconciliation,
+                failure.map_or(Delivery::Unknown, |f| f.delivery),
+                failure.map_or(FailureStage::Reply, |f| f.stage),
+                TraceContext::default(),
+            ))
+        });
+        e.reason = Some(CONTACT_RELEASE_UNKNOWN.into());
+    }
+    response
 }
 
 /// Per-executor projection of a host grant, carried through queues rather than reconstructed at dispatch.
@@ -358,6 +397,9 @@ impl InputScope {
     }
     pub fn revoked(&self) -> bool {
         self.cancel.is_cancelled() || self.lease.as_ref().is_some_and(|lease| lease.check().is_err())
+    }
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.lease.as_ref().map(ControlLease::generation)
     }
     pub fn check(&self) -> Result<(), ExecutionError> {
         if !self.writable || self.cancel.is_cancelled() {

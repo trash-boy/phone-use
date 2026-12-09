@@ -15,6 +15,15 @@ pub trait ScrollPage: Clone {
     fn target_identity(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<String>;
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Self::Row>;
     fn contains(&self, scan: &ScrollCollect) -> bool;
+    fn identity_frame(&self, _at: Duration) -> Option<crate::identity::IdentityFrame> {
+        None
+    }
+    fn target_index(&self, _text: &str, _selector: &ElementSelector, _index: usize) -> Option<usize> {
+        None
+    }
+    fn validate_collection(&self, _before: &Self, _scan: &ScrollCollect) -> Result<(), ExecutionError> {
+        Ok(())
+    }
 }
 pub trait ScrollBackend {
     type Page: ScrollPage;
@@ -118,13 +127,25 @@ pub async fn find_with_scroll<B: ScrollBackend>(
         }
     }
     if scrolls + back > 0 && page.reachable(text, selector, index, false) {
-        let identity = page.target_identity(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
+        let identity = page.target_identity(text, selector, index).ok_or(ExecutionError::AmbiguousIdentity)?;
+        let old_frame = page.identity_frame(cx.now());
         let fresh = landed(b, cx).await?;
         if page.context_identity() != fresh.context_identity() {
             return Err(ExecutionError::ContextChanged);
         }
         if fresh.target_identity(text, selector, index).as_ref() != Some(&identity) {
             return Err(ExecutionError::ContextChanged);
+        }
+        if let Some(before) = old_frame {
+            let after = fresh.identity_frame(cx.now()).ok_or(ExecutionError::ContextChanged)?;
+            let from = page.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
+            let to = fresh.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
+            if !crate::identity::associate(&before, &after)?
+                .iter()
+                .any(|track| track.before == from && track.after == to)
+            {
+                return Err(ExecutionError::ContextChanged);
+            }
         }
         page = fresh;
     }
@@ -149,6 +170,9 @@ pub async fn scroll_collect<B: ScrollBackend>(
     let (mut small, mut end) = (false, false);
     loop {
         cx.checkpoint()?;
+        if let Some(before) = previous.as_ref() {
+            page.validate_collection(before, scan)?;
+        }
         rows.extend(page.rows(previous.as_ref(), scan).into_iter().take(scan.limit.saturating_sub(rows.len())));
         let reason = if page.contains(scan) {
             Some(ScrollStop::Found)

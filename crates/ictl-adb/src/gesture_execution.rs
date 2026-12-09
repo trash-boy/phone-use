@@ -40,6 +40,9 @@ struct Page {
 fn key(n: &UiNode) -> String {
     format!("{:?}", (&n.id, &n.raw_type, if n.editable() { "" } else { &n.text }, &n.desc, &n.package, &n.window))
 }
+fn track_node(n: &UiNode) -> ictl_execution_core::identity::TrackNode {
+    ictl_execution_core::identity::TrackNode { identifier: n.id.clone(), key: key(n) }
+}
 impl Page {
     fn candidate(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<(usize, bool)> {
         let found = rank_matches(&self.snapshot, text, selector, MatchPurpose::Tap).ok()?;
@@ -91,6 +94,9 @@ impl ScrollPage for Page {
         let (i, _) = self.candidate(text, selector, index)?;
         let n = &self.nodes[i];
         let identity = key(n);
+        if !ictl_execution_core::identity::unique_target(&self.nodes.iter().map(track_node).collect::<Vec<_>>(), i) {
+            return None;
+        }
         if self.nodes.iter().filter(|n| key(n) == identity).count() != 1 {
             return None;
         }
@@ -114,10 +120,11 @@ impl ScrollPage for Page {
         let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed((a, b))).count();
         let old = &old[head..old.len() - tail];
         let moving = &page[head..page.len() - tail];
-        let overlap = (1..=old.len().min(moving.len()))
-            .rev()
-            .find(|&n| old[old.len() - n..].iter().zip(&moving[..n]).all(|(a, b)| key(a) == key(b)))
-            .unwrap_or(0);
+        let overlap = ictl_execution_core::identity::overlap(
+            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+        )
+        .unwrap_or(0);
         let filter = scan.filter.to_lowercase();
         moving[overlap..]
             .iter()
@@ -142,6 +149,21 @@ impl ScrollPage for Page {
                     .iter()
                     .any(|s| s.to_lowercase().contains(&scan.until.to_lowercase()))
             })
+    }
+    fn identity_frame(&self, at: Duration) -> Option<ictl_execution_core::identity::IdentityFrame> {
+        Some(ictl_execution_core::identity::IdentityFrame {
+            context: self.context_identity()?,
+            revision: self.snapshot.stamp.revision,
+            at,
+            nodes: self.nodes.iter().map(track_node).collect(),
+        })
+    }
+    fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
+        self.candidate(text, selector, index).map(|(i, _)| i)
+    }
+    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
+        let nodes = |p: &Self| p.visible_rows(scan.down).into_iter().map(track_node).collect::<Vec<_>>();
+        ictl_execution_core::identity::overlap(&nodes(before), &nodes(self)).map(|_| ())
     }
 }
 struct Backend<'a, S, I> {
@@ -514,7 +536,7 @@ fn code(e: &ExecutionError, unknown: bool) -> ErrorCode {
     match e {
         ExecutionError::Cancelled => ErrorCode::Cancelled,
         ExecutionError::BudgetExhausted => ErrorCode::DeadlineExceeded,
-        ExecutionError::ContextChanged => ErrorCode::ContextChanged,
+        ExecutionError::ContextChanged | ExecutionError::AmbiguousIdentity => ErrorCode::ContextChanged,
         ExecutionError::InvalidSelector => ErrorCode::InvalidArgument,
         _ => ErrorCode::InsufficientObservation,
     }

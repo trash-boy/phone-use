@@ -198,6 +198,13 @@ pub struct Page {
 fn key(e: &Element) -> String {
     format!("{:?}", (&e.kind, &e.name, &e.label, &e.value))
 }
+fn track_node(e: &Element) -> ictl_execution_core::identity::TrackNode {
+    ictl_execution_core::identity::TrackNode {
+        // AX and WDA can synthesize name from label. That is not identifier evidence.
+        identifier: if e.name == e.label { String::new() } else { e.name.clone() },
+        key: key(e),
+    }
+}
 impl ScrollPage for Page {
     type Row = Element;
     fn context_identity(&self) -> Option<String> {
@@ -244,6 +251,12 @@ impl ScrollPage for Page {
             return None;
         }
         let at = self.tree.elements.iter().position(|other| std::ptr::eq(e, other))?;
+        if !ictl_execution_core::identity::unique_target(
+            &self.tree.elements.iter().map(track_node).collect::<Vec<_>>(),
+            at,
+        ) {
+            return None;
+        }
         Some(format!(
             "{:?}:{identity}:{:?}:{:?}:{:?}",
             self.foreground,
@@ -254,7 +267,8 @@ impl ScrollPage for Page {
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Element> {
         let before = before.map(|p| crate::scroll::visible_page(&p.tree, scan.down)).unwrap_or_default();
-        crate::scroll::new_rows(&before, &crate::scroll::visible_page(&self.tree, scan.down))
+        crate::scroll::new_rows_core(&before, &crate::scroll::visible_page(&self.tree, scan.down))
+            .unwrap_or_default()
             .into_iter()
             .filter(|e| e.matches_filter(&scan.filter.to_lowercase()))
             .cloned()
@@ -263,6 +277,25 @@ impl ScrollPage for Page {
     fn contains(&self, scan: &ScrollCollect) -> bool {
         crate::scroll::visible_match(&crate::scroll::visible_page(&self.tree, scan.down), &scan.until.to_lowercase())
             .is_some()
+    }
+    fn identity_frame(&self, at: Duration) -> Option<ictl_execution_core::identity::IdentityFrame> {
+        Some(ictl_execution_core::identity::IdentityFrame {
+            context: self.context_identity()?,
+            revision: self.stamp.revision,
+            at,
+            nodes: self.tree.elements.iter().map(track_node).collect(),
+        })
+    }
+    fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
+        let e = *ictl_ui::find_matching(&self.tree.elements, observe::ui_selector(text, selector)).get(index)?;
+        self.tree.elements.iter().position(|other| std::ptr::eq(e, other))
+    }
+    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
+        crate::scroll::new_rows_core(
+            &crate::scroll::visible_page(&before.tree, scan.down),
+            &crate::scroll::visible_page(&self.tree, scan.down),
+        )
+        .map(|_| ())
     }
 }
 
@@ -702,6 +735,64 @@ mod tests {
         p
     }
     include!("../tests/fixtures/m3-native.rs");
+    #[test]
+    fn x1_collection_refuses_ambiguous_cross_snapshot_rows() {
+        let source = ictl_ui::Source::from_xml(
+            r#"<App><Button label="Repeat" x="10" y="100" width="200" height="40"/><Button label="Repeat" x="10" y="160" width="200" height="40"/></App>"#,
+        );
+        let p = page(&source);
+        let scan = ScrollCollect {
+            down: true,
+            max_scrolls: 1,
+            limit: 50,
+            filter: String::new(),
+            until: String::new(),
+            x: None,
+        };
+        assert!(p.validate_collection(&p, &scan).is_err());
+    }
+    #[test]
+    fn x1_shared_ios_identity_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+        for c in fixture["identity"].as_array().unwrap() {
+            let make = |name: &str| {
+                let rows: String = c[name]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| {
+                        format!(
+                            r#"<Button name="{}" label="{}" x="10" y="{}" width="200" height="40"/>"#,
+                            row[0].as_str().unwrap(),
+                            row[1].as_str().unwrap(),
+                            100 + 60 * i
+                        )
+                    })
+                    .collect();
+                page(&ictl_ui::Source::from_xml(&format!("<App>{rows}</App>")))
+            };
+            let old = make("before");
+            let new = make("after");
+            let scan = ScrollCollect {
+                down: true,
+                max_scrolls: 1,
+                limit: 50,
+                filter: String::new(),
+                until: String::new(),
+                x: None,
+            };
+            assert_eq!(new.validate_collection(&old, &scan).is_err(), c["ambiguous"] == true, "{c}");
+            if let Some(overlap) = c["overlap"].as_u64() {
+                assert_eq!(
+                    new.rows(Some(&old), &scan).len(),
+                    c["after"].as_array().unwrap().len() - overlap as usize,
+                    "{c}"
+                );
+            }
+        }
+    }
     #[test]
     fn scripted_native_ax_matches_legacy_text_and_keeps_snapshot_local_identity() {
         let sample = ax_sample(&["Wi-Fi", "Wi-Fi"]);

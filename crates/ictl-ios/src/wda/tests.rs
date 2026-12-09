@@ -16,7 +16,7 @@ fn xml(rows: &[(&str, &str, i64)]) -> String {
         .iter()
         .map(|(kind, label, y)| {
             format!(
-                r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#
+                r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="fixture-id:{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#
             )
         })
         .collect();
@@ -848,6 +848,49 @@ async fn m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input() {
     let r = run(&mut e, req.clone()).await;
     assert_eq!(r.delivery(&req), Delivery::Unknown);
     assert_eq!(w.count("POST", "/actions"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn x1_shared_wda_cancellation_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    for case in fixture["cancellation"].as_array().unwrap() {
+        let fault = case["fault"].as_str().unwrap();
+        let abort = crate::Abort::new();
+        let transport = CancelAfterInputs { wda: wda(), abort: abort.clone(), inputs: Arc::default(), after: 1 };
+        let mut e =
+            WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+        assert!(e.prepare().await);
+        e.set_execution_core_enabled(true);
+        if fault == "before" {
+            abort.cancel();
+        }
+        if matches!(fault, "lost" | "late" | "timeout") {
+            transport.wda.on("POST", "/actions", if fault == "lost" { Reply::interrupted() } else { Reply::Hang });
+        }
+        let req = Request::TapElement {
+            text: "Absent".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+            selector: Default::default(),
+        };
+        let r = e.handle_with_abort(req.clone(), crate::Meta::default(), abort.clone()).await;
+        if fault == "duplicate" {
+            abort.cancel();
+        }
+        assert_eq!(serde_json::to_value(r.delivery(&req)).unwrap(), case["delivery"], "{case}: {r:?}");
+        assert_eq!(transport.wda.count("POST", "/actions") as u64, case["writes"].as_u64().unwrap());
+        assert_eq!(e.core.release_unknown, case["blocked"] == true, "{case}");
+        if case["blocked"] == true {
+            // A late success on the retired request and feature rollback cannot authorize another Down.
+            transport.wda.on("POST", "/actions", Reply::value(json!({})));
+            e.set_execution_core_enabled(false);
+            let next = run(&mut e, Request::Tap { x: 1., y: 1., count: 1 }).await;
+            assert!(matches!(next, Response::Error { .. }));
+            assert_eq!(transport.wda.count("POST", "/actions"), 1);
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]

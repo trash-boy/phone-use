@@ -349,10 +349,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             self.core_stopped = None;
             self.core_settle_cache = None;
         }
-        match self.handle_inner(req).await {
+        let r = match self.handle_inner(req).await {
             Ok(r) => r,
             Err(e) => Response::error(format!("{e:#}")),
-        }
+        };
+        if self.core_input_unknown { ictl_execution_core::control::release_unknown_response(r) } else { r }
     }
 
     async fn handle_inner(&mut self, req: Request) -> Result<Response> {
