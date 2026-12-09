@@ -778,3 +778,31 @@ fn a_natively_driven_phone_is_not_held_to_bounded_remote_capture() {
     assert!(!capture_bounded(Local, false));
     assert!(!capture_bounded(Local, true));
 }
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_cached_ready_expires_without_a_new_probe() {
+    let (d, dir) = test_daemon("wda-health-expiry");
+    {
+        let mut g = d.inner.lock().await;
+        g.device = Some(ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
+        g.wda_supervisor.ready();
+        g.wda_checked_at = Some(tokio::time::Instant::now());
+        g.state = DeviceState::Ready;
+        d.publish(&g);
+    }
+    let query = || d.handle(Request::Daemon, Instant::now(), Default::default());
+    let first = query().await;
+    let Response::Text { text, .. } = first else {
+        panic!("status");
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["health"]["device"], "available");
+    tokio::time::advance(Duration::from_millis(ictl_protocol::HEALTH_TTL_MS)).await;
+    let Response::Text { text, .. } = query().await else {
+        panic!("status");
+    };
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["health"]["device"], "stale");
+    assert_eq!(value["state"]["state"], "wda_starting");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -275,6 +275,15 @@ impl DeviceSession {
                         }
                     }
                     _ if s["state"] != "connected" => LinkState::Offline,
+                    _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "failed" => {
+                        LinkState::Error("WDA 恢复失败，需要人工重试".into())
+                    }
+                    _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "recovering" => {
+                        LinkState::Setup("WDA 恢复中")
+                    }
+                    _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "needs_human" => {
+                        LinkState::Setup("WDA 等待人工处理")
+                    }
                     _ if s["ready"] != true => LinkState::Setup("原生服务启动中"),
                     _ if s["daemon"]["state"]["state"] != "ready" => LinkState::Setup(match platform.get() {
                         Some(Platform::Android) => "Android 控制准备中",

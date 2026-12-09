@@ -69,6 +69,16 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             "Device: {name} (iOS {}, driven through WDA from the browser), {state}",
             self.info.product_version
         );
+        if self.restart.is_some() && self.supervisor.phase() != ictl_execution_core::wda_supervisor::Phase::Ready {
+            return (
+                format!(
+                    "{device}\nWDA {}: {}",
+                    self.supervisor.phase().as_str(),
+                    self.supervisor.reason().unwrap_or("waiting for host supervisor")
+                ),
+                StatusData::default(),
+            );
+        }
         let r: std::result::Result<(String, StatusData), WdaError> = async {
             let ready = self.client.ready().await?;
             let app = self.client.active_app().await?;

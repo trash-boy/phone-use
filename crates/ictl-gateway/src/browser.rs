@@ -44,7 +44,8 @@ impl DeviceState {
         self.state == "ready"
     }
     /// Whether requests are dispatched. Before the first `ready`, `ready` or `degraded` admits them;
-    /// afterwards transient states (such as `wda_starting`) are informational, the browser
+    /// iOS Session admission additionally requires an explicit first browser Ready.
+    /// Afterwards transient states (such as `wda_starting`) are informational, the browser
     /// answers requests itself, and only `failed` or `closed` stop dispatch.
     pub fn accepting(&self) -> bool {
         (self.ready() || self.state == "degraded")
@@ -65,6 +66,7 @@ struct Inner {
     cancel: CancellationToken,
     /// The session this controller serves, for its log lines
     log_session: std::sync::OnceLock<String>,
+    control_fence: std::sync::OnceLock<ictl_execution_core::control::ControlFence>,
 }
 fn label(platform: Platform) -> &'static str {
     match platform {
@@ -138,6 +140,7 @@ impl BrowserController {
             health: std::sync::Mutex::new(None),
             cancel,
             log_session: std::sync::OnceLock::new(),
+            control_fence: std::sync::OnceLock::new(),
         }))
     }
     pub fn platform(&self) -> Platform {
@@ -174,11 +177,22 @@ impl BrowserController {
         }
         health
     }
+    pub(crate) fn wda_recovery(&self) -> Option<String> {
+        let health = self.health_projection();
+        let wda = health.capabilities.entries.get("wda")?;
+        (self.0.platform == Platform::Ios && wda.availability != ictl_protocol::Availability::Available).then(|| {
+            format!(
+                "WDA unavailable ({}): {}",
+                wda.constraints.get("phase").and_then(Value::as_str).unwrap_or("recovering"),
+                wda.reason.as_deref().unwrap_or("awaiting host health")
+            )
+        })
+    }
     pub fn subscribe(&self) -> watch::Receiver<DeviceState> {
         self.0.state.subscribe()
     }
     fn daemon(&self, state: &DeviceState) -> Value {
-        json!({"state":{"state":state.state,"platform":self.0.platform,"message":state.message},"detail":state.detail,"busy":state.busy})
+        json!({"state":{"state":state.state,"platform":self.0.platform,"message":state.message},"detail":state.detail,"busy":state.busy,"health":self.health_projection()})
     }
     pub fn snapshot(&self) -> Value {
         let state = self.state();
@@ -195,6 +209,9 @@ impl BrowserController {
         self.request_with_deadline(request, timeout, cancel, None).await
     }
     /// Names the session in this controller's log lines
+    pub(crate) fn set_control_fence(&self, fence: ictl_execution_core::control::ControlFence) {
+        let _ = self.0.control_fence.set(fence);
+    }
     pub fn set_log_session(&self, id: &str) {
         let _ = self.0.log_session.set(id.to_owned());
     }
@@ -231,9 +248,15 @@ impl BrowserController {
             && let Ok(typed) = serde_json::from_value::<ictl_protocol::Request>(request.clone())
             && let Err(error) = ictl_mcp::contract::check_capabilities(&typed, &health.capabilities, age)
         {
-            return Ok(serde_json::to_value(ictl_protocol::Response::execution_error(
-                error.envelope(crate::mcp::CallTrace::capture().context.clone()),
-            ))?);
+            let mut envelope = error.envelope(crate::mcp::CallTrace::capture().context.clone());
+            if matches!(
+                error.code,
+                ictl_protocol::ErrorCode::CapabilityUnavailable | ictl_protocol::ErrorCode::CapabilityStale
+            ) && let Some(reason) = self.wda_recovery()
+            {
+                envelope.message = reason;
+            }
+            return Ok(serde_json::to_value(ictl_protocol::Response::execution_error(envelope))?);
         }
         // Status polling is answered from the last reported state, never from the device.
         if request["op"] == "daemon" {
@@ -390,15 +413,51 @@ impl BrowserController {
                     bail!("Invalid health epoch");
                 }
                 let mut current = self.0.health.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                match current.as_mut() {
+                let previous_wda = current.as_ref().and_then(|(h, _)| h.capabilities.entries.get("wda")).cloned();
+                let accepted = match current.as_mut() {
                     Some((health, at)) => {
-                        if health.accept_full(incoming) {
+                        let accepted = health.accept_full(incoming.clone());
+                        if accepted {
                             *at = std::time::Instant::now();
                         }
+                        accepted
                     }
                     None => {
-                        *current = Some((incoming, std::time::Instant::now()));
+                        *current = Some((incoming.clone(), std::time::Instant::now()));
+                        true
                     }
+                };
+                if accepted && let Some(wda) = incoming.capabilities.entries.get("wda") {
+                    let changed_runner = previous_wda
+                        .as_ref()
+                        .is_some_and(|old| old.constraints.get("generation") != wda.constraints.get("generation"));
+                    let lost = previous_wda.as_ref().is_some_and(|old| {
+                        old.availability == ictl_protocol::Availability::Available
+                            && old.availability != wda.availability
+                    });
+                    if (lost || changed_runner)
+                        && let Some(fence) = self.0.control_fence.get()
+                    {
+                        fence.backend_lost();
+                    }
+                    let phase = wda.constraints.get("phase").and_then(Value::as_str).unwrap_or("recovering");
+                    self.0.state.send_modify(|s| {
+                        s.detail = json!({"supervisor":wda.constraints,"healthRevision":incoming.revision});
+                        // Supervisor health refines an established browser session; it cannot establish one.
+                        if !s.was_ready {
+                            return;
+                        }
+                        s.state = if wda.availability == ictl_protocol::Availability::Available {
+                            "ready"
+                        } else if phase == "failed" {
+                            "failed"
+                        } else {
+                            "degraded"
+                        }
+                        .into();
+                        s.was_ready |= s.ready();
+                        s.message = wda.reason.clone();
+                    });
                 }
             }
             Some("ready") => {
@@ -485,6 +544,73 @@ mod tests {
     fn event(value: Value) -> Frame {
         Frame::json(relay::EVENT, 0, &json!({"deviceId":"android:ABC","event":value}))
     }
+    #[tokio::test]
+    async fn supervisor_health_cannot_establish_initial_browser_readiness() {
+        use ictl_execution_core::wda_supervisor::Supervisor;
+        let (c, _) = controller(Platform::Ios);
+        c.handle_event(&event(json!({"type":"state","state":"pairing","message":"Tap Trust"}))).unwrap();
+        let mut supervisor = Supervisor::default();
+        supervisor.begin_launch(tokio::time::Instant::now());
+        supervisor.ready();
+        for phase in ["ready", "recovering", "ready"] {
+            if phase == "recovering" {
+                supervisor.lost(tokio::time::Instant::now(), "runner exited");
+            } else {
+                supervisor.ready();
+            }
+            c.handle_event(&event(json!({"type":"health_updated","snapshot":supervisor.health(9)}))).unwrap();
+            assert!(!c.snapshot()["ready"].as_bool().unwrap());
+            assert!(!c.state().was_ready);
+            assert_eq!(c.state().state, "pairing");
+            assert_eq!(c.state().message.as_deref(), Some("Tap Trust"));
+        }
+        c.handle_event(&event(json!({"type":"ready"}))).unwrap();
+        assert!(c.state().was_ready);
+        assert_eq!(c.snapshot()["ready"], true);
+    }
+
+    #[tokio::test]
+    async fn supervisor_health_rejects_stale_ready_retires_grants_and_keeps_status_readable() {
+        use ictl_execution_core::{
+            control::{ControlFence, Owner},
+            wda_supervisor::Supervisor,
+        };
+        let (c, mut rx) = controller(Platform::Ios);
+        c.handle_event(&event(json!({"type":"ready"}))).unwrap();
+        let fence = ControlFence::default();
+        c.set_control_fence(fence.clone());
+        let grant = fence.lease(Owner::Actor).unwrap();
+        let old_observation = fence.observation();
+        let mut supervisor = Supervisor::default();
+        supervisor.begin_launch(tokio::time::Instant::now());
+        supervisor.ready();
+        let ready = supervisor.health(9);
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":ready}))).unwrap();
+        assert!(c.snapshot()["ready"].as_bool().unwrap());
+        supervisor.lost(tokio::time::Instant::now(), "runner exited");
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":supervisor.health(9)}))).unwrap();
+        assert_eq!(c.snapshot()["ready"], false);
+        assert!(grant.current());
+        assert!(grant.check().is_err());
+        assert!(!old_observation.observed());
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":ready}))).unwrap();
+        assert_eq!(c.snapshot()["ready"], false, "late Ready cannot overwrite Recovering");
+        let denied =
+            c.request(json!({"op":"tap","x":1,"y":1}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
+        assert_eq!(denied["failure"]["delivery"], "not_sent");
+        assert!(rx.try_recv().is_err());
+        let status = c.request(json!({"op":"daemon"}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
+        let state: Value = serde_json::from_str(status["text"].as_str().unwrap()).unwrap();
+        assert_eq!(state["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"], "recovering");
+        supervisor.begin_launch(tokio::time::Instant::now() + Duration::from_secs(1));
+        supervisor.ready();
+        c.handle_event(&event(json!({"type":"health_updated","snapshot":supervisor.health(9)}))).unwrap();
+        assert_eq!(c.snapshot()["ready"], true);
+        assert!(fence.lease(Owner::Actor).is_err(), "healthy does not reconcile old input");
+        assert!(fence.observation().observed());
+        assert!(fence.lease(Owner::Actor).is_ok());
+    }
+
     #[tokio::test]
     async fn m1_full_health_snapshots_reject_old_revisions_and_recheck_before_send() {
         use ictl_protocol::{Availability, CapabilityState, HealthSnapshot, Support};

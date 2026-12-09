@@ -353,6 +353,7 @@ impl Gateway {
         session.hello.cancel();
         let (outbound, rx) = mpsc::channel::<Frame>(64);
         let controller = BrowserController::new(platform, serial.to_owned(), outbound, session.cancel.clone());
+        controller.set_control_fence(session.control.fence());
         controller
             .handle_event(&Frame::json(relay::EVENT, 0, &json!({"deviceId":serial,"event":{"type":"ready"}})))
             .unwrap();
@@ -488,7 +489,7 @@ impl Session {
             loop {
                 {
                     let state = states.borrow_and_update();
-                    if state.accepting() {
+                    if state.accepting() && (self.device.platform != Platform::Ios || state.was_ready) {
                         return Ok(controller);
                     }
                     if state.state == "failed" || state.state == "closed" {
@@ -1147,7 +1148,17 @@ impl Session {
         if matches!(request, JobRequest::Preview) && self.control.task_owned() {
             return Ok(Output::value(self.cached_preview().await));
         }
-        let controller = self.ready().await;
+        let status_read = matches!(&request, JobRequest::Command(value, _) if matches!(value["op"].as_str(), Some("status" | "daemon")));
+        // Recovery status reads bypass current backend health only after the browser's first Ready.
+        // Connecting/pairing still waits for the explicit browser readiness event.
+        let controller = if status_read
+            && !self.cancel.is_cancelled()
+            && self.controller.get().is_some_and(|controller| controller.state().was_ready)
+        {
+            self.controller.get().ok_or_else(|| ApiError::unavailable("Device relay is not connected"))
+        } else {
+            self.ready().await
+        };
         self.check_deadline(deadline, entered, "gateway_ready")?;
         let controller = controller?;
         let input_lease = if matches!(&request, JobRequest::Command(_, true))
@@ -1293,6 +1304,7 @@ impl Session {
             "state": *self.state.lock().await,
             "ready": device["ready"],
             "daemon": device["daemon"],
+            "health": device["health"],
             "setup": device["setup"],
             "device": device["device"],
             "task": self.tasks.snapshot().await,
@@ -1336,6 +1348,7 @@ impl Session {
             self.cancel.clone(),
         );
         controller.set_log_session(&self.id);
+        controller.set_control_fence(self.control.fence());
         self.controller.set(controller).map_err(|_| anyhow::anyhow!("Duplicate DeviceHello"))?;
         *self.state.lock().await = "connected".into();
         // Hello accepted. Device readiness then follows the browser's frame 17 events

@@ -536,6 +536,12 @@ supervisor 是**执行宿主**的一部分：daemon 使用进程／设备启动�
 
 不变量：一个设备同代次只有一个启动／恢复工作；runner identity 变化使旧观察失效；WDA 恢复不能清除 SentUnknown；可用截图 fallback 必须有独立健康证明。签名 worker 拥有临时文件和发布清理，调用者只是订阅者。IPA+metadata 的不可变 artifact 目录／原子 manifest 指针在可选 O6b 处理断电发布窗口，不作为核心 supervisor 的前置重写。
 
+M6a 范围 2 默认值（2026-12-09）：共享纯策略在 `ictl-execution-core::wda_supervisor`；文档未规定次数，取保守的 **最多 3 次自动重启**，等待 **1/2/4 秒**（退避硬上限 30 秒）。初次准备不消耗自动重启次数；短暂 Ready 不重置次数，避免 flapping 无限重启；Failed 或 NeedsHuman 由人工 Retry 重置，重新连接设备建立新宿主生命周期。每次启动与探测合计最多 120 秒，签名/install 的既有 worker 生命周期不纳入业务重放或改由订阅者清理。daemon 保留既有健康误判抑制窗口，失败样本立即降健康，确认进程/stall/健康持续失败后才重启；检测时间和启动时间单列，不套暖恢复 SLA。
+
+浏览器通过 `openSession({wda:{restart}})` 接宿主 setup/DVT worker，轮询单个 future 而不在启动期间长期占用 executor 锁；JS worker 串行、取消后不再启动下一步并在 finally 回收 setup。Ready 必须经过 `/status` 与 XCTest 探测；启动确认后继续有界探测，不能因为服务尚未监听就立刻再次杀进程。daemon 的 `starting` worker 由同一策略门控，旧 `Backoff` 仅保留 native/DDI 其它路径。legacy WDA `in_session` 也仅允许读取在 invalid session id 后重建，输入第一次发送后即返回 Unknown，不能新建会话再发一次；输入前的准备若更换了会话代次，也必须在发送前拒绝原输入并重新观察。gateway task recovery 仍只等待宿主 Ready、fresh observation 和重新规划，不发送任何 restart 请求；宿主 Failed 会终止等待并提示人工 Retry。
+
+重启/身份丢失保留任务 holder 与控制 generation，取消旧授权和旧观察，失效元素/几何/settle 缓存与 WDA session generation；新 Ready 不解除 fence。已返回、无 held contact 的 Unknown 仍按范围 1 的新观察规则核对；release 未知不因健康恢复而消失。M1 完整健康/能力快照含 revision、WDA phase/generation/attempt，UI/MCP 可见；截图无独立健康证明时随 WDA unavailable。浏览器健康每 2 秒验证并续 revision，daemon 缓存 Ready 到 10 秒 TTL 后投影 Stale。
+
 字段映射：浏览器 WdaExecutor 的 Preparing/Ready/Error、checked_at、JS prepareWda 的启动步骤收敛为 supervisor state；客户端、log_watch、runner 句柄留在相应状态的资源中。daemon `Inner.runner/wda/starting/resigning`（[core.rs:344](/Users/liuyang/phone-use/crates/ictl-daemon/src/core.rs:344)）逐步挂到 WdaRuntime；现有 `DeviceState::NeedsSigning/WdaStarting/NeedsAutomationPin` 保留为兼容展示投影，不能再作为输入可用性的唯一判断。
 
 ### 8.4 Apple 登录与账号提交
@@ -991,7 +997,7 @@ M0 只做 P0 契约固定与基准测量，不建设全量 fake 生态／状态�
 
 软件架构核心原估算31–47人日保持为基数；本轮新增U1 5–8人日、X1 3–5人日，扩展后的核心合计 **39–60人日**。X1分摊到M3/M4/M2b/M5/M6a的清理、吸附/回弹与身份验收小PR，不是等所有迁移后才补安全的尾阶段；其增量单列，避免偷偷塞进旧估算。U1可随M1先合并展示/离散交互，触及执行fence时依赖M6a对应接缝。估算含相关测试与集成、不含等待硬件；AI编码不能省行为验证。完整durable/会话恢复仍可选，U2/U3另计；每个已验收能力即可灰度发布。
 
-M6a 分步实现记录（2026-12-09）：本轮实现范围 1 控制 fence，保留 Session 断线关闭与现有 TaskPhase；范围 2 WDA supervisor 待实施，整个 M6a 行尚未验收完成。自动化、环境阻塞与真机边界见 [M6a 验收记录](m6a-validation.md)。
+M6a 分步实现记录（2026-12-09）：范围 1 控制 fence 已合入；范围 2 宿主 WDA supervisor 在 `feat/m6a-wda-supervisor` 实现，保留 Session 断线关闭与现有 TaskPhase。自动契约覆盖有限恢复、Unknown 禁写/不重放、健康 revision 和人工 Retry；真机释放、跨宿主互斥和冷恢复性能仍待测，不据自动测试宣布 §12 全部完成。自动化、环境阻塞与真机边界见 [M6a 验收记录](m6a-validation.md)。
 
 ### 13.5 可选档：按需求触发，不阻塞核心
 

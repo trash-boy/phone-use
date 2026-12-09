@@ -526,3 +526,35 @@ async fn same_holder_waits_for_ready_then_observes_without_advancing_generation(
     drop(task);
     f.close().await;
 }
+
+#[tokio::test]
+async fn supervisor_health_drives_existing_task_recovery_without_a_restart_request() {
+    use ictl_execution_core::wda_supervisor::Supervisor;
+    let f = LiveFixture::new(vec![done()], Script::default()).await;
+    let controller = f.session.controller.get().unwrap().clone();
+    let mut supervisor = Supervisor::default();
+    supervisor.begin_launch(tokio::time::Instant::now()); supervisor.ready();
+    let publish = |supervisor: &Supervisor| controller.handle_event(&Frame::json(relay::EVENT, 0,
+        &json!({"deviceId":SERIAL,"event":{"type":"health_updated","snapshot":supervisor.health(9)}}))).unwrap();
+    publish(&supervisor);
+    let generation = f.session.control.fence().snapshot().generation;
+    supervisor.lost(tokio::time::Instant::now(), "runner exited");
+    publish(&supervisor);
+    let mut task = f.task();
+    let refused = task.device.execute(tap(), f.cancel.clone()).await.unwrap();
+    assert_eq!(refused["failure"]["delivery"], "not_sent");
+    assert!(recoverable_wda_error(refused["message"].as_str().unwrap()));
+    assert!(f.script.lock().unwrap().inputs.is_empty());
+    {
+    let recovery = task.recover();
+    tokio::pin!(recovery);
+    assert!(tokio::time::timeout(Duration::from_millis(10), &mut recovery).await.is_err());
+    assert!(supervisor.begin_launch(tokio::time::Instant::now() + Duration::from_secs(1)));
+    supervisor.ready(); publish(&supervisor);
+    assert!(recovery.await.is_ok());
+    }
+    drop(task);
+    assert_eq!(f.session.control.fence().snapshot().generation, generation);
+    assert!(f.script.lock().unwrap().inputs.is_empty(), "readiness and observation cannot replay tap or restart WDA");
+    f.close().await;
+}

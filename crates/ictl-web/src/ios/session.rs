@@ -365,6 +365,13 @@ pub struct IosSession {
     points: Rc<Cell<Option<(f64, f64)>>>,
 }
 
+struct AbortRestart(JsValue);
+impl Drop for AbortRestart {
+    fn drop(&mut self) {
+        let _ = js::call(&self.0, "abort", &[]);
+    }
+}
+
 fn publish_health(health: &RefCell<JsValue>, executor: &Executor) {
     let callback = health.borrow().clone();
     if callback.is_function() {
@@ -402,10 +409,25 @@ impl IosSession {
         provider: MuxProvider,
         udid: String,
         options: WdaOptions,
+        restart: JsValue,
     ) -> Result<IosSession, String> {
         let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
         let mut executor = WdaExecutor::open(device, Box::new(BrowserCodec), options).await?;
         executor.set_execution_core_enabled(execution_core_enabled());
+        if restart.is_function() {
+            executor.set_restart(Box::new(move || {
+                let restart = restart.clone();
+                Box::pin(async move {
+                    let controller = AbortRestart(js::ctor("AbortController", &[]).map_err(|e| js::message(&e))?);
+                    let signal = js::get(&controller.0, "signal");
+                    let value = js::apply(&restart, &JsValue::NULL, &[signal]).map_err(|e| js::message(&e))?;
+                    wasm_bindgen_futures::JsFuture::from(Promise::resolve(&value))
+                        .await
+                        .map_err(|e| js::message(&e))?;
+                    Ok(())
+                })
+            }));
+        }
         Ok(Self::start(Executor::Wda(executor)))
     }
 
@@ -547,6 +569,25 @@ impl IosSession {
             let mut guard = executor.lock().await;
             let e = guard.as_mut().ok_or_else(|| js::error("iOS session closed"))?;
             Ok(JsValue::from_bool(e.prepare(Duration::from_millis(wait_ms.into())).await))
+        })
+    }
+
+    /// Local human action. Gateway task recovery only calls status/observe, never this method.
+    #[wasm_bindgen(js_name = retryWda)]
+    pub fn retry_wda(&self) -> Promise {
+        let executor = self.executor.clone();
+        let health = self.health.clone();
+        future_to_promise(async move {
+            let mut guard = executor.lock().await;
+            let Some(e) = guard.as_mut() else {
+                return Err(js::error("iOS session closed"));
+            };
+            let retried = match e {
+                Executor::Wda(e) => e.retry_wda(),
+                Executor::Native(_) => false,
+            };
+            publish_health(&health, e);
+            Ok(JsValue::from_bool(retried))
         })
     }
 

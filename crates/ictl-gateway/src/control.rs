@@ -141,7 +141,7 @@ impl TaskLease {
     pub(crate) fn cancel(&self) {
         self.0.cancel.cancel();
     }
-    fn valid(&self, control: &Control) -> bool {
+    pub(crate) fn valid(&self, control: &Control) -> bool {
         if !Arc::ptr_eq(&self.0.control.0, &control.0) || self.0.cancel.is_cancelled() {
             return false;
         }

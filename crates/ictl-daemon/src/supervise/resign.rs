@@ -371,6 +371,7 @@ impl Daemon {
                 if here {
                     // 装新包时旧的后台 WDA 已被结束：忘掉它（进程号可能被别的进程用上），巡检马上重新拉起
                     self.forget_detached_here(g);
+                    self.wda_lost(g, "WDA installation replaced the runner");
                     self.drop_session(g).await;
                     self.refresh_device_profile(g).await;
                     g.backoff.reset();

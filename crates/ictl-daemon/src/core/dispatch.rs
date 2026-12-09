@@ -25,6 +25,18 @@ impl Daemon {
         // 不需要设备锁的请求
         if matches!(req, Request::Daemon) {
             let mut s = self.snap.borrow().clone();
+            if let Some(health) = &mut s.health
+                && health.device == ictl_protocol::Availability::Available
+                && s.health_checked_at
+                    .is_none_or(|at| at.elapsed() >= Duration::from_millis(ictl_protocol::HEALTH_TTL_MS))
+            {
+                health.device = ictl_protocol::Availability::Stale;
+                for capability in health.capabilities.entries.values_mut() {
+                    capability.availability = ictl_protocol::Availability::Stale;
+                }
+                s.state =
+                    DeviceState::WdaStarting { last_error: Some("WDA health expired; awaiting a new probe".into()) };
+            }
             let unlock = self.unlock_cfg(s.device.as_ref().map(|d| d.udid.as_str()));
             s.unlock_disabled = unlock.disabled_by_failure();
             s.auto_unlock = unlock.enabled();
@@ -43,6 +55,31 @@ impl Daemon {
             let control = self.tasks.fence.snapshot();
             value["control"] = serde_json::json!({"phase":format!("{:?}",control.phase),"generation":control.generation,"inFlight":control.in_flight,"contactHeld":self.tasks.fence.contact_held()});
             return Response::text(serde_json::to_string_pretty(&value).unwrap_or_default());
+        }
+        // Local human maintenance channel; never part of task recovery polling or a task token.
+        if let Request::TaskControl { id, action, approve: true, step, for_pid, .. } = &req
+            && id == "current"
+            && action == "retry_wda"
+        {
+            let human = self.tasks.human_maintenance(ctx.task.as_deref(), ctx.peer, *for_pid);
+            if !human || *step != Some(self.tasks.fence.snapshot().generation) {
+                return Response::error("Only the human controller may Retry WDA with the current control generation")
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            let mut g = self.inner.lock().await;
+            if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
+                return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            if *step != Some(self.tasks.fence.snapshot().generation)
+                || g.starting.is_some()
+                || !g.wda_supervisor.retry()
+            {
+                return Response::error("WDA is not waiting for human Retry")
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            self.publish(&g);
+            self.wake.notify_one();
+            return Response::text("WDA Retry requested; observe again after Ready");
         }
         let checked = if self.controlled_udid().is_some_and(|id| id.contains(':')) {
             req.validate(crate::protocol::ArgPolicy::Compatible).map_err(|e| e.to_string())
@@ -685,13 +722,38 @@ impl Daemon {
         let invalidates = req.is_device_action() && !keeps_cache;
         // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
         // 等不到它来重启
+        if !self.native(g) && g.runner.as_ref().is_some_and(|r| !r.alive()) {
+            self.wda_lost(g, "WDA runner exited");
+            self.forget_detached_here(g);
+            self.drop_session(g).await;
+        }
         if g.wda.as_ref().is_some_and(|w| w.stalled()) {
             self.restart_stalled_wda(g).await;
+        }
+        if g.foreign_selected.is_none()
+            && !self.native(g)
+            && req.is_device_action()
+            && !matches!(
+                g.wda_supervisor.phase(),
+                ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
+            )
+        {
+            return Response::error(format!(
+                "WDA unavailable ({}): input not sent; wait for Ready and observe again",
+                g.wda_supervisor.phase().as_str()
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Connect);
         }
         let mut may_continue = |req: &Request| {
             ctx.gone.as_mut().is_none_or(|rx| rx.try_recv().is_err())
                 && matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
         };
+        let acted = req.is_device_action();
+        if let Some(wda) = g.wda.as_mut() {
+            wda.guard_input_generation(acted);
+        }
+        let fresh_read = crate::tasks::observes(&req);
+        let session_generation = g.wda.as_ref().map(|w| w.session_generation());
         let response = if background {
             // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
             let action = self.give_way.notified();
@@ -741,7 +803,25 @@ impl Daemon {
             }
             r
         };
-        if invalidates {
+        if let Some(wda) = g.wda.as_mut() {
+            wda.guard_input_generation(false);
+        }
+        let session_changed = session_generation
+            .filter(|generation| *generation != 0)
+            .zip(g.wda.as_ref().map(|w| w.session_generation()))
+            .is_some_and(|(before, after)| before != after);
+        if session_changed {
+            if acted
+                || !fresh_read
+                || self.tasks.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::NeedsReconciliation
+            {
+                self.wda_lost(g, "WDA session changed; observe after recovery");
+            }
+            g.dev.ios_core.invalidate();
+            g.swiped_tree = None;
+            g.swiped_snap = None;
+        }
+        if invalidates || session_changed {
             g.elements_cache = None;
         }
         self.publish(g);

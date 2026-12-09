@@ -77,6 +77,7 @@ impl<T: Transport> WdaClient<T> {
     /// Bound execution-core input to the observed session. No session recovery or input replay;
     /// no follow-up health request may extend the operation budget after unknown delivery.
     pub async fn text_keys_once(&mut self, text: &str, generation: u64, budget: Duration) -> Result<()> {
+        self.check_input_generation()?;
         let sid = self
             .session
             .as_ref()

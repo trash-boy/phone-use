@@ -182,6 +182,7 @@ impl IosDevice {
         let state = self.state.clone();
         let host_name = Some(js::text(&options, "hostName")).filter(|s| !s.is_empty());
         let wda = wda_options(&js::get(&options, "wda"));
+        let restart = js::get(&js::get(&options, "wda"), "restart");
         future_to_promise(async move {
             let mut guard = state.session.lock().await;
             let reuse = guard.as_ref().is_some_and(Session::alive);
@@ -202,7 +203,7 @@ impl IosDevice {
             drop(guard);
             state.status("starting the control session");
             let session = match wda {
-                Some(options) => super::session::IosSession::open_wda(provider, udid, options).await,
+                Some(options) => super::session::IosSession::open_wda(provider, udid, options, restart).await,
                 None => super::session::IosSession::open(provider, udid).await,
             }
             .map_err(js::error)?;

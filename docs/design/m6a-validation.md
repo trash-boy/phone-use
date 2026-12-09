@@ -1,6 +1,6 @@
-# M6a 控制 fence 验收（2026-12-09）
+# M6a fence 与 WDA supervisor 验收（2026-12-09）
 
-分支 `feat/m6a-fence`，基于 M5，未 commit。本轮交付用户范围 **1：控制 fence**；范围 **2：WDA supervisor 未实施**。因此不将 execution-core.md §13.4 的整个 M6a 行标为完成。Session 保留断线关闭，TaskPhase 未重写，iOS/Android/HDC 执行内核实验开关保持默认关闭；fence 安全检查不受这些策略开关影响。
+当前增量分支 `feat/m6a-wda-supervisor`，未 commit；范围 2 的最新验收见文末。以下先保留 `feat/m6a-fence`（基于 M5）的范围 1 历史记录。本轮交付用户范围 **1：控制 fence**；范围 **2：WDA supervisor 未实施**。因此不将 execution-core.md §13.4 的整个 M6a 行标为完成。Session 保留断线关闭，TaskPhase 未重写，iOS/Android/HDC 执行内核实验开关保持默认关闭；fence 安全检查不受这些策略开关影响。
 
 ## 权限源与发送边界
 
@@ -167,3 +167,96 @@ Android provider 现在只处理 `GET /v1/models`、`POST /v1/chat/completions`�
 Rust 等价测试 `ictl-adb::tests::task_read_only_observation_does_not_require_or_grant_input_on_either_policy_path` 在 InputScope::read_only 下验证两个策略的观察/元素返回，随后原始输入仍被拒绝。它同时确认共享 Android executor 的读取路径本身不要求输入授权；真实 WASM BrowserHost 的误拦截由上述 Node 测试直接覆盖。
 
 本轮检查：重新构建 WASM；`node --test tests/android.test.mjs` 107/107，ADB 默认特性 Rust 库测试 53/53；workspace clippy `--all-targets -- -D warnings`、workspace fmt check（不包含 vendor）、locked WASM check 通过。#197 的 socket 集成仍留给沙箱外复验；未 commit，未实施 WDA supervisor。
+
+## 范围 2：WDA supervisor（2026-12-09，本分支最新增量）
+
+分支 `feat/m6a-wda-supervisor` 基于已合入的范围 1；未 commit，未修改 vendor。此节取代前面历史记录中“supervisor 未实施”的范围状态，保留历史测试与根因记录。Session 仍断线关闭，TaskPhase 未重写，L0/O6b/O6c/O7/O8、实时触摸和真机性能不在本次增量中。
+
+### 宿主策略与 worker 所有权
+
+`ictl-execution-core::wda_supervisor` 是两端共用的纯策略：Missing → Launching → Ready；故障 → Recovering → Launching，达到上限 → Failed；人工条件 → NeedsHuman；关闭 → Stopped。健康探测成功才进入 Ready，单纯启动确认不算。native iOS 不启动 WDA，daemon 将其投影为 NotRequired。
+
+设计 §8.3 给出 1/2/4 秒、退避最大 30 秒，§16 未给次数；本次保守取 **最多 3 次自动重启**。初次准备另计，自动重启等待为 1、2、4 秒；成功 Ready 后保留已用次数，避免反复崩溃无限拉起。Failed 不因时间、status、prepare 或 gateway task recovery 自动复位；只有人工 Retry 或新设备连接生命周期重置。单次启动及其探测合计最多 120 秒。daemon 保留原有健康误判抑制窗口，第一份坏样本即停止报告 Ready，确认持续失联/stall 后才替换进程；检测窗口、退避、启动、人工等待分别计时，不宣称 3/5 秒暖恢复 SLA。
+
+浏览器 `IosSession/WdaExecutor` 只轮询一个 host future，启动工作不会长期占住 executor 锁，期间 status/daemon 可读，WDA 依赖读取和输入按能力拒绝。JS `wdaRestartWorker` 串行执行 setup/DVT 的 processes → signal → launch；从不携带业务请求，也不重新调用 prepareWda/signing。超时/关闭会中止订阅信号，worker 在每次 await 后检查是否还能启动下一步，并在 finally 关闭 setup；迟到 Promise 完成前后续 worker 不并发打开隧道。宿主不接管签名 worker 的临时文件或发布清理。
+
+daemon 保留原 `starting` worker、DVT/进程身份与 adoption 机制，所有 WDA 启动入口受同一 Supervisor 门控。巡检和请求入口检测退出/stall，确认失效后忘记旧 adoption、由 worker 替换进程；1/2/4 秒 due 单独唤醒巡检，旧 Backoff 不再另管 WDA 重启。NeedsUnlock/NeedsAutomationPin/信任问题进入人工条件，不无限启动。native/DDI 其它既有 Backoff 保留。
+
+### 禁重放、代次、健康和人工 Retry
+
+- `ControlFence::backend_lost` 保留 task holder/control generation，取消旧输入授权及旧观察。已返回 Unknown 可以按范围 1 由新观察核对；在途未收尾、held contact 或交权未完成仍不能解锁。Ready/Retry 均不清屏障。
+- WDA session generation 单调推进，重启/会话失效清除 element、swipe、settle 和几何相关缓存，core observation epoch 更新。单次操作还会固定起始 WDA session generation；只读准备即便自动重建了会话，也不能把原输入带到新会话，发送前返回 NotSent，并通知宿主恢复/重新观察。M1 device epoch 在同一连接中保持稳定，health revision 前进，不能把旧健康覆盖新状态。
+- 最后审查发现 legacy `WdaClient::in_session` 会在 invalid session id 后新建会话、重发输入。新增测试先实际失败（同一按钮 POST 两次），现输入第一次发送后返回 Unknown 并失效会话；读取仍允许重建一次。原“按键重发成功”测试改成同等路径的只读恢复测试，同时新增 legacy 输入零重放和 iOS 元素缓存失效断言；不是删除错误分支或降低断言。
+- M1 完整健康/能力快照含 WDA phase、generation、attempt/maxRestarts、reason 和 revision。浏览器探测 Ready 每 2 秒续 revision；daemon 缓存 Ready 超过 10 秒 TTL 投影 Stale。没有独立健康证明的 screenshot/elements/input 随 WDA unavailable，status/daemon 不依赖 WDA 写权限。DDI 失败也不能由 WDA Ready 掩盖。
+- gateway 接受新 revision 才更新健康状态，丢弃旧 Ready；后端丢失或 runner generation 改变时同步撤销 fence。MCP 可从 status 文本和 daemon 健康快照看到 Recovering/Failed/Ready；浏览器 UI 和本机 viewer 显示人工处理与“重试 WDA”。
+- 浏览器按钮调用本地 `IosSession.retryWda()`。daemon 的人工维护请求为 `TaskControl { id:"current", action:"retry_wda", approve:true, step:<当前 control generation> }`，拒绝 task token/已知 agent、旧 generation 和不匹配设备。本机 viewer 的 `/api/wda-retry` 复用原登录、origin 和设备检查并携带 generation；不开放 MCP 输入工具自行 Retry。
+
+### 与 gateway 任务 recovery 的协调
+
+保留 `MAX_RECOVERIES=2`、每 episode 最多等 120 秒的既有任务策略；它只轮询宿主 Ready、取得 fresh observation 并重新规划，**不负责启动 WDA**。宿主最多 3 次自动重启与任务最多 2 个恢复 episode 是不同预算；任务可以先停止等待，宿主仍按其自身预算收尾，不宣称任务持久恢复。
+
+健康能力拒绝保留 M1 code、NotSent/preflight 事实，并给 iOS 任务明确的 WDA unavailable 原因；同一 holder 在宿主恢复 fence 前被拒的新计划可进入既有 recovery。supervisor Failed 则立即停止任务等待并提示人工 Retry。连续 Unknown、恢复观察失败、stop 后先观察、typing focus 的原测试全部保留，不重放旧步骤；新模型计划是新动作。
+
+### 自动证据对应
+
+| 契约 | 新增测试/证据 |
+|---|---|
+| 退出 → 1/2/4 秒 → Ready；flapping 有界；Failed 人工 Retry | core `wda_supervisor_tests`；iOS `supervisor_exit_backoff_no_replay_and_fresh_observation`、`supervisor_exhaustion_requires_explicit_retry_and_cannot_probe_ready`；daemon `failures_are_bounded_and_only_human_retry_resets_the_host` |
+| 单 worker、120 秒超时、启动确认不等于 Ready、迟到收尾 | iOS `supervisor_hung_worker_has_one_slot_and_a_bounded_deadline`；退出测试中服务未监听时只探测；Node `timed-out subscriber waits for worker cleanup and cancels late launches`、`concurrent restart subscribers serialize physical workers through cleanup` |
+| 在途 Unknown、Ready 不解锁、不重放、旧元素/输入代次失效 | core `runner_loss_retires_old_grants_and_observations_without_changing_holder`；iOS `supervisor_unknown_input_is_not_replayed_and_survives_ready`、`supervisor_invalid_session_input_is_unknown_and_retires_cached_elements`、`supervisor_session_change_during_preparation_rejects_old_input_before_send`；WDA `supervisor_session_loss_never_replays_legacy_input`、`supervisor_replacement_retires_prepared_elements_and_input_generations` |
+| M1 revision、旧 Ready 拒绝、读写能力分开 | gateway `supervisor_health_rejects_stale_ready_retires_grants_and_keeps_status_readable`；daemon `supervisor_cached_ready_expires_without_a_new_probe`；Node 完整 M1 health 发布测试 |
+| Failed 仍能查状态；既有任务流程依赖宿主且无 restart 请求 | gateway `m6a_supervisor_failed_keeps_http_and_mcp_status_readable`、`supervisor_health_drives_existing_task_recovery_without_a_restart_request`；原 recovery_lease 场景保持通过 |
+
+测试先行记录：最初 core supervisor/backend_lost 测试和 iOS host restart/Retry 测试因缺接口编译失败，随后实现；legacy invalid-session 测试在旧实现实际观察到两次 POST 并失败，再修复为一次。没有通过 sleep 真机时延或伪造 readiness 来满足测试。
+
+### §12 与实测边界
+
+| 条目 | 本次结论 |
+|---|---|
+| C04/C06 | WDA 故障不恢复旧输入/批准，技术就绪后仍需新观察；Fake/虚拟时钟验证边界。冷 WDA 重启时间和人工核对单列；未做真机 p50/p95，不宣称暖恢复 SLA 达标 |
+| Q03/Q04 | 启动属于本地浏览器/daemon USB 宿主，运行期 restart 不依赖 gateway 发启动命令；无离线动作队列。O6c 本地人工完整闭环和 O8 Session 恢复未实施 |
+| Q05/Q06 | 单 worker、旧授权永久撤销、Unknown 不重放和 session generation 失效；普通 MCP 新调用仍不是 durable 业务幂等保证。跨 daemon/browser 同一物理 USB 互斥仍未验证 |
+| Q07/Q08 | 共用有界状态机、revision 全量快照、TTL Stale 与人工 Retry。真实断 USB/杀 WDA/弹密码、释放 contact 与宿主被杀的物理效果仍需设备验收，不能据 fake 宣称全部 §12 完成 |
+
+### 本次最终检查
+
+| 检查 | 结果 |
+|---|---|
+| `cargo clippy --workspace --all-targets -- -D warnings` | 通过；仅 vendor 依赖自身既有警告，未修改 vendor |
+| workspace member `cargo fmt` 及 `--check` | 通过；由 `cargo metadata --no-deps` 枚举成员逐包选择，未格式化 vendor |
+| `cargo check --locked -p ictl-web --target wasm32-unknown-unknown` | 通过；重新 build/wasm-bindgen 生成 pkg/pkg-node 后运行 Node，不提交生成物 |
+| core / iOS / WDA / HDC / Web Inspector / Rust node | 48 / 66 / 84 / 53 / 9 / 1 项通过；最终 session 重放修复后 iOS/WDA 全量重跑 |
+| ADB 独立默认特性库测试 | 53 通过；`server::tests` 的 workspace native socket 路线由沙箱外复验 |
+| gateway | 154 通过、1 原有 ignored、15 个既有 socket 测试精确过滤；原 task recovery 和新增 supervisor 集成均通过 |
+| daemon | 269 通过、8 个既有 socket/环境测试精确过滤；包括原 transient status/contact 用例和新 Retry/TTL 用例 |
+| MCP / protocol / UI / look | MCP 库 31 与 contract 集成 16；protocol 32；UI 54；look 26 通过。MCP/protocol 各精确过滤 1 个 socket 用例，见下文 |
+| Node 无 socket | 171/171；Android/Harmony/iOS health/runtime/BrowserClient/fixture/device identity/polling/task actions/release config；未运行 rust-gateway-*.test.mjs 或 browser-ui/rust-ui socket 集成 |
+| 本机 viewer | JS 48/48；Rust `page_actions_map_to_daemon_requests` 检查 Retry 必带有效 generation，实际 socket 路由留沙箱外 |
+| 工作区 | `git diff --check` 通过；vendor 和生成物无 tracked diff；未 commit |
+
+复现关键命令（gateway/daemon 精确过滤沿用前文的 15/8 项名单，未过滤整个模块；其余命令如下）：
+
+```sh
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --locked -p ictl-web --target wasm32-unknown-unknown
+cargo test -p ictl-execution-core -p ictl-ios -p ictl-wda -p ictl-hdc -p phone-use-node -p ictl-webinspector --lib
+cargo test -p ictl-adb --lib -- --skip server::tests
+cargo test -p ictl-protocol -p ictl-mcp -p ictl-ui -p ictl-look --lib --tests -- --skip tests::input_delivery_is_independent_of_field_and_screen_readback --skip tests::clients_wait_for_a_restarting_daemon_only
+cargo test -p phone-use --bin phone-use viewer::tests::page_actions_map_to_daemon_requests
+sh browser-control/scripts/build-wasm.sh
+node --test browser-control/tests/android.test.mjs browser-control/tests/harmony.test.mjs browser-control/tests/ios-health.test.mjs browser-control/tests/wasm-runtime.test.mjs browser-control/tests/browser-client.test.mjs browser-control/tests/gateway-fixture.test.mjs browser-control/tests/device-identity.test.mjs browser-control/tests/polling.test.mjs browser-control/tests/task-actions.test.mjs browser-control/tests/release-config.test.mjs
+node --test tests/viewer/*.test.mjs
+```
+
+扩展检查时意外触发了两个既有 socket 用例：MCP `tests::input_delivery_is_independent_of_field_and_screen_readback` 的 UnixListener::bind 被沙箱拒绝，protocol `tests::clients_wait_for_a_restarting_daemon_only` 的后台 UnixListener::bind 同样被拒并导致连接等待失败。确认源码中的监听点后，仅精确过滤这两项重跑通过；不将它们计作功能失败或全量通过。按用户约定，完整 `cargo test --workspace --no-fail-fast`、viewer/socket 与 `rust-gateway-task.test.mjs`（含 WDA recovery）留给沙箱外复验，本轮没有请求扩大权限或改 socket 断言。
+
+
+## 首次 iOS Ready 门槛回归修复（2026-12-09）
+
+用户沙箱外复验确认上一轮 clippy/fmt/workspace/viewer/Python 均过，Node 330 项中原 `rust-gateway-session.test.mjs:190` 稳定失败。根因是范围 2 的 `execute_inner` 将 status/daemon 无条件绕过 `Session::ready()`：该例没有 supervisor 健康事件，仍直接在 connecting→pairing 阶段发出了 status。另一个相关缺口是 health_updated 能自行建立首次 Ready，而不仅细化已经就绪的会话。
+
+修复将恢复期只读豁免限制为浏览器曾显式报告 Ready；首次 iOS readiness 等待也不再接受 initial degraded。M1 supervisor 快照在首次 Ready 前只保存健康和 detail，不覆盖 connecting/pairing、不设置 was_ready。实际 iOS bridge 在健康通过时显式报告一次 browser Ready，随后恢复只由带 revision 的健康快照推进，避免迟到无版本 Ready 覆盖新健康。已就绪后的 Recovering/Failed 仍能读取 status/daemon，Unknown fence 不受影响。
+
+新增无 socket Rust `m6a_first_ios_status_waits_for_browser_ready_without_dispatching` 使用真实 HTTP dispatch → Session 队列 → BrowserController，仅以 mpsc 替换 WebSocket；先在旧实现观察到 Ready 前的 REQUEST，断言“nothing is sent before the device is ready”实际失败，修复后验证 pairing/degraded 下 200ms 零发送、请求仍等待、显式 Ready 后只有一次 status 且 HTTP 200。另增 `supervisor_health_cannot_establish_initial_browser_readiness`，验证 Ready/Recovering/Ready 健康均不能抢先覆盖浏览器 pairing。原运行期健康回归仅补显式 browser Ready 的前置事件，未放松任何恢复/旧 revision/fence 断言；原 Node 回归文件未改。
+
+本轮验证：gateway 156 通过、1 原有 ignored、15 个前述 socket 用例精确过滤；BrowserClient/iOS health/WASM runtime Node 43/43；workspace clippy `--all-targets -- -D warnings`、workspace member fmt（排除 vendor）、locked WASM check 与 diff check 通过。原 Node 330 项 socket 集成仍留沙箱外复验，未 commit。

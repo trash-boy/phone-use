@@ -60,6 +60,7 @@ pub(super) fn state_of(s: &DeviceState) -> (&'static str, Option<String>) {
         DeviceState::DeveloperModeOff => ("DeveloperModeOff", None),
         DeviceState::NeedsUnlock => ("NeedsUnlock", None),
         DeviceState::NeedsSigning => ("NeedsSigning", None),
+        DeviceState::WdaFailed { last_error } => ("WdaFailed", Some(last_error.clone())),
         DeviceState::WdaStarting { last_error } => ("WdaStarting", last_error.clone()),
         DeviceState::NeedsAutomationPin => ("NeedsAutomationPin", None),
         DeviceState::Preparing { last_error } => ("Preparing", last_error.clone()),
@@ -84,6 +85,9 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
     let mut v = json!({
         "state": state,
         "state_text": s.state.describe(),
+        "health": s.health,
+        "wda_supervisor": s.wda_supervisor,
+        "control": s.control,
         "last_error": last_error,
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,

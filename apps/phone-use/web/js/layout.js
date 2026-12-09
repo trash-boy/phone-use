@@ -60,6 +60,7 @@ document.addEventListener('click', ev => {
     case 'clear': if (activeTask() || !S.tasks.length) return; clearDialog.showModal(); requestAnimationFrame(() => $('#clear-cancel').focus()); break;
     case 'goto-confirm': gotoConfirm(); break;
     case 'sign': signWda(); break;
+    case 'wda-retry': retryWda(); break;
     case 'rerun': rerunTask(b.dataset.id); break;
     case 'sys-alert-tap': tapSysAlert(+b.dataset.i); break;
     case 'del-ask': askDelete(b.dataset.id); break;

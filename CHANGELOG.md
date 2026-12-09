@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add the M6a host WDA supervisor for browser iOS and daemon: at most three automatic restarts with 1/2/4-second backoff, bounded startup/probing, sticky Failed and human Retry. Retire old session/element references, preserve Unknown input fences and never replay actions. Publish revisioned M1 health/capabilities to UI/MCP; gateway task recovery waits for the supervisor and fresh evidence. Preserve the explicit first browser Ready barrier before dispatching iOS status or accepting supervisor readiness. See [validation and limits](docs/design/m6a-validation.md).
+
 - Fix initial read-only observations in browser Android tasks: JPEG rendering checked input authority and rejected the task's read-only scope. Separate image-read cancellation checks from raw-input fence checks, preserving cancellation and write protection. Add socket-free relay/WASM regressions for both execution-policy settings and observations with or without elements.
 
 - Reconcile returned Unknown actions with fresh observations during WDA recovery without changing the task holder's control generation; keep uncertain steps and permanently retire old input grants. Status/daemon reads do not borrow input authority. After stopping a task with Unknown input, new input returns 409 until a fresh observation succeeds; unconfirmed executor stop or contact release still requires explicit reconciliation. The Android AI fixture distinguishes existing bodyless model-catalog GETs from completion POSTs and preserves confirmation before Unicode submission.

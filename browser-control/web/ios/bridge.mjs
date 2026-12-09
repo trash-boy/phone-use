@@ -285,15 +285,17 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       await setup.close();
       target.setup = null;
       progress("connecting", "正在连接 WebDriverAgent");
-      void bundleId;
-      target.session = await openWdaSession(target.ios, { progress, log, isClosed: () => target.closed });
+      target.session = await openWdaSession(target.ios, {
+        progress, log, isClosed: () => target.closed,
+        restart: wdaRestartWorker({ ios: target.ios, bundleId, isClosed: () => target.closed }),
+      });
     }
     ensureOpen(target);
     const publish = healthPublisher((event) => {
       if (!target.closed) sendEvent(socket, deviceId, {
         ...event, detail: { ...event.detail, name: info.name || null, productVersion: info.productVersion || null },
       });
-    }, ddi);
+    }, ddi, { announceReady: true });
     // Includes the current status and subsequent maintenance/request health changes.
     await target.session.onHealth(publish);
     const health = publish(await target.session.status());
@@ -311,8 +313,10 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
 
 /** The WDA control session (iOS 17–26), once WDA answers. While it doesn't, `progress` tells why (after a restart
  * the phone asks for its passcode to enable UI Automation); gives up after `waitMs` */
-export async function openWdaSession(ios, { progress, log, isClosed = () => false, waitMs = 180_000 }) {
-  const session = await ios.openSession({ wda: { readyWaitMs: 20_000 } });
+export async function openWdaSession(ios, { progress, log, isClosed = () => false, waitMs = 180_000, restart }) {
+  const session = await ios.openSession({ wda: { readyWaitMs: 20_000, restart } });
+  // The host supervisor owns the wait/restart budget and must remain observable, including Failed/Retry.
+  if (restart) return session;
   const deadline = Date.now() + waitMs;
   let last = "";
   for (;;) {
@@ -337,6 +341,39 @@ export async function openWdaSession(ios, { progress, log, isClosed = () => fals
     log("WebDriverAgent not ready yet", status?.error || status?.state || "");
     await new Promise((r) => setTimeout(r, 1000));
     await session.prepare(5000).catch(() => false);
+  }
+}
+
+// One supervisor attempt. The setup worker owns its tunnel and late cleanup even when its subscriber closes.
+// It never receives a command or input to replay and does not call prepareWda/signing again.
+export function wdaRestartWorker(options) {
+  let pending = null;
+  return async (signal) => {
+    // A timed-out subscriber cannot create another physical worker while the old Promise cleans up.
+    while (pending) await pending.catch(() => {});
+    if (signal?.aborted || options.isClosed?.()) throw new Error("WDA restart cancelled");
+    const work = restartWda({ ...options, signal });
+    pending = work;
+    try { return await work; } finally { if (pending === work) pending = null; }
+  };
+}
+
+export async function restartWda({ ios, bundleId, signal, isClosed = () => false }) {
+  const hostClosed = isClosed;
+  isClosed = () => hostClosed() || signal?.aborted;
+  if (isClosed()) throw new Error("WDA host closed");
+  const setup = await ios.openSetup({});
+  try {
+    if (isClosed()) throw new Error("WDA host closed");
+    const processes = await setup.processes(bundleId);
+    for (const process of processes) {
+      if (isClosed()) throw new Error("WDA host closed");
+      await setup.signal(process.pid, 9);
+    }
+    if (isClosed()) throw new Error("WDA host closed");
+    await setup.launchInBackground(bundleId, WDA_ENV);
+  } finally {
+    await setup.close();
   }
 }
 
