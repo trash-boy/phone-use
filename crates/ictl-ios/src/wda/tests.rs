@@ -239,21 +239,15 @@ async fn type_text_reads_the_field_back() {
     assert_eq!(w.count("POST", "/wda/keys"), 2, "the text, then Return");
 }
 
-fn text_field(w: &ScriptedWda, kind: &str, after: Value) {
-    w.on("POST", "/elements", Reply::value(json!([{"ELEMENT":"K"}])));
-    w.on("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
-    w.on("GET", "/element/F/attribute/type", Reply::value(json!(format!("XCUIElementType{kind}"))));
-    w.on("GET", "/element/F/attribute/placeholderValue", Reply::value(Value::Null));
-    w.on("GET", "/element/F/attribute/value", Reply::value(after));
-    w.once("GET", "/element/F/attribute/value", Reply::value(json!("")));
-    w.on("POST", "/wda/keys", Reply::value(Value::Null));
-}
+include!("../../tests/fixtures/m3-text.rs");
 
 #[tokio::test(start_paused = true)]
 async fn m3_text_verified_has_two_value_reads_and_no_source_dumps() {
-    for submit in [false, true] {
+    for (kind, after, submit, _, keys) in
+        text_scenes().into_iter().filter(|(kind, _, _, code, _)| *kind == "TextField" && code.is_none())
+    {
         let w = wda();
-        text_field(&w, "TextField", json!("hello"));
+        text_field(&w, kind, after);
         let mut e = ready(&w).await;
         e.set_execution_core_enabled(true);
         e.ensure_unlocked().await.unwrap();
@@ -263,18 +257,14 @@ async fn m3_text_verified_has_two_value_reads_and_no_source_dumps() {
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
         assert_eq!(w.count("GET", "/element/active"), 4, "focus brackets both targeted reads");
         assert_eq!(w.count("GET", "/source"), sources);
-        assert_eq!(w.count("POST", "/wda/keys"), 1 + usize::from(submit));
+        assert_eq!(w.count("POST", "/wda/keys"), keys);
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn m3_text_unreadable_preflight_and_postflight_never_submit() {
-    use ictl_protocol::ErrorCode;
-    for (kind, after, expected, keys) in [
-        ("SecureTextField", json!("masked"), ErrorCode::SubmitNotVerified, 0),
-        ("TextField", Value::Null, ErrorCode::SubmitNotVerified, 1),
-        ("TextField", json!("hel"), ErrorCode::FieldMismatch, 1),
-    ] {
+    for (kind, after, _, expected, keys) in text_scenes().into_iter().filter(|(_, _, _, code, _)| code.is_some()) {
+        let expected = expected.unwrap();
         let w = wda();
         text_field(&w, kind, after);
         let mut e = ready(&w).await;

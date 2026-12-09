@@ -66,6 +66,7 @@ impl Daemon {
         };
         match r {
             Ok(ictl_unlock::Outcome::Unlocked) => {
+                g.dev.ios_core.text_readback = None;
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
                 g.dev.unlocked = Some(took);

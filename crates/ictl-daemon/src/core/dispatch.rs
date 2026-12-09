@@ -591,6 +591,7 @@ impl Daemon {
         if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        g.dev.ios_core.enabled = std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1");
         if g.dev.ios_core.release_unknown && req.is_device_action() {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
@@ -639,13 +640,12 @@ impl Daemon {
                 g.swiped_tree = None;
                 g.swiped_snap = None;
                 g.dev.ios_core.stopped = None;
+                g.dev.ios_core.text_readback = None;
                 g.dev.ios_settled_frame = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = if super::ios::selected(
-                std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1"),
-                &req,
-            ) && g.foreign_selected.is_none()
+            let r = if super::ios::selected(g.dev.ios_core.enabled, &req)
+                && g.foreign_selected.is_none()
                 && matches!(self.route(g), Route::Native | Route::Wda(_))
             {
                 Box::pin(self.dispatch_ios_core(g, &req, admission, unknown_approved, &mut may_continue)).await

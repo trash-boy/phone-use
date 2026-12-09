@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 enum Phone {
     Scene(ScriptedWda, bool),
     Locked(Arc<FakeLockScreen>),
+    UnlockText(Arc<FakeLockScreen>, ScriptedWda, Arc<std::sync::atomic::AtomicBool>),
 }
 struct Provider(Phone);
 impl std::fmt::Debug for Provider {
@@ -60,6 +61,16 @@ impl IdeviceProvider for Provider {
                             );
                         }
                         w.send(method, path, body, Duration::from_secs(60)).await
+                    }
+                    Phone::UnlockText(lock, w, typing) => {
+                        if !lock.state().locked && path.ends_with("/element/active") {
+                            typing.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if typing.load(std::sync::atomic::Ordering::SeqCst) {
+                            w.send(method, path, body, Duration::from_secs(60)).await
+                        } else {
+                            (&**lock).send(method, path, body, Duration::from_secs(60)).await
+                        }
                     }
                     Phone::Locked(lock) => (&**lock).send(method, path, body, Duration::from_secs(60)).await,
                 };
@@ -268,10 +279,12 @@ async fn m4_scope_change_during_scroll_refuses_target_tap() {
 }
 
 #[test]
-fn m4_routes_only_the_first_slice_and_retains_fallback() {
+fn m4_routes_migrated_slices_and_retains_fallback() {
     assert!(selected(true, &Request::Settle { max_ms: 400, automatic: true }));
+    let text = Request::TypeText { text: "x".into(), submit: false };
+    assert!(selected(true, &text));
+    assert!(!selected(false, &text));
     for req in [
-        Request::TypeText { text: "x".into(), submit: false },
         Request::ReplaceText { text: "x".into(), submit: false },
         Request::Daemon,
         Request::ListDevices,
@@ -613,4 +626,312 @@ async fn m4_bounded_remote_settle_never_requests_full_resolution_or_fallback() {
     drop(g);
     drop(d);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+include!("../../../../ictl-ios/tests/fixtures/m3-text.rs");
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_uses_m3_backend_fixtures_and_facts() {
+    for (index, (kind, after, submit, code, keys)) in text_scenes().into_iter().enumerate() {
+        let (d, dir) = test_daemon(&format!("m4-text-{index}"));
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        text_field(&w, kind, after.clone());
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::TypeText { text: "hello".into(), submit };
+        let source_reads = w.count("GET", "/source");
+        let response = ictl_l10n::scope(
+            ictl_l10n::Lang::En,
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+        )
+        .await;
+        assert_eq!(w.count("GET", "/source"), source_reads, "text must not dump the tree");
+        assert_eq!(w.count("GET", "/element/active"), if keys == 0 { 2 } else { 4 });
+        let browser = scripted();
+        text_field(&browser, kind, after);
+        let mut e = ictl_ios::WdaExecutor::with_transport(
+            browser.clone(),
+            info(),
+            None,
+            Box::new(NativeCodec),
+            Default::default(),
+        );
+        e.set_execution_core_enabled(true);
+        let expected = ictl_l10n::scope(ictl_l10n::Lang::En, e.handle(req.clone())).await;
+        for (r, fixture) in [(&response, &w), (&expected, &browser)] {
+            assert_eq!(fixture.count("POST", "/wda/keys"), keys, "{r:?}");
+            assert_eq!(r.delivery(&req), if keys == 0 { Delivery::NotSent } else { Delivery::Sent });
+            assert_eq!(
+                fixture.count("GET", "/element/F/attribute/value"),
+                if kind == "SecureTextField" { 0 } else { 2 }
+            );
+            if let Some(code) = code {
+                assert!(matches!(r, Response::Error {error:Some(e),..} if e.code == code), "{r:?}");
+            }
+        }
+        let mut actual = facts(response);
+        let mut expected = facts(expected);
+        // Host-generated correlation IDs are distinct; all result facts must agree.
+        if let Some(e) = actual.get_mut("error") {
+            e.as_object_mut().unwrap().remove("operationId");
+            e.as_object_mut().unwrap().remove("traceId");
+        }
+        if let Some(e) = expected.get_mut("error") {
+            e.as_object_mut().unwrap().remove("operationId");
+            e.as_object_mut().unwrap().remove("traceId");
+        }
+        assert_eq!(actual, expected);
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_auto_unlock_finishes_before_verified_input() {
+    let (d, dir) = test_daemon("m4-text-unlock");
+    let lock = Arc::new(FakeLockScreen::new("1234"));
+    let w = scripted();
+    text_field(&w, "TextField", json!("hello"));
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::UnlockText(lock.clone(), w.clone(), Arc::default()), false).await;
+    let code = d.cfg.passcode_file_for("M4");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    std::fs::write(code, "1234").unwrap();
+    let req = Request::TypeText { text: "hello".into(), submit: true };
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(!lock.state().locked);
+    assert_eq!(lock.state().digits_typed, 4);
+    assert!(
+        matches!(&r, Response::Text {outcome:Some(o), text,..} if o.field_verified == Some(true) && (text.contains("自动解锁") || text.contains("unlocked first"))),
+        "{r:?}"
+    );
+    assert_eq!(w.count("POST", "/wda/keys"), 2);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_scope_changes_refuse_insert_and_submit() {
+    for (good, after_input) in [(5, false), (7, true), (12, true)] {
+        let (d, dir) = test_daemon(&format!("m4-text-scope-{good}"));
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        text_field(&w, "TextField", json!("hello"));
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let task = d.tasks.open("m4", "text", Some("M4"), vec!["com.apple.Preferences".into()], None).unwrap();
+        let admission = crate::tasks::Admission::Actor(task);
+        let req = Request::TypeText { text: "hello".into(), submit: true };
+        // Change scope at the first post-read recheck or the post-input recheck, without relying on timing.
+        w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"outside.scope"})));
+        for _ in 0..good {
+            w.once("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.Preferences"})));
+        }
+        let r = d.dispatch_ios_core(&mut g, &req, &admission, false, &mut |_| true).await;
+        assert!(matches!(r, Response::Error { .. }), "{r:?}");
+        assert_eq!(w.count("POST", "/wda/keys"), usize::from(after_input));
+        assert_eq!(r.delivery(&req), if after_input { Delivery::Sent } else { Delivery::NotSent });
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_unknown_never_replays_and_quarantines_both_routes() {
+    for (index, reply) in
+        [Reply::interrupted(), Reply::Json(404, json!({"value":{"error":"invalid session id","message":"sdk-canary"}}))]
+            .into_iter()
+            .enumerate()
+    {
+        let (d, dir) = test_daemon(&format!("m4-text-unknown-{index}"));
+        let w = scripted();
+        text_field(&w, "TextField", json!("input-canary"));
+        w.on("POST", "/wda/keys", reply);
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::TypeText { text: "input-canary".into(), submit: true };
+        d.wda(&mut g).unwrap().active_element().await.unwrap();
+        let sessions = w.count("POST", "/session");
+        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        assert_eq!(r.delivery(&req), Delivery::Unknown, "{r:?}");
+        assert!(g.dev.ios_core.release_unknown);
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
+        assert_eq!(w.count("POST", "/session"), sessions);
+        for secret in ["input-canary", "sdk-canary"] {
+            assert!(!serde_json::to_string(&r).unwrap().contains(secret));
+        }
+        let before = w.requests().len();
+        let again = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        assert_eq!(again.delivery(&req), Delivery::Unknown);
+        assert_eq!(w.requests().len(), before);
+        drop(g);
+        // Direct legacy dispatch is internal; public admission must still block it with the flag off too.
+        let again = d.handle(req, Instant::now(), Default::default()).await;
+        assert!(matches!(again, Response::Error { failure:Some(f),..} if f.delivery == Delivery::Unknown));
+        assert_eq!(w.requests().len(), before);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+include!("../../../../ictl-ios/tests/fixtures/m3-native-text.rs");
+#[test]
+fn m4_native_text_projects_m3_ax_fixtures_with_the_same_guarantees() {
+    use ictl_execution_core::text::Unavailable;
+    let mut screen = text_screen();
+    let tree = ictl_ui::Tree::default();
+    let project = |screen: &ictl_device::ax::AxScreen| ictl_ios::text_execution::native_field(screen, &tree, 1);
+    assert_eq!(project(&screen).unwrap().value.unwrap().expose(), "canary");
+    screen.app[0].value_readable = false;
+    assert!(project(&screen).unwrap().value.is_none());
+    screen.app[0].value_readable = true;
+    screen.app_complete = false;
+    assert_eq!(project(&screen).unwrap().unavailable, Unavailable::Incomplete);
+    screen.app_complete = true;
+    screen.app[0].xc_type = 50;
+    assert_eq!(project(&screen).unwrap().unavailable, Unavailable::Secure);
+    screen.app.push(screen.app[0].clone());
+    assert!(project(&screen).is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_cancel_and_deadline_await_input_without_return() {
+    for cancel in [false, true] {
+        let (d, dir) = test_daemon(&format!("m4-text-cancel-{cancel}"));
+        let w = scripted();
+        text_field(&w, "TextField", json!("hello"));
+        w.on("GET", "/element/F/attribute/value", Reply::Hang);
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::TypeText { text: "hello".into(), submit: true };
+        let start = tokio::time::Instant::now();
+        let r = d
+            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+                !cancel || w.count("POST", "/wda/keys") == 0
+            })
+            .await;
+        assert_eq!(r.delivery(&req), Delivery::Sent, "{r:?}");
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+        assert!(
+            matches!(r, Response::Error {error: Some(e),..} if e.code == if cancel {ictl_protocol::ErrorCode::Cancelled} else {ictl_protocol::ErrorCode::DeadlineExceeded})
+        );
+        assert!(start.elapsed() <= Duration::from_millis(if cancel { 40 } else { 8000 }));
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_trace_and_errors_exclude_input_readback_and_sdk_content() {
+    #[derive(Clone)]
+    struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .without_time()
+        .with_writer(move || Log(writer.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for sdk_failure in [false, true] {
+        let (d, dir) = test_daemon(&format!("m4-text-redact-{sdk_failure}"));
+        let w = scripted();
+        text_field(&w, "TextField", json!("readback-canary"));
+        if sdk_failure {
+            w.on(
+                "POST",
+                "/wda/keys",
+                Reply::Json(500, json!({"value":{"error":"unknown error","message":"sdk-canary input-canary"}})),
+            );
+        }
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w, false), true).await;
+        let req = Request::TypeText { text: "input-canary".into(), submit: true };
+        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        assert!(matches!(r, Response::Error { .. }));
+        let response = serde_json::to_string(&r).unwrap();
+        for secret in ["input-canary", "readback-canary", "sdk-canary"] {
+            assert!(!response.contains(secret));
+        }
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    for secret in ["input-canary", "readback-canary", "sdk-canary"] {
+        assert!(!logs.contains(secret), "{logs}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_native_text_readback_reuses_then_tree_and_expires_on_rollback_or_fresh_read() {
+    let (d, dir) = test_daemon("m4-text-readback");
+    let w = scripted();
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let sample = ax_sample(&["Cached text field"]);
+    let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
+    let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 430., height: 932. });
+    g.dev.ios_core.enabled = true;
+    g.dev.ios_core.text_readback = Some((Instant::now(), tree.clone()));
+    let before = w.count("GET", "/source");
+    let (text, _) = d.list_elements(&mut g, "Cached", 50, Duration::ZERO, false).await.unwrap();
+    assert!(text.contains("Cached text field"));
+    assert_eq!(w.count("GET", "/source"), before);
+    // Readback reuse belongs to the new path; off, expired, and keep_locked reads use the old route.
+    for (enabled, age, keep_locked) in [(false, 0, false), (true, 2, false), (true, 0, true)] {
+        g.dev.ios_core.enabled = enabled;
+        g.dev.ios_core.text_readback = Some((Instant::now() - Duration::from_secs(age), tree.clone()));
+        let before = w.count("GET", "/source");
+        let (text, _) = d.list_elements(&mut g, "", 50, Duration::ZERO, keep_locked).await.unwrap();
+        assert!(text.contains("Wi-Fi"));
+        assert_eq!(w.count("GET", "/source"), before + 1);
+        assert!(g.dev.ios_core.text_readback.is_none());
+    }
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn m4_text_control_characters_and_focus_loss_follow_m3_rejection() {
+    for focus_loss in [false, true] {
+        let (d, dir) = test_daemon(&format!("m4-text-focus-{focus_loss}"));
+        let w = scripted();
+        text_field(&w, "TextField", json!("hello"));
+        if focus_loss {
+            w.on("GET", "/element/active", Reply::value(Value::Null));
+            for _ in 0..2 {
+                w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+            }
+        }
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::TypeText { text: if focus_loss { "hello" } else { "hello\n" }.into(), submit: focus_loss };
+        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        let expected = if focus_loss {
+            ictl_protocol::ErrorCode::ContextChanged
+        } else {
+            ictl_protocol::ErrorCode::UnsupportedParameter
+        };
+        assert!(matches!(r, Response::Error {error:Some(e), ..} if e.code == expected));
+        assert_eq!(w.count("POST", "/wda/keys"), usize::from(focus_loss));
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), usize::from(focus_loss));
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

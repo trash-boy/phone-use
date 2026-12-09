@@ -14,6 +14,7 @@ impl Daemon {
             return Ok(tree);
         }
         g.dev.ios_core.stopped = None;
+        g.dev.ios_core.text_readback = None;
         let tree = match self.route(g) {
             Route::Wda(w) => w.tree().await?,
             Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,
@@ -48,6 +49,13 @@ impl Daemon {
             }
         } else {
             self.ensure_unlocked(g).await?;
+        }
+        if g.dev.ios_core.enabled
+            && !keep_locked
+            && let Some((at, tree)) = g.dev.ios_core.text_readback.as_ref()
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return Ok(ictl_look::observe::list_elements(tree, filter, limit, &snapshot_note(None, tree)));
         }
         let tree = self.tree(g, max_age).await?;
         let note = self.snapshot_note(g, &tree);

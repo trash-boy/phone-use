@@ -84,3 +84,50 @@ native 搜索测试只执行 find，不把 fake 目标输入当成真实 HID tap
 | C06、Q01/Q03/Q06/Q08 | 本机 core 不依赖 gateway；能力按原路由降级；禁写及代次拒绝 | 没有完整 warm 恢复 SLA、持久控制权恢复、跨宿主 fence 或 WDA supervisor |
 
 未连接真机，没有运行硬件解锁/AX/HID/WDA 延迟与取消矩阵；§13.2 默认切换门槛仍未满足。构建产物未重新生成，不把历史 WASM/Node/viewer 的发布构建当成本轮验证。
+
+# M4 第二个 PR：daemon iOS 共享文本策略（2026-12-09）
+
+分支 `feat/m4-daemon-text`，基于上面的第一个 PR；未 commit。仅迁移 native/WDA `TypeText`，不迁移 `ReplaceText`、HID-only 输入或其他平台，不删除 `tools/input/text.rs` 的旧文本、自动补字和延迟剪贴板还原实现。真机成本基线未通过前，`PHONE_USE_IOS_EXECUTION_CORE` 仍默认关闭；只有值为 `1` 才接管迁移的请求，关闭后走原实现。Unknown 禁写与开关无关，回切不能清除隔离。
+
+## 接缝与安全语义（§5.4、§13.4 M4）
+
+- `ictl-ios::text_execution::NativeHost` 和 `ictl-ios::wda_text::WdaHost` 扩展现有 M4 `execution::Host`。浏览器与 daemon 都实例化原 M3 的 `NativeText` / `WdaText`，再调用同一个 `ictl-execution-core::text::type_and_verify`；没有在 daemon 复制核验、修复或提交策略，也没有包装浏览器的整条 dispatcher。共享策略本身未改，调整只在共享机制适配层。
+- daemon `Services` 注入当前设备的隧道、HID、WDA client、AX 渲染／PidCache、缓存、租约和 scope。准备后、字段读取前后、剪贴板暂存前和每次文本／提交 chord 或 WDA keys 前重查宿主授权；连接 generation 改变拒绝后续输入。scope 拒绝不发送 Return 或恢复手势。沿用 M4 的 20ms 本地取消轮询，不声称这是完整发送线性化 fence 或跨宿主互斥。
+- 自动解锁沿用本机配置的设备专属密码和原状态机；浏览器仍要求人工解锁。解锁在共享文本的 8 秒计时开始后执行，**不会以取消／到期丢弃正在输入密码的 future**；解锁完成后检查剩余预算和取消，再决定是否读字段／输入。解锁自身可能超过 8 秒，不能把 8 秒当成整个含解锁调用的硬上限；保留自动解锁耗时说明、失败停用和通知。
+- 保留 M3 的 Verified / Mismatch / Unavailable 分类和既有 `outcome.field_verified`、delivery、结构化 error/reason/stage。密码、掩码、缺值或不完整字段的 `submit=true` 在输入前拒绝；普通字段必须同字段、前台、geometry/session generation 核验后才能 Return。`submit=false` 可向已确认但不可读的焦点输入，并明确未核验。WDA 控制字符在发送前拒绝，native 剪贴板按字面输入；截断、空白变化、选区／重复串歧义不补字、不冒充 Verified。
+- native 继续共用 M3 的 `prepare_text_paste` / `stage_text_paste` / `restore_text_paste`、原对象焦点 guard、粘贴提示和 `HidSession::text_key`。先保存可原样恢复的完整剪贴板，失败则不粘贴；输入／取消／部分失败后显式 await 清理，只在自己的文字与 change count 仍匹配时还原。新路径立即清理，旧路径的延迟还原代码保留。每个文本键／Cmd 的 Up 独立最多 500ms，一个失败仍尝试另一个；允许粘贴提示的触点也显式 await Up。清理预算独立于业务取消；无法取得原隧道或无法确认还原／释放时设置 Unknown 并禁写。
+- WDA 单次 keys 绑定字段读取时的 session generation，等待有界原子回执；不因 invalid session、Unknown 或取消重建会话重打文字，不自动降为 HID。共享机制补上 daemon 的 Sent/Unknown 累计；浏览器继续使用原 CancellableTransport。再次复查 scope 后若 session generation 已变，同样拒绝。文字、读回和不可信 SDK 错误只在内存中处理，错误采用固定文案，TRACE 只保留事件／成本事实。
+- native 输入后树供 `then=elements` / `observe` 在一秒内复用，保留过滤和完整性标记；提交、下一动作、实际解锁、连接重建、共享页面读取或独立重新读树使它失效。开关关闭、过期和 `keep_locked` 都不走该复用。WDA targeted value 核验没有整页树，then 的必要 source 成本另计，不增加文本核验双 dump。
+
+## 测试先行与同一期望
+
+先补路由和 daemon 宿主 fixture 测试，分别实际观察到 `selected(true, TypeText)` 断言失败与旧 `Services::run` 未接管 TypeText 的失败，再接入生产分支。原 M3 WDA 字段设置和六个请求／期望提为 `ictl-ios/tests/fixtures/m3-text.rs`，M3 原核验、读次数和旧开关断言保留；daemon 通过内存 HTTP + DeviceTransport 跑真实 `Services`，对照真实浏览器执行器的 Response JSON，仅去除各调用不同的 operationId/traceId，其他结果事实完全一致。
+
+| 共享场景（已确认解锁、无 task scope） | 文本／Return keys | value 读取 | active-element 读取 | 新增 source |
+|---|---:|---:|---:|---:|
+| 普通输入，submit=false / true | 1 / 2 | 2 | 4 | 0 |
+| 密码，submit=true | 0 | 0 | 2 | 0 |
+| 密码，submit=false | 1 | 0 | 4 | 0 |
+| 输入后 value 缺失 / 截断 | 1 | 2 | 4 | 0 |
+
+解锁、前台／旋转／尺寸／session/settings 和 scope 成本单列，不把零 source 宣传成零 I/O。scoped 任务会增加前台重查；表中次数不代表真实 p50/p95。
+
+原 M3 native 的可读／缺值／不完整／密码／重复焦点 AX fixture 提为 `m3-native-text.rs`，daemon 验证同一个共享字段投影及同一期望；native 读回树缓存另测复用、过期、回切和 keep_locked。**没有模拟完整 native USB/RSD/HID/剪贴板握手，这些投影／缓存测试不等于 daemon native 端到端输入验收**；物理按键释放与剪贴板保障沿用同一个 M3 机制实现和 core 清理契约，仍待真机验证。
+
+新增 daemon 回归共 9 项，连同第一个 PR 的 13 项 M4 测试为 22 项：覆盖真实旧解锁状态机完成后核验输入／提交；scope 在输入前、输入后和提交前变化均拒绝下一输入；取消／8 秒回读截止仅一次文本、零 Return；invalid-session 和丢回执不重打、不重新建 session；release_unknown 后新路径与公共旧路径入口都禁写；控制字符、失焦、TRACE／错误合成秘密串脱敏；以及上述共享 fixture 和缓存。原 M0/P0 测试未删除、未 ignore、未放宽断言。
+
+## 第二个 PR 自动验证
+
+所有命令均 `--offline --locked`，依赖来自本机缓存。`tracing-subscriber` 只新增为 daemon 测试依赖，用于捕获 TRACE 脱敏证据。
+
+| 命令／模式 | 结果 |
+|---|---|
+| `PHONE_USE_IOS_EXECUTION_CORE=0/1 cargo test --offline --locked --no-fail-fast -p ictl-daemon -p ictl-ios -p ictl-web -p ictl-execution-core -p ictl-wda` | 两种模式均 daemon 263 通过、8 项权限失败；iOS 60、web 18、core 30、WDA 82 全通过；全部 doc tests 0 项，通过。无过滤／忽略 |
+| `cargo clippy --offline --locked --workspace --all-targets -- -D warnings` | 通过；既有依赖／vendor 警告未修改 |
+| `cargo fmt -p ictl-ios -p ictl-daemon -- --check` | 通过；两个新增共享 fixture 另经 `rustfmt --edition 2024 --check`，不格式化 vendor |
+| `cargo check --offline --locked --target wasm32-unknown-unknown -p ictl-web` | 通过 |
+| `git diff --check`、vendor diff | 通过、vendor diff 为空；未 commit |
+
+daemon 的 8 项权限失败与第一个 PR 上方列出的完全相同，均为 `Operation not permitted`。两种模式均请求沙箱外重跑，工具都以 `Rejected("approval request failed")` 拒绝创建进程；没有把这些失败登记成通过，**“开关双态全量测试全部通过”的验收条件仍受环境阻塞**。补充运行 `ictl-device` 全量测试为 50 通过、3 项同类 socket 权限失败（`watch_devices_at_errors_when_listen_rejected`、`watch_devices_at_streams_usb_and_filters_network_over_usbmuxd_plist_protocol`、`watch_devices_at_times_out_when_handshake_stalls`）；该补充命令的提权重跑同样被工具拒绝。
+
+本 PR 没有真机或浏览器端到端测试，§13.2 的 native/WDA 同机旧／新路径、普通／密码／WebView 可读率、核验 2R、解锁／scope／prompt／剪贴板成本、then 端到端 p50/p95 与取消到物理释放均未验证。§12 C05 的自动证据新增为共享焦点／提交门控，C06 保持 Unknown 禁写、不重放；完整 fence、任务续跑、WDA supervisor、持久恢复及 replace 的 3R 验收仍不在本切片。默认切换门槛尚未满足，不生成 WASM/Node/viewer 发布产物。

@@ -29,7 +29,8 @@ mod screen;
 mod scroll;
 mod search;
 mod text;
-mod text_execution;
+pub mod text_execution;
+pub use wda::text_core as wda_text;
 mod timing;
 mod wda;
 
@@ -41,6 +42,8 @@ use ictl_protocol::{Data, Delivery, FailureStage, Outcome, Request, Response};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 
+#[doc(hidden)]
+pub use abort::CancellableTransport;
 pub use abort::{Abort, InputContext};
 pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]

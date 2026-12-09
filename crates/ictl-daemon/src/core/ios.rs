@@ -1,4 +1,4 @@
-//! M4 only routes device wait/settle/search. Daemon admission, discovery, lease, unlock and caches stay here.
+//! M4 routes device wait/settle/search/text. Daemon admission, discovery, lease, unlock and caches stay here.
 use super::{Daemon, Inner, Route, dispatch::with_unlock_note};
 use ictl_execution_core::{
     context::{ExecutionContext, ExecutionError, LocalFuture},
@@ -56,7 +56,8 @@ pub(super) fn selected(enabled: bool, req: &Request) -> bool {
     enabled
         && matches!(
             req,
-            Request::WaitFor { .. }
+            Request::TypeText { .. }
+                | Request::WaitFor { .. }
                 | Request::WaitForDisappearance { .. }
                 | Request::Settle { .. }
                 | Request::ScrollCollect(_)
@@ -95,7 +96,8 @@ impl Daemon {
             unknown_approved,
             connection_generation: g.dev.ios_connection_generation,
         };
-        let core = std::mem::take(&mut g.dev.ios_core);
+        let mut core = std::mem::take(&mut g.dev.ios_core);
+        core.enabled = true;
         let mut host = Services { scope, g, core, input, unlocked: false, polling: false };
         host.core.settle = None;
         let result = {
@@ -191,6 +193,16 @@ impl Services<'_> {
         if self.core.release_unknown && req.is_device_action() {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
+        }
+        if let Request::TypeText { text, submit } = req {
+            self.core.text_readback = None;
+            return match self.scope.d.route(self.g) {
+                Route::Wda(_) => ictl_ios::wda_text::execute(self, text, *submit).await,
+                Route::Native => ictl_ios::text_execution::native(self, text, *submit).await,
+                Route::Hid | Route::Unavailable => {
+                    Response::error("Text backend unavailable").with_failure(Delivery::NotSent, FailureStage::Preflight)
+                }
+            };
         }
         let mut outcome = Outcome::default();
         let mut data = None;
@@ -300,6 +312,7 @@ impl Host for Services<'_> {
     ) -> LocalFuture<'a, Result<Page, ExecutionError>> {
         Box::pin(async move {
             self.core.stopped = None;
+            self.core.text_readback = None;
             let native = matches!(self.scope.d.route(self.g), Route::Native);
             let result = cx
                 .run(async {
@@ -444,6 +457,65 @@ impl Host for Services<'_> {
     fn keep_stopped(&mut self, tree: ictl_ui::Tree, proof: ictl_protocol::SettleOutcome) {
         self.g.elements_cache = Some((Instant::now(), tree.clone()));
         self.core.stopped = Some((Instant::now(), tree, proof));
+    }
+}
+
+impl ictl_ios::wda_text::WdaHost for Services<'_> {
+    type Transport = ictl_wda::http::DeviceTransport;
+    fn text_client(&mut self) -> Result<&mut ictl_wda::WdaClient<Self::Transport>, ExecutionError> {
+        self.scope.d.wda(self.g).ok_or_else(|| error("WDA unavailable"))
+    }
+    fn text_unlock<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        self.ensure_unlocked(cx)
+    }
+}
+impl ictl_ios::text_execution::NativeHost for Services<'_> {
+    fn text_unlock<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        self.ensure_unlocked(cx)
+    }
+    fn text_tunnel<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move {
+            cx.run(async {
+                let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
+                self.scope.d.ensure_tunnel(self.g, &device).await.map(|_| ()).map_err(error)
+            })
+            .await
+        })
+    }
+    fn open_text_tunnel(&mut self) -> Option<&mut ictl_device::Tunnel> {
+        self.g.tunnel.as_mut()
+    }
+    fn text_tree<'a>(
+        &'a mut self,
+        screen: &'a ictl_device::ax::AxScreen,
+    ) -> LocalFuture<'a, Result<ictl_ui::Tree, ExecutionError>> {
+        Box::pin(async move {
+            self.g.ax_used = Some(Instant::now());
+            let (source, size, _) = self.scope.d.ax_render(self.g, screen).await.map_err(error)?;
+            let mut tree = ictl_ui::Tree::of(&source, size);
+            tree.incomplete |= !screen.app_complete || !screen.overlays_complete;
+            Ok(tree)
+        })
+    }
+    fn text_hid<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move { cx.run(async { self.scope.d.hid(self.g).await.map(|_| ()).map_err(error) }).await })
+    }
+    fn text_rotation<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<ictl_device::Rotation, ExecutionError>> {
+        Box::pin(async move {
+            cx.run(async { self.scope.d.native_rotation(self.g).await.ok_or_else(|| error("Orientation unknown")) })
+                .await
+        })
+    }
+    fn text_hid_used(&mut self) {
+        self.g.hid_used = Some(Instant::now());
+    }
+    fn text_readback(&mut self, tree: ictl_ui::Tree) {
+        self.g.elements_cache = Some((Instant::now(), tree.clone()));
+        self.g.dev.seen.saw_tree(&tree);
+        self.core.text_readback = Some((Instant::now(), tree));
     }
 }
 
