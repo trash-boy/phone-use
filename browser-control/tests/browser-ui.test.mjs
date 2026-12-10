@@ -1152,14 +1152,15 @@ test('U1 continuity: reading anchor survives prepends, height changes and refres
   await page.locator('#access-token').waitFor();
   await signIn(page);
   await page.locator('[data-recovery-stage="reconnect"]').waitFor();
-  await connect(page);
+  assert.equal(await page.locator('[data-recovery-stage]').getAttribute('aria-live'), 'polite');
+  await connect(page); // reviewing the fresh frame dismisses the recovery notice
   await page.evaluate(() => { fixture.state.conversation = Array.from({length:60}, (_,i) => ({id:`read-${i}`,role:'user',kind:'message',text:`Line ${i}\n`.repeat(4)})); });
   await page.waitForFunction(a => document.querySelector('.chat-messages')?.dataset.readingRestored === 'true' && Math.abs(document.querySelector(`[data-item-key="${a.id}"]`).getBoundingClientRect().top-document.querySelector('.chat-messages').getBoundingClientRect().top-a.offset)<=2, anchor);
-  assert.equal(await page.locator('[data-recovery-stage]').getAttribute('aria-live'), 'polite');
+  assert.equal(await page.locator('[data-recovery-stage]').count(), 0);
   assert.equal(await page.locator('.sheet-handle').evaluate(n => getComputedStyle(n).animationDuration), '0s');
 });
 
-test('U1 continuity: fleet reorder and a new session preserve card identity and selection stays revoked', async t => {
+test('U1 continuity: fleet reorder and a new session preserve card identity and selection survives reconnect', async t => {
   const page = await browser.newPage(); t.after(() => page.close());
   const step=(id,number,at)=>({id,number,tool:'iphone_screenshot',reason:id,state:'succeeded',startedAt:`2026-12-09T00:00:${at}Z`});
   const log=(id,at)=>({id,tool:'iphone_screenshot',summary:`log ${id}`,status:'ok',startedAt:`2026-12-09T00:00:${at}Z`});
@@ -1168,7 +1169,7 @@ test('U1 continuity: fleet reorder and a new session preserve card identity and 
     mcpActivity:{events:[log(1,'05'),log(2,'06')]},
   }));
   await page.route('**/api/fleet', r => r.fulfill({json:{devices}}));
-  await page.addInitScript(() => localStorage.setItem('phone-use.access-token','fixture-controller'));
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token',JSON.stringify({token:'fixture-controller',expiresAt:Date.now()+86400000})));
   await page.goto(base + '/console');
   await page.locator('.fleet-card').nth(1).waitFor();
   const card=page.locator('[data-device-key="fleet:device:ios:d1"]');
@@ -1195,7 +1196,7 @@ test('U1 continuity: fleet reorder and a new session preserve card identity and 
   await page.waitForFunction(() => document.querySelector('[data-session-id="s3"]') && document.querySelector('[data-item-key="fleet:log:ios:d1:s3:seq:1"]'));
   assert.equal(await page.evaluate(() => cards[0] === document.querySelector('[data-session-id="s3"]')), true);
   assert.deepEqual(await page.locator('.fleet-card').evaluateAll(ns => ns.map(n => n.dataset.sessionId)), ['s3','s2']);
-  assert.equal(await card.getByRole('checkbox').isChecked(),false);
+  assert.equal(await card.getByRole('checkbox').isChecked(),true);
   assert.equal(await page.evaluate(() => document.activeElement===cards[0].querySelector('input')),true);
   assert.equal(await page.locator('[data-item-key="fleet:log:ios:d1:s1:seq:1"]').count(),0);
   assert.equal(await page.evaluate(()=>fleetRows.get('fleet:log:ios:d1:s1:seq:1')===document.querySelector('[data-item-key="fleet:log:ios:d1:s3:seq:1"]')),false,'a new session cannot reuse a previous session numeric log identity');
@@ -1365,4 +1366,66 @@ test('P0B an arriving screenshot stays admissible after a delayed image load', a
   });
   await page.clock.runFor(40);
   await page.locator('.phone-frame[data-frame-state="fresh"][data-input-state="ready"]').waitFor();
+});
+
+test('P2 fleet token storage requires opt-in, expires, and clears on unauthorized', async t => {
+  const page=await browser.newPage(); t.after(()=>page.close());
+  let status=200;
+  await page.route('**/api/fleet',r=>r.fulfill({status,json:{devices:[]}}));
+  await page.goto(base+'/console');
+  await page.locator('#fleet-token').fill('SECRET');
+  await page.getByRole('button',{name:'进入',exact:true}).click();
+  await page.locator('.topbar').waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('phone-use.access-token')),null);
+  await page.getByRole('button',{name:'退出',exact:true}).click();
+  await page.locator('#fleet-token').fill('REMEMBERED');
+  await page.getByRole('checkbox',{name:'记住令牌'}).check();
+  await page.getByRole('button',{name:'进入',exact:true}).click();
+  await page.locator('.topbar').waitFor();
+  const saved=await page.evaluate(()=>JSON.parse(localStorage.getItem('phone-use.access-token')));
+  assert.equal(saved.token,'REMEMBERED');
+  assert.ok(saved.expiresAt>Date.now() && saved.expiresAt<=Date.now()+30*86400000);
+  status=401;
+  await page.locator('#fleet-token').waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('phone-use.access-token')),null);
+  status=200;
+  await page.evaluate(()=>localStorage.setItem('phone-use.access-token',JSON.stringify({token:'EXPIRED',expiresAt:Date.now()-1})));
+  await page.reload();
+  await page.locator('#fleet-token').waitFor();
+  assert.equal(await page.evaluate(()=>localStorage.getItem('phone-use.access-token')),null);
+});
+
+test('P2 fleet command preserves drafts on early return and ignores IME Enter',async t=>{
+  const page=await browser.newPage(); t.after(()=>page.close());
+  await page.route('**/api/fleet',r=>r.fulfill({json:{devices:[{id:'s1',deviceId:'d1',platform:'ios',ready:true}]}}));
+  let requests=0,release;
+  await page.route('**/api/fleet/tasks',async r=>{requests++; await new Promise(resolve=>release=resolve);await r.fulfill({json:{results:[]}});});
+  await page.goto(base+'/console');
+  await page.locator('#fleet-token').fill('controller');await page.getByRole('button',{name:'进入',exact:true}).click();
+  const input=page.locator('#fleet-instruction'); await input.fill('DRAFT');
+  await input.press('Control+Enter');assert.equal(await input.inputValue(),'DRAFT');
+  await page.locator('.fleet-card input[type=checkbox]').check();
+  await input.dispatchEvent('keydown',{key:'Enter',ctrlKey:true,isComposing:true});
+  assert.equal(requests,0);assert.equal(await input.inputValue(),'DRAFT');
+  await input.press('Control+Enter');
+  await page.waitForFunction(()=>document.querySelector('#fleet-instruction')?.value==='');
+  await input.fill('SECOND');await input.press('Control+Enter');assert.equal(await input.inputValue(),'SECOND');
+  release();
+});
+
+test('P2 first connection has no recovery banner and principal change clears recovery and draft',async t=>{
+  const page=await pageFor(t);
+  await connect(page);
+  assert.equal(await page.locator('[data-recovery-stage]').count(),0);
+  await page.locator('#task-instruction').fill('PREVIOUS-PRINCIPAL-DRAFT');
+  await disconnect(page);
+  await page.locator('[data-recovery-stage]').waitFor();
+  await openTab(page,'设备');
+  await page.getByRole('button',{name:'退出登录',exact:true}).click();
+  await signIn(page,'OTHER_PRINCIPAL');
+  assert.equal(await page.locator('#task-instruction').inputValue(),'');
+  assert.equal(await page.locator('[data-recovery-stage]').count(),0);
+  assert.equal(await page.locator('.toasts').textContent().catch(()=>''),'');
+  await connect(page);
+  assert.equal(await page.locator('[data-recovery-stage]').count(),0);
 });

@@ -32,17 +32,13 @@ pub(crate) fn legacy_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>,
                 .and_then(Value::as_str)
                 .ok_or_else(|| ictl_l10n::trf!("第 {n} 步缺少 tool", "step {n} has no tool"))?;
             if !BATCH_TOOLS.contains(&tool) {
-                return Err(ictl_l10n::trf!(
-                    "第 {n} 步:批量里不能用 {tool},可用:{}",
-                    "step {n}: {tool} can't be used in a batch; allowed: {}",
-                    BATCH_TOOLS.join(ictl_l10n::tr!("、", ", "))
-                ));
+                return Err(ictl_l10n::trf!("第 {n} 步:不支持的批量工具", "step {n}: unsupported batch tool"));
             }
             if tool == "wait" {
-                if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "tool" | "seconds")) {
+                if obj.keys().any(|k| !matches!(k.as_str(), "tool" | "seconds")) {
                     return Err(ictl_l10n::trf!(
-                        "第 {n} 步:wait 没有参数 {k},它的参数:tool、seconds",
-                        "step {n}: wait has no argument {k}; its arguments: tool, seconds"
+                        "第 {n} 步:Unsupported tool parameter; allowed arguments: tool, seconds",
+                        "step {n}: Unsupported tool parameter; allowed arguments: tool, seconds"
                     ));
                 }
                 let secs = Args(obj).f("seconds").map_err(|e| ictl_l10n::trf!("第 {n} 步:{e}", "step {n}: {e}"))?;
@@ -103,6 +99,8 @@ pub(crate) fn legacy_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>,
 /// All callers use the same catalog and bounds; the legacy parser is retained for rollback.
 pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
     if contract::legacy_parser_enabled() {
+        check_args("iphone_batch", args, &[], true)?;
+        parse_then(args)?;
         return legacy_batch_steps(args);
     }
     match contract::convert_tool_call(

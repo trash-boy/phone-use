@@ -165,7 +165,7 @@ impl Apple {
         if let Some(fixture) = &self.fixture {
             return Ok(fixture.lock().unwrap().clone().map(|e| (e, FIXTURE_TEAM.to_owned())));
         }
-        self.account.selected_account().await.map_err(|e| english(|| e.to_string()))
+        self.account.selected_account().await.map_err(|e| sign_error(&e))
     }
 
     fn pending_code(&self) -> bool {
@@ -305,7 +305,7 @@ impl Apple {
             r = &mut flow.done => Step::Done(r),
             _ = tokio::time::sleep(LOGIN_WAIT) => Step::Timeout,
         };
-        let generation = self.generation.lock().unwrap();
+        let mut generation = self.generation.lock().unwrap();
         if *generation != flow.generation {
             return Err(ApiError::new(409, ictl_l10n::tr!("登录已被取消", "Sign-in was cancelled")));
         }
@@ -326,7 +326,11 @@ impl Apple {
             Step::Done(Ok(Ok(Err(e)))) => Err(login_error(&e)),
             Step::Done(Ok(Err(_))) => Err(ApiError::new(504, "The sign-in took too long; sign in again")),
             Step::Done(Err(_)) => Err(ApiError::new(500, "The sign-in stopped unexpectedly; sign in again")),
-            Step::Timeout => Err(ApiError::new(504, "Apple did not answer in time; try again")),
+            Step::Timeout => {
+                // No queryable login job exists yet: a failed HTTP waiter revokes this worker's commit permit.
+                *generation += 1;
+                Err(ApiError::new(504, "Apple did not answer in time; sign in again"))
+            }
         }
     }
 
@@ -347,7 +351,7 @@ impl Apple {
             }
         }
         if self.fixture.is_none() {
-            self.account.logout().await.map_err(|e| ApiError::unavailable(english(|| e.to_string())))?;
+            self.account.logout().await.map_err(|e| ApiError::unavailable(sign_error(&e)))?;
         }
         let _ = tokio::fs::remove_dir_all(&self.cache).await;
         Ok(json!({"signedIn": false}))
@@ -408,6 +412,7 @@ impl Apple {
 
     /// The `wdaSign` service: a package signed for `udid`, from the cache or signed now.
     pub async fn wda_sign(&self, session_id: &str, udid: &str, force: bool) -> Result<Value, String> {
+        let disk_generation = self.account.credentials_generation().await.map_err(|e| sign_error(&e))?;
         let Some((email, _)) = self.selected().await? else {
             return Err(format!(
                 "{SIGNIN_REQUIRED} Sign in with an Apple ID on the gateway first (iPhones on iOS 26 and earlier need it)"
@@ -481,8 +486,11 @@ impl Apple {
             )
             .to_owned());
         }
+        // Hold the account lock through publication so an external login/logout cannot race this check.
+        let account_lock = self.account.lock().await.map_err(|e| sign_error(&e))?;
+        let disk_current = self.account.generation_locked(&account_lock).map_err(|e| sign_error(&e))?;
         let current = self.generation.lock().unwrap();
-        if *current != generation {
+        if *current != generation || disk_current != disk_generation {
             return Err(ictl_l10n::tr!(
                 "签名期间 Apple ID 已变化，请重试",
                 "The Apple ID changed during signing; try again"
@@ -549,36 +557,33 @@ fn fixture_sign(out: &Path, udid: &str) -> Result<ictl_sign::Signed, String> {
 
 fn login_error(e: &ictl_sign::SignError) -> ApiError {
     use ictl_sign::SignError as E;
-    let detail = english(|| e.to_string());
+
     match e {
-        E::Transient(_) | E::AccountBusy => ApiError::unavailable(format!(
-            "Apple's sign-in service is unavailable right now; try again later ({detail})"
-        )),
+        E::Transient(_) | E::AccountBusy => {
+            ApiError::unavailable("Apple's sign-in service is unavailable right now; try again later")
+        }
         E::LoginSuperseded => {
             ApiError::new(409, "The same Apple ID was signed in again elsewhere meanwhile; sign in again if needed")
         }
-        E::AnisetteOriginUnknown | E::AnisetteOriginMismatch { .. } => ApiError::unavailable(detail),
+        E::AnisetteOriginUnknown | E::AnisetteOriginMismatch { .. } => {
+            ApiError::unavailable("Anisette origin needs confirmation or reprovisioning on the gateway")
+        }
         E::Io(_) => ApiError::unavailable("Could not save the Apple ID on the gateway"),
-        _ => ApiError::new(
-            400,
-            format!("Apple rejected the sign-in (wrong password or verification code?); sign in again. {detail}"),
-        ),
+        _ => ApiError::new(400, "Apple rejected the sign-in (wrong password or verification code?); sign in again."),
     }
 }
 
 /// A signing failure as the `wdaSign` error: sign-in problems carry [`SIGNIN_REQUIRED`].
 fn sign_error(e: &ictl_sign::SignError) -> String {
     use ictl_sign::SignError as E;
-    let detail = e.to_string();
+
     match e {
         E::NotLoggedIn => format!("{SIGNIN_REQUIRED} Sign in with an Apple ID on the gateway first"),
-        E::SessionInvalid(why) => format!("{SIGNIN_REQUIRED} The Apple ID session expired; sign in again ({why})"),
+        E::SessionInvalid(_) => format!("{SIGNIN_REQUIRED} The Apple ID session expired; sign in again"),
         E::NoTeam => "Apple: the Apple ID has no usable development team".to_owned(),
-        E::Transient(_) | E::AccountBusy => {
-            format!("Apple's services are unavailable right now; try again later ({detail})")
-        }
-        E::Io(_) => format!("Signing WDA failed on the gateway: {detail}"),
-        _ => format!("Apple signing failed: {detail}"),
+        E::Transient(_) | E::AccountBusy => "Apple's services are unavailable right now; try again later".into(),
+        E::Io(_) => "Signing WDA failed on the gateway".into(),
+        _ => format!("Apple signing failed ({})", e.code()),
     }
 }
 
@@ -589,6 +594,51 @@ mod tests {
 
     fn fixture(dir: &Path) -> Apple {
         Apple::new(dir, "scope", AppleConfig { fixture: true, ..Default::default() })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn p2_http_timeout_revokes_late_login_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = fixture(dir.path());
+        let (code, _code_rx) = std::sync::mpsc::sync_channel(1);
+        let (_prompts, prompts) = mpsc::unbounded_channel();
+        let (done, result) = oneshot::channel();
+        let flow = Flow { code, prompts, done: result, expires: Instant::now() + CODE_WAIT, generation: 0 };
+        assert_eq!(a.wait(flow).await.unwrap_err().status, 504);
+        assert_ne!(*a.generation.lock().unwrap(), 0, "late worker must lose commit eligibility");
+        assert!(done.send(Ok(Ok("late@example.com".into()))).is_err());
+        assert_eq!(a.status().await, json!({"signedIn":false}));
+    }
+
+    #[test]
+    fn p2_apple_errors_never_return_upstream_secrets() {
+        for error in [
+            ictl_sign::SignError::Transient("https://internal/SECRET?token=SECRET".into()),
+            ictl_sign::SignError::SessionInvalid("SECRET@example.com".into()),
+            ictl_sign::SignError::AnisetteOriginMismatch {
+                recorded: "https://internal/SECRET?token=SECRET".into(),
+                configured: "https://internal/SECRET".into(),
+            },
+        ] {
+            assert!(!login_error(&error).message.contains("SECRET"));
+            assert!(!sign_error(&error).contains("SECRET"));
+        }
+    }
+
+    #[tokio::test]
+    async fn p2_signing_checks_disk_generation_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arc::new(fixture(dir.path()));
+        *a.fixture.as_ref().unwrap().lock().unwrap() = Some("a@example.com".into());
+        a.account.credentials_generation().await.unwrap();
+        let account_dir = a.account.dir.clone();
+        *a.sign_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            std::fs::write(account_dir.join("accounts.json"), br#"{"selected_account":"a@example.com","accounts":{}}"#)
+                .unwrap();
+        }));
+        assert!(a.wda_sign("s1", UDID, true).await.is_err());
+        assert!(a.read_meta(UDID).is_none());
+        assert_eq!(std::fs::read_dir(&a.cache).unwrap().count(), 0);
     }
 
     #[tokio::test]

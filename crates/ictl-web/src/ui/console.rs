@@ -5,8 +5,6 @@ use super::session::{DeviceSession, Platform};
 use super::*;
 use std::rc::Rc;
 
-const TOKEN_KEY: &str = "phone-use.access-token";
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Task,
@@ -41,11 +39,6 @@ pub struct Console {
     pub sheet_expanded: RwSignal<bool>,
     pub toasts: RwSignal<Vec<Toast>>,
     next_toast: StoredValue<u64, LocalStorage>,
-}
-
-fn storage() -> JsValue {
-    // Throws in some privacy modes; treat that as "no storage".
-    js_sys::Reflect::get(&global(), &"localStorage".into()).unwrap_or(JsValue::NULL)
 }
 
 impl Console {
@@ -83,10 +76,10 @@ impl Console {
             ]),
         );
         let device = DeviceSession::new(client, actions, busy, Rc::new(push));
-        let remembered = call(&storage(), "getItem", &[TOKEN_KEY.into()]).ok().and_then(|v| v.as_string());
+        let remembered = read_access_token();
         let console = Self {
             device,
-            token: RwSignal::new(remembered.unwrap_or_default()),
+            token: RwSignal::new(remembered),
             base: RwSignal::new(String::new()),
             ai: RwSignal::new(Value::Null),
             config_error: RwSignal::new(String::new()),
@@ -98,7 +91,7 @@ impl Console {
             toasts,
             next_toast,
         };
-        watch_principal(console.token, Some(device));
+        watch_principal(console.token, Some(console));
         console.watch_config();
         console.watch_build();
         console
@@ -115,18 +108,21 @@ impl Console {
         !self.token.with(String::is_empty)
     }
     pub fn login(self, token: String, remember: bool) {
-        let store = storage();
-        let _ = if remember {
-            call(&store, "setItem", &[TOKEN_KEY.into(), token.clone().into()])
-        } else {
-            call(&store, "removeItem", &[TOKEN_KEY.into()])
-        };
+        self.reset_principal();
+        save_access_token(&token, remember);
         self.token.set(token);
     }
     pub fn logout(self) {
-        self.device.disconnect();
-        let _ = call(&storage(), "removeItem", &[TOKEN_KEY.into()]);
+        self.reset_principal();
+        clear_access_token();
         self.token.set(String::new());
+    }
+    pub fn reset_principal(self) {
+        self.device.reset_principal();
+        self.toasts.set(Vec::new());
+        self.stop_key.set(String::new());
+        self.tab.set(Tab::Task);
+        self.sheet_expanded.set(false);
     }
     /// Check the token against `GET /api/sessions`. Only an explicit 401/403 is
     /// treated as wrong; anything else is re-checked when a device connects.
@@ -140,6 +136,7 @@ impl Console {
         };
         match response {
             Ok(response) if [401.0, 403.0].contains(&number(&response, "status")) => {
+                clear_access_token();
                 Err("访问令牌无效，请向服务器管理员确认。".into())
             }
             _ => Ok(()),
@@ -147,7 +144,6 @@ impl Console {
     }
     /// Connect a phone with the current token. Call from the click handler.
     pub fn connect(self, platform: Platform) {
-        self.device.recovery_visible.set(true);
         let pending = self.device.connect(platform, self.token.get_untracked(), self.base.get_untracked());
         spawn_local(async move {
             // The client reports its own failures in `view.error` (LinkState::Error).

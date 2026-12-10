@@ -836,3 +836,11 @@ test('U1 preserves explicit HTTP delivery facts while redacting the error messag
     await assert.rejects(client.command('iphone_tap',{x:1,y:2}), error => error.status === 409 && error.delivery === delivery);
   }
 });
+
+test('P2 disconnect clears prior principal recovery timings',async()=>{
+  const {client}=fixture();
+  await client.connect({accessToken:'controller'});
+  assert.ok(client.snapshot().recoveryTimings);
+  await client.disconnect();
+  assert.equal(client.snapshot().recoveryTimings,null);
+});

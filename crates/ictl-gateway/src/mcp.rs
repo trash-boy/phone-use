@@ -595,10 +595,8 @@ impl GatewayMcp {
                     "none" | "" => Then::None,
                     "screenshot" => Then::Screenshot(None),
                     "elements" => Then::Elements(String::new()),
-                    other => {
-                        return to_result(Response::error(format!(
-                            "Parameter 'then' must be none, screenshot, or elements (got '{other}')"
-                        )));
+                    _ => {
+                        return to_result(Response::error("Parameter 'then' must be none, screenshot, or elements"));
                     }
                 },
                 Some(_) => return to_result(Response::error("Parameter 'then' must be a string")),
@@ -749,6 +747,9 @@ impl GatewayMcp {
         let Some(g) = gateway.upgrade() else {
             return to_result(Response::error("Gateway is closing"));
         };
+        if args.get("device").is_some_and(|v| !v.is_string()) {
+            return to_result(Response::error("Invalid device parameter"));
+        }
         let query = args.get("device").and_then(Value::as_str).unwrap_or("").trim();
         if query.is_empty() || query.eq_ignore_ascii_case("auto") {
             *selected.lock().await = None;
@@ -1930,6 +1931,48 @@ mod p0a_selection_tests {
         assert_eq!(data["delivery"], "not_sent");
         assert_eq!(data["stage"], "preflight");
         assert_eq!(sent.load(Ordering::SeqCst), 0);
+        g.close().await;
+    }
+}
+
+#[cfg(test)]
+mod p2_selection_tests {
+    use super::*;
+    #[tokio::test]
+    async fn p2_legacy_takeover_errors_hide_unknown_values() {
+        if !ictl_mcp::contract::legacy_parser_enabled() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mcp::p2_selection_tests::p2_legacy_takeover_errors_hide_unknown_values"])
+                .env(ictl_mcp::contract::LEGACY_PARSER_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let (g, s, _sent, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let handler = GatewayMcp { target: Target::Pinned(Arc::downgrade(&s)) };
+        let result = handler
+            .handle_human_takeover(
+                &s,
+                json!({"reason":"verify","then":"SYNTHETIC_SECRET"}).as_object().unwrap(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(!format!("{result:?}").contains("SYNTHETIC_SECRET"));
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn p2_fallback_select_rejects_non_string_without_clearing_selection() {
+        let (g, s, _sent, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let selected = Arc::new(tokio::sync::Mutex::new(Some(s.id.clone())));
+        let handler = GatewayMcp { target: Target::Pool { gateway: Arc::downgrade(&g), selected: selected.clone() } };
+        for value in [json!(123), json!(true), json!(null), json!({"SECRET":"SECRET"})] {
+            let result = handler.handle_select_device(json!({"device":value}).as_object().unwrap()).await;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(*selected.lock().await, Some(s.id.clone()));
+        }
         g.close().await;
     }
 }

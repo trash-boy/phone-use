@@ -434,3 +434,114 @@ fn remote_pool_selection_is_an_explicit_host_grant_and_host_operations_stay_loca
         assert!(parse("iphone_open_url", json!({"url":url}), ArgPolicy::Strict, TrustPolicy::Remote).is_ok());
     }
 }
+
+#[test]
+fn p2_native_regions_and_local_payload_bounds() {
+    use ictl_mcp::contract::read_payload;
+    for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
+        let cx = ParseContext::new(mode, TrustPolicy::Local);
+        for value in [
+            json!({"op":"tap","x":-1,"y":0}),
+            json!({"op":"screenshot","region":[0,0,0,2]}),
+            json!({"op":"screenshot","region":[0,-1,2,2]}),
+            json!({"op":"type_text","text":"bad\0"}),
+            json!({"op":"type_text","text":"x".repeat(ictl_protocol::tools::MAX_TEXT+1)}),
+        ] {
+            assert!(read_payload(value.clone(), &cx).is_err(), "{value:?}");
+        }
+        assert!(
+            parse(
+                "iphone_tap",
+                json!({"x":1,"y":2,"then":"screenshot","then_region":[-1,0,2,2]}),
+                mode,
+                TrustPolicy::Local
+            )
+            .is_err()
+        );
+        assert!(
+            parse("iphone_screenshot", json!({"x":0,"y":0,"width":0,"height":1}), mode, TrustPolicy::Local).is_err()
+        );
+    }
+}
+
+#[test]
+fn p2_invocation_debug_redacts_all_content() {
+    for (name, args) in [
+        ("iphone_type_text", json!({"text":"SYNTHETIC_SECRET"})),
+        ("iphone_type_text", json!({"text":"SYNTHETIC_SECRET","replace":true})),
+        ("iphone_open_url", json!({"url":"https://example.com/SYNTHETIC_SECRET?token=SYNTHETIC_SECRET"})),
+        ("iphone_batch", json!({"steps":[{"tool":"iphone_type_text","text":"SYNTHETIC_SECRET"}]})),
+    ] {
+        let parsed = parse(name, args, ArgPolicy::Strict, TrustPolicy::Local).unwrap();
+        assert!(!format!("{parsed:?}").contains("SYNTHETIC_SECRET"));
+    }
+}
+
+#[test]
+fn p2_remote_batch_button_schema_matches_trust() {
+    let tools = ictl_mcp::contract::advertised_tools(
+        ictl_mcp::contract::catalog(),
+        &ParseContext::new(ArgPolicy::Strict, TrustPolicy::Remote),
+    );
+    let batch = tools.iter().find(|t| t.name == "iphone_batch").unwrap();
+    let button = batch.input_schema["properties"]["steps"]["items"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| {
+            s["properties"]["tool"]["const"] == "iphone_press_button"
+                || s["properties"]["tool"]["enum"] == json!(["iphone_press_button"])
+        })
+        .unwrap();
+    assert_eq!(button["properties"]["button"]["enum"], json!(ictl_mcp::contract::REMOTE_BUTTONS));
+}
+
+#[test]
+fn p2_basic_device_wda_and_then_capabilities_are_checked() {
+    use ictl_protocol::{Availability, CapabilitySnapshot, CapabilityState, Request, Support};
+    let requests = [
+        Request::PressButton { button: "home".into() },
+        Request::LaunchApp { app: "app".into() },
+        Request::TerminateApp { app: "app".into() },
+        Request::OpenUrl { url: "https://example.com".into() },
+    ];
+    for id in ["device", "wda"] {
+        let mut snapshot = CapabilitySnapshot::default();
+        snapshot.entries.insert(
+            id.into(),
+            CapabilityState { support: Support::Native, availability: Availability::Unavailable, ..Default::default() },
+        );
+        for req in &requests {
+            assert!(ictl_mcp::contract::check_capabilities(req, &snapshot, 0).is_err(), "{id} {req:?}");
+        }
+    }
+    let mut snapshot = CapabilitySnapshot::default();
+    snapshot.entries.insert("elements".into(), CapabilityState { support: Support::Unsupported, ..Default::default() });
+    let mut cx = ParseContext::new(ArgPolicy::Strict, TrustPolicy::Local);
+    cx.capabilities = Some(&snapshot);
+    for (name, args) in [
+        ("iphone_press_button", json!({"button":"home","then":"elements"})),
+        ("iphone_batch", json!({"steps":[{"tool":"iphone_tap","x":1,"y":2}],"then":"elements"})),
+    ] {
+        assert!(convert_tool_call(name, args.as_object().unwrap(), &cx).is_err());
+    }
+    assert!(ictl_mcp::contract::read_payload(json!({"op":"list_elements"}), &cx).is_err());
+}
+
+#[test]
+fn p2_independent_native_capabilities_do_not_inherit_a_wda_outage() {
+    use ictl_protocol::{Availability, CapabilitySnapshot, CapabilityState, Request, Support};
+    let mut snapshot = CapabilitySnapshot::default();
+    snapshot.entries.insert(
+        "wda".into(),
+        CapabilityState { support: Support::Native, availability: Availability::Unavailable, ..Default::default() },
+    );
+    snapshot.entries.insert(
+        "screenshot".into(),
+        CapabilityState { support: Support::Native, availability: Availability::Available, ..Default::default() },
+    );
+    let request = Request::Screenshot { region: None };
+    assert!(ictl_mcp::contract::check_capabilities(&request, &snapshot, 0).is_ok());
+    snapshot.entries.get_mut("screenshot").unwrap().dependencies.push("wda".into());
+    assert!(ictl_mcp::contract::check_capabilities(&request, &snapshot, 0).is_err());
+}

@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix P2 log/error/URL redaction: log only stable Apple/service error codes, hide upstream secrets from frontend errors and node session parsing, and strip relay query tokens before dialing. Revoke timed-out Apple login commits and fence WDA publication against disk credential generations.
+- Tighten native/tool/legacy contracts for coordinates, screenshot/readback regions, text/NUL bounds, redacted diagnostics, remote batch button schemas and runtime device/WDA/readback capabilities; reject non-string device selection.
+- Align Fleet/workbench tokens with memory-only defaults and explicit, expiring (at most 30 days) browser persistence; clear invalid tokens, recovery/input/toast state on principal changes, and avoid recovery banners on first connection. Preserve Fleet selection/thumbnails across session changes, guard IME shortcuts/drafts, and support LAN HTTP reading continuity with cryptographic salts and a JavaScript SHA-256 fallback.
+
 - Preserve original ADB pre-send diagnostics, accept parsed visible higher-layer Android windows as resolved evidence, and recheck WDA lock state after a failed lock response without pressing power again.
 
 - Fix P1-B executor quarantine across platforms: keep pre-send failures NotSent, avoid false contact-release uncertainty for WDA text, clear HDC quarantine after completed parameter rejection, and synchronize explicit human reconciliation. Reuse node device executors across relay reconnects, forward trace metadata, keep heartbeats responsive during cancellation without returning cancelled results, bound connection/close waits, and remove the shutdown delay.

@@ -80,6 +80,24 @@ pub enum SignError {
 }
 
 impl SignError {
+    /// Whitelisted diagnostic code. Upstream error strings may contain account identifiers and URL secrets.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "APPLE_NOT_SIGNED_IN",
+            Self::SessionInvalid(_) => "APPLE_SESSION_INVALID",
+            Self::Transient(_) => "APPLE_SERVICE_UNAVAILABLE",
+            Self::NoTeam => "APPLE_NO_TEAM",
+            Self::AccountBusy => "APPLE_ACCOUNT_BUSY",
+            Self::AnisetteOriginUnknown => "ANISETTE_ORIGIN_UNKNOWN",
+            Self::AnisetteOriginMismatch { .. } => "ANISETTE_ORIGIN_MISMATCH",
+            Self::LoginSuperseded => "APPLE_LOGIN_SUPERSEDED",
+            Self::Codesign(_) => "APPLE_CODESIGN_FAILED",
+            Self::Developer(_) => "APPLE_DEVELOPER_FAILED",
+            Self::Verify(_) => "APPLE_VERIFICATION_FAILED",
+            Self::Io(_) => "APPLE_STORAGE_FAILED",
+        }
+    }
+
     /// Whether this error reflects a transient network, Anisette, or upstream availability problem rather than a
     /// rejected/expired Apple ID session.
     pub fn is_transient(&self) -> bool {
@@ -136,12 +154,12 @@ where
             Err(e) if e.is_transient() && attempt < total => {
                 let delay = delays[attempt - 1];
                 tracing::warn!(
-                    "{}",
-                    ictl_l10n::log_trf!(
-                        "Anisette/苹果服务请求临时失败（第 {attempt}/{total} 次），{} 秒后重试：{e}",
-                        "Transient Anisette/Apple request failure (attempt {attempt}/{total}), retrying in {} s: {e}",
-                        delay.as_secs()
-                    )
+                    code = e.code(),
+                    stage = "session",
+                    attempt,
+                    total,
+                    retry_seconds = delay.as_secs(),
+                    "Apple service retry"
                 );
                 sleep(delay).await;
             }
@@ -1145,5 +1163,42 @@ mod tests {
         assert_eq!(&*slept.borrow(), &SESSION_RETRY_DELAYS);
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod p2_log_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    #[tokio::test]
+    async fn p2_sign_retry_logs_only_stable_classification() {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let output = bytes.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(output.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let _ = retry_transient::<(), _, _, _, _>(
+            &[Duration::ZERO],
+            |_| async { Err(SignError::Transient("https://internal/SECRET?token=SECRET SECRET@example.com".into())) },
+            |_| async {},
+        )
+        .await;
+        let log = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("SECRET"));
+        assert!(log.contains("code="));
     }
 }

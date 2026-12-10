@@ -54,9 +54,9 @@ impl From<&str> for ValidationError {
     }
 }
 
-/// A point the device layer can take: a finite number of points no larger than [`MAX_COORDINATE`] either way
+/// A point the device layer can take: a finite number of points between zero and [`MAX_COORDINATE`]
 fn coordinate(v: f64) -> bool {
-    v.is_finite() && v.abs() <= MAX_COORDINATE
+    v.is_finite() && (0.0..=MAX_COORDINATE).contains(&v)
 }
 
 /// A link's scheme, lower case. None for a link with control characters, a malformed scheme, or http(s) without a
@@ -95,7 +95,7 @@ fn remote_bounds(value: &Value) -> Result<(), ValidationError> {
             Err(ictl_l10n::trf!("文字太长(最多 {MAX_TEXT} 个字符)", "text is too long (at most {MAX_TEXT} characters)")
                 .into())
         }
-        Value::Number(n) if n.is_f64() && !n.as_f64().is_some_and(coordinate) => {
+        Value::Number(n) if n.is_f64() && !n.as_f64().is_some_and(|v| v.is_finite() && v.abs() <= MAX_COORDINATE) => {
             Err(ictl_l10n::trf!("数值超出范围:{n}", "number out of range: {n}").into())
         }
         Value::Array(items) => items.iter().try_for_each(remote_bounds),
@@ -153,7 +153,9 @@ impl Request {
                     trf!("timeout 不能超过 {} 秒", "timeout can't exceed {} seconds", MAX_WAIT_MS / 1000).into()
                 );
             }
-            Self::Screenshot { region: Some((x, y, w, h)) } if ![*x, *y, *w, *h].into_iter().all(coordinate) => {
+            Self::Screenshot { region: Some((x, y, w, h)) }
+                if ![*x, *y, *w, *h].into_iter().all(coordinate) || *w <= 0.0 || *h <= 0.0 =>
+            {
                 return Err(tr!("放大区域要是有效的数", "the zoom region must be valid numbers").into());
             }
             Self::Touch { x, y, .. } | Self::Tap { x, y, .. } | Self::LongPress { x, y, .. }
@@ -303,8 +305,15 @@ mod tests {
     }
 
     #[test]
+    fn p2_generic_fractional_bounds_are_distinct_from_coordinate_bounds() {
+        assert!(remote_bounds(&serde_json::json!(-1.5)).is_ok());
+    }
+
+    #[test]
     fn points_are_finite_and_bounded() {
-        for (x, good) in [(1.0, true), (-1.0, true), (MAX_COORDINATE, true), (1e300, false), (f64::NAN, false)] {
+        for (x, good) in
+            [(1.0, true), (0.0, true), (-1.0, false), (MAX_COORDINATE, true), (1e300, false), (f64::NAN, false)]
+        {
             for r in [
                 Request::Tap { x, y: 1.0, count: 1 },
                 Request::LongPress { x: 1.0, y: x, seconds: 1.0 },

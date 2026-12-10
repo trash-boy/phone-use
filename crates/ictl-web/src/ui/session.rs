@@ -226,6 +226,7 @@ pub struct DeviceSession {
     pub frame_cutoff: RwSignal<f64>,
     pub recovery_review: RwSignal<bool>,
     pub recovery_visible: RwSignal<bool>,
+    had_connection: StoredValue<bool, LocalStorage>,
     recovery_observed: RwSignal<Option<f64>>,
     recovery_actionable: RwSignal<Option<f64>>,
     pub reconcile_after: RwSignal<Option<f64>>,
@@ -351,6 +352,7 @@ impl DeviceSession {
             frame_cutoff: RwSignal::new(0.0),
             recovery_review: RwSignal::new(false),
             recovery_visible: RwSignal::new(false),
+            had_connection: StoredValue::new_local(false),
             recovery_observed: RwSignal::new(None),
             recovery_actionable: RwSignal::new(None),
             reconcile_after: RwSignal::new(None),
@@ -400,7 +402,7 @@ impl DeviceSession {
                 previous.set_value(current);
             }
         });
-        let had_connection = StoredValue::new_local(false);
+        let had_connection = device.had_connection;
         Effect::new(move |_| {
             let ready = device.ready();
             if ready {
@@ -577,6 +579,17 @@ impl DeviceSession {
             .client()
             .connect(json(value!({"apiBase": api_base, "accessToken": access_token, "platform": platform.id()})));
         async move { resolved(pending.into()).await.map(|_| ()).map_err(|e| message(&e)) }
+    }
+    /// Principal boundary: discard content, recovery evidence and interaction state together.
+    pub fn reset_principal(self) {
+        self.had_connection.set_value(false);
+        self.recovery_review.set(false);
+        self.recovery_visible.set(false);
+        self.recovery_observed.set(None);
+        self.recovery_actionable.set(None);
+        self.reconcile_after.set(None);
+        self.disconnect();
+        self.input.set(Interaction::default());
     }
     pub fn disconnect(self) {
         self.clear_frame();
