@@ -6,6 +6,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct FakeAdb {
     server: AdbServer,
+    port: u16,
     list: Arc<Mutex<String>>,
     commands: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
@@ -17,19 +18,31 @@ impl Drop for FakeAdb {
     }
 }
 
-async fn request(s: &mut tokio::net::TcpStream) -> String {
-    let mut len = [0; 4];
-    s.read_exact(&mut len).await.unwrap();
-    let n = usize::from_str_radix(std::str::from_utf8(&len).unwrap(), 16).unwrap();
-    let mut bytes = vec![0; n];
-    s.read_exact(&mut bytes).await.unwrap();
-    String::from_utf8(bytes).unwrap()
+async fn request(s: &mut (impl tokio::io::AsyncRead + Unpin)) -> Option<String> {
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let mut len = [0; 4];
+        s.read_exact(&mut len).await.ok()?;
+        if !len.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let n = usize::from_str_radix(std::str::from_utf8(&len).ok()?, 16).ok()?;
+        if n == 0 {
+            return None;
+        }
+        let mut bytes = vec![0; n];
+        s.read_exact(&mut bytes).await.ok()?;
+        String::from_utf8(bytes).ok()
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 impl FakeAdb {
     async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let server = AdbServer::at("127.0.0.1", listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let server = AdbServer::at("127.0.0.1", port);
         let list = Arc::new(Mutex::new(String::new()));
         let commands = Arc::new(Mutex::new(Vec::new()));
         let (listed, ran) = (list.clone(), commands.clone());
@@ -38,16 +51,26 @@ impl FakeAdb {
         let task = tokio::spawn(async move {
             loop {
                 let (mut s, _) = listener.accept().await.unwrap();
-                let first = request(&mut s).await;
-                s.write_all(b"OKAY").await.unwrap();
+                let Some(first) = request(&mut s).await else {
+                    continue;
+                };
+                if first != "host:devices-l" && first != "host:transport:SERIAL" {
+                    continue;
+                }
+                if s.write_all(b"OKAY").await.is_err() {
+                    continue;
+                }
                 if first == "host:devices-l" {
                     let list = listed.lock().unwrap().clone();
-                    s.write_all(format!("{:04x}{list}", list.len()).as_bytes()).await.unwrap();
+                    let _ = s.write_all(format!("{:04x}{list}", list.len()).as_bytes()).await;
                 } else {
-                    assert_eq!(first, "host:transport:SERIAL");
-                    let cmd = request(&mut s).await;
+                    let Some(cmd) = request(&mut s).await else {
+                        continue;
+                    };
                     ran.lock().unwrap().push(cmd.clone());
-                    s.write_all(b"OKAY").await.unwrap();
+                    if s.write_all(b"OKAY").await.is_err() {
+                        continue;
+                    }
                     let bytes = if cmd.contains("screencap") {
                         png.get_ref().clone()
                     } else if cmd.contains("wm size") {
@@ -57,11 +80,11 @@ impl FakeAdb {
                     } else {
                         Vec::new()
                     };
-                    s.write_all(&bytes).await.unwrap();
+                    let _ = s.write_all(&bytes).await;
                 }
             }
         });
-        Self { server, list, commands, task }
+        Self { server, port, list, commands, task }
     }
 }
 
@@ -583,4 +606,42 @@ async fn m2b_actor_cancel_waits_for_cleanup_before_next_request() {
     assert_eq!(text(actor.handle_leased(Request::Status, None).await), "released");
     assert_eq!(rx.recv().await, Some("released"));
     assert_eq!(rx.recv().await, Some("next"));
+}
+
+#[tokio::test]
+async fn fake_adb_ignores_invalid_scanner_frames_and_keeps_accepting() {
+    let adb = FakeAdb::new().await;
+    for bytes in [
+        b"GET / HTTP/1.1\r\nUser-Agent: persona-ports\r\n\r\n".as_slice(),
+        b"zzzz",
+        b"0002\xff\xff",
+        b"0000",
+        b"0004nope",
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", adb.port)).await.unwrap();
+        stream.write_all(bytes).await.unwrap();
+        let mut byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut byte)).await.unwrap();
+        assert!(matches!(result, Ok(0) | Err(_)), "invalid frame was answered: {result:?}");
+    }
+    assert!(adb.server.devices().await.is_ok(), "scanner must not terminate the accept loop");
+}
+
+#[tokio::test]
+async fn fake_adb_frame_parser_rejects_noise_without_tcp() {
+    for bytes in [
+        b"GET / HTTP/1.1\r\nUser-Agent: persona-ports\r\n\r\n".as_slice(),
+        b"zzzz",
+        b"0002\xff\xff",
+        b"0000",
+        b"0004ab",
+    ] {
+        let (mut writer, mut reader) = tokio::io::duplex(256);
+        writer.write_all(bytes).await.unwrap();
+        drop(writer);
+        assert!(request(&mut reader).await.is_none());
+    }
+    let (mut writer, mut reader) = tokio::io::duplex(256);
+    writer.write_all(b"000ehost:devices-l").await.unwrap();
+    assert_eq!(request(&mut reader).await.as_deref(), Some("host:devices-l"));
 }

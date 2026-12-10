@@ -313,7 +313,16 @@ impl BrowserClient {
     /// Capture a preview. With `lean`, ask the gateway to leave out `imageBase64`
     /// (the picture is then loaded from `screen.jpg`); older gateways ignore it.
     pub fn screen(&self, lean: bool) -> Promise {
-        self.session_promise(if lean { "/preview?image=0" } else { "/preview" }, "GET", JsValue::UNDEFINED)
+        let requested_at = now();
+        let pending =
+            self.session_promise(if lean { "/preview?image=0" } else { "/preview" }, "GET", JsValue::UNDEFINED);
+        future_to_promise(async move {
+            let image = resolved(pending.into()).await?;
+            if image.is_object() {
+                set(&image, "localRequestedAt", &requested_at.into());
+            }
+            Ok(image)
+        })
     }
     /// Fetch the latest captured screen as JPEG bytes and return an object URL
     /// (the caller revokes it). Rejects with `status` set when the gateway has no
@@ -731,6 +740,10 @@ impl BrowserClient {
                         text(&value, "error")
                     });
                     set(&e, "status", &get(&response, "status"));
+                    let delivery = text(&get(&value, "executionError"), "delivery");
+                    if matches!(delivery.as_str(), "not_sent" | "sent" | "unknown") {
+                        set(&e, "delivery", &delivery.into());
+                    }
                     return Err(e);
                 }
                 Ok(value)
@@ -739,6 +752,7 @@ impl BrowserClient {
             result.map_err(|e| {
                 let safe = error(this.safe_error(&e, &a));
                 set(&safe, "status", &get(&e, "status"));
+                set(&safe, "delivery", &get(&e, "delivery"));
                 safe
             })
         })

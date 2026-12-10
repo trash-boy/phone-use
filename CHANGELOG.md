@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add U1 A-side discrete interaction safety: calibrated device-point slop/hysteresis, complete pointer cancellation, bounded input queues, receipt-based deduplicated overlays and stale-frame input gates. Preserve Unknown without replay, require explicit gesture modes without verified density, and harden fake TCP servers against local port probes. See [validation and remaining hardware checks](docs/design/u1-validation.md).
+
 - Add the M6a host WDA supervisor for browser iOS and daemon: at most three automatic restarts with 1/2/4-second backoff, bounded startup/probing, sticky Failed and human Retry. Retire old session/element references, preserve Unknown input fences and never replay actions. Publish revisioned M1 health/capabilities to UI/MCP; gateway task recovery waits for the supervisor and fresh evidence. Preserve the explicit first browser Ready barrier before dispatching iOS status or accepting supervisor readiness. See [validation and limits](docs/design/m6a-validation.md).
 
 - Fix initial read-only observations in browser Android tasks: JPEG rendering checked input authority and rejected the task's read-only scope. Separate image-read cancellation checks from raw-input fence checks, preserving cancellation and write protection. Add socket-free relay/WASM regressions for both execution-policy settings and observations with or without elements.

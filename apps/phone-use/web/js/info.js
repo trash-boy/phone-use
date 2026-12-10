@@ -1,6 +1,7 @@
 function applyInfo(v) {
   const udid = v.udid || null;
   S.login = v.login || null; S.readOnly = S.login?.role === 'view';
+  if (S.readOnly && (T.on || down)) { cancelGestures(); show(tr('控制权已收回，已清空待发输入'), 'warn'); }
   document.documentElement.toggleAttribute('data-readonly', S.readOnly);
   if (S.readOnly) $('#readonly-note').textContent = `${tr('只读登录')}（${S.login.name}）${tr('：能看画面、设备状态和任务，不能操作手机，也不能开始、暂停或确认任务。')}`;
   S.video = v.video || null; S.deviceVideo = !!v.device_video;

@@ -96,9 +96,10 @@ fn DeviceView(c: Console) -> impl IntoView {
                 </button>
             </div>
         </div>
+        <screen::InputControls c />
         <div class="stage-body">
         <div class="screen-area">
-            <screen::LiveScreen c position disabled />
+            <screen::LiveScreen c position />
             <Show when=move || matches!(d.state.get(), LinkState::Setup(_) | LinkState::Offline)>
                 <div class="screen-overlay" role="status">
                     <div class="spinner" aria-hidden="true" />

@@ -62,7 +62,9 @@ impl Canvas {
                 let _ = apply(&self.on_size, &JsValue::NULL, &[w.into(), h.into()]);
             }
         }
-        let _ = call(&self.ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+        if call(&self.ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]).is_ok() {
+            set(&self.canvas, "__ictlFrameAt", &now().into());
+        }
         let _ = call(&bitmap, "close", &[]);
         self.frames += 1;
         Ok(())

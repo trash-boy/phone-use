@@ -824,3 +824,15 @@ test("creating a session keeps the browser pairing credentials local", async () 
   assert.ok(!create[2].body.includes("pairRecord"));
   await client.disconnect();
 });
+
+test('U1 preserves explicit HTTP delivery facts while redacting the error message', async t => {
+  for (const delivery of ['not_sent', 'unknown', 'sent']) {
+    const {client} = fixture({fetchImpl: async (url) => {
+      if (url.endsWith('/command')) return {ok:false,status:409,json:async()=>({error:'not accepted',executionError:{delivery,code:'CANCELLED',stage:'preflight'}})};
+      return {ok:true,status:200,json:async()=>({id:'session',deviceId:UID,token:'SESSION_SECRET'})};
+    }});
+    t.after(() => client.disconnect());
+    await client.connect({apiBase:'http://cloud',accessToken:'token'});
+    await assert.rejects(client.command('iphone_tap',{x:1,y:2}), error => error.status === 409 && error.delivery === delivery);
+  }
+});

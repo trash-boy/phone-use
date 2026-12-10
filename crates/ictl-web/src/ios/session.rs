@@ -330,7 +330,11 @@ impl WdaLive {
                                 let _ = js::apply(&on_size, &JsValue::NULL, &[w.into(), h.into()]);
                             }
                         }
-                        let _ = js::call(&ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+                        if js::call(&ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()])
+                            .is_ok()
+                        {
+                            js::set(&canvas, "__ictlFrameAt", &js::now().into());
+                        }
                     }
                     let _ = js::call(&bitmap, "close", &[]);
                     Ok::<(), JsValue>(())
@@ -684,7 +688,9 @@ impl IosSession {
                             let _ = js::apply(&on_size, &JsValue::NULL, &[w.into(), h.into()]);
                         }
                     }
-                    let _ = js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]);
+                    if js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]).is_ok() {
+                        js::set(&canvas, "__ictlFrameAt", &js::now().into());
+                    }
                     let _ = js::call(&frame, "close", &[]);
                     JsValue::UNDEFINED
                 })

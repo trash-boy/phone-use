@@ -77,10 +77,13 @@ after(async () => {
   await dev?.close();
   if (built) await new Promise((resolve) => built.httpServer.close(resolve));
 });
-async function pageFor(t, fixture = true, { login = true } = {}) {
+async function pageFor(t, fixture = true, { login = true, clock = false, reducedMotion = false } = {}) {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1100 },
   });
+  // Install before navigation: every WASM performance.now stamp must use this clock.
+  if (clock) await page.clock.install();
+  if (reducedMotion) await page.emulateMedia({ reducedMotion: 'reduce' });
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   t.after(async () => {
@@ -123,8 +126,46 @@ async function connect(page, platform = "ios", capture = true) {
   await waitForStatus(page, "可以控制");
   if (capture && platform === "ios") {
     await page.getByRole('button', {name: '刷新屏幕', exact: true}).click();
-    await page.waitForFunction(() => document.querySelector('.phone-screen')?.naturalWidth > 0);
+    await waitForScreenReady(page);
   }
+}
+async function waitForScreenReady(page) {
+  await page.waitForFunction(() => {
+    const frame = document.querySelector('.phone-frame[data-frame-state="fresh"][data-input-state="ready"]');
+    const image = frame?.querySelector('img.phone-screen:not([hidden])');
+    return image?.complete && image.naturalWidth > 0 && image.getBoundingClientRect().height > 0;
+  });
+}
+async function pausedScreen(t) {
+  const page = await pageFor(t, true, { clock: true, reducedMotion: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await connect(page);
+  // Freeze wall time independently of test runner speed. This jump intentionally expires
+  // the initial screenshot; capture/decoding and one input tick establish a fresh baseline.
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
+  const stamp = await page.locator('.phone-frame').getAttribute('data-frame-stamp');
+  const source = await page.locator('img.phone-screen').getAttribute('src');
+  await page.getByRole('button', { name: '刷新屏幕', exact: true }).click();
+  await page.waitForFunction(({ stamp, source }) => {
+    const frame = document.querySelector('.phone-frame');
+    const image = frame?.querySelector('img.phone-screen');
+    return frame?.dataset.frameStamp !== stamp && frame?.dataset.frameState !== 'loading'
+      && image?.getAttribute('src') !== source && image?.complete && image.naturalWidth > 0;
+  }, { stamp, source });
+  await page.clock.runFor(20); // Publish the decoded frame through the 50Hz input tick.
+  await waitForScreenReady(page);
+  await page.locator('.phone-frame[data-dispatch-state="idle"]').waitFor();
+  return page;
+}
+async function screenPoint(page) {
+  const box = await page.locator('img.phone-screen').boundingBox();
+  assert.ok(box && box.width > 0 && box.height > 0, 'the retained picture must remain visible');
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+async function assertNoHorizontalOverflow(page) {
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+  assert.equal(await page.locator('.stage').evaluate(node => node.scrollWidth <= node.clientWidth), true,
+    'input feedback must not create an internal horizontal scrollbar either');
 }
 
 test("production bootstrap gates on the access token, then offers every platform with honest offline controls", async (t) => {
@@ -188,6 +229,7 @@ test("phone layout puts the screen above a tabbed bottom sheet without horizonta
   const page = await pageFor(t);
   await page.setViewportSize({ width: 390, height: 844 });
   await connect(page);
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.stage')).flexBasis === '58%');
   const stage = await page.locator(".stage").boundingBox();
   const panel = await page.locator(".panel").boundingBox();
   assert.ok(stage.y < panel.y, "stage must sit above the panel on phones");
@@ -198,6 +240,7 @@ test("phone layout puts the screen above a tabbed bottom sheet without horizonta
   await openTab(page, "MCP 活动");
   await page.getByRole("heading", { name: "外部 AI 实时调用", exact: true }).waitFor();
   await page.getByRole("button", { name: "展开面板", exact: true }).click();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.stage')).flexBasis === '30%');
   const expanded = await page.locator(".panel").boundingBox();
   assert.ok(expanded.y < panel.y, "expanding the sheet gives the panel more room");
 });
@@ -315,7 +358,7 @@ test("Android preview guidance only advertises available controls", async (t) =>
   assert.doesNotMatch(await page.locator(".stage").textContent(), /实时画面/);
 });
 
-test("Rust gestures preserve letterbox mapping and pointer gesture bounds", () => {
+test("Rust gestures preserve letterbox mapping and use device-point bounds", () => {
   const rect = { left: 20, top: 10, width: 200, height: 200 };
   assert.deepEqual(toPhonePoint(120, 110, rect, 100, 200), { x: 50, y: 100 });
   assert.equal(toPhonePoint(25, 110, rect, 100, 200), null);
@@ -328,7 +371,7 @@ test("Rust gestures preserve letterbox mapping and pointer gesture bounds", () =
   assert.equal(
     pointerCommand(start, { point: { x: 4, y: 5 }, x: 20, y: 20, time: 300 })
       .tool,
-    "iphone_swipe",
+    "iphone_tap",
   );
 });
 
@@ -886,4 +929,113 @@ test("the device tab signs in to the gateway's Apple ID with a verification code
   await page.getByRole("button", { name: "退出 Apple ID", exact: true }).click();
   await page.locator("#apple-email").waitFor();
   assert.equal(posted.at(-1)[0], "/api/apple/logout");
+});
+
+test('U1 pointer capture cancellation never turns a cancelled press into an operation', async t => {
+  for (const kind of ['pointercancel', 'lostpointercapture', 'blur', 'pagehide', 'hidden']) {
+    await t.test(kind, async eventTest => {
+      const page = await pausedScreen(eventTest);
+      const image = page.locator('img.phone-screen');
+      await image.evaluate(node => { window.retainedScreen = node; });
+      const source = await image.getAttribute('src');
+      const point = await screenPoint(page);
+      await page.mouse.move(point.x, point.y); await page.mouse.down();
+      const pending = page.locator('.input-mark[data-state="pending"]');
+      await pending.waitFor();
+      const operation = await pending.getAttribute('data-operation');
+      await page.evaluate(kind => {
+        const frame = document.querySelector('.phone-frame');
+        const pointerId = Number(frame.dataset.activePointer);
+        if (kind === 'hidden') {
+          Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+          document.dispatchEvent(new Event('visibilitychange'));
+        } else if (kind === 'pagehide') {
+          // A BFCache suspension can return to this document. A final pagehide
+          // disconnects and is tested separately; it cannot be followed by more input.
+          window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+        } else if (kind === 'blur') window.dispatchEvent(new Event('blur'));
+        else document.querySelector('img.phone-screen').dispatchEvent(new PointerEvent(kind, { pointerId }));
+      }, kind);
+      const cancelled = page.locator(`.input-mark[data-operation="${operation}"][data-state="not_sent"]`);
+      await cancelled.waitFor({ state: 'attached' }); // NotSent deliberately fades to opacity 0.
+      assert.equal(await page.locator('.phone-frame').getAttribute('data-active-pointer'), null);
+      await page.mouse.up();
+      await page.evaluate(kind => {
+        if (kind === 'hidden') {
+          delete document.hidden;
+          document.dispatchEvent(new Event('visibilitychange'));
+        } else if (kind === 'pagehide') window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+        else if (kind === 'blur') window.dispatchEvent(new Event('focus'));
+      }, kind);
+      await waitForScreenReady(page);
+      assert.equal(await image.evaluate(node => node === window.retainedScreen), true, kind);
+      assert.equal(await image.getAttribute('src'), source, kind);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 0, kind);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.method === 'DELETE').length), 0, kind);
+    });
+  }
+  await t.test('final pagehide closes the session after cancelling input', async eventTest => {
+    const page = await pausedScreen(eventTest);
+    const point = await screenPoint(page);
+    await page.mouse.move(point.x, point.y); await page.mouse.down();
+    await page.locator('.input-mark[data-state="pending"]').waitFor();
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));
+    await page.getByRole('button', { name: '连接 iPhone', exact: true }).waitFor();
+    await page.waitForFunction(() => fixture.calls.filter(c => c.method === 'DELETE').length === 1);
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 0);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.method === 'DELETE').length), 1);
+  });
+});
+test('U1 retains one overlay through Pending/queued/receipt and shows Unknown without fabricating pixels', async t => {
+  const page = await pausedScreen(t);
+  const image = page.locator('img.phone-screen');
+  await page.evaluate(() => { fixture.holdNextCommand = true; });
+  const point = await screenPoint(page);
+  await page.mouse.move(point.x, point.y); await page.mouse.down();
+  const pending = page.locator('.input-mark[data-state="pending"]');
+  await pending.waitFor();
+  const operation = await pending.getAttribute('data-operation');
+  await pending.evaluate(node => { window.inputMark = node; });
+  await assertNoHorizontalOverflow(page);
+  await page.mouse.up();
+  await page.waitForFunction(() => fixture.heldCommand);
+  await page.locator('.phone-frame[data-dispatch-state="busy"]').waitFor();
+  const mark = page.locator(`.input-mark[data-operation="${operation}"]`);
+  await page.locator(`.input-mark[data-operation="${operation}"][data-state="queued"]`).waitFor();
+  assert.equal(await mark.evaluate(node => node === window.inputMark), true);
+  assert.equal(await mark.count(), 1);
+  const source = await image.getAttribute('src');
+  await page.evaluate(() => {
+    fixture.commandReply = { kind: 'error', failure: { delivery: 'unknown', stage: 'reply' }, message: 'fixture response lost' };
+    fixture.releaseCommand();
+  });
+  await page.locator(`.input-mark[data-operation="${operation}"][data-state="unknown"]`).waitFor();
+  await page.locator('.phone-frame[data-input-state="blocked"][data-dispatch-state="idle"]').waitFor();
+  assert.match(await mark.textContent(), /先核对/);
+  assert.equal(await mark.evaluate(node => node === window.inputMark), true);
+  assert.equal(await mark.count(), 1);
+  assert.equal(await image.getAttribute('src'), source);
+  await assertNoHorizontalOverflow(page);
+  const blockedPoint = await screenPoint(page);
+  await page.mouse.click(blockedPoint.x, blockedPoint.y);
+  assert.equal(await page.locator('.phone-frame').getAttribute('data-active-pointer'), null);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 1);
+});
+test('U1 expired screenshot remains visible, marked stale and cannot authorize a click', async t => {
+  const page = await pausedScreen(t);
+  const image = page.locator('img.phone-screen');
+  await image.evaluate(node => { window.retainedScreen = node; });
+  const source = await image.getAttribute('src');
+  const remaining = await page.evaluate(() => Number(document.querySelector('.phone-frame').dataset.frameStamp) + 5000 - performance.now());
+  assert.ok(remaining > 0 && remaining <= 5000, 'start with a decoded, fresh screenshot');
+  await page.clock.runFor(Math.ceil(remaining) + 20);
+  await page.locator('.phone-frame[data-frame-state="stale"][data-input-state="stale"]').waitFor();
+  await page.locator('.frame-stale').filter({ hasText: '过期' }).waitFor();
+  assert.equal(await image.evaluate(node => node === window.retainedScreen), true);
+  assert.equal(await image.getAttribute('src'), source);
+  await assertNoHorizontalOverflow(page);
+  const point = await screenPoint(page);
+  await page.mouse.click(point.x, point.y);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 0);
 });

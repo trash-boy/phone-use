@@ -235,7 +235,7 @@ impl AndroidRelay {
             let lang = lang.clone();
             let trace = trace.clone();
             future_to_promise(async move {
-                this.execute_one(id, request, abort, lang, arrived, timeout_ms, trace).await;
+                this.execute_one(id, request, abort, lang, (arrived, timeout_ms), trace).await;
                 Ok(JsValue::UNDEFINED)
             })
             .into()
@@ -303,10 +303,10 @@ impl AndroidRelay {
         request: JsValue,
         abort: JsValue,
         lang: JsValue,
-        arrived: f64,
-        timeout_ms: f64,
+        timing: (f64, f64),
         trace: JsValue,
     ) {
+        let (arrived, timeout_ms) = timing;
         let signal = get(&abort, "signal");
         let started = js_sys::Date::now();
         let raw = serde_wasm_bindgen::from_value::<serde_json::Value>(request.clone()).unwrap_or_default();
