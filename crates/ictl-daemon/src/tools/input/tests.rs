@@ -366,3 +366,14 @@ async fn keyboard_ready_waits_for_keyboard_and_falls_back_to_focused_input() {
     let mut w = WdaClient::new(&f);
     assert!(!keyboard_ready_within(&mut w, wait, poll).await.unwrap());
 }
+
+#[tokio::test]
+async fn p0a_touch_up_without_contact_is_preflight_not_sent() {
+    let (d, dir) = crate::core::tests::test_daemon("empty-up");
+    let mut g = d.inner.lock().await;
+    let req = crate::protocol::Request::Touch { phase: crate::protocol::TouchPhase::Up, x: 1., y: 2. };
+    let error = d.send_touch(&mut g, crate::protocol::TouchPhase::Up, 1., 2.).await.unwrap_err();
+    assert_eq!(error.delivery(&req), crate::protocol::Delivery::NotSent);
+    assert_eq!(error.failure_stage(), Some(crate::protocol::FailureStage::Preflight));
+    std::fs::remove_dir_all(dir).unwrap();
+}

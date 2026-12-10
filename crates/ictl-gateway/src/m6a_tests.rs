@@ -241,3 +241,186 @@ async fn m6a_first_ios_status_waits_for_browser_ready_without_dispatching() {
     assert!(frames.try_recv().is_err());
     g.close().await;
 }
+
+#[tokio::test]
+async fn p0a_read_failure_never_reserves_input() {
+    let (g, s, _, _dir) = fixture().await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let _ = s.execute_bound(JobRequest::Command(json!({"op":"screenshot"}), false), cancel, None, Instant::now(), s.control_lease()).await;
+    assert_eq!(s.control.fence().snapshot().in_flight, 0);
+    assert_eq!(s.control.fence().snapshot().phase, ControlPhase::ActorOwned);
+    g.close().await;
+}
+
+#[tokio::test]
+async fn p0a_old_mcp_screenshot_cannot_clear_backend_loss() {
+    let (g, s, sent, _dir) = fixture().await;
+    let read = { let s = s.clone(); tokio::spawn(async move { s.execute_mcp_request(&ictl_protocol::Request::Screenshot {region:None}, s.cancel.clone()).await }) };
+    while sent.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+    s.control.fence().backend_lost();
+    read.await.unwrap().unwrap();
+    assert_ne!(s.control.fence().snapshot().phase, ControlPhase::ActorOwned);
+    g.close().await;
+}
+
+#[tokio::test]
+async fn p0a_human_owned_execution_token_can_read_commands() {
+    let (g, s, _, _dir) = fixture().await;
+    let (_id, _wait) = s.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+    for tool in ["iphone_status", "iphone_screenshot", "iphone_list_elements", "iphone_list_apps"] {
+        let (code, body) = call(&g, Method::POST, &format!("/api/sessions/{}/command", s.id), &s.token,
+            Some(json!({"deviceId":"android:fixture","requestId":tool,"tool":tool,"args":{}}))).await;
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(s.control.fence().snapshot().phase, ControlPhase::HumanOwned);
+    }
+    g.close().await;
+}
+
+#[tokio::test]
+async fn p0a_shared_observation_releases_stopped_task_ownership() {
+    let (g, s, sent, _dir) = fixture().await;
+    let task = s.claim_task().await.unwrap();
+    let read = { let s = s.clone(); let task = task.clone(); tokio::spawn(async move {
+        s.run_task_command(json!({"deviceId":"android:fixture","requestId":"slow","tool":"iphone_screenshot","args":{}}), s.cancel.clone(), &task).await
+    }) };
+    while sent.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
+    task.cancel();
+    read.abort();
+    let _ = read.await;
+    drop(task);
+    assert!(!s.control.task_owned(), "shared read must not retain TaskOwner");
+    g.close().await;
+}
+
+async fn wait_for_shared_observation_waiters(s: &Session, count: usize) {
+    for _ in 0..1000 {
+        if s.shared_reads.lock().await.get("observe:true").is_some_and(|read| read.links.lock().unwrap().len() == count)
+        {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("shared observation did not gain {count} waiters");
+}
+
+async fn reply_to_shared_observation(s: &Session, request_id: u32) {
+    s.controller
+        .get()
+        .unwrap()
+        .handle_result(relay::Frame::json(
+            relay::RESULT,
+            request_id,
+            &json!({"deviceId":s.device.serial_number,"result":{"kind":"text","text":json!({
+            "deviceId":s.device.serial_number,"imageBase64":"AQID","caption":"fresh screen","elementsText":"fresh"
+        }).to_string()}}),
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_manual_screen_waiters_block_task_claim_until_their_waits_end() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, _, mut frames) = g.create_test_android_session("android:manual-observation").await;
+    let cancel = CancellationToken::new();
+    let first = {
+        let s = s.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { s.screen(cancel).await })
+    };
+    let frame = frames.recv().await.unwrap();
+    assert_eq!(frame.kind, relay::REQUEST);
+    assert!(s.control.task().is_err(), "an admitted screen waiter must retain its manual permit");
+    let second = {
+        let s = s.clone();
+        tokio::spawn(async move { s.screen(s.cancel.clone()).await })
+    };
+    wait_for_shared_observation_waiters(&s, 2).await;
+    cancel.cancel();
+    assert_eq!(first.await.unwrap().unwrap_err().status, 409);
+    assert!(
+        s.control.task_after(Duration::from_millis(20)).await.is_err(),
+        "the joined waiter must retain its own permit after the first cancels"
+    );
+    let waiting = {
+        let control = s.control.clone();
+        tokio::spawn(async move { control.task_after(Duration::from_secs(1)).await })
+    };
+    tokio::task::yield_now().await;
+    assert!(!waiting.is_finished(), "task_after must wait for the remaining manual observation");
+    reply_to_shared_observation(&s, frame.request_id).await;
+    assert!(second.await.unwrap().is_ok());
+    let lease = waiting.await.unwrap().unwrap();
+    assert!(lease.valid(&s.control));
+    assert!(frames.try_recv().is_err(), "both manual waiters share one device read");
+    drop(lease);
+    g.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_task_screen_releases_waiter_admission_without_cancelling_shared_read() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, _, mut frames) = g.create_test_android_session("android:task-observation").await;
+    let task = s.claim_task().await.unwrap();
+    let cancel = CancellationToken::new();
+    let first = {
+        let s = s.clone();
+        let task = task.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { s.task_screen(cancel, &task, true).await })
+    };
+    let frame = frames.recv().await.unwrap();
+    task.cancel();
+    cancel.cancel();
+    assert_eq!(first.await.unwrap().unwrap_err().status, 409);
+    drop(task);
+    assert!(!s.control.task_owned(), "a stopped task's admission belongs to its waiter, not shared I/O");
+    let next = s.claim_task().await.unwrap();
+    let second = {
+        let s = s.clone();
+        let task = next.clone();
+        tokio::spawn(async move { s.task_screen(s.cancel.clone(), &task, true).await })
+    };
+    wait_for_shared_observation_waiters(&s, 2).await;
+    reply_to_shared_observation(&s, frame.request_id).await;
+    assert!(second.await.unwrap().is_ok(), "the stopped waiter must not invalidate another task's shared read");
+    assert!(frames.try_recv().is_err());
+    drop(next);
+    assert!(!s.control.task_owned());
+    g.close().await;
+}
+
+#[tokio::test]
+async fn revoked_admission_cannot_join_an_existing_shared_observation() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, _, mut frames) = g.create_test_android_session("android:revoked-observation").await;
+    let task = s.claim_task().await.unwrap();
+    let cancel = CancellationToken::new();
+    let read = {
+        let s = s.clone();
+        let task = task.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { s.task_screen(cancel, &task, true).await })
+    };
+    let _frame = frames.recv().await.unwrap();
+    let admission = s.control.task_read(&task).unwrap();
+    task.cancel();
+    let result = s
+        .enqueue(Job {
+            links: Default::default(),
+            trace: crate::mcp::CallTrace::capture(),
+            request: JobRequest::Observe { include_elements: true },
+            result: watch::channel(None).0,
+            cancel: cancel.clone(),
+            queued_at: Instant::now(),
+            deadline: None,
+            admission: Some(admission),
+        })
+        .await;
+    assert!(result.is_err(), "joining shared I/O must validate admission before looking up an existing job");
+    cancel.cancel();
+    assert!(read.await.unwrap().is_err());
+    drop(task);
+    g.close().await;
+}

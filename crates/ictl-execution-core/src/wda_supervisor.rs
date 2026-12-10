@@ -38,10 +38,19 @@ pub struct Supervisor {
     generation: u64,
     due: Option<Instant>,
     reason: Option<String>,
+    ready_since: Option<Instant>,
 }
 impl Default for Supervisor {
     fn default() -> Self {
-        Self { phase: Phase::Missing, attempts: 0, revision: 1, generation: 0, due: None, reason: None }
+        Self {
+            phase: Phase::Missing,
+            attempts: 0,
+            revision: 1,
+            generation: 0,
+            due: None,
+            reason: None,
+            ready_since: None,
+        }
     }
 }
 impl Supervisor {
@@ -72,6 +81,7 @@ impl Supervisor {
         match self.phase {
             Phase::Missing => {}
             Phase::Recovering if self.due.is_some_and(|due| now >= due) => self.attempts += 1,
+            Phase::NeedsHuman if self.due.is_some_and(|due| now >= due) => {}
             _ => return false,
         }
         self.due = None;
@@ -79,13 +89,17 @@ impl Supervisor {
         self.transition(Phase::Launching);
         true
     }
-    pub fn ready(&mut self) {
+    pub fn ready(&mut self, now: Instant) {
         if matches!(self.phase, Phase::Failed | Phase::Stopped) {
             return;
         }
+        self.reset_healthy_budget(now);
+        if self.phase == Phase::Ready {
+            return;
+        }
+        self.ready_since = Some(now);
         self.due = None;
         self.reason = None;
-        // Keep attempts across brief successes: a flapping runner must also reach Failed.
         self.transition(Phase::Ready);
     }
     /// Repeated unavailable samples do not move the deadline or consume more attempts.
@@ -93,6 +107,8 @@ impl Supervisor {
         if matches!(self.phase, Phase::Recovering | Phase::Failed | Phase::Stopped | Phase::NeedsHuman) {
             return;
         }
+        self.reset_healthy_budget(now);
+        self.ready_since = None;
         self.reason = Some(reason.into());
         if self.attempts >= MAX_RESTARTS {
             self.due = None;
@@ -103,15 +119,44 @@ impl Supervisor {
             self.transition(Phase::Recovering);
         }
     }
+    fn reset_healthy_budget(&mut self, now: Instant) {
+        if self.phase == Phase::Ready
+            && self.ready_since.is_some_and(|since| now.saturating_duration_since(since) >= Duration::from_secs(60))
+            && self.attempts != 0
+        {
+            self.attempts = 0;
+            self.revision += 1;
+        }
+    }
+    /// A replaced installation starts a new runner without charging a crash restart.
+    pub fn replaced(&mut self) {
+        if self.phase == Phase::Stopped {
+            return;
+        }
+        self.attempts = 0;
+        self.ready_since = None;
+        self.reason = None;
+        self.due = None;
+        self.transition(Phase::Missing);
+    }
+    /// Passcode/unlock gates keep probing with bounded delay and never consume crash attempts.
+    pub fn prompt(&mut self, now: Instant, reason: impl Into<String>) {
+        self.needs_human(reason);
+        if self.phase == Phase::NeedsHuman {
+            self.due = Some(now + Duration::from_secs(5));
+        }
+    }
     pub fn needs_human(&mut self, reason: impl Into<String>) {
         if matches!(self.phase, Phase::Stopped | Phase::Failed) {
             return;
         }
+        self.ready_since = None;
         self.reason = Some(reason.into());
         self.due = None;
         self.transition(Phase::NeedsHuman);
     }
-    /// Only a human Retry may reset an exhausted budget; it never clears the control fence.
+    /// Human Retry resets an exhausted budget; installed replacements use `replaced`.
+    /// Neither transition clears the control fence.
     pub fn retry(&mut self) -> bool {
         if !matches!(self.phase, Phase::Failed | Phase::NeedsHuman) {
             return false;

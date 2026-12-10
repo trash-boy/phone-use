@@ -85,12 +85,27 @@ impl<S: ictl_adb::Shell + 'static, I: ictl_adb::Images + 'static> Executor for i
     }
 }
 
+// The queued actor, rather than its disappearing waiter, owns the stopped receipt.
+tokio::task_local! { static FLIGHT: std::cell::RefCell<Option<ictl_execution_core::control::InFlight>>; }
+pub(crate) async fn track_flight<T>(
+    flight: Option<ictl_execution_core::control::InFlight>,
+    work: impl Future<Output = T>,
+) -> (T, Option<ictl_execution_core::control::InFlight>) {
+    FLIGHT
+        .scope(std::cell::RefCell::new(flight), async {
+            let response = work.await;
+            (response, FLIGHT.with(|flight| flight.borrow_mut().take()))
+        })
+        .await
+}
+
 enum Operation {
     Handle(Request),
     Foreground,
 }
 
 struct Call {
+    flight: Option<ictl_execution_core::control::InFlight>,
     input_scope: Option<ictl_execution_core::control::InputScope>,
     operation: Operation,
     _pass: Option<crate::admission::Pass>,
@@ -110,8 +125,10 @@ impl Actor {
                 let mut executor = factory();
                 while let Some(mut call) = rx.recv().await {
                     if call.reply.is_closed() {
+                        if let Some(flight) = call.flight.take() { flight.finish(Delivery::NotSent, ictl_execution_core::control::ContactRelease::NotNeeded); }
                         continue;
                     }
+                    let request = match &call.operation { Operation::Handle(req) => Some(req.clone()), Operation::Foreground => None };
                     let response = {
                         let input = matches!(&call.operation, Operation::Handle(req) if req.requires_control());
                         let cancel = executor.prepare_cancellation();
@@ -128,13 +145,17 @@ impl Actor {
                         tokio::select! {
                             biased;
                             ()=call.reply.closed()=>{
-                                if let Some(cancel)=cancel { cancel.cancel(); let _=work.await; }
-                                else if input { let _=work.await; }
-                                continue;
+                                if let Some(cancel)=cancel { cancel.cancel(); work.await }
+                                else if input { work.await }
+                                else { Response::error("Read cancelled").with_failure(Delivery::NotSent, FailureStage::Preflight) }
                             },
                             response=&mut work=>response,
                         }
                     };
+                    if let Some(flight) = call.flight.take() {
+                        let (delivery, release) = request.as_ref().map_or((Delivery::NotSent, ictl_execution_core::control::ContactRelease::NotNeeded), |req| ictl_execution_core::control::response_facts(req, &response));
+                        flight.finish(delivery, release);
+                    }
                     let _ = call.reply.send((response, executor.take_timing()));
                 }
             });
@@ -153,13 +174,17 @@ impl Actor {
     async fn call(&self, operation: Operation, pass: Option<crate::admission::Pass>) -> Response {
         let (reply, rx) = oneshot::channel();
         let call = Call {
+            flight: FLIGHT.try_with(|flight| flight.borrow_mut().take()).ok().flatten(),
             input_scope: ictl_execution_core::control::InputScope::current(),
             operation,
             _pass: pass,
             lang: ictl_l10n::lang(),
             reply,
         };
-        if self.0.send(call).await.is_err() {
+        if let Err(error) = self.0.send(call).await {
+            if let Some(flight) = error.0.flight {
+                flight.finish(Delivery::NotSent, ictl_execution_core::control::ContactRelease::NotNeeded);
+            }
             return Response::error(ictl_l10n::tr!("设备执行线程已停止", "Device actor stopped"))
                 .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }

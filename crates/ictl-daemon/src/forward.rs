@@ -90,6 +90,71 @@ pub(crate) enum Upstream {
     Discard,
 }
 
+/// Incremental HTTP/1 request framing. Incomplete, ambiguous or opaque bytes are conservative input.
+#[derive(Default)]
+struct HttpWrites {
+    header: Vec<u8>,
+    body: usize,
+    unsafe_input: bool,
+}
+impl HttpWrites {
+    fn feed(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            if self.unsafe_input {
+                return;
+            }
+            if self.body > 0 {
+                self.body -= 1;
+                continue;
+            }
+            self.header.push(*byte);
+            if self.header.len() > 64 * 1024 {
+                self.unsafe_input = true;
+                return;
+            }
+            if !self.header.ends_with(b"\r\n\r\n") {
+                continue;
+            }
+            let parsed = (|| {
+                let text = std::str::from_utf8(&self.header).ok()?;
+                let mut lines = text.split("\r\n");
+                let mut words = lines.next()?.split(' ');
+                if !matches!(words.next()?, "GET" | "HEAD")
+                    || words.next()?.is_empty()
+                    || !matches!(words.next()?, "HTTP/1.0" | "HTTP/1.1")
+                    || words.next().is_some()
+                {
+                    return None;
+                }
+                let mut length = None;
+                for line in lines.filter(|line| !line.is_empty()) {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("transfer-encoding") || name.eq_ignore_ascii_case("upgrade") {
+                        return None;
+                    }
+                    if name.eq_ignore_ascii_case("content-length") {
+                        if length.is_some() {
+                            return None;
+                        }
+                        length = Some(value.trim().parse::<usize>().ok()?);
+                    }
+                }
+                Some(length.unwrap_or(0))
+            })();
+            match parsed {
+                Some(body) => {
+                    self.body = body;
+                    self.header.clear();
+                }
+                None => self.unsafe_input = true,
+            }
+        }
+    }
+    fn possible_input(&self) -> bool {
+        self.unsafe_input || !self.header.is_empty() || self.body != 0
+    }
+}
+
 /// Passes the phone's bytes to the client, and the client's on as `upstream` says, until either side is done or
 /// `until` (the daemon switched devices, the pass was revoked, a task ended the forwards)
 pub(crate) async fn relay(
@@ -99,7 +164,7 @@ pub(crate) async fn relay(
     upstream: Upstream,
     until: impl std::future::Future<Output = ()>,
 ) -> bool {
-    let wrote = std::sync::atomic::AtomicBool::new(false);
+    let writes = std::sync::Mutex::new(HttpWrites::default());
     let (mut from_phone, mut to_phone) = tokio::io::split(phone);
     tokio::select! {
         () = until => {}
@@ -110,13 +175,13 @@ pub(crate) async fn relay(
                 if n == 0 { break; }
                 if upstream == Upstream::Forward {
                     if ictl_execution_core::control::input_boundary().is_err() { break; }
-                    wrote.store(true, Ordering::Relaxed);
+                    writes.lock().unwrap().feed(&b[..n]);
                     if to_phone.write_all(&b[..n]).await.is_err() { break; }
                 }
             }
         } => {}
     }
-    wrote.load(Ordering::Relaxed)
+    writes.lock().unwrap().possible_input()
 }
 
 impl Daemon {
@@ -157,7 +222,7 @@ impl Daemon {
         let wrote = InputScope::local(lease).run(relay(phone, reader, w, Upstream::Forward, until)).await;
         flight.finish(
             if wrote { ictl_protocol::Delivery::Unknown } else { ictl_protocol::Delivery::NotSent },
-            if wrote { ContactRelease::Unknown } else { ContactRelease::Released },
+            if wrote { ContactRelease::Unknown } else { ContactRelease::NotNeeded },
         );
         drop(open);
     }
@@ -228,5 +293,53 @@ mod tests {
         page.write_all(b"POST /actions HTTP/1.1\r\n\r\n").await.unwrap();
         assert!(!scope.run(relay(phone_end, client_r, client_w, Upstream::Forward, std::future::pending())).await);
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod p0a_http_tests {
+    use super::*;
+    #[tokio::test]
+    async fn p0a_read_only_http_bridge_does_not_report_possible_input() {
+        for (request, unsafe_input) in [
+            (b"GET /status HTTP/1.1\r\n\r\nHEAD /source HTTP/1.1\r\n\r\n".as_slice(), false),
+            (b"GET /status HTTP/1.1\r\n\r\nPOST /actions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}", true),
+            (b"garbage", true),
+            (b"GET /incomplete", true),
+            (b"GET /status HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", true),
+        ] {
+            let (phone, mut peer) = tokio::io::duplex(65536);
+            let (client, mut page) = tokio::io::duplex(65536);
+            let (r, w) = tokio::io::split(client);
+            let call = tokio::spawn(relay(phone, r, w, Upstream::Forward, std::future::pending()));
+            for byte in request {
+                page.write_all(&[*byte]).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            let mut got = vec![0; request.len()];
+            peer.read_exact(&mut got).await.unwrap();
+            page.shutdown().await.unwrap();
+            let possible_input = call.await.unwrap();
+            assert_eq!(possible_input, unsafe_input, "{request:?}");
+            let fence = ictl_execution_core::control::ControlFence::default();
+            let lease = fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+            fence.start_exclusive(&lease).unwrap().finish(
+                if possible_input { ictl_protocol::Delivery::Unknown } else { ictl_protocol::Delivery::NotSent },
+                if possible_input {
+                    ictl_execution_core::control::ContactRelease::Unknown
+                } else {
+                    ictl_execution_core::control::ContactRelease::NotNeeded
+                },
+            );
+            assert_eq!(
+                fence.snapshot().phase,
+                if possible_input {
+                    ictl_execution_core::control::ControlPhase::NeedsReconciliation
+                } else {
+                    ictl_execution_core::control::ControlPhase::ActorOwned
+                }
+            );
+            assert_eq!(fence.contact_held(), possible_input);
+        }
     }
 }

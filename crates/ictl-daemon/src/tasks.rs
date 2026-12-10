@@ -526,7 +526,7 @@ impl Tasks {
             && id == "current"
             && action == "reconcile"
         {
-            if token.is_some() || self.active().is_some_and(|task| from_agent(&task, token, [peer, *for_pid])) {
+            if !self.human_maintenance(token, peer, *for_pid) {
                 return Some(refuse("Only the human controller may reconcile executor/contact state"));
             }
             return Some(match step.filter(|generation| *generation == self.fence.snapshot().generation) {

@@ -409,12 +409,12 @@ impl Daemon {
             return self.restart_stalled_wda(g).await;
         }
         if ready && g.wda.as_ref().is_some_and(|w| w.unanswered() > 0) {
-            self.wda_lost(g, "WDA XCTest probe did not answer");
+            self.health_loss(g, false);
             // 刚有请求没应答、还没到判定卡死：先不采样屏幕（同样经 XCTest，每次还要白等 10 秒）
             return;
         }
         if ready {
-            g.wda_supervisor.ready();
+            g.wda_supervisor.ready(tokio::time::Instant::now());
             g.health_misses.reset();
             g.health_link_down.reset();
             g.wda_misses.reset();
@@ -430,7 +430,6 @@ impl Daemon {
             return;
         }
         if runner_alive {
-            self.wda_lost(g, "WDA health probe failed");
             let now = Instant::now();
             let (category, response_failure) = health_failure(&health);
             let link_restart =
@@ -452,6 +451,7 @@ impl Daemon {
             if !restart {
                 return;
             }
+            self.health_loss(g, true);
         }
         if g.starting.is_some() {
             return;

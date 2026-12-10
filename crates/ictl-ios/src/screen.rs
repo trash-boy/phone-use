@@ -106,6 +106,7 @@ impl IosExecutor {
         }
         if self.core.enabled
             && !keep_locked
+            && !max_age.is_zero()
             && let Some((at, tree)) = self.core.text_readback.as_ref()
             && at.elapsed() < SWIPED_TREE_FRESH
         {

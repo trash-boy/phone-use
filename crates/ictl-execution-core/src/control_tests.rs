@@ -166,3 +166,30 @@ fn opaque_bridge_is_exclusive_and_sent_bytes_require_explicit_reconciliation() {
     bridge.finish(Delivery::Unknown, ContactRelease::Unknown);
     assert_eq!(fence.snapshot().phase, ControlPhase::NeedsReconciliation);
 }
+
+#[test]
+fn revoke_requires_observation_without_stealing_human_control() {
+    let f = ControlFence::default();
+    f.revoke();
+    assert_eq!(f.snapshot().phase, ControlPhase::Reobserving);
+    assert!(f.observation().observed());
+    f.request_takeover().unwrap();
+    f.revoke();
+    assert_eq!(f.snapshot().phase, ControlPhase::HumanOwned);
+    assert!(!f.observation().observed());
+}
+
+#[test]
+fn reconciliation_preserves_pending_human_handoff() {
+    let f = ControlFence::default();
+    let flight = f.start(&f.lease(Owner::Actor).unwrap()).unwrap();
+    f.request_takeover().unwrap();
+    f.revoke();
+    assert_eq!(f.snapshot().phase, ControlPhase::Quiescing);
+    flight.finish(Delivery::Unknown, ContactRelease::Released);
+    f.reconcile(f.snapshot().generation).unwrap();
+    assert_eq!(f.snapshot().phase, ControlPhase::HumanOwned);
+    assert!(!f.observation().observed());
+    f.return_control().unwrap();
+    assert!(f.observation().observed());
+}

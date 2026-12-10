@@ -27,17 +27,16 @@ impl Daemon {
         if apps::looks_like_bundle_id(app) {
             return Ok(app.to_owned());
         }
-        if let Some(b) = self.resolve_cached(g, app).await? {
+        if let Some(b) = self.resolve_cached(g, app).await.map_err(Error::preflight)? {
             return Ok(b);
         }
         // 守护进程启动后新装的 App 不在缓存里：刷新一次再找
         g.dev.apps.clear();
-        self.resolve_cached(g, app).await?.ok_or_else(|| {
-            ictl_l10n::trf!(
+        self.resolve_cached(g, app).await.map_err(Error::preflight)?.ok_or_else(|| {
+            Error::preflight(ictl_l10n::trf!(
                 "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
                 "No app named \"{app}\"; see iphone_list_apps"
-            )
-            .into()
+            ))
         })
     }
 

@@ -51,3 +51,65 @@ fn image_geometry_serialises_like_the_daemon() {
     assert_eq!(v["geometry"]["coordinate_scale"], 1.0);
     assert_eq!(v["geometry"]["region"]["width"], 430.0);
 }
+
+#[tokio::test]
+async fn p0a_native_zero_age_read_never_returns_text_readback_cache() {
+    use idevice::{Idevice, IdeviceError, pairing_file::PairingFile, provider::IdeviceProvider};
+    use std::{future::Future, pin::Pin, sync::Arc};
+    #[derive(Debug)]
+    struct Offline;
+    impl IdeviceProvider for Offline {
+        fn connect(&self, _: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+            Box::pin(async { Err(IdeviceError::UnexpectedResponse("offline fixture".into())) })
+        }
+        fn label(&self) -> &str {
+            "offline fixture"
+        }
+        fn get_pairing_file(&self) -> Pin<Box<dyn Future<Output = Result<PairingFile, IdeviceError>> + Send>> {
+            Box::pin(async { Err(IdeviceError::UnexpectedResponse("offline fixture".into())) })
+        }
+    }
+    let tree = ictl_ui::Tree::of(
+        &ictl_ui::Source::from_xml(r#"<App><Button label="OLD-CACHE" x="1" y="1" width="20" height="20"/></App>"#),
+        ScreenSize { width: 430., height: 932. },
+    );
+    let mut core = execution::CoreState::default();
+    core.enabled = true;
+    core.text_readback = Some((std::time::Instant::now(), tree));
+    let mut executor = IosExecutor {
+        core,
+        input: Default::default(),
+        device: Device::with_provider("TEST", Arc::new(Offline)),
+        info: DeviceInfo {
+            udid: "TEST".into(),
+            name: "Test".into(),
+            product_type: "iPhone".into(),
+            product_version: "27.0".into(),
+        },
+        tunnel: None,
+        images: Box::new(NativeCodec),
+        options: Default::default(),
+        state: State::Ready,
+        screen: None,
+        cache: None,
+        look: Default::default(),
+        acted_at: None,
+        swiped: None,
+        apps: Default::default(),
+        bundles: Default::default(),
+        web_pids: Default::default(),
+        touch_rotation: None,
+        hid_used: None,
+        viewers: 0,
+        ax_restarted: None,
+        unlocked_at: Some(Instant::now()),
+        rotation: None,
+        timings: Default::default(),
+        video_off_until: None,
+    };
+    assert!(executor.list_elements("", 20, std::time::Duration::from_secs(1), false).await.is_ok());
+    assert!(
+        executor.list_elements("", 20, std::time::Duration::ZERO, false).await.is_err(),
+        "fresh read must attempt device I/O rather than return old text"
+    );
+}

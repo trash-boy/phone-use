@@ -80,12 +80,12 @@ impl Daemon {
             Ok(ictl_unlock::Outcome::NotLocked) => Ok(()),
             Err(e @ (UnlockError::WrongPasscode | UnlockError::Uncertain(_))) => {
                 self.notify(g, Event::UnlockDisabled);
-                Err(ictl_l10n::trf!("{e},已推送通知", "{e}, notification sent").into())
+                let message = ictl_l10n::trf!("{e},已推送通知", "{e}, notification sent");
+                Err(Error::Unlock(e).with_message(message))
             }
-            Err(UnlockError::NoPasscode) if self.cfg.legacy_passcode_file().is_file() => {
-                Err(ictl_l10n::tr!("手机已锁屏,需要人工解锁:旧版本保存的锁屏密码没记是哪台设备的,同时接着几台时不会用它;\
-在这台设备连着时运行 phone-use passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run phone-use passcode set while this device is connected to set it again")
-                    .into())
+            Err(e @ UnlockError::NoPasscode) if self.cfg.legacy_passcode_file().is_file() => {
+                Err(Error::Unlock(e).with_message(ictl_l10n::tr!("手机已锁屏,需要人工解锁:旧版本保存的锁屏密码没记是哪台设备的,同时接着几台时不会用它;\
+在这台设备连着时运行 phone-use passcode set 重新设置", "The phone is locked and has to be unlocked by hand: the passcode saved by an older version has no device, and it isn't used while several devices are connected; run phone-use passcode set while this device is connected to set it again").into()))
             }
             Err(e) => Err(e.into()),
         }

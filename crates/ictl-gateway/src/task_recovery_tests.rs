@@ -533,7 +533,7 @@ async fn supervisor_health_drives_existing_task_recovery_without_a_restart_reque
     let f = LiveFixture::new(vec![done()], Script::default()).await;
     let controller = f.session.controller.get().unwrap().clone();
     let mut supervisor = Supervisor::default();
-    supervisor.begin_launch(tokio::time::Instant::now()); supervisor.ready();
+    supervisor.begin_launch(tokio::time::Instant::now()); supervisor.ready(tokio::time::Instant::now());
     let publish = |supervisor: &Supervisor| controller.handle_event(&Frame::json(relay::EVENT, 0,
         &json!({"deviceId":SERIAL,"event":{"type":"health_updated","snapshot":supervisor.health(9)}}))).unwrap();
     publish(&supervisor);
@@ -550,11 +550,37 @@ async fn supervisor_health_drives_existing_task_recovery_without_a_restart_reque
     tokio::pin!(recovery);
     assert!(tokio::time::timeout(Duration::from_millis(10), &mut recovery).await.is_err());
     assert!(supervisor.begin_launch(tokio::time::Instant::now() + Duration::from_secs(1)));
-    supervisor.ready(); publish(&supervisor);
+    supervisor.ready(tokio::time::Instant::now()); publish(&supervisor);
     assert!(recovery.await.is_ok());
     }
     drop(task);
     assert_eq!(f.session.control.fence().snapshot().generation, generation);
     assert!(f.script.lock().unwrap().inputs.is_empty(), "readiness and observation cannot replay tap or restart WDA");
     f.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0a_not_sent_typing_recovers_and_replans_as_failed() {
+    let f = LiveFixture::new(vec![tap(), typing(), done()], Script {
+        actions: vec![ok(), json!({"kind":"error","message":"WDA unavailable (starting)","failure":{"delivery":"not_sent","stage":"preflight"}})].into(),
+        ..Default::default()
+    }).await;
+    assert_eq!(f.task().run().await.unwrap(), "verified");
+    assert_eq!(f.session.tasks.snapshot().await["steps"][1]["state"], "failed");
+    f.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0a_supervisor_terminal_human_states_fail_ready_immediately() {
+    for phase in ["needs_human", "stopped", "failed"] {
+        let f = LiveFixture::new(vec![], Script::default()).await;
+        let mut health = ictl_execution_core::wda_supervisor::Supervisor::default().health(0);
+        health.revision = 100;
+        health.capabilities.revision = 100;
+        health.capabilities.entries.get_mut("wda").unwrap().constraints.insert("phase".into(), phase.into());
+        f.session.controller.get().unwrap().handle_event(&Frame::json(relay::EVENT, 0, &json!({"deviceId":SERIAL,"event":{"type":"health_updated","snapshot":health}}))).unwrap();
+        let device = SessionDevice { session:f.session.clone(), lease:f.lease.as_ref().unwrap().clone() };
+        assert!(device.ready(f.cancel.clone()).await.is_err(), "{phase}");
+        f.close().await;
+    }
 }

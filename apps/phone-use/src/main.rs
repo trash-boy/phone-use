@@ -131,6 +131,20 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("立即签名并安装 WDA（仅 iPhone/iPad）", "Sign and install WDA now (iPhone/iPad only)"))]
     Sign,
+    #[command(about = ictl_l10n::tr!("人工重试 WDA（代次见 phone-use status）", "Human Retry of WDA (generation from phone-use status)"))]
+    WdaRetry {
+        #[arg(long)]
+        generation: u64,
+    },
+    #[command(about = ictl_l10n::tr!("人工确认执行器已停止、触点已释放；之后须新观察", "Human confirmation that the executor stopped and contacts were released; a fresh observation follows"))]
+    Reconcile {
+        #[arg(long)]
+        generation: u64,
+        #[arg(long, required = true)]
+        executor_stopped: bool,
+        #[arg(long, required = true)]
+        contact_released: bool,
+    },
     #[command(about = ictl_l10n::tr!("检查 iPhone/iPad 的 WDA 描述文件，快过期就重签；--force 立即重签", "Check the iPhone/iPad WDA provisioning profile and re-sign if it expires soon; --force re-signs now"))]
     Resign {
         #[arg(long)]
@@ -507,6 +521,11 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Login { reprovision_anisette: true, .. } => account::reprovision_anisette(&cli.data_dir).await,
         Command::Login { confirm_anisette_origin: true, .. } => account::confirm_anisette_origin(&cli.data_dir).await,
         Command::Login { email, .. } => login(&cli.data_dir, email).await,
+        Command::WdaRetry { generation } => client::human_maintenance(&cli.socket, "retry_wda", generation).await,
+        Command::Reconcile { generation, executor_stopped: true, contact_released: true } => {
+            client::human_maintenance(&cli.socket, "reconcile", generation).await
+        }
+        Command::Reconcile { .. } => bail!("Confirm executor stopped and contact released"),
         Command::Sign => print_text(&cli.socket, Request::Resign { force: true }).await,
         Command::Resign { force } => print_text(&cli.socket, Request::Resign { force }).await,
         Command::Passcode { action } => passcode(&cli.data_dir, &cli.socket, action).await,
@@ -798,5 +817,26 @@ mod tests {
         use clap::Parser;
         assert!(super::Cli::try_parse_from(["i", "--instance", "ipad", "status"]).is_ok(), "clap takes it too");
         assert!(super::Cli::try_parse_from(["i", "mcp", "--local", "--url", "https://a:1"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod p0a_maintenance_cli_tests {
+    use super::*;
+    #[test]
+    fn p0a_local_maintenance_commands_require_generation_and_release_proof() {
+        assert!(Cli::try_parse_from(["phone-use", "wda-retry", "--generation", "7"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "phone-use",
+                "reconcile",
+                "--generation",
+                "7",
+                "--executor-stopped",
+                "--contact-released"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["phone-use", "reconcile", "--generation", "7"]).is_err());
     }
 }

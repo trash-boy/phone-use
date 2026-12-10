@@ -36,6 +36,20 @@ pub async fn print_text(socket: &Path, req: Request) -> anyhow::Result<()> {
     }
 }
 
+/// Carry task identity through to the daemon: an agent subprocess cannot use the human channel.
+pub async fn human_maintenance(socket: &Path, action: &str, generation: u64) -> anyhow::Result<()> {
+    let request = Request::TaskControl {
+        id: "current".into(),
+        action: action.into(),
+        step: Some(generation),
+        approve: true,
+        by: Some("cli".into()),
+        for_pid: Some(std::process::id()),
+    };
+    let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|token| !token.is_empty());
+    protocol::as_task(token, None, print_text(socket, request)).await
+}
+
 pub async fn snapshot(socket: &Path) -> anyhow::Result<ictl_daemon::Snapshot> {
     match ask(socket, Request::Daemon).await? {
         Response::Text { text, .. } => Ok(serde_json::from_str(&text)?),

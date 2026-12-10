@@ -32,6 +32,7 @@ struct State {
     generation: u64,
     in_flight: usize,
     unknown: bool,
+    human_takeover: bool,
     reconcile_on_observation: bool,
     contact: bool,
     revoked: CancelHandle,
@@ -50,6 +51,7 @@ pub struct ControlLease {
 pub struct InFlight {
     fence: ControlFence,
     finished: bool,
+    exclusive: bool,
 }
 /// Captured before a trusted fresh read. Reads begun before an Unknown receipt cannot reconcile it.
 pub struct ControlObservation {
@@ -108,7 +110,7 @@ impl ControlFence {
             return Err(ExecutionError::ContextChanged);
         }
         s.in_flight = s.in_flight.checked_add(1).ok_or(ExecutionError::ContextChanged)?;
-        Ok(InFlight { fence: self.clone(), finished: false })
+        Ok(InFlight { fence: self.clone(), finished: false, exclusive: false })
     }
     /// An opaque raw bridge cannot share a device or provide per-command/contact receipts.
     pub fn start_exclusive(&self, lease: &ControlLease) -> Result<InFlight, ExecutionError> {
@@ -124,7 +126,7 @@ impl ControlFence {
         }
         s.contact = true;
         s.in_flight = 1;
-        Ok(InFlight { fence: self.clone(), finished: false })
+        Ok(InFlight { fence: self.clone(), finished: false, exclusive: true })
     }
     pub fn request_takeover(&self) -> Result<(), ExecutionError> {
         let mut s = self.0.lock().unwrap();
@@ -132,6 +134,7 @@ impl ControlFence {
             return Err(ExecutionError::ContextChanged);
         }
         s.advance()?;
+        s.human_takeover = true;
         s.phase = ControlPhase::Quiescing;
         s.settle();
         Ok(())
@@ -146,11 +149,13 @@ impl ControlFence {
             return Err(ExecutionError::ContextChanged);
         }
         s.advance()?;
+        s.human_takeover = false;
         s.phase = ControlPhase::Reobserving;
         Ok(())
     }
     /// Only trusted approval code may call this after checking executor stopped AND old contacts released.
-    /// A new observation is still required; this never retries unknown business input.
+    /// Actor recovery still requires a new observation; a pending takeover returns to HumanOwned.
+    /// This never retries unknown business input.
     pub fn reconcile(&self, generation: u64) -> Result<(), ExecutionError> {
         let mut s = self.0.lock().unwrap();
         if s.phase != ControlPhase::NeedsReconciliation || s.generation != generation || s.in_flight != 0 {
@@ -159,7 +164,7 @@ impl ControlFence {
         s.advance()?;
         s.unknown = false;
         s.contact = false;
-        s.phase = ControlPhase::Reobserving;
+        s.phase = if s.human_takeover { ControlPhase::HumanOwned } else { ControlPhase::Reobserving };
         Ok(())
     }
     pub fn observed(&self, generation: u64) -> bool {
@@ -220,9 +225,11 @@ impl ControlFence {
             return;
         }
         s.reconcile_on_observation = false;
-        if s.in_flight > 0 || s.contact || s.unknown {
+        if s.human_takeover {
+            s.settle();
+        } else if s.in_flight > 0 || s.contact || s.unknown {
             s.phase = ControlPhase::NeedsReconciliation;
-        } else if s.phase != ControlPhase::ActorOwned {
+        } else if s.phase == ControlPhase::ActorOwned {
             s.phase = ControlPhase::Reobserving;
         }
     }
@@ -233,7 +240,7 @@ impl ControlFence {
             return Err(ExecutionError::ContextChanged);
         }
         s.in_flight = 1;
-        Ok(InFlight { fence: self.clone(), finished: false })
+        Ok(InFlight { fence: self.clone(), finished: false, exclusive: false })
     }
     pub fn contact_held(&self) -> bool {
         self.0.lock().unwrap().contact
@@ -289,7 +296,7 @@ impl InFlight {
             s.revoked.cancel();
             s.revoked = CancelHandle::default();
         }
-        if release == ContactRelease::Released {
+        if release == ContactRelease::Released || (self.exclusive && release == ContactRelease::NotNeeded) {
             s.contact = false;
         }
         if release == ContactRelease::Held {

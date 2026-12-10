@@ -212,26 +212,29 @@ impl Daemon {
             return Err(Response::error(ictl_l10n::tr!(
                 "没有按下的手指,先发 down",
                 "No finger is down; send down first"
-            )));
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Preflight));
         };
-        // Register before a possibly delivered write, including one whose reply is lost.
-        g.dev.touch_updated = Some(Instant::now());
-        // Reuse the open session without another WDA screen-size lookup on every move.
-        let h = match g.tunnel.as_mut().and_then(|t| t.open_hid()) {
-            Some(h) => h,
-            None => match self.hid(g).await {
-                Ok(h) => h,
-                Err(message) => {
-                    g.dev.touch_rotation = None;
-                    return Err(Response::Error {
-                        message: message.into(),
-                        retry_as_gesture: phase == TouchPhase::Down,
-                        failure: None,
-                        error: None,
-                    });
-                }
-            },
-        };
+        let prepared = touch_prepared(async {
+            if g.tunnel.as_mut().and_then(|t| t.open_hid()).is_none() {
+                self.hid(g).await.map(|_| ()).map_err(|message| Response::Error {
+                    message: message.into(),
+                    retry_as_gesture: phase == TouchPhase::Down,
+                    failure: None,
+                    error: None,
+                })?;
+            }
+            Ok::<_, Response>(())
+        })
+        .await;
+        match prepared {
+            Ok(at) => g.dev.touch_updated = Some(at),
+            Err(error) => {
+                g.dev.touch_rotation = None;
+                return Err(error);
+            }
+        }
+        let h = g.tunnel.as_mut().and_then(|t| t.open_hid()).expect("HID prepared above");
         h.rotation = rot;
         let result = Box::pin(h.touch(contact, x, y)).await;
         g.hid_used = Some(Instant::now());
@@ -421,5 +424,28 @@ async fn wait_scrolled(w: &mut WdaClient<DeviceTransport>, vertical: bool) -> (S
         Ok((true, still, tree)) => (String::new(), Some((tree, still))),
         Ok((false, _, _)) => (settle::still_scrolling(), None),
         Err(_) => (String::new(), None),
+    }
+}
+
+// Keep preparation outside the active contact's watchdog window.
+async fn touch_prepared<E>(prepare: impl std::future::Future<Output = Result<(), E>>) -> Result<Instant, E> {
+    prepare.await?;
+    Ok(Instant::now())
+}
+
+#[cfg(test)]
+mod cold_open_tests {
+    use super::*;
+    #[tokio::test]
+    async fn p0a_cold_hid_open_starts_watchdog_after_preparation() {
+        let mut ready = None;
+        let stamp = touch_prepared(async {
+            tokio::task::yield_now().await;
+            ready = Some(Instant::now());
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap();
+        assert!(stamp >= ready.unwrap(), "cold open time must not age the live contact");
     }
 }

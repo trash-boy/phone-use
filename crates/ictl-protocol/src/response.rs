@@ -332,6 +332,14 @@ impl Response {
     /// For callers reporting a device action. Older daemons have no error classification.
     pub fn delivery(&self, req: &Request) -> Delivery {
         match self {
+            Self::Text { data: Some(Data::ScrollCollection { scrolls, .. }), .. } => {
+                if *scrolls == 0 {
+                    Delivery::NotSent
+                } else {
+                    Delivery::Sent
+                }
+            }
+            Self::Text { outcome: Some(Outcome { delivery: Some(delivery), .. }), .. } => *delivery,
             Self::Text { outcome: Some(o), .. } if matches!(req, Request::TapElement { .. }) && o.tapped_nothing => {
                 Delivery::NotSent
             }
@@ -343,6 +351,8 @@ impl Response {
             }
             Self::Text { .. } if req.reports_delivery() => Delivery::Sent,
             Self::Error { failure: Some(f), .. } => f.delivery,
+            Self::Error { error: Some(e), .. } => e.delivery,
+            _ if !req.is_device_action() => Delivery::NotSent,
             _ => Delivery::Unknown,
         }
     }

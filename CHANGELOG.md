@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix P0-A follow-up admission and unlock classification: retain each shared-read waiter’s manual/task admission until its own wait ends, validate admission before joining existing I/O, and preserve Unknown/Send for potentially partial implicit unlock failures, including notification context and the shared-core host adapter.
+
+- Fix P0-A control fencing: MCP waiter cancellation/timeouts retain human ownership; task revocation and reconciliation preserve pending human handoffs. Read-only gateway errors no longer reserve input, shared reads release stopped-task ownership, and fresh observations alone reconcile returned finite actions without reviving revoked grants.
+- Fix daemon WDA recovery: preserve transient-probe suppression, reset crash budgets after 60 seconds of continuous health, restart planned replacement installations without charging the budget, and keep unlock/automation-passcode prompts on bounded periodic retries. Restore iOS 27 HID fallback, prioritize touch release, start the watchdog after HID preparation, and send the release endpoint.
+- Track foreign-device work until its executor stops and classify GET/HEAD-only WDA bridges as no input. Add human-only `wda-retry --generation N` and `reconcile --generation N --executor-stopped --contact-released` CLI maintenance. Correct MCP delivery/preflight facts for reads, app/button actions, tap sequences, scroll collections and batches; equal-revision health heartbeats refresh freshness without changing business revisions.
+
 - Add X1 cross-platform interaction safety: audit all 36 requirement/route cells, bind awaited contact cleanup to its old gesture, keep release timeouts fenced across fresh observations, and reject ambiguous adjacent-snapshot identities/row merges. Share cancellation, late-receipt and lifecycle fixtures across native, WDA, daemon, Android/WASM, HDC and the browser; experiment defaults stay off. See [validation and remaining device checks](docs/design/x1-validation.md).
 
 - Fix U1 entity keys across chat messages, task steps, numeric MCP log sequences and fleet/feed lists. Scope and escape identities consistently, preserve folded cards when their first step changes, and extend DOM continuity regressions to reorder/append and cross-session ID reuse.

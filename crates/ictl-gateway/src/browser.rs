@@ -551,12 +551,12 @@ mod tests {
         c.handle_event(&event(json!({"type":"state","state":"pairing","message":"Tap Trust"}))).unwrap();
         let mut supervisor = Supervisor::default();
         supervisor.begin_launch(tokio::time::Instant::now());
-        supervisor.ready();
+        supervisor.ready(tokio::time::Instant::now());
         for phase in ["ready", "recovering", "ready"] {
             if phase == "recovering" {
                 supervisor.lost(tokio::time::Instant::now(), "runner exited");
             } else {
-                supervisor.ready();
+                supervisor.ready(tokio::time::Instant::now());
             }
             c.handle_event(&event(json!({"type":"health_updated","snapshot":supervisor.health(9)}))).unwrap();
             assert!(!c.snapshot()["ready"].as_bool().unwrap());
@@ -583,7 +583,7 @@ mod tests {
         let old_observation = fence.observation();
         let mut supervisor = Supervisor::default();
         supervisor.begin_launch(tokio::time::Instant::now());
-        supervisor.ready();
+        supervisor.ready(tokio::time::Instant::now());
         let ready = supervisor.health(9);
         c.handle_event(&event(json!({"type":"health_updated","snapshot":ready}))).unwrap();
         assert!(c.snapshot()["ready"].as_bool().unwrap());
@@ -603,7 +603,7 @@ mod tests {
         let state: Value = serde_json::from_str(status["text"].as_str().unwrap()).unwrap();
         assert_eq!(state["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"], "recovering");
         supervisor.begin_launch(tokio::time::Instant::now() + Duration::from_secs(1));
-        supervisor.ready();
+        supervisor.ready(tokio::time::Instant::now());
         c.handle_event(&event(json!({"type":"health_updated","snapshot":supervisor.health(9)}))).unwrap();
         assert_eq!(c.snapshot()["ready"], true);
         assert!(fence.lease(Owner::Actor).is_err(), "healthy does not reconcile old input");
