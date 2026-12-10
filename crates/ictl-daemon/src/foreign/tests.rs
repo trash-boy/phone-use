@@ -645,3 +645,74 @@ async fn fake_adb_frame_parser_rejects_noise_without_tcp() {
     writer.write_all(b"000ehost:devices-l").await.unwrap();
     assert_eq!(request(&mut reader).await.as_deref(), Some("host:devices-l"));
 }
+
+#[tokio::test]
+async fn p0a_cancelled_foreign_waiter_keeps_flight_until_executor_stops() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            struct Slow {
+                began: Arc<tokio::sync::Notify>,
+                end: Arc<tokio::sync::Notify>,
+            }
+            impl Executor for Slow {
+                async fn handle(&mut self, req: Request) -> Response {
+                    if matches!(req, Request::Status) {
+                        return Response::text("idle");
+                    }
+                    self.began.notify_one();
+                    self.end.notified().await;
+                    Response::text("stopped")
+                }
+                fn take_timing(&self) -> String {
+                    String::new()
+                }
+            }
+            let began = Arc::new(tokio::sync::Notify::new());
+            let end = Arc::new(tokio::sync::Notify::new());
+            let (a, b) = (began.clone(), end.clone());
+            let actor = Actor::spawn(move || Slow { began: a, end: b }).unwrap();
+            let (d, dir) = crate::core::tests::test_daemon("foreign-flight");
+            {
+                let mut g = d.inner.lock().await;
+                let id = "android:TEST";
+                g.foreign_selected = Some(id.into());
+                g.foreign.insert(
+                    id.into(),
+                    Device {
+                        identity: Identity {
+                            platform: "Android".into(),
+                            id: id.into(),
+                            name: "Test".into(),
+                            model: "Test".into(),
+                            state: "device".into(),
+                        },
+                        actor: Some(actor.clone()),
+                    },
+                );
+                d.tasks.device_is(Some(id));
+                d.publish(&g);
+            }
+            let (gone, rx) = oneshot::channel();
+            let request = {
+                let d = d.clone();
+                tokio::task::spawn_local(async move {
+                    d.handle(
+                        Request::Tap { x: 1., y: 2., count: 1 },
+                        Instant::now(),
+                        CallCtx { gone: Some(rx), ..Default::default() },
+                    )
+                    .await
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(2), began.notified()).await.unwrap();
+            gone.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), request).await.unwrap().unwrap();
+            assert_eq!(d.tasks.fence.snapshot().in_flight, 1, "thread still owns the executor");
+            assert!(d.tasks.fence.reconcile(d.tasks.fence.snapshot().generation).is_err());
+            end.notify_one();
+            actor.handle_leased(Request::Status, None).await;
+            assert_eq!(d.tasks.fence.snapshot().in_flight, 0);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+}

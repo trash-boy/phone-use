@@ -181,25 +181,19 @@ impl McpActivity {
             .fence()
             .reconcile(generation)
             .map_err(|_| ApiError::new(409, "Stale reconciliation or executor still in flight"))?;
-        if let Some(mut pending) = s.takeover.take()
-            && let Some(tx) = pending.responder.take()
-        {
-            let _ =
-                tx.send(TakeoverResolution { approved: false, note: "Reconciled; take a fresh observation".into() });
-        }
         s.revision += 1;
-        Ok(json!({ "state": "reobserving", "generation": self.1.fence().snapshot().generation }))
+        Ok(
+            json!({ "state": if s.takeover.is_some() { "human_owned" } else { "reobserving" }, "generation": self.1.fence().snapshot().generation }),
+        )
     }
 
     pub async fn cancel_takeover(&self, id: &str) {
         let mut s = self.0.lock().await;
         if s.takeover.as_ref().is_some_and(|t| t.id == id) {
-            // A disappearing waiter cannot release an in-flight/unknown barrier.
-            if self.1.fence().return_control().is_err() {
-                return;
+            // Only detach the MCP waiter. Human ownership survives timeout/cancellation.
+            if let Some(pending) = s.takeover.as_mut() {
+                pending.responder = None;
             }
-            s.takeover = None;
-            s.revision += 1;
         }
     }
 
@@ -251,5 +245,31 @@ mod handoff_tests {
         let current = activity.observation_generation().await;
         activity.observed(current).await;
         assert!(activity.action_blocked().await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod waiter_regressions {
+    use super::*;
+    use ictl_execution_core::control::{ContactRelease, ControlPhase, Owner};
+    use ictl_protocol::Delivery;
+
+    #[tokio::test]
+    async fn cancelled_mcp_waiter_preserves_human_takeover_and_approval() {
+        for inflight in [false, true] {
+            let a = McpActivity::default();
+            let flight = inflight.then(|| a.1.fence().start(&a.1.fence().lease(Owner::Actor).unwrap()).unwrap());
+            let (id, wait) = a.request_takeover("Inspect".into()).await.unwrap();
+            drop(wait);
+            a.cancel_takeover(&id).await;
+            assert_eq!(a.snapshot().await["takeover"]["id"], id);
+            if let Some(flight) = flight {
+                flight.finish(Delivery::Sent, ContactRelease::Released);
+            }
+            assert_eq!(a.1.fence().snapshot().phase, ControlPhase::HumanOwned);
+            assert!(!a.1.fence().observation().observed());
+            a.resolve_takeover(&id, true, "done").await.unwrap();
+            assert!(a.1.fence().observation().observed());
+        }
     }
 }

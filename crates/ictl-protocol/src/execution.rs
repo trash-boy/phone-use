@@ -118,11 +118,18 @@ impl HealthSnapshot {
     /// A connection pins its epoch; reconnect must establish a new full snapshot explicitly.
     pub fn accept_full(&mut self, incoming: Self) -> bool {
         if incoming.device_epoch != self.device_epoch
-            || incoming.revision <= self.revision
+            || incoming.revision < self.revision
             || incoming.capabilities.device_epoch != incoming.device_epoch
             || incoming.capabilities.revision < self.capabilities.revision
         {
             return false;
+        }
+        if incoming.revision == self.revision {
+            let mut business = incoming.clone();
+            business.capabilities.observed_at = self.capabilities.observed_at;
+            if business != *self {
+                return false;
+            }
         }
         *self = incoming;
         true
@@ -288,7 +295,7 @@ mod tests {
         next.revision = 2;
         next.capabilities.revision = 2;
         assert!(health.accept_full(next.clone()));
-        assert!(!health.accept_full(next.clone()));
+        assert!(health.accept_full(next.clone()));
         next.revision = 1;
         assert!(!health.accept_full(next.clone()));
         next.device_epoch = 1;
@@ -362,5 +369,20 @@ impl ExecutionResponse {
             None
         };
         Self { response, operation_id: trace.operation_id.clone(), trace, delivery, error }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_regressions {
+    use super::*;
+    #[test]
+    fn p0a_equal_revision_heartbeat_refreshes_time_but_rejects_mutation() {
+        let mut h = HealthSnapshot::default();
+        let mut next = h.clone();
+        next.capabilities.observed_at = 2000;
+        assert!(h.accept_full(next.clone()));
+        assert_eq!(h.capabilities.observed_at, 2000);
+        next.device = Availability::Available;
+        assert!(!h.accept_full(next));
     }
 }

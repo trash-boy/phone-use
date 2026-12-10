@@ -189,6 +189,7 @@ impl Task {
         use ictl_execution_core::control::ControlPhase;
         matches!(self.fence.snapshot().phase, ControlPhase::Reobserving | ControlPhase::NeedsReconciliation)
     }
+    #[cfg(test)]
     pub(crate) fn observed_generation(&self, generation: u64) {
         self.fence.observed(generation);
     }
@@ -452,7 +453,12 @@ impl Task {
                 self.fence
                     .reconcile(self.fence.snapshot().generation)
                     .map_err(|_| "Executor still in flight or no reconciliation pending".to_owned())?;
-                self.set_status(&mut st, Status::Running);
+                let status = if self.fence.snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned {
+                    Status::Takeover
+                } else {
+                    Status::Running
+                };
+                self.set_status(&mut st, status);
             }
             ("confirm", Status::Waiting | Status::Takeover) => match st.confirm.take() {
                 Some((waiting, tx)) if step.is_none_or(|s| s == waiting) => {

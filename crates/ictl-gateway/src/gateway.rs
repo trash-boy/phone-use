@@ -529,13 +529,17 @@ impl Session {
         }
     }
     /// Queues a job, or joins an identical shared read that has not finished yet.
-    /// Returns the sender that will carry the result.
-    async fn enqueue(&self, mut job: Job) -> Result<JobResult> {
+    /// Shared I/O belongs to the session; each waiter retains its own admission until it stops waiting.
+    async fn enqueue(&self, mut job: Job) -> Result<(JobResult, Option<crate::control::Admission>)> {
         let Some(key) = job.request.shared_key() else {
             let result = job.result.clone();
             self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
-            return Ok(result);
+            return Ok((result, None));
         };
+        if job.admission.as_ref().is_some_and(|a| !a.valid(&self.control)) {
+            return Err(ApiError::new(409, "Read admission revoked"));
+        }
+        let waiter_admission = job.admission.take();
         let mut shared = self.shared_reads.lock().await;
         if let Some(existing) = shared.get(&key)
             && existing.result.borrow().is_none()
@@ -548,7 +552,7 @@ impl Session {
                 );
             }
             links.push(job.trace.context.clone());
-            return Ok(existing.result.clone());
+            return Ok((existing.result.clone(), waiter_admission));
         }
         // A shared read outlives any one waiter's cancellation; each waiter still stops waiting on its own.
         job.cancel = self.cancel.clone();
@@ -557,7 +561,7 @@ impl Session {
         links.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(job.trace.context.clone());
         self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
         shared.insert(key, SharedRead { result: result.clone(), links });
-        Ok(result)
+        Ok((result, waiter_admission))
     }
     pub async fn run_command(&self, input: Value, cancel: CancellationToken) -> Result<Value> {
         self.run_command_at(
@@ -644,15 +648,24 @@ impl Session {
         }
         let typed: ictl_protocol::Request =
             serde_json::from_value(request.clone()).map_err(|_| ApiError::new(400, "Invalid command"))?;
+        if mcp_changes_device(&typed)
+            && !human_authorized
+            && self.control.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned
+        {
+            return Err(ApiError::new(
+                403,
+                "Human control credentials required; execution token cannot act as the human owner",
+            ));
+        }
         let deadline = typed.requires_control().then_some(deadline);
         let fingerprint = request.to_string();
         let mut commands = self.commands.lock().await;
         let trace = crate::mcp::CallTrace::capture();
-        let (receiver, trace) = if let Some(entry) = commands.cached.get(request_id) {
+        let (receiver, trace, _admission) = if let Some(entry) = commands.cached.get(request_id) {
             if entry.fingerprint != fingerprint {
                 return Err(ApiError::new(409, "requestId already used for another command"));
             }
-            (entry.result.subscribe(), entry.trace.clone())
+            (entry.result.subscribe(), entry.trace.clone(), None)
         } else {
             if commands.used.contains(request_id) {
                 return Err(ApiError::new(409, "requestId result expired; command cannot be replayed"));
@@ -677,7 +690,7 @@ impl Session {
             } else {
                 None
             };
-            let sender = self
+            let (sender, waiter_admission) = self
                 .enqueue(Job {
                     links: Default::default(),
                     trace: trace.clone(),
@@ -695,7 +708,7 @@ impl Session {
             commands
                 .cached
                 .insert(request_id.to_owned(), CachedCommand { fingerprint, result: sender, trace: trace.clone() });
-            (receiver, trace)
+            (receiver, trace, waiter_admission)
         };
         drop(commands);
         self.wait_result(receiver, cancel).await.map(|mut output| {
@@ -740,7 +753,6 @@ impl Session {
             return Ok(ictl_protocol::Response::error(message)
                 .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight));
         }
-        let observation_generation = self.mcp_activity.observation_generation().await;
         let entered = Instant::now();
         let deadline = req
             .requires_control()
@@ -764,7 +776,7 @@ impl Session {
         }
         let request_value =
             serde_json::to_value(&fresh_request).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
-        let receiver = self
+        let (sender, _admission) = self
             .enqueue(Job {
                 links: Default::default(),
                 trace: crate::mcp::CallTrace::capture(),
@@ -775,19 +787,11 @@ impl Session {
                 deadline,
                 admission,
             })
-            .await?
-            .subscribe();
+            .await?;
+        let receiver = sender.subscribe();
         let output = self.wait_result(receiver, cancel).await?;
         let resp: ictl_protocol::Response = serde_json::from_value(output.value.clone())
             .map_err(|_| ApiError::unavailable("Invalid device response"))?;
-        if matches!(
-            (req, &resp),
-            (ictl_protocol::Request::Screenshot { .. }, ictl_protocol::Response::Image { .. })
-                | (ictl_protocol::Request::ListElements { .. }, ictl_protocol::Response::Text { .. })
-                | (ictl_protocol::Request::Observe { .. }, ictl_protocol::Response::Text { .. })
-        ) {
-            self.mcp_activity.observed(observation_generation).await;
-        }
         if matches!(req, ictl_protocol::Request::Screenshot { region: None })
             && let ictl_protocol::Response::Image { jpeg_base64, caption, .. } = &resp
         {
@@ -834,7 +838,7 @@ impl Session {
             Some(task) => self.control.task_read(task)?,
             None => self.manual_admission()?,
         });
-        let receiver = self
+        let (sender, _admission) = self
             .enqueue(Job {
                 links: Default::default(),
                 trace: crate::mcp::CallTrace::capture(),
@@ -845,8 +849,8 @@ impl Session {
                 deadline: Some(deadline),
                 admission,
             })
-            .await?
-            .subscribe();
+            .await?;
+        let receiver = sender.subscribe();
         self.wait_result(receiver, cancel).await
     }
     // During a task, display its latest real observation without touching the device.
@@ -876,7 +880,7 @@ impl Session {
             Err(error) if error.status == 409 => return Ok(self.cached_preview().await),
             Err(error) => return Err(error),
         };
-        let receiver = self
+        let (sender, _admission) = self
             .enqueue(Job {
                 links: Default::default(),
                 trace: crate::mcp::CallTrace::capture(),
@@ -887,8 +891,8 @@ impl Session {
                 deadline: Some(deadline),
                 admission,
             })
-            .await?
-            .subscribe();
+            .await?;
+        let receiver = sender.subscribe();
         self.wait_result(receiver, self.cancel.clone()).await.map(|output| output.value)
     }
     /// The latest captured frame's image bytes, capturing first under the same
@@ -1068,14 +1072,13 @@ impl Session {
         lease: Option<ictl_execution_core::control::ControlLease>,
     ) -> Result<Output> {
         self.check_deadline(deadline, entered, "gateway_queue")?;
-        use ictl_execution_core::control::ContactRelease;
         let typed = match &request {
             JobRequest::Command(value, _) => serde_json::from_value::<ictl_protocol::Request>(value.clone()).ok(),
             _ => None,
         };
         let changes = typed.as_ref().is_some_and(mcp_changes_device);
         let lease = lease.filter(|_| typed.as_ref().is_none_or(ictl_protocol::Request::requires_control));
-        let flight = match lease.as_ref() {
+        let flight = match lease.as_ref().filter(|_| changes) {
             Some(lease) => self.control.fence().start(lease).ok(),
             None => None,
         };
@@ -1101,19 +1104,11 @@ impl Session {
         let result = self.execute_inner(request, cancel, deadline, entered, lease).await;
         if let Some(flight) = flight
             && let Ok(output) = &result
+            && let Some(typed) = &typed
+            && let Ok(response) = serde_json::from_value::<ictl_protocol::Response>(output.value.clone())
         {
-            if changes {
-                if let Some(typed) = &typed
-                    && let Ok(response) = serde_json::from_value::<ictl_protocol::Response>(output.value.clone())
-                {
-                    let (delivery, release) = ictl_execution_core::control::response_facts(typed, &response);
-                    flight.finish(delivery, release);
-                }
-            } else if output.value["kind"] != "error" || output.value["failure"]["delivery"] == "not_sent" {
-                flight.finish(ictl_protocol::Delivery::NotSent, ContactRelease::NotNeeded);
-            } else {
-                flight.finish(ictl_protocol::Delivery::Unknown, ContactRelease::Unknown);
-            }
+            let (delivery, release) = ictl_execution_core::control::response_facts(typed, &response);
+            flight.finish(delivery, release);
         }
         let fresh = typed.as_ref().is_none_or(|req| {
             matches!(
@@ -1172,7 +1167,9 @@ impl Session {
         };
         self.check_deadline(deadline, entered, "gateway_ready")?;
         let controller = controller?;
-        let input_lease = if matches!(&request, JobRequest::Command(_, true))
+        let changes = matches!(&request, JobRequest::Command(value, _) if
+            serde_json::from_value::<ictl_protocol::Request>(value.clone()).is_ok_and(|req| mcp_changes_device(&req)));
+        let input_lease = if !changes
             && self.control.fence().snapshot().phase != ictl_execution_core::control::ControlPhase::ActorOwned
         {
             None
@@ -1761,15 +1758,6 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     let command_route = matches!((&method, route), (&Method::POST, ["command"]));
     let human_authorized = equal(&token, &s.approval_token);
     let browser_approval = (approval_route || command_route) && equal(&token, &s.approval_token);
-    if command_route
-        && !human_authorized
-        && s.control.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::HumanOwned
-    {
-        return Err(ApiError::new(
-            403,
-            "Human control credentials required; execution token cannot act as the human owner",
-        ));
-    }
     if approval_route && !admin_access && !browser_approval {
         return Err(ApiError::new(
             403,
@@ -1997,11 +1985,11 @@ pub(crate) fn coordinate_mapping(image: &Value) -> Value {
 }
 
 #[cfg(test)]
-mod boundary_tests {
+pub(crate) mod boundary_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    async fn fixture() -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
+    pub(crate) async fn fixture() -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
         fixture_with_input(false, false).await
     }
     async fn fixture_with_input(

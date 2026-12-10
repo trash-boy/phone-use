@@ -79,6 +79,12 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
 pub fn to_result(r: Response) -> CallToolResult {
     match r {
         Response::Text { text, data, outcome } => {
+            let scroll_delivery = match &data {
+                Some(protocol::Data::ScrollCollection { scrolls, .. }) => {
+                    Some(if *scrolls == 0 { Delivery::NotSent } else { Delivery::Sent })
+                }
+                _ => None,
+            };
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if outcome.is_some_and(|o| o.system_fixed_hold) {
                 result.structured_content.get_or_insert_with(|| json!({}))["system_fixed_hold"] = json!(true);
@@ -86,7 +92,7 @@ pub fn to_result(r: Response) -> CallToolResult {
             if let Some(side) = outcome.and_then(|o| o.side_effect_delivery) {
                 result.structured_content.get_or_insert_with(|| json!({}))["side_effect_delivery"] = json!(side);
             }
-            if let Some(delivery) = outcome.and_then(|o| o.delivery) {
+            if let Some(delivery) = scroll_delivery.or_else(|| outcome.and_then(|o| o.delivery)) {
                 result.structured_content.get_or_insert_with(|| json!({}))["delivery"] = json!(delivery);
             }
             if let Some(settle) = outcome.and_then(|o| o.settle) {
@@ -130,7 +136,21 @@ pub fn to_result(r: Response) -> CallToolResult {
 
 /// Tools that expose delivery of their primary tap, gesture, or text input.
 pub fn reports_input(name: &str) -> bool {
-    matches!(name, "iphone_tap" | "iphone_tap_element" | "iphone_type_text" | "iphone_swipe" | "iphone_long_press")
+    matches!(
+        name,
+        "iphone_tap"
+            | "iphone_tap_element"
+            | "iphone_type_text"
+            | "iphone_swipe"
+            | "iphone_long_press"
+            | "iphone_press_button"
+            | "iphone_launch_app"
+            | "iphone_terminate_app"
+            | "iphone_open_url"
+            | "iphone_select_device"
+            | "iphone_scroll_collect"
+            | "iphone_batch"
+    )
 }
 
 pub(crate) fn input_error(
@@ -140,9 +160,7 @@ pub(crate) fn input_error(
     stage: Option<FailureStage>,
 ) -> CallToolResult {
     let mut message = message.into();
-    if !reports_input(name) {
-        return to_result(Response::error(message));
-    }
+    let delivery = if reports_input(name) { delivery } else { Delivery::NotSent };
     if delivery == Delivery::Unknown {
         message += ictl_l10n::tr!(
             "。输入可能已送达，请先查看屏幕再决定下一步。",
@@ -197,7 +215,10 @@ where
     Fut: std::future::Future<Output = Response>,
 {
     if matches!(req, Request::ScrollCollect(_)) || !req.is_device_action() {
-        return to_result(resp);
+        let delivery = resp.delivery(req);
+        let mut result = to_result(resp);
+        result.structured_content.get_or_insert_with(|| json!({}))["delivery"] = json!(delivery);
+        return result;
     }
     let input = (req.reports_delivery() || resp.failure_stage().is_some()).then(|| InputResult {
         delivery: resp.delivery(req),
@@ -366,6 +387,37 @@ where
     result
 }
 
+/// Delivery of the executed prefix, including a failed step; waits alone send no input.
+pub struct BatchDelivery {
+    delivery: Delivery,
+    stage: Option<FailureStage>,
+}
+impl Default for BatchDelivery {
+    fn default() -> Self {
+        Self { delivery: Delivery::NotSent, stage: None }
+    }
+}
+impl BatchDelivery {
+    pub fn record(&mut self, req: &Request, response: &Response) {
+        self.delivery = match (self.delivery, response.delivery(req)) {
+            (Delivery::Unknown, _) | (_, Delivery::Unknown) => Delivery::Unknown,
+            (Delivery::Sent, _) | (_, Delivery::Sent) => Delivery::Sent,
+            _ => Delivery::NotSent,
+        };
+        if let Some(stage) = response.failure_stage() {
+            self.stage = Some(stage);
+        }
+    }
+    pub fn finish(self, mut result: CallToolResult) -> CallToolResult {
+        let data = result.structured_content.get_or_insert_with(|| json!({}));
+        data["delivery"] = json!(self.delivery);
+        if let Some(stage) = self.stage {
+            data["stage"] = json!(stage);
+        }
+        result
+    }
+}
+
 /// Append correlation and delivery without replacing existing structured result fields.
 pub fn with_execution_result(
     mut result: CallToolResult,
@@ -380,13 +432,18 @@ pub fn with_execution_result(
     data["trace"] = json!(trace);
     // A read/tool success is not evidence that input was delivered.
     let delivery =
-        data.get("delivery").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(Delivery::Unknown);
+        data.get("delivery").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(Delivery::NotSent);
     data["delivery"] = json!(delivery);
     if result.is_error == Some(true) && data.get("error").is_none() {
         let stage =
             data.get("stage").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(FailureStage::Reply);
         data["error"] = json!(protocol::ExecutionError::new(
-            code.unwrap_or(protocol::ErrorCode::OperationNeedsReconciliation),
+            code.unwrap_or(if delivery == Delivery::NotSent {
+                // No input was sent. A missing legacy error code is not a reconciliation fact.
+                protocol::ErrorCode::Internal
+            } else {
+                protocol::ErrorCode::OperationNeedsReconciliation
+            }),
             delivery,
             stage,
             trace.clone()
@@ -400,4 +457,71 @@ pub fn contract_error_result(error: &contract::ToolContractError, trace: &protoc
     result.structured_content =
         Some(json!({"delivery":"not_sent","stage":"preflight","error":error.envelope(trace.clone())}));
     with_execution_result(result, trace, Some(error.code))
+}
+
+#[cfg(test)]
+mod p0a_tests {
+    use super::*;
+    #[test]
+    fn p0a_preflight_metadata_survives_all_tool_names() {
+        for name in [
+            "iphone_press_button",
+            "iphone_launch_app",
+            "iphone_terminate_app",
+            "iphone_open_url",
+            "iphone_select_device",
+            "iphone_scroll_collect",
+            "iphone_batch",
+            "iphone_screenshot",
+            "iphone_wait_for",
+        ] {
+            let result = with_execution_result(
+                input_error("denied", name, Delivery::NotSent, Some(FailureStage::Preflight)),
+                &Default::default(),
+                None,
+            );
+            let data = result.structured_content.unwrap();
+            assert_eq!(data["delivery"], "not_sent", "{name}");
+            assert_eq!(data["error"]["stage"], "preflight", "{name}");
+            assert_ne!(data["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{name}");
+        }
+    }
+    #[tokio::test]
+    async fn p0a_read_results_report_no_primary_input() {
+        for response in [Response::text("read"), Response::error("timeout")] {
+            let result = finish_response(
+                &Request::Status,
+                response,
+                ThenOpts { then: Then::None, settle_ms: 0, settle_auto: false },
+                false,
+                None,
+                |_| async { unreachable!() },
+            )
+            .await;
+            let result = with_execution_result(result, &Default::default(), None);
+            assert_eq!(result.structured_content.unwrap()["delivery"], "not_sent");
+        }
+    }
+    #[test]
+    fn p0a_action_delivery_includes_sequences_buttons_apps_and_zero_scrolls() {
+        for value in [
+            json!({"op":"tap_sequence","points":[[1,2]]}),
+            json!({"op":"press_button","button":"home"}),
+            json!({"op":"launch_app","app":"com.test"}),
+            json!({"op":"terminate_app","app":"com.test"}),
+            json!({"op":"open_url","url":"https://example.com"}),
+            json!({"op":"select_device","device":"test"}),
+        ] {
+            let req: Request = serde_json::from_value(value).unwrap();
+            assert_eq!(Response::text("ok").delivery(&req), Delivery::Sent, "{req:?}");
+        }
+        let req: Request = serde_json::from_value(
+            json!({"op":"scroll_collect","down":true,"max_scrolls":1,"filter":"","until":"","limit":10}),
+        )
+        .unwrap();
+        for n in [0, 1] {
+            let response: Response = serde_json::from_value(json!({"kind":"text","text":"ok","data":{"type":"scroll_collection","stop_reason":"max_scrolls","scrolls":n,"rows":[],"matched":null}})).unwrap();
+            assert_eq!(response.delivery(&req), if n == 0 { Delivery::NotSent } else { Delivery::Sent });
+        }
+    }
 }

@@ -440,7 +440,12 @@ impl Daemon {
                 None => Waited::after(&tree, sel, disappeared),
             };
             if t0.elapsed() >= timeout {
-                return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why).into());
+                let message = wait_timeout(&desc, !selector.is_empty(), timeout, why);
+                return Err(if g.dev.unlocked.is_some() {
+                    Error::readback(message)
+                } else {
+                    Error::preflight(message)
+                });
             }
             if !may_continue() {
                 return Err(super::observe::wait_interrupted(&desc, t0.elapsed()));

@@ -72,6 +72,7 @@ struct Services<'a> {
     input: InputContext,
     unlocked: bool,
     polling: bool,
+    unlock_failure: Option<Response>,
 }
 impl Daemon {
     pub(super) async fn dispatch_ios_core(
@@ -98,7 +99,7 @@ impl Daemon {
         };
         let mut core = std::mem::take(&mut g.dev.ios_core);
         core.enabled = true;
-        let mut host = Services { scope, g, core, input, unlocked: false, polling: false };
+        let mut host = Services { scope, g, core, input, unlocked: false, polling: false, unlock_failure: None };
         host.core.settle = None;
         let result = {
             let run = host.run(req);
@@ -123,7 +124,10 @@ impl Daemon {
         if host.g.dev.ios_connection_generation != host.scope.connection_generation {
             host.core.invalidate();
         }
-        let response = host.input.finish(result);
+        // The host's unlock may have sent input outside the shared operation's primary tracker.
+        // Preserve its classified failure instead of replacing it with a generic readback failure.
+        let response = host.unlock_failure.take().unwrap_or(result);
+        let response = host.input.finish(response);
         let response = if host.core.release_unknown {
             ictl_execution_core::control::release_unknown_response(response)
         } else {
@@ -301,7 +305,15 @@ impl Host for Services<'_> {
             if !self.unlocked && !matches!(self.scope.request, Request::Settle { .. }) {
                 // Unlock may itself send passcode input and must finish its own cleanup, not be dropped on cancel.
                 self.scope.recheck(self.g).await?;
-                self.scope.d.ensure_unlocked(self.g).await.map_err(error)?;
+                if let Err(cause) = self.scope.d.ensure_unlocked(self.g).await {
+                    let failure = error(cause.to_string());
+                    let response = cause.response();
+                    if response.delivery(self.scope.request) != Delivery::NotSent {
+                        self.input.unknown();
+                    }
+                    self.unlock_failure = Some(response);
+                    return Err(failure);
+                }
                 self.unlocked = true;
             }
             cx.checkpoint()

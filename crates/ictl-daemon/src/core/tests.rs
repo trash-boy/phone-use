@@ -785,7 +785,7 @@ async fn supervisor_cached_ready_expires_without_a_new_probe() {
     {
         let mut g = d.inner.lock().await;
         g.device = Some(ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
-        g.wda_supervisor.ready();
+        g.wda_supervisor.ready(tokio::time::Instant::now());
         g.wda_checked_at = Some(tokio::time::Instant::now());
         g.state = DeviceState::Ready;
         d.publish(&g);
@@ -804,5 +804,53 @@ async fn supervisor_cached_ready_expires_without_a_new_probe() {
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value["health"]["device"], "stale");
     assert_eq!(value["state"]["state"], "wda_starting");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn p0a_revoked_input_scope_still_admits_touch_up_cleanup() {
+    use ictl_execution_core::control::{InputScope, Owner};
+    let (d, dir) = test_daemon("revoked-up");
+    let scope = InputScope::local(d.tasks.fence.lease(Owner::Actor).unwrap());
+    d.tasks.fence.revoke();
+    let lock = Mutex::new(());
+    let up = Request::Touch { phase: crate::protocol::TouchPhase::Up, x: 1., y: 2. };
+    scope
+        .run(async {
+            let mut at = Instant::now();
+            let mut gone = None;
+            assert!(
+                d.lock_admitted(&lock, &up, &crate::tasks::Admission::Free, &mut at, &mut gone, false).await.is_ok()
+            );
+        })
+        .await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn p0a_wda_barrier_preserves_ios27_hid_fallback_and_up_on_every_ios() {
+    let (mut d, dir) = test_daemon("hid-fallback");
+    Arc::get_mut(&mut d).unwrap().cfg.ios_backend = crate::config::IosBackend::Wda;
+    let mut g = d.inner.lock().await;
+    g.wda_supervisor.needs_human("WDA unavailable");
+    let up = Request::Touch { phase: crate::protocol::TouchPhase::Up, x: 1., y: 2. };
+    assert!(!d.wda_blocks_input(&g, &up));
+    for version in ["26.0", "27.0"] {
+        g.info = Some(ictl_device::DeviceInfo {
+            udid: "TEST".into(),
+            name: "iPhone".into(),
+            product_type: "iPhone".into(),
+            product_version: version.into(),
+        });
+        for value in [
+            serde_json::json!({"op":"tap","x":1,"y":2}),
+            serde_json::json!({"op":"long_press","x":1,"y":2,"seconds":0.5}),
+            serde_json::json!({"op":"swipe","from":[1,2],"to":[3,4],"seconds":0.5}),
+            serde_json::json!({"op":"press_button","button":"home"}),
+        ] {
+            let req = serde_json::from_value(value).unwrap();
+            assert_eq!(d.wda_blocks_input(&g, &req), version == "26.0", "{req:?}");
+        }
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

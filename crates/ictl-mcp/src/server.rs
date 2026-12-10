@@ -222,7 +222,7 @@ impl McpServer {
         };
         // then 只对操作类工具有意义；看界面的工具本身就是返回界面
         // A single input and its readbacks must all apply to the same device. Tasks already pin theirs.
-        let udid = if req.reports_delivery() && !protocol::in_task() {
+        let udid = if req.reports_delivery() && !matches!(req, Request::SelectDevice { .. }) && !protocol::in_task() {
             match self.controlled_udid().await {
                 Ok(id) => Some(id),
                 Err((message, stage)) => {
@@ -319,6 +319,7 @@ impl McpServer {
         let total = steps.len();
         // 每一步都要求还是开始时控制的那台：自动选设备时拔掉它会改控另一台，剩下的步骤不能落到那台上
         let udid = self.controlled_udid().await.ok();
+        let mut delivery = BatchDelivery::default();
         let mut lines = Vec::new();
         // 最后一步是不是需要查弹窗的操作
         let mut check = false;
@@ -329,39 +330,46 @@ impl McpServer {
                     tokio::time::sleep(d).await;
                     lines.push(ictl_l10n::trf!("{n}. wait → 等了 {} 秒", "{n}. wait → waited {} s", d.as_secs_f64()));
                 }
-                Step::Request { tool, req } => match self.call_on(&req, udid.as_deref()).await {
-                    // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
-                    Response::Text { text, outcome, .. } if tool == "iphone_tap_element" && tap_missed(outcome) => {
-                        lines.push(format!("{n}. {tool} → {text}"));
-                        if n < total {
-                            lines.push(ictl_l10n::trf!(
-                                "第 {n} 步没点到,后面 {} 步没有执行",
-                                "Step {n} tapped nothing, the remaining {} step(s) didn't run",
-                                total - n
-                            ));
+                Step::Request { tool, req } => {
+                    let response = self.call_on(&req, udid.as_deref()).await;
+                    delivery.record(&req, &response);
+                    match response {
+                        // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
+                        Response::Text { text, outcome, .. } if tool == "iphone_tap_element" && tap_missed(outcome) => {
+                            lines.push(format!("{n}. {tool} → {text}"));
+                            if n < total {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步没点到,后面 {} 步没有执行",
+                                    "Step {n} tapped nothing, the remaining {} step(s) didn't run",
+                                    total - n
+                                ));
+                            }
+                            return delivery.finish(self.finish(lines.join("\n"), true, then, false, true, None).await);
                         }
-                        return self.finish(lines.join("\n"), true, then, false, true, None).await;
-                    }
-                    Response::Text { text, outcome, .. } => {
-                        check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
-                        lines.push(format!("{n}. {tool} → {text}"));
-                    }
-                    Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
-                    Response::Error { message, .. } => {
-                        lines.push(ictl_l10n::trf!("{n}. {tool} → 出错:{message}", "{n}. {tool} → error: {message}"));
-                        if n < total {
-                            lines.push(ictl_l10n::trf!(
-                                "第 {n} 步出错,后面 {} 步没有执行",
-                                "Step {n} failed, the remaining {} step(s) didn't run",
-                                total - n
-                            ));
+                        Response::Text { text, outcome, .. } => {
+                            check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
+                            lines.push(format!("{n}. {tool} → {text}"));
                         }
-                        return self.finish(lines.join("\n"), true, then, true, true, None).await;
+                        Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
+                        Response::Error { message, .. } => {
+                            lines.push(ictl_l10n::trf!(
+                                "{n}. {tool} → 出错:{message}",
+                                "{n}. {tool} → error: {message}"
+                            ));
+                            if n < total {
+                                lines.push(ictl_l10n::trf!(
+                                    "第 {n} 步出错,后面 {} 步没有执行",
+                                    "Step {n} failed, the remaining {} step(s) didn't run",
+                                    total - n
+                                ));
+                            }
+                            return delivery.finish(self.finish(lines.join("\n"), true, then, true, true, None).await);
+                        }
                     }
-                },
+                }
             }
         }
-        self.finish(lines.join("\n"), false, then, check, true, None).await
+        delivery.finish(self.finish(lines.join("\n"), false, then, check, true, None).await)
     }
 }
 

@@ -269,9 +269,6 @@ impl HidSession {
     /// point (the first one touches down, later ones move it), false lifts it there. iOS works out taps, long presses
     /// and the speed of a swipe from these samples and their timing, the same way as from a real finger
     pub async fn touch(&mut self, contact: bool, x: f64, y: f64) -> Result<()> {
-        if !contact {
-            return self.release_current_contact().await;
-        }
         if contact {
             ictl_execution_core::control::input_boundary()?;
         }
@@ -536,5 +533,37 @@ mod tests {
         assert_eq!(Button::parse("volume_up"), Some(Button::VolumeUp));
         assert_eq!(Button::parse("home"), Some(Button::Home));
         assert_eq!(Button::parse("foo"), None);
+    }
+}
+
+#[cfg(test)]
+mod p0a_release_tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    #[tokio::test]
+    async fn p0a_touch_up_sends_mapped_endpoint_and_clears_contact() {
+        let (wire, mut peer) = tokio::io::duplex(65536);
+        let (other, _other_peer) = tokio::io::duplex(65536);
+        let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(wire) as Box<dyn ReadWrite>).await.unwrap();
+        let xpc2 = idevice::xpc::RemoteXpcClient::new(Box::new(other) as Box<dyn ReadWrite>).await.unwrap();
+        let mut hid = HidSession {
+            screen: ScreenSize { width: 430., height: 932. },
+            rotation: Rotation::Portrait,
+            contact: Some((10, 20)),
+            stream: None,
+            max_bitrate: 0,
+            touch: UniversalHidServiceClient::new(xpc),
+            indigo: IndigoHidClient::new(xpc2),
+        };
+        hid.touch(false, 215., 466.).await.unwrap();
+        assert_eq!(hid.contact, None);
+        drop(hid);
+        let mut bytes = vec![];
+        peer.read_to_end(&mut bytes).await.unwrap();
+        let report =
+            idevice::core_device::hid::build_touchscreen_report(TOUCHSCREEN_STATE_RELEASE, 32768, 32768, Some(0));
+        // Timestamp varies; the report prefix contains the contact state and coordinates.
+        let suffix = &report[..44];
+        assert!(bytes.windows(suffix.len()).any(|b| b == suffix), "Up must use the pointer endpoint");
     }
 }

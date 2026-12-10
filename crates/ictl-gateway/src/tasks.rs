@@ -912,7 +912,10 @@ impl TaskDevice for SessionDevice {
             .controller
             .get()
             .ok_or_else(|| ApiError::unavailable("Native control transport is not ready"))?;
-        if controller.snapshot()["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "failed" {
+        if matches!(
+            controller.snapshot()["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(),
+            Some("failed" | "needs_human" | "stopped")
+        ) {
             return Err(ApiError::unavailable("WDA supervisor Failed; human Retry required"));
         }
         let daemon = controller.request(json!({"op":"daemon"}), Duration::from_secs(3), cancel).await;
@@ -1601,7 +1604,12 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 json!({"kind":"error","message":rejected_message(&error)})
             }
             Err(error) if ios && recoverable_wda_error(&error.message) => {
-                json!({"kind":"error","message":error.message})
+                let mut result = json!({"kind":"error","message":error.message});
+                if let Some(execution) = error.execution {
+                    result["failure"] = json!({"delivery":execution.delivery,"stage":execution.stage});
+                    result["error"] = json!(execution);
+                }
+                result
             }
             Err(error) => return Err(error),
         };
@@ -1615,7 +1623,8 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         let failed = result["kind"] == "error";
         let recoverable = failed && ios && recoverable_wda_error(result["message"].as_str().unwrap_or(""));
         let missed = action["tool"] == "iphone_tap_element" && missed;
-        let state = if recoverable {
+        let not_sent = result["failure"]["delivery"] == "not_sent";
+        let state = if recoverable && !not_sent {
             StepState::Uncertain
         } else if rejected {
             StepState::Rejected
@@ -1670,7 +1679,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         if failed {
             if recoverable {
                 self.next_observation = Some(self.recover().await?);
-                if needs_confirmation || request["op"] == "type_text" {
+                if !not_sent && (needs_confirmation || request["op"] == "type_text") {
                     return Err(ApiError::unavailable(
                         "设备已恢复，但上一步操作结果不确定。请先核对手机上的实际结果，再重新开始任务。",
                     ));

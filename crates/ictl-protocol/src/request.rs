@@ -436,6 +436,13 @@ impl Request {
                 | Self::ReplaceText { .. }
                 | Self::Swipe { .. }
                 | Self::LongPress { .. }
+                | Self::TapSequence { .. }
+                | Self::PressButton { .. }
+                | Self::LaunchApp { .. }
+                | Self::TerminateApp { .. }
+                | Self::OpenUrl { .. }
+                | Self::SelectDevice { .. }
+                | Self::ScrollCollect(_)
         )
     }
 

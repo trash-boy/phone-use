@@ -299,7 +299,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         match r {
             Ok(()) => {
                 self.state = State::Ready;
-                self.supervisor.ready();
+                self.supervisor.ready(ictl_rt::time::Instant::now());
                 self.stop_watch();
                 *lock(&self.automation) = AutomationState::default();
             }
@@ -489,7 +489,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.checked_at = Some(Instant::now());
             match self.probe().await {
                 Ok(()) if !self.client.stalled() => {
-                    self.supervisor.ready();
+                    self.supervisor.ready(ictl_rt::time::Instant::now());
                     return;
                 }
                 Ok(()) => self.lost(WdaProblem::Stuck, "WDA stalled".into()),
@@ -518,7 +518,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             let deadline = self.restart_deadline.expect("launch has a bounded probe deadline");
             match ictl_rt::time::timeout_at(deadline, self.probe()).await {
                 Ok(Ok(())) => {
-                    self.supervisor.ready();
+                    self.supervisor.ready(ictl_rt::time::Instant::now());
                     self.state = State::Ready;
                     self.checked_at = Some(Instant::now());
                     self.stop_watch();

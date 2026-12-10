@@ -641,7 +641,7 @@ impl GatewayMcp {
             biased;
             _ = cancel.cancelled() => {
                 session.mcp_activity.cancel_takeover(&takeover_id).await;
-                Err("Human takeover cancelled by MCP client".to_owned())
+                Err("MCP wait cancelled; human control is retained".to_owned())
             }
             _ = session.cancel.cancelled() => {
                 session.mcp_activity.cancel_takeover(&takeover_id).await;
@@ -652,7 +652,7 @@ impl GatewayMcp {
                 Ok(Err(_)) => Err("Human takeover ended unexpectedly".to_owned()),
                 Err(_) => {
                     session.mcp_activity.cancel_takeover(&takeover_id).await;
-                    Err(format!("Timed out after {timeout_secs:.0}s waiting for human takeover"))
+                    Err(format!("Timed out after {timeout_secs:.0}s waiting for human takeover; human control is retained"))
                 }
             }
         };
@@ -732,6 +732,17 @@ impl GatewayMcp {
     }
 
     async fn handle_select_device(&self, args: &Map<String, Value>) -> CallToolResult {
+        let mut result = self.select_device_result(args).await;
+        let failed = result.is_error == Some(true);
+        let data = result.structured_content.get_or_insert_with(|| json!({}));
+        data["delivery"] = json!(if failed { ictl_protocol::Delivery::NotSent } else { ictl_protocol::Delivery::Sent });
+        if failed {
+            data["stage"] = json!(ictl_protocol::FailureStage::Preflight);
+        }
+        result
+    }
+
+    async fn select_device_result(&self, args: &Map<String, Value>) -> CallToolResult {
         let Target::Pool { gateway, selected } = &self.target else {
             return to_result(Response::error("Switching devices is only available on /mcp"));
         };
@@ -871,6 +882,7 @@ impl GatewayMcp {
                 return to_result(Response::error(format!("Step {}: {e}", i + 1)));
             }
         }
+        let mut delivery = ictl_mcp::BatchDelivery::default();
         let mut lines = Vec::with_capacity(steps.len());
         let mut failed = false;
         let mut last_outcome = None;
@@ -895,31 +907,35 @@ impl GatewayMcp {
                         }
                     }
                 }
-                Step::Request { tool, req } => match self.dispatch(session, req, cancel.clone()).await {
-                    Response::Text { text, outcome, .. } => {
-                        lines.push(format!("{n}. {tool}: {text}"));
-                        last_outcome = outcome;
-                        if tap_missed(outcome) {
+                Step::Request { tool, req } => {
+                    let response = self.dispatch(session, req, cancel.clone()).await;
+                    delivery.record(req, &response);
+                    match response {
+                        Response::Text { text, outcome, .. } => {
+                            lines.push(format!("{n}. {tool}: {text}"));
+                            last_outcome = outcome;
+                            if tap_missed(outcome) {
+                                failed = true;
+                                break;
+                            }
+                        }
+                        Response::Image { caption, .. } => {
+                            lines.push(format!("{n}. {tool}: {caption}"));
+                            last_outcome = None;
+                        }
+                        Response::Error { message, .. } => {
+                            lines.push(format!("{n}. {tool} failed: {message}"));
                             failed = true;
                             break;
                         }
                     }
-                    Response::Image { caption, .. } => {
-                        lines.push(format!("{n}. {tool}: {caption}"));
-                        last_outcome = None;
-                    }
-                    Response::Error { message, .. } => {
-                        lines.push(format!("{n}. {tool} failed: {message}"));
-                        failed = true;
-                        break;
-                    }
-                },
+                }
             }
         }
         let check =
             !failed && session.device.platform == Platform::Ios && !last_outcome.is_some_and(|o| o.alert_reported);
         let settle = !failed && !tap_missed(last_outcome);
-        self.finish(session, lines.join("\n"), failed, then, check, settle, cancel).await
+        delivery.finish(self.finish(session, lines.join("\n"), failed, then, check, settle, cancel).await)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1090,7 +1106,9 @@ mod tests {
         let resp = Response::text_data("Collected", Default::default(), Some(data.clone()));
         let opts = ThenOpts { then: Then::None, settle_ms: 0, settle_auto: true };
         let remote = mcp.finish_response(&session, &scan, resp.clone(), opts, CancellationToken::new()).await;
-        assert_eq!(remote.structured_content, Some(json!(data)));
+        let mut expected = json!(data);
+        expected["delivery"] = json!("sent");
+        assert_eq!(remote.structured_content, Some(expected));
         assert_eq!(serde_json::to_value(remote).unwrap(), serde_json::to_value(ictl_mcp::to_result(resp)).unwrap());
         assert!(seen.lock().await.is_empty());
         gateway.close().await;
@@ -1122,7 +1140,7 @@ mod tests {
         assert_eq!(frame.kind, relay::REQUEST);
         let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
         let route = format!("/api/sessions/{}/takeover/{id}/resume", session.id);
-        for (auth, status) in [(token.as_str(), 403), (ADMIN_TOKEN, 409)] {
+        for (auth, status) in [(token.as_str(), 403), (ADMIN_TOKEN, 200)] {
             assert_eq!(
                 http_call(
                     &g,
@@ -1150,17 +1168,9 @@ mod tests {
             .unwrap();
         assert_eq!(old.await.unwrap().0, 200);
         assert_eq!(
-            http_call(
-                &g,
-                Method::POST,
-                &route,
-                &[("Authorization", &format!("Bearer {ADMIN_TOKEN}")), ("Content-Type", "application/json")],
-                r#"{"approved":true}"#
-            )
-            .await
-            .0,
-            200,
-            "return only after the old executor actually stopped"
+            session.control.fence().snapshot().phase,
+            ictl_execution_core::control::ControlPhase::Reobserving,
+            "the read begun before handback must not restore AI control"
         );
         while let Ok(frame) = rx.try_recv() {
             assert_eq!(frame.kind, relay::CANCEL);
@@ -1873,6 +1883,53 @@ mod tests {
         assert_eq!(cancel_resp["result"]["isError"], true);
         assert!(cancel_resp["result"]["content"][0]["text"].as_str().unwrap().contains("不支付"), "{cancel_resp}");
 
+        g.close().await;
+    }
+}
+
+#[cfg(test)]
+mod p0a_batch_tests {
+    use super::*;
+    #[tokio::test]
+    async fn p0a_batch_reports_aggregate_delivery_including_wait_only() {
+        let (g, s, _, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let handler = GatewayMcp { target: Target::Pinned(Arc::downgrade(&s)) };
+        for (steps, expected) in
+            [(json!([{"tool":"wait","seconds":0}]), "not_sent"), (json!([{"tool":"iphone_tap","x":1,"y":2}]), "sent")]
+        {
+            let args = json!({"steps":steps});
+            let result = handler
+                .handle_batch(
+                    &s,
+                    args.as_object().unwrap(),
+                    ThenOpts { then: Then::None, settle_ms: 0, settle_auto: false },
+                    s.cancel.clone(),
+                )
+                .await;
+            assert_eq!(result.structured_content.unwrap_or_default()["delivery"], expected);
+        }
+        g.close().await;
+    }
+}
+
+#[cfg(test)]
+mod p0a_selection_tests {
+    use super::*;
+    #[tokio::test]
+    async fn p0a_pool_selection_reports_sent_and_rejection_is_preflight_not_sent() {
+        let (g, s, sent, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let handler = GatewayMcp { target: Target::Pool { gateway: Arc::downgrade(&g), selected: Default::default() } };
+        for device in [s.device.serial_number.as_str(), "auto"] {
+            let args = json!({"device":device});
+            let result = handler.handle_select_device(args.as_object().unwrap()).await;
+            assert_eq!(result.structured_content.unwrap_or_default()["delivery"], "sent");
+        }
+        let args = json!({"device":"missing"});
+        let result = handler.handle_select_device(args.as_object().unwrap()).await;
+        let data = result.structured_content.unwrap_or_default();
+        assert_eq!(data["delivery"], "not_sent");
+        assert_eq!(data["stage"], "preflight");
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
         g.close().await;
     }
 }

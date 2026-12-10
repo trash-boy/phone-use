@@ -100,6 +100,13 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         if let Some(r) = self.tasks.handle(&req, ctx.task.as_deref(), ctx.peer, &mut ctx.gone).await {
+            if matches!(&req, Request::TaskControl { action, .. } if matches!(action.as_str(), "handback" | "reconcile"))
+                && !matches!(r, Response::Error { .. })
+            {
+                let mut g = self.inner.lock().await;
+                g.elements_cache = None;
+                g.dev.ios_core.invalidate();
+            }
             return r;
         }
         // while a task runs, only it acts on the phone (or the user, after taking over): see `crate::tasks`
@@ -140,7 +147,9 @@ impl Daemon {
             _ => None,
         };
         let t0 = Instant::now();
-        let looks = crate::tasks::observes(&req);
+        let looks =
+            crate::tasks::observes(&req) && !matches!(req, Request::ListElements { max_age_ms, .. } if max_age_ms > 0);
+        let observation = self.tasks.fence.observation();
         let _active = crate::diagnostics::Diagnostics::active(
             &self.diagnostics,
             ctx.diagnostic_id.unwrap_or(0),
@@ -198,9 +207,11 @@ impl Daemon {
             InputScope::read_only()
         };
         let check = req.clone();
-        let resp = input_scope
-            .run(Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved)))
-            .await;
+        let (resp, flight) = crate::foreign::track_flight(
+            flight,
+            input_scope.run(Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved))),
+        )
+        .await;
         if let Some(flight) = flight {
             let implicit_unknown = check.requires_control()
                 && matches!(resp, Response::Error { .. })
@@ -215,15 +226,18 @@ impl Daemon {
         if let Some((t, step)) = auto {
             self.tasks.auto_step_done(&t, step, &resp, t0.elapsed().as_millis() as u64);
         }
-        if looks && !matches!(resp, Response::Error { .. }) {
-            self.tasks.fence.observed(generation);
+        if self.tasks.fence.snapshot().phase == ictl_execution_core::control::ControlPhase::NeedsReconciliation {
+            let mut g = self.inner.lock().await;
+            g.elements_cache = None;
+            g.dev.ios_core.invalidate();
         }
-        // the agent has seen the screen only once its look succeeded
-        if let crate::tasks::Admission::Actor(t) = &admission
-            && looks
-            && !matches!(resp, Response::Error { .. })
-        {
-            t.observed_generation(generation);
+        let valid_observation = match &resp {
+            Response::Image { jpeg_base64, .. } => !jpeg_base64.is_empty(),
+            Response::Text { text, .. } => !text.is_empty(),
+            Response::Error { .. } => false,
+        };
+        if looks && valid_observation {
+            observation.observed();
         }
         resp
     }
@@ -247,7 +261,9 @@ impl Daemon {
             let waiting = counted.then(|| Waiting::new(self));
             let g = acquire(lock, gone).await?;
             drop(waiting);
-            if ictl_execution_core::control::InputScope::current().is_some_and(|scope| scope.revoked()) {
+            if !matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. })
+                && ictl_execution_core::control::InputScope::current().is_some_and(|scope| scope.revoked())
+            {
                 return Err(Response::error("Control revoked while queued; input not sent")
                     .with_failure(Delivery::NotSent, FailureStage::Preflight));
             }
@@ -716,6 +732,10 @@ impl Daemon {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
         }
+        if self.tasks.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::ActorOwned {
+            g.elements_cache = None;
+            g.dev.ios_core.text_readback = None;
+        }
         let view = ctx.expect_view.as_deref();
         // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
@@ -730,14 +750,7 @@ impl Daemon {
         if g.wda.as_ref().is_some_and(|w| w.stalled()) {
             self.restart_stalled_wda(g).await;
         }
-        if g.foreign_selected.is_none()
-            && !self.native(g)
-            && req.is_device_action()
-            && !matches!(
-                g.wda_supervisor.phase(),
-                ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
-            )
-        {
+        if self.wda_blocks_input(g, &req) {
             return Response::error(format!(
                 "WDA unavailable ({}): input not sent; wait for Ready and observe again",
                 g.wda_supervisor.phase().as_str()
@@ -828,6 +841,30 @@ impl Daemon {
         response
     }
 
+    pub(super) fn wda_blocks_input(&self, g: &Inner, req: &Request) -> bool {
+        let cleanup = matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. });
+        let hid_fallback = hid_supported(g.info.as_ref())
+            && matches!(
+                req,
+                Request::Tap { .. }
+                    | Request::TapSequence { .. }
+                    | Request::LongPress { .. }
+                    | Request::Swipe { .. }
+                    | Request::PressButton { .. }
+                    | Request::Touch { .. }
+                    | Request::TypeText { .. }
+            );
+        g.foreign_selected.is_none()
+            && !self.native(g)
+            && req.is_device_action()
+            && !cleanup
+            && !hid_fallback
+            && !matches!(
+                g.wda_supervisor.phase(),
+                ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
+            )
+    }
+
     async fn dispatch(
         &self,
         g: &mut Inner,
@@ -902,7 +939,7 @@ impl Daemon {
             }
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
             Request::Screenshot { region } => {
-                let r = self.screenshot(g, region).await.unwrap_or_else(Response::error);
+                let r = self.screenshot(g, region).await.unwrap_or_else(crate::error::Error::response);
                 return with_unlock_note(r, g.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self

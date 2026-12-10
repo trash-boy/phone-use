@@ -52,6 +52,7 @@ impl Daemon {
         }
         if g.dev.ios_core.enabled
             && !keep_locked
+            && !max_age.is_zero()
             && let Some((at, tree)) = g.dev.ios_core.text_readback.as_ref()
             && at.elapsed() < Duration::from_secs(1)
         {
@@ -227,6 +228,7 @@ impl Daemon {
     ) -> crate::error::Result<String> {
         self.ensure_unlocked(g).await?;
         let t0 = Instant::now();
+        let unlocked = g.dev.unlocked.is_some();
         let w = match self.route(g) {
             Route::Wda(w) => w,
             Route::Native => {
@@ -257,7 +259,8 @@ impl Daemon {
                     None => Waited::after(&tree, sel, disappeared),
                 };
                 if t0.elapsed() >= timeout {
-                    return Err(wait_timeout(&desc, !selector.is_empty(), timeout, why).into());
+                    let message = wait_timeout(&desc, !selector.is_empty(), timeout, why);
+                    return Err(if unlocked { Error::readback(message) } else { Error::preflight(message) });
                 }
                 if !may_continue() {
                     return Err(wait_interrupted(&desc, t0.elapsed()));

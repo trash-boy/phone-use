@@ -23,7 +23,12 @@ impl std::fmt::Debug for Provider {
     }
 }
 impl IdeviceProvider for Provider {
-    fn connect(&self, _: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+    fn connect(&self, port: u16) -> Pin<Box<dyn Future<Output = Result<Idevice, IdeviceError>> + Send>> {
+        if port != 8100 {
+            return Box::pin(async {
+                Err(IdeviceError::UnexpectedResponse("No lockdown service in WDA fixture".into()))
+            });
+        }
         let (client, mut peer) = tokio::io::duplex(65536);
         let phone = self.0.clone();
         tokio::spawn(async move {
@@ -934,7 +939,7 @@ async fn m4_native_text_readback_reuses_then_tree_and_expires_on_rollback_or_fre
     g.dev.ios_core.enabled = true;
     g.dev.ios_core.text_readback = Some((Instant::now(), tree.clone()));
     let before = w.count("GET", "/source");
-    let (text, _) = d.list_elements(&mut g, "Cached", 50, Duration::ZERO, false).await.unwrap();
+    let (text, _) = d.list_elements(&mut g, "Cached", 50, Duration::from_millis(1000), false).await.unwrap();
     assert!(text.contains("Cached text field"));
     assert_eq!(w.count("GET", "/source"), before);
     // Readback reuse belongs to the new path; off, expired, and keep_locked reads use the old route.
@@ -979,5 +984,117 @@ async fn m4_text_control_characters_and_focus_loss_follow_m3_rejection() {
         drop(g);
         drop(d);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0a_fresh_daemon_observation_reconciles_returned_unknown_and_ignores_cache() {
+    for age in [1000, 0] {
+        let (d, dir) = test_daemon("fresh-fence");
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
+        let lease = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+        d.tasks
+            .fence
+            .start(&lease)
+            .unwrap()
+            .finish(Delivery::Unknown, ictl_execution_core::control::ContactRelease::Released);
+        drop(g);
+        let req = Request::ListElements { filter: String::new(), limit: 20, max_age_ms: age, keep_locked: false };
+        let response = d.handle(req, Instant::now(), Default::default()).await;
+        assert!(matches!(response, Response::Text { .. }), "{response:?}");
+        assert_eq!(
+            d.tasks.fence.snapshot().phase,
+            if age == 0 {
+                ictl_execution_core::control::ControlPhase::ActorOwned
+            } else {
+                ictl_execution_core::control::ControlPhase::NeedsReconciliation
+            }
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0a_zero_age_elements_bypass_text_readback_cache() {
+    let (d, dir) = test_daemon("zero-age-cache");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    g.dev.ios_core.enabled = true;
+    w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "OLD-CACHE", 50)]))));
+    let old = g.wda.as_mut().unwrap().tree().await.unwrap();
+    w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "NEW", 50)]))));
+    g.dev.ios_core.text_readback = Some((Instant::now(), old));
+    let before = w.count("GET", "/source");
+    let (text, _) = d.list_elements(&mut g, "", 20, Duration::ZERO, false).await.unwrap();
+    assert!(!text.contains("OLD-CACHE"));
+    assert_eq!(w.count("GET", "/source"), before + 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0a_wait_timeout_without_unlock_and_missing_app_are_preflight_not_sent() {
+    let (d, dir) = test_daemon("readonly-preflight");
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
+    let req = Request::WaitFor { text: "MISSING".into(), timeout_ms: 1, selector: Default::default() };
+    let error = d
+        .wait_for(&mut g, "MISSING", &Default::default(), Duration::ZERO, false, &mut || true)
+        .await
+        .unwrap_err()
+        .response();
+    assert_eq!(error.delivery(&req), Delivery::NotSent);
+    assert_eq!(error.failure_stage(), Some(FailureStage::Preflight));
+    for system in [false, true] {
+        g.dev.apps.insert(system, vec![]);
+    }
+    // A fresh empty app list is enough to prove that the name doesn't resolve.
+    let error = d.resolve_app(&mut g, "Missing App").await.unwrap_err().response();
+    assert_eq!(error.delivery(&Request::LaunchApp { app: "Missing App".into() }), Delivery::NotSent);
+    assert_eq!(error.failure_stage(), Some(FailureStage::Preflight));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_implicit_unlock_keeps_screenshot_and_wait_for_behind_reconciliation_fence() {
+    for request in [
+        Request::Screenshot { region: None },
+        Request::WaitFor { text: "MISSING".into(), timeout_ms: 30000, selector: Default::default() },
+    ] {
+        for partial in [false, true] {
+            let (d, dir) = test_daemon("failed-implicit-unlock");
+            let lock = Arc::new(FakeLockScreen::new("1234"));
+            {
+                let mut g = d.inner.lock().await;
+                connect(&d, &mut g, Phone::Locked(lock.clone()), false).await;
+                if partial {
+                    d.cfg.write_passcode("M4", "9999").unwrap();
+                }
+            }
+            let old = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+            let response = d.handle(request.clone(), Instant::now(), Default::default()).await;
+            assert_eq!(lock.state().digits_typed > 0, partial, "fixture must distinguish rejection from actual input");
+            assert_eq!(
+                response.delivery(&request),
+                if partial { Delivery::Unknown } else { Delivery::NotSent },
+                "{response:?}"
+            );
+            assert_eq!(
+                response.failure_stage(),
+                Some(if partial { FailureStage::Send } else { FailureStage::Preflight })
+            );
+            assert_eq!(
+                d.tasks.fence.snapshot().phase,
+                if partial {
+                    ictl_execution_core::control::ControlPhase::NeedsReconciliation
+                } else {
+                    ictl_execution_core::control::ControlPhase::ActorOwned
+                }
+            );
+            assert_eq!(d.tasks.fence.snapshot().in_flight, 0);
+            assert_eq!(old.check().is_err(), partial);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

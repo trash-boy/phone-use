@@ -237,6 +237,21 @@ impl Daemon {
             "reason":s.reason(), "retryInMs":s.due().map(|at| at.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64)})
     }
 
+    pub(crate) fn wda_replaced(&self, g: &mut Inner) {
+        g.wda_supervisor.replaced();
+        self.tasks.fence.backend_lost();
+        g.dev.ios_core.invalidate();
+        g.elements_cache = None;
+        g.swiped_tree = None;
+        g.swiped_snap = None;
+    }
+
+    pub(crate) fn health_loss(&self, g: &mut Inner, confirmed: bool) {
+        if confirmed {
+            self.wda_lost(g, "WDA health probe failed");
+        }
+    }
+
     pub(crate) fn wda_lost(&self, g: &mut Inner, reason: &str) {
         let before = g.wda_supervisor.revision();
         g.wda_supervisor.lost(tokio::time::Instant::now(), reason);
@@ -413,7 +428,7 @@ impl Daemon {
             }
             StartOutcome::NeedsUnlock => {
                 // 不退避的话，紧接着的 online() 会立刻重新启动，状态被改回「正在启动」，用户看不到要解锁
-                g.wda_supervisor.needs_human("Unlock the phone, then Retry WDA");
+                g.wda_supervisor.prompt(tokio::time::Instant::now(), "Unlock the phone; WDA will retry automatically");
                 self.set_state(g, DeviceState::NeedsUnlock);
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
@@ -428,7 +443,10 @@ impl Daemon {
                 );
             }
             StartOutcome::Wda(WdaError::NeedsAutomationPin) => {
-                g.wda_supervisor.needs_human("Enter the Enable UI Automation passcode, then Retry WDA");
+                g.wda_supervisor.prompt(
+                    tokio::time::Instant::now(),
+                    "Enter the Enable UI Automation passcode; WDA will retry automatically",
+                );
                 self.set_state(g, DeviceState::NeedsAutomationPin);
                 self.notify(g, Event::NeedsAutomationPin);
             }
@@ -536,7 +554,7 @@ mod supervisor_tests {
                 g.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
                 let start = tokio::time::Instant::now();
                 assert!(g.wda_supervisor.begin_launch(start));
-                g.wda_supervisor.ready();
+                g.wda_supervisor.ready(tokio::time::Instant::now());
                 let epoch = g.dev.ios_core.text_epoch();
                 let old_grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
                 d.wda_lost(&mut g, "runner exited");
@@ -592,5 +610,92 @@ mod supervisor_tests {
                 std::fs::remove_dir_all(dir).unwrap();
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod p0a_prompt_tests {
+    use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn p0a_unlock_and_automation_pin_keep_periodic_launch_without_crash_budget() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for pin in [false, true] {
+                    let (d, dir) = crate::core::tests::test_daemon("prompt-retry");
+                    let mut g = d.inner.lock().await;
+                    for _ in 0..5 {
+                        assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                        g.starting = Some(tokio::task::spawn_local(async move {
+                            if pin {
+                                StartOutcome::Wda(WdaError::NeedsAutomationPin)
+                            } else {
+                                StartOutcome::NeedsUnlock
+                            }
+                        }));
+                        tokio::task::yield_now().await;
+                        d.poll_start(&mut g).await;
+                        assert_eq!(g.wda_supervisor.phase(), Phase::NeedsHuman);
+                        assert_eq!(g.wda_supervisor.attempts(), 0);
+                        assert!(g.wda_supervisor.due().is_some(), "prompt state must schedule another launch");
+                        assert_eq!(
+                            g.wda_supervisor.due().unwrap().saturating_duration_since(tokio::time::Instant::now()),
+                            Duration::from_secs(5)
+                        );
+                        tokio::time::advance(Duration::from_secs(5)).await;
+                    }
+                    std::fs::remove_dir_all(dir).unwrap();
+                }
+            })
+            .await;
+    }
+}
+
+#[cfg(test)]
+mod p0a_policy_tests {
+    use super::*;
+    use ictl_execution_core::{
+        control::{ControlPhase, Owner},
+        wda_supervisor::Supervisor,
+    };
+    #[tokio::test]
+    async fn p0a_transient_health_miss_keeps_grants_and_restart_budget() {
+        let (d, dir) = crate::core::tests::test_daemon("health-miss-fence");
+        let mut g = d.inner.lock().await;
+        g.wda_supervisor.ready(tokio::time::Instant::now());
+        let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
+        let revision = g.wda_supervisor.revision();
+        d.health_loss(&mut g, false);
+        assert_eq!(g.wda_supervisor.revision(), revision);
+        assert!(lease.check().is_ok());
+        d.health_loss(&mut g, true);
+        assert!(lease.check().is_err());
+        assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn p0a_planned_install_restarts_from_failed_or_human_without_charging_budget() {
+        let (d, dir) = crate::core::tests::test_daemon("planned-install");
+        let mut g = d.inner.lock().await;
+        for failed in [false, true] {
+            g.wda_supervisor = Supervisor::default();
+            let now = tokio::time::Instant::now();
+            g.wda_supervisor.ready(now);
+            if failed {
+                for seconds in [1, 2, 4] {
+                    g.wda_supervisor.lost(now, "crash");
+                    g.wda_supervisor.begin_launch(now + Duration::from_secs(seconds));
+                    g.wda_supervisor.ready(now);
+                }
+                g.wda_supervisor.lost(now, "crash");
+                assert_eq!(g.wda_supervisor.phase(), Phase::Failed);
+            } else {
+                g.wda_supervisor.needs_human("certificate");
+            }
+            d.wda_replaced(&mut g);
+            assert_eq!(g.wda_supervisor.phase(), Phase::Missing);
+            assert_eq!(g.wda_supervisor.attempts(), 0);
+            assert!(g.wda_supervisor.begin_launch(now));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
