@@ -94,3 +94,39 @@ mod continuity_tests {
         assert_eq!(ordered_devices(&[old], vec![new.clone()]), vec![new]);
     }
 }
+
+pub(crate) fn selected_sessions(
+    devices: &[serde_json::Value],
+    selected: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    devices
+        .iter()
+        .filter(|d| d["ready"] == true && selected.contains(&device_key(d)))
+        .filter_map(|d| d["id"].as_str().map(str::to_owned))
+        .collect()
+}
+pub(crate) fn needs_device_frame(device: &serde_json::Value, downloaded: Option<(&str, u64)>) -> bool {
+    let downloaded = downloaded.filter(|(session, _)| device["id"].as_str() == Some(*session)).map(|(_, r)| r);
+    needs_frame(device["frameRevision"].as_u64(), downloaded)
+}
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn p2_fleet_selection_resolves_stable_device_to_current_ready_session() {
+        let old = json!({"id":"s1","deviceId":"d1","platform":"ios","ready":true});
+        let selected = std::collections::HashSet::from([device_key(&old)]);
+        let new = json!({"id":"s2","deviceId":"d1","platform":"ios","ready":true});
+        assert_eq!(selected_sessions(std::slice::from_ref(&new), &selected), vec!["s2"]);
+        let mut unavailable = new;
+        unavailable["ready"] = json!(false);
+        assert!(selected_sessions(&[unavailable], &selected).is_empty());
+    }
+    #[test]
+    fn p2_reconnected_device_keeps_old_frame_and_fetches_new_revision_epoch() {
+        let device = json!({"id":"s2","deviceId":"d1","frameRevision":1});
+        assert!(needs_device_frame(&device, Some(("s1", 9))));
+        assert!(!needs_device_frame(&device, Some(("s2", 1))));
+    }
+}

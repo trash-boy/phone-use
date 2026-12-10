@@ -112,9 +112,10 @@ pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, St
     Ok(protocol::ElementSelector { kind: (!kind.is_empty()).then_some(kind), id: (!id.is_empty()).then_some(id), mode })
 }
 
-pub(crate) fn legacy_to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
+pub(crate) fn parse_legacy_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
     let a = Args(args);
-    Ok(match name {
+    check_args(name, args, &[], true)?;
+    let request = match name {
         "iphone_status" => Request::Status,
         "iphone_screenshot" => {
             let r = [a.opt_f("x")?, a.opt_f("y")?, a.opt_f("width")?, a.opt_f("height")?];
@@ -237,13 +238,25 @@ pub(crate) fn legacy_to_request(name: &str, args: &Map<String, Value>) -> Result
                 }
             }
         }
-        other => return Err(ictl_l10n::trf!("未知工具 {other}", "unknown tool {other}")),
-    })
+        _ => return Err(ictl_l10n::tr!("未知工具", "unknown tool").into()),
+    };
+    Ok(request)
+}
+
+pub(crate) fn legacy_to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
+    let request = parse_legacy_request(name, args)?;
+    contract::validate_request(
+        &request,
+        &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(request)
 }
 
 /// Compatibility API; the default path is the shared contract.
 pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
     if contract::legacy_parser_enabled() {
+        parse_then(args)?;
         return legacy_to_request(name, args);
     }
     contract::convert_tool_call(
@@ -273,6 +286,21 @@ pub struct ThenOpts {
 
 pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
     let a = Args(args);
+    if let Some(value) = a.get("then_filter") {
+        let filter = value.as_str().ok_or("Invalid then_filter")?;
+        if filter.contains('\0') || filter.chars().count() > protocol::tools::MAX_TEXT {
+            return Err("Invalid then_filter".into());
+        }
+    }
+    if let Some(value) = a.get("then_region") {
+        let xs: Option<Vec<f64>> = value.as_array().and_then(|arr| arr.iter().map(number).collect());
+        let Some([x, y, w, h]) = xs.as_deref() else {
+            return Err("Invalid then_region".into());
+        };
+        Request::Screenshot { region: Some((*x, *y, *w, *h)) }
+            .validate(protocol::ArgPolicy::Compatible)
+            .map_err(|_| "Invalid then_region")?;
+    }
     let then = match a.s_or("then", "none")?.as_str() {
         "none" | "" => Then::None,
         "elements" => Then::Elements(a.s_or("then_filter", "")?),
@@ -294,11 +322,12 @@ pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
                 };
             Then::Screenshot(region)
         }
-        other => {
-            return Err(ictl_l10n::trf!(
-                "then 只能是 none / elements / screenshot,不是 {other}",
-                "then must be none / elements / screenshot, not {other}"
-            ));
+        _ => {
+            return Err(ictl_l10n::tr!(
+                "then 只能是 none / elements / screenshot",
+                "then must be none / elements / screenshot"
+            )
+            .into());
         }
     };
     let secs = a.f_or("then_settle", THEN_SETTLE_MS as f64 / 1000.0)?;
@@ -338,20 +367,17 @@ pub fn check_args(tool: &str, args: &Map<String, Value>, extra: &[&str], then: b
     let Some(names) = ARG_NAMES.get(tool) else { return Ok(()) };
     let then_names = ["then", "then_filter", "then_region", "then_settle"];
     let takes = |k: &str| (names.iter().any(|n| n == k) && (then || !then_names.contains(&k))) || extra.contains(&k);
-    let mut unknown: Vec<&str> = args.keys().map(String::as_str).filter(|k| !takes(k)).collect();
+    let unknown: Vec<&str> = args.keys().map(String::as_str).filter(|k| !takes(k)).collect();
     if unknown.is_empty() {
         return Ok(());
     }
-    unknown.sort_unstable();
     let mut known: Vec<&str> =
         names.iter().map(String::as_str).filter(|k| takes(k)).chain(extra.iter().copied()).collect();
     known.sort_unstable();
     known.dedup();
     let sep = ictl_l10n::tr!("、", ", ");
     let known = if known.is_empty() { ictl_l10n::tr!("(无)", "(none)").to_owned() } else { known.join(sep) };
-    Err(ictl_l10n::trf!(
-        "{tool} 没有参数 {},什么都没做;它的参数:{known}",
-        "{tool} has no argument {}, nothing was done; its arguments: {known}",
-        unknown.join(sep)
-    ))
+    // `then` is a catalog field; arbitrary misspellings/unknown keys may themselves be secrets.
+    let field = if unknown.iter().any(|k| then_names.contains(k)) { ": then" } else { "" };
+    Err(format!("Unsupported tool parameter{field}; allowed arguments: {known}"))
 }

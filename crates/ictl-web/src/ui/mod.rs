@@ -38,6 +38,12 @@ use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
 #[wasm_bindgen(module = "/src/ui/continuity.mjs")]
 extern "C" {
+    #[wasm_bindgen(js_name = readAccessToken)]
+    fn read_access_token() -> String;
+    #[wasm_bindgen(js_name = saveAccessToken)]
+    fn save_access_token(token: &str, remember: bool);
+    #[wasm_bindgen(js_name = clearAccessToken)]
+    fn clear_access_token();
     #[wasm_bindgen(js_name = startContinuity)]
     fn start_continuity();
     #[wasm_bindgen(js_name = setPrincipal)]
@@ -50,16 +56,20 @@ extern "C" {
     fn fade_frame(image: &JsValue);
 }
 
-fn watch_principal(token: RwSignal<String>, d: Option<session::DeviceSession>) {
+fn watch_principal(token: RwSignal<String>, c: Option<Console>) {
     Effect::new(move |_| {
-        let token = token.get();
-        let pending = set_principal(&token);
+        let current = token.get();
+        if let Some(c) = c {
+            untrack(|| c.reset_principal());
+        }
+        let pending = set_principal(&current);
         spawn_local(async move {
             if resolved(pending.into()).await.is_ok_and(|v| truth(&v))
-                && let Some(d) = d
+                && token.get_untracked() == current
+                && let Some(c) = c
             {
-                d.recovery_review.set(true);
-                d.recovery_visible.set(true);
+                c.device.recovery_review.set(true);
+                c.device.recovery_visible.set(true);
             }
         });
     });
@@ -292,6 +302,7 @@ fn RecoveryNotice(c: Console) -> impl IntoView {
                         if d.control_available() && !d.input.with(|s| s.stale || s.blocked)
                             && d.frame_at.get().is_some_and(|at| at >= d.frame_cutoff.get()) {
                             d.recovery_review.set(false);
+                            d.recovery_visible.set(false);
                         }
                     }>"已核对新画面"</button>
                 </Show>

@@ -1404,8 +1404,8 @@ impl Session {
             // Only known names reach the log; the call itself may carry caller content.
             const KNOWN: [&str; 5] = ["fetch", "pairRecord.get", "pairRecord.put", "pairRecord.delete", "wdaSign"];
             let service = input["service"].as_str().filter(|name| KNOWN.contains(name)).unwrap_or("unknown");
-            // The error text is the gateway's own (no caller content); the fetch status says what upstream answered
-            let error: String = reply["error"].as_str().unwrap_or("").chars().take(200).collect();
+            // Upstream errors may carry secrets; log only a stable service classification.
+            let error = service_error_log(&reply);
             let status = reply["result"]["status"].as_u64().map(|s| format!(" status={s}")).unwrap_or_default();
             eprintln!(
                 "{} event=service_call session={} service={service} ok={}{status} duration_ms={}{}",
@@ -1413,7 +1413,7 @@ impl Session {
                 session.id,
                 reply["ok"] == true,
                 started.elapsed().as_millis(),
-                if error.is_empty() { String::new() } else { format!(" error={error:?}") }
+                error
             );
             let _ = outbound.send(Frame::json(relay::SERVICE_REPLY, id, &reply)).await;
         });
@@ -2516,5 +2516,20 @@ pub(crate) mod boundary_tests {
     }
     mod m6a_tests {
         include!("m6a_tests.rs");
+    }
+}
+
+fn service_error_log(reply: &Value) -> String {
+    if reply["ok"] == true { String::new() } else { " code=SERVICE_CALL_FAILED stage=service".into() }
+}
+#[cfg(test)]
+mod p2_log_tests {
+    use super::*;
+    #[test]
+    fn p2_service_log_never_includes_upstream_error_content() {
+        let log =
+            service_error_log(&json!({"ok":false,"error":"SECRET@example.com https://internal/SECRET?token=SECRET"}));
+        assert!(!log.contains("SECRET"));
+        assert!(log.contains("code="));
     }
 }

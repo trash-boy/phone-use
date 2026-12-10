@@ -120,6 +120,36 @@ struct Created {
     relay_url: String,
 }
 
+impl Created {
+    fn from_response(status: reqwest::StatusCode, body: Value) -> Result<Self> {
+        let field = |k: &str| {
+            body[k]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| anyhow!("the gateway's session has no {k} (HTTP {status})"))
+        };
+        Ok(Self {
+            id: field("id")?,
+            device_id: field("deviceId")?,
+            token: field("token")?,
+            relay_url: field("relayUrl")?,
+        })
+    }
+    fn relay_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+        let mut url = reqwest::Url::parse(&self.relay_url).context("invalid relay URL")?;
+        let pairs: Vec<(String, String)> = url
+            .query_pairs()
+            .filter(|(key, _)| !key.eq_ignore_ascii_case("token") && !key.eq_ignore_ascii_case("approvalToken"))
+            .map(|(key, value)| (key.into_owned(), value.into_owned()))
+            .collect();
+        url.set_query(None);
+        if !pairs.is_empty() {
+            url.query_pairs_mut().extend_pairs(pairs);
+        }
+        Ok(url.as_str().into_client_request()?)
+    }
+}
+
 impl Node {
     /// `gateway`: its base URL (`https://host`); `origin`: one of its `ALLOWED_ORIGINS`, by default the
     /// gateway's own
@@ -154,15 +184,7 @@ impl Node {
             let message = body["error"].as_str().or(body["message"].as_str()).unwrap_or("").to_owned();
             bail!("the gateway refused the session ({status}): {message}");
         }
-        let field = |k: &str| {
-            body[k].as_str().map(str::to_owned).ok_or_else(|| anyhow!("the gateway's session has no {k}: {body}"))
-        };
-        Ok(Created {
-            id: field("id")?,
-            device_id: field("deviceId")?,
-            token: field("token")?,
-            relay_url: field("relayUrl")?,
-        })
+        Created::from_response(status, body)
     }
 
     /// One session for `device`, until the gateway or the device ends it (an error) or `stop` resolves (`Ok`)
@@ -196,7 +218,7 @@ impl Node {
         created: &Created,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        let mut request = created.relay_url.as_str().into_client_request()?;
+        let mut request = created.relay_request()?;
         request.headers_mut().insert("authorization", format!("Bearer {}", created.token).parse()?);
         request.headers_mut().insert("origin", self.origin.parse()?);
         tokio::pin!(stop);
@@ -204,7 +226,7 @@ impl Node {
             _=&mut stop=>return Ok(()),
             r=tokio::time::timeout(std::time::Duration::from_secs(10),tokio_tungstenite::connect_async(request))=>r.context("Relay connection timed out")?,
         }
-            .with_context(|| format!("can't open the relay {}", created.relay_url.split('?').next().unwrap_or("")))?;
+            .context("can't open the relay")?;
         let (sink, stream) = ws.split();
         self.relay_io(device, identity, created, &mut stop, sink, stream).await
     }
@@ -361,4 +383,32 @@ fn incoming(
         PONG | EVENT => Incoming::Nothing,
         other => bail!("unexpected relay frame {other}"),
     })
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+    #[test]
+    fn p2_missing_session_fields_never_expose_response_tokens() {
+        for field in ["id", "deviceId", "token", "relayUrl"] {
+            let mut body = json!({"id":"s","deviceId":"d","token":"SECRET","approvalToken":"SECRET","relayUrl":"ws://localhost?token=SECRET"});
+            body.as_object_mut().unwrap().remove(field);
+            let error = Created::from_response(reqwest::StatusCode::CREATED, body).unwrap_err().to_string();
+            assert!(!error.contains("SECRET"));
+            assert!(error.contains(field));
+            assert!(error.contains("201"));
+        }
+    }
+    #[test]
+    fn p2_relay_dial_url_never_contains_query_token() {
+        let created = Created {
+            id: "s".into(),
+            device_id: "d".into(),
+            token: "SECRET".into(),
+            relay_url: "ws://localhost/relay/s?token=SECRET&role=device".into(),
+        };
+        let request = created.relay_request().unwrap();
+        assert!(!request.uri().to_string().contains("SECRET"));
+        assert!(request.uri().to_string().contains("role=device"));
+    }
 }

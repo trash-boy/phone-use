@@ -10,14 +10,9 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const TOKEN_KEY: &str = "phone-use.access-token";
 const POLL_MS: u64 = 2_000;
 /// Activity feed length.
 const FEED: usize = 60;
-
-fn storage() -> JsValue {
-    js_sys::Reflect::get(&global(), &"localStorage".into()).unwrap_or(JsValue::NULL)
-}
 
 /// `fetch` with the controller token; JSON in and out. Errors carry the gateway's message.
 async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -38,6 +33,7 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
     if (200..300).contains(&status) {
         Ok(value)
     } else if status == 401 || status == 403 {
+        clear_access_token();
         Err("访问令牌无效".into())
     } else {
         Err(value["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("服务器返回 {status}")))
@@ -107,8 +103,8 @@ struct Fleet {
     devices: RwSignal<Vec<Value>>,
     error: RwSignal<String>,
     selected: RwSignal<HashSet<String>>,
-    /// session id → object URL of its latest fetched frame
-    frames: RwSignal<HashMap<String, (String, u64)>>,
+    /// stable device key → (object URL, capture session, revision)
+    frames: RwSignal<HashMap<String, (String, String, u64)>>,
     notice: RwSignal<Option<(bool, String)>>,
     sending: RwSignal<bool>,
     updated_at: RwSignal<f64>,
@@ -144,11 +140,11 @@ impl Fleet {
                 let devices = self.devices.with_untracked(|old| {
                     crate::fleet::ordered_devices(old, fleet["devices"].as_array().cloned().unwrap_or_default())
                 });
-                let ids: HashSet<String> = devices.iter().filter_map(|d| d["id"].as_str().map(str::to_owned)).collect();
+                let ids: HashSet<String> = devices.iter().map(crate::fleet::device_key).collect();
                 // forget phones that left
                 self.selected.update(|s| s.retain(|id| ids.contains(id)));
                 self.frames.update(|f| {
-                    f.retain(|id, (url, _)| {
+                    f.retain(|id, (url, _, _)| {
                         let keep = ids.contains(id);
                         if !keep {
                             revoke(url);
@@ -157,19 +153,25 @@ impl Fleet {
                     })
                 });
                 // A frame missed during an outage still has a newer revision, however old it is now.
-                let stale: Vec<(String, u64)> = devices
+                let stale: Vec<(String, String, u64)> = devices
                     .iter()
                     .filter_map(|d| {
                         let id = d["id"].as_str()?;
+                        let key = crate::fleet::device_key(d);
                         let revision = d["frameRevision"].as_u64()?;
-                        let downloaded = self.frames.with_untracked(|f| f.get(id).map(|(_, r)| *r));
-                        crate::fleet::needs_frame(Some(revision), downloaded).then(|| (id.to_owned(), revision))
+                        let needed = self.frames.with_untracked(|f| {
+                            crate::fleet::needs_device_frame(
+                                d,
+                                f.get(&key).map(|(_, session, r)| (session.as_str(), *r)),
+                            )
+                        });
+                        needed.then(|| (key, id.to_owned(), revision))
                     })
                     .collect();
                 self.updated_at.set(requested_at);
                 self.devices.set(devices);
                 self.error.set(String::new());
-                for (id, revision) in stale {
+                for (key, id, revision) in stale {
                     let token = token.clone();
                     spawn_local(async move {
                         if let Some(url) = frame_url(&token, &id).await {
@@ -182,8 +184,10 @@ impl Fleet {
                                 return;
                             }
                             self.frames.update(|f| {
-                                if crate::fleet::needs_frame(Some(revision), f.get(&id).map(|(_, r)| *r)) {
-                                    if let Some((old, _)) = f.insert(id, (url, revision)) {
+                                let downloaded =
+                                    f.get(&key).filter(|(_, session, _)| session == &id).map(|(_, _, r)| *r);
+                                if crate::fleet::needs_frame(Some(revision), downloaded) {
+                                    if let Some((old, _, _)) = f.insert(key, (url, id, revision)) {
                                         revoke(&old);
                                     }
                                 } else {
@@ -206,21 +210,27 @@ impl Fleet {
         }
     }
 
-    fn send(self, instruction: String, auto_confirm: bool) {
-        let sessions: Vec<String> = self.selected.get_untracked().into_iter().collect();
+    fn send(self, instruction: String, auto_confirm: bool) -> bool {
+        let sessions =
+            self.devices.with_untracked(|ds| crate::fleet::selected_sessions(ds, &self.selected.get_untracked()));
         if instruction.trim().is_empty()
             || sessions.is_empty()
             || self.sending.get_untracked()
             || !self.error.with_untracked(String::is_empty)
         {
-            return;
+            return false;
         }
         self.sending.set(true);
         self.notice.set(None);
+        let token = self.token.get_untracked();
         spawn_local(async move {
             let body =
                 serde_json::json!({"sessions": sessions, "instruction": instruction, "autoConfirm": auto_confirm});
-            match api(&self.token.get_untracked(), "POST", "/api/fleet/tasks", Some(body)).await {
+            let result = api(&token, "POST", "/api/fleet/tasks", Some(body)).await;
+            if self.token.get_untracked() != token {
+                return;
+            }
+            match result {
                 Ok(out) => {
                     let results = out["results"].as_array().cloned().unwrap_or_default();
                     let started = results.iter().filter(|r| r["ok"] == true).count();
@@ -247,6 +257,7 @@ impl Fleet {
             self.sending.set(false);
             self.refresh().await;
         });
+        true
     }
 
     fn task_action(self, session: String, path: String, body: Value) {
@@ -272,9 +283,9 @@ fn short(id: &Value) -> String {
 
 #[component]
 pub fn FleetApp() -> impl IntoView {
-    let remembered = call(&storage(), "getItem", &[TOKEN_KEY.into()]).ok().and_then(|v| v.as_string());
+    let remembered = read_access_token();
     let f = Fleet {
-        token: RwSignal::new(remembered.unwrap_or_default()),
+        token: RwSignal::new(remembered),
         devices: RwSignal::new(Vec::new()),
         error: RwSignal::new(String::new()),
         selected: RwSignal::new(HashSet::new()),
@@ -290,12 +301,14 @@ pub fn FleetApp() -> impl IntoView {
         f.devices.set(Vec::new());
         f.selected.set(HashSet::new());
         f.frames.update(|frames| {
-            for (url, _) in frames.values() {
+            for (url, _, _) in frames.values() {
                 revoke(url);
             }
             frames.clear();
         });
         f.notice.set(None);
+        f.error.set(String::new());
+        f.sending.set(false);
     });
     spawn_local(async move {
         loop {
@@ -320,6 +333,7 @@ pub fn FleetApp() -> impl IntoView {
 fn FleetLogin(f: Fleet) -> impl IntoView {
     let token = RwSignal::new(String::new());
     let checking = RwSignal::new(false);
+    let remember = RwSignal::new(false);
     let submit = move || {
         let value = token.get_untracked().trim().to_string();
         if value.is_empty() || checking.get_untracked() {
@@ -329,7 +343,7 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
         spawn_local(async move {
             match api(&value, "GET", "/api/fleet", None).await {
                 Ok(_) => {
-                    let _ = call(&storage(), "setItem", &[TOKEN_KEY.into(), value.clone().into()]);
+                    save_access_token(&value, remember.get_untracked());
                     f.error.set(String::new());
                     f.token.set(value);
                     f.refresh().await;
@@ -351,6 +365,7 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
                 <label class="field-label" for="fleet-token">"访问令牌"</label>
                 <input id="fleet-token" type="password" placeholder="CONTROL_ACCESS_TOKEN" autocomplete="current-password"
                     spellcheck="false" prop:value=move || token.get() on:input=move |e| token.set(event_target_value(&e)) />
+                <label class="check"><input type="checkbox" prop:checked=move || remember.get() on:change=move |e| remember.set(event_target_checked(&e)) />"记住令牌"</label>
                 <Show when=move || !f.error.get().is_empty()>
                     <p class="inline-error" role="alert">{move || f.error.get()}</p>
                 </Show>
@@ -358,7 +373,7 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
                     disabled=move || checking.get() || token.get().trim().is_empty()>
                     {move || if checking.get() { "正在验证…" } else { "进入" }}
                 </button>
-                <p class="hint">"令牌会存入此浏览器，与设备工作台共用。"</p>
+                <p class="hint">"令牌默认只保存在本页内存中；勾选「记住令牌」后最多保留 30 天。"</p>
             </form>
         </main>
     }
@@ -370,12 +385,8 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
     let auto_confirm = RwSignal::new(false);
     let count = Memo::new(move |_| f.devices.with(Vec::len));
     let ready_ids = Memo::new(move |_| {
-        f.devices.with(|list| {
-            list.iter()
-                .filter(|d| d["ready"] == true)
-                .filter_map(|d| d["id"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
+        f.devices
+            .with(|list| list.iter().filter(|d| d["ready"] == true).map(crate::fleet::device_key).collect::<Vec<_>>())
     });
     let running = Memo::new(move |_| f.devices.with(|list| list.iter().filter(|d| task_running(&d["task"])).count()));
     let all_selected = move || {
@@ -384,8 +395,9 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
     };
     let send = move || {
         let text = instruction.get_untracked();
-        f.send(text, auto_confirm.get_untracked());
-        instruction.set(String::new());
+        if f.send(text, auto_confirm.get_untracked()) {
+            instruction.set(String::new());
+        }
     };
     let stop_all = move || {
         let targets: Vec<(String, String)> = f.devices.with_untracked(|list| {
@@ -413,7 +425,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                 <div class="topbar-actions">
                     <a class="button ghost" href="/"><Icon name="phone" /><span class="hide-narrow">"设备工作台"</span></a>
                     <button class="button ghost" on:click=move |_| {
-                        let _ = call(&storage(), "removeItem", &[TOKEN_KEY.into()]);
+                        clear_access_token();
                         f.token.set(String::new());
                     }>"退出"</button>
                 </div>
@@ -432,7 +444,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                         prop:value=move || instruction.get()
                         on:input=move |e| instruction.set(event_target_value(&e))
                         on:keydown=move |e: web_sys::KeyboardEvent| {
-                            if e.key() == "Enter" && (e.meta_key() || e.ctrl_key()) {
+                            if e.key() == "Enter" && !e.is_composing() && (e.meta_key() || e.ctrl_key()) {
                                 e.prevent_default();
                                 send();
                             }
@@ -526,7 +538,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
             )
         })
     });
-    let selected = move || f.selected.with(|s| s.contains(&id()));
+    let selected = move || f.selected.with(|s| s.contains(&key.get_value()));
     let confirm = move |approved| {
         if !ready() {
             return;
@@ -545,17 +557,17 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
             <div class="fleet-frame">
                 <Show when=move || !ready() || device.with(|d| {
                     d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
-                        || f.frames.with(|frames| frames.get(&id()).map(|(_,revision)|*revision)) != d["frameRevision"].as_u64()
+                        || f.frames.with(|frames| frames.get(&key.get_value()).filter(|(_,session,_)| d["id"] == *session).map(|(_,_,revision)|*revision)) != d["frameRevision"].as_u64()
                 })>
                     <span class="frame-stale" role="status">"过期 · 缓存画面"</span>
                 </Show>
-                <img alt="手机画面" hidden=move || !f.frames.with(|m| m.contains_key(&id())) src=move || f.frames.with(|m| m.get(&id()).map(|(url,_)|url.clone())) />
-                <Show when=move || !f.frames.with(|m| m.contains_key(&id()))><div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div></Show>
+                <img alt="手机画面" hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_,_)|url.clone())) />
+                <Show when=move || !f.frames.with(|m| m.contains_key(&key.get_value()))><div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div></Show>
                 <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">"请求人工接管"</span></Show>
             </div>
             <div class="fleet-info">
                 <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
-                    f.selected.update(|s| { if event_target_checked(&e) {s.insert(id());} else {s.remove(&id());} });
+                    f.selected.update(|s| { if event_target_checked(&e) {s.insert(key.get_value());} else {s.remove(&key.get_value());} });
                 } /><strong>{move || f.device_name(&id())}</strong></label>
                 <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){"就绪"}else{"未就绪"}))}</p>
                 <div class="fleet-task" hidden=move || !task.with(Value::is_object)>

@@ -266,7 +266,7 @@ impl BrowserClient {
             a.borrow_mut().cancelled = true;
         }
         self.inner.borrow_mut().refresh_sequence += 1;
-        self.update(json(serde_json::json!({"phase":"offline","session":null,"device":null,"error":null,"warning":null,"transportStatus":""})));
+        self.update(json(serde_json::json!({"phase":"offline","session":null,"device":null,"error":null,"warning":null,"transportStatus":"","recoveryTimings":null})));
         self.publish_custody();
         if let Some(attempt) = attempt { self.cleanup(attempt) } else { Promise::resolve(&JsValue::UNDEFINED) }
     }

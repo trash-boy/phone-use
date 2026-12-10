@@ -1,5 +1,5 @@
 //! The shared, side-effect-free tool contract. Types and URL trust are independent.
-use crate::{Step, ThenOpts, confirm_tool, legacy_batch_steps, legacy_to_request, parse_then, tools_with};
+use crate::{Step, ThenOpts, confirm_tool, legacy_batch_steps, parse_then, tools_with};
 pub use ictl_protocol::ArgPolicy;
 use ictl_protocol::{Delivery, ErrorCode, ExecutionError, FailureStage, Request};
 use serde_json::{Map, Value};
@@ -64,11 +64,23 @@ pub enum HostCommand {
     Confirm { action: String, detail: String },
     HumanTakeover { reason: String, timeout_seconds: f64, then: crate::Then },
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum ParsedInvocation {
     Device { request: Request, then: ThenOpts, settle: SettlePolicy },
     Batch { steps: Vec<Step>, then: ThenOpts, settle: SettlePolicy },
     Host(HostCommand),
+}
+// Invocation diagnostics are structural only; nested Requests/Steps/HostCommands contain caller secrets.
+impl std::fmt::Debug for ParsedInvocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Device { request, .. } => {
+                f.debug_struct("Device").field("owner", &request_owner(request)).finish_non_exhaustive()
+            }
+            Self::Batch { steps, .. } => f.debug_struct("Batch").field("steps", &steps.len()).finish_non_exhaustive(),
+            Self::Host(_) => f.write_str("Host { .. }"),
+        }
+    }
 }
 impl ParsedInvocation {
     /// Native command endpoints cannot execute MCP readback composition. Reject it instead of discarding it.
@@ -293,6 +305,18 @@ pub fn convert_tool_call(
     }
     let then = parse_then(&a)
         .map_err(|_| invalid_field(if a.contains_key("then_region") { "then_region" } else { "then_settle" }))?;
+    if let Some(snapshot) = cx.capabilities {
+        let readback = match &then.then {
+            crate::Then::None => None,
+            crate::Then::Screenshot(region) => Some(Request::Screenshot { region: *region }),
+            crate::Then::Elements(filter) => {
+                Some(Request::ListElements { filter: filter.clone(), limit: 150, max_age_ms: 0, keep_locked: false })
+            }
+        };
+        if let Some(request) = readback {
+            check_capabilities(&request, snapshot, cx.capability_age_ms)?;
+        }
+    }
     if let crate::Then::Screenshot(region) = then.then {
         validate_request(&Request::Screenshot { region }, cx).map_err(|_| invalid_field("then_region"))?;
     }
@@ -335,7 +359,7 @@ pub fn convert_tool_call(
         }
         return Ok(ParsedInvocation::Batch { steps: legacy_batch_steps(&a).map_err(|_| invalid())?, then, settle });
     }
-    let request = legacy_to_request(name, &a).map_err(|_| {
+    let request = crate::args::parse_legacy_request(name, &a).map_err(|_| {
         if name == "iphone_screenshot"
             && ["x", "y", "width", "height"].iter().filter(|k| a.contains_key(**k)).count() != 4
         {
@@ -413,6 +437,16 @@ pub fn advertised_tools(tools: Vec<crate::Tool>, cx: &ParseContext) -> Vec<crate
                     "Remote buttons: home, back, volume_up, volume_down, lock; back still requires platform support"
                 ));
             }
+            if cx.trust == TrustPolicy::Remote && tool.name == "iphone_batch" {
+                let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+                if let Some(steps) = schema["properties"]["steps"]["items"]["oneOf"].as_array_mut() {
+                    for step in steps {
+                        if step["properties"]["tool"]["const"] == "iphone_press_button" {
+                            step["properties"]["button"]["enum"] = serde_json::json!(REMOTE_BUTTONS);
+                        }
+                    }
+                }
+            }
             tool
         })
         .collect()
@@ -427,10 +461,10 @@ pub fn read_payload(value: Value, cx: &ParseContext) -> Result<Request, ToolCont
             .into_plain_request();
     }
     let request: Request = serde_json::from_value(value).map_err(|_| invalid())?;
-    if cx.trust == TrustPolicy::Remote {
-        validate_request(&request, cx)?;
-    } else {
-        request.validate(ArgPolicy::Compatible).map_err(|_| invalid())?;
+    // Serde enforces native wire types; the shared validator enforces lengths/NUL and local URL permission.
+    validate_request(&request, cx)?;
+    if let Some(snapshot) = cx.capabilities {
+        check_capabilities(&request, snapshot, cx.capability_age_ms)?;
     }
     Ok(request)
 }
@@ -447,7 +481,6 @@ pub fn check_capabilities(
     snapshot: &ictl_protocol::CapabilitySnapshot,
     age_ms: u64,
 ) -> Result<(), ToolContractError> {
-    use ictl_protocol::{Availability, Support};
     let id = match request {
         Request::Screenshot { .. } => "screenshot",
         Request::Tap { .. } | Request::TapSequence { .. } | Request::LongPress { .. } | Request::Swipe { .. } => {
@@ -457,8 +490,40 @@ pub fn check_capabilities(
         Request::ListElements { .. } | Request::WaitFor { .. } | Request::WaitForDisappearance { .. } => "elements",
         Request::TypeText { .. } | Request::ReplaceText { .. } => "text_insert",
         Request::ScrollCollect(_) => "scroll_collect",
-        _ => return Ok(()),
+        Request::PressButton { .. } => "buttons",
+        Request::LaunchApp { .. } | Request::TerminateApp { .. } | Request::ListApps { .. } => "apps",
+        Request::OpenUrl { .. } => "open_url",
+        _ => "",
     };
+    if request_owner(request) == RequestOwner::Device && !matches!(request, Request::Status) {
+        check_capability("device", snapshot, age_ms, &mut std::collections::HashSet::new())?;
+        // Released snapshots do not have per-button/app/link facts yet. Check their base WDA health;
+        // explicit native capabilities instead declare their own dependencies and can stay independent.
+        if !snapshot.entries.contains_key(id)
+            && matches!(
+                request,
+                Request::PressButton { .. }
+                    | Request::LaunchApp { .. }
+                    | Request::TerminateApp { .. }
+                    | Request::ListApps { .. }
+                    | Request::OpenUrl { .. }
+            )
+        {
+            check_capability("wda", snapshot, age_ms, &mut std::collections::HashSet::new())?;
+        }
+    }
+    check_capability(id, snapshot, age_ms, &mut std::collections::HashSet::new())
+}
+fn check_capability(
+    id: &str,
+    snapshot: &ictl_protocol::CapabilitySnapshot,
+    age_ms: u64,
+    seen: &mut std::collections::HashSet<String>,
+) -> Result<(), ToolContractError> {
+    use ictl_protocol::{Availability, Support};
+    if !seen.insert(id.into()) {
+        return Ok(());
+    }
     let Some(entry) = snapshot.entries.get(id) else {
         return Ok(());
     };
@@ -475,7 +540,7 @@ pub fn check_capabilities(
     };
     match code {
         Some(code) => Err(ToolContractError { code, message: code.as_str().into(), step: None }),
-        None => Ok(()),
+        None => entry.dependencies.iter().try_for_each(|id| check_capability(id, snapshot, age_ms, seen)),
     }
 }
 

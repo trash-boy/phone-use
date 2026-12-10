@@ -114,6 +114,45 @@ export function startContinuity() {
   addEventListener('pagehide',persist);
   scan();
 }
+// getRandomValues is available on HTTP origins too. Never substitute Math.random for a secret salt.
+let tabSalt;
+const hex = bytes => [...bytes].map(b=>b.toString(16).padStart(2,'0')).join('');
+function randomSalt() {
+  try { return hex(globalThis.crypto.getRandomValues(new Uint8Array(32))); } catch { return ''; }
+}
+// SHA-256 for HTTP browsers without SubtleCrypto. Input is UTF-8 bytes; no credential is stored.
+function sha256(bytes) {
+  const primes=[], initial=[], constants=[];
+  for (let n=2; constants.length<64; n++) {
+    if (primes.some(p=>n%p===0)) continue;
+    primes.push(n);
+    if (initial.length<8) initial.push((Math.sqrt(n)%1*2**32)|0);
+    constants.push((Math.cbrt(n)%1*2**32)|0);
+  }
+  const size=Math.ceil((bytes.length+9)/64)*64, data=new Uint8Array(size);
+  data.set(bytes); data[bytes.length]=0x80;
+  const view=new DataView(data.buffer), bits=bytes.length*8;
+  view.setUint32(size-8,Math.floor(bits/2**32)); view.setUint32(size-4,bits>>>0);
+  const rotate=(x,n)=>(x>>>n)|(x<<(32-n)), words=new Int32Array(64), hash=initial;
+  for(let start=0;start<size;start+=64) {
+    for(let i=0;i<64;i++) {
+      if(i<16) words[i]=view.getInt32(start+i*4);
+      else {
+        const a=words[i-15],b=words[i-2];
+        words[i]=(words[i-16]+(rotate(a,7)^rotate(a,18)^(a>>>3))+words[i-7]+(rotate(b,17)^rotate(b,19)^(b>>>10)))|0;
+      }
+    }
+    let [a,b,c,d,e,f,g,h]=hash;
+    for(let i=0;i<64;i++) {
+      const t1=(h+(rotate(e,6)^rotate(e,11)^rotate(e,25))+((e&f)^(~e&g))+constants[i]+words[i])|0;
+      const t2=((rotate(a,2)^rotate(a,13)^rotate(a,22))+((a&b)^(a&c)^(b&c)))|0;
+      h=g;g=f;f=e;e=(d+t1)|0;d=c;c=b;b=a;a=(t1+t2)|0;
+    }
+    [a,b,c,d,e,f,g,h].forEach((word,i)=>hash[i]=(hash[i]+word)|0);
+  }
+  const out=new Uint8Array(32), result=new DataView(out.buffer);
+  hash.forEach((word,i)=>result.setInt32(i*4,word)); return out;
+}
 export async function setPrincipal(token) {
   const current=++generation;
   if (timer) { clearTimeout(timer); timer=null; } persist();
@@ -121,10 +160,19 @@ export async function setPrincipal(token) {
   for (const [node,info] of lists) { info.resize.disconnect(); info.mutations.disconnect(); info.notice.remove(); node.removeEventListener('scroll',info.scroll); } lists.clear();
   if (!token) { try { if(old) storage?.removeItem(old); } catch {} return false; }
   // A per-tab random salt prevents storing a reusable credential fingerprint. Only an opaque namespace is saved.
-  let salt; try { salt=storage?.getItem('phone-use.ui.salt'); if (!salt) { salt=crypto.randomUUID(); storage?.setItem('phone-use.ui.salt',salt); } } catch { salt=crypto.randomUUID(); }
-  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(`${salt}:${location.origin}:${token}`));
+  let salt;
+  try { salt=storage?.getItem('phone-use.ui.salt'); } catch {}
+  if (!salt) {
+    salt=tabSalt ||= randomSalt();
+    try { if(salt) storage?.setItem('phone-use.ui.salt',salt); } catch {}
+  }
+  // Without any cryptographic random source, remain functional but keep reading state volatile.
+  if (!salt) storage=null;
+  const bytes=new TextEncoder().encode(`${salt}:${location.origin}:${token}`);
+  let digest;
+  try { digest=await globalThis.crypto.subtle.digest('SHA-256',bytes); } catch { digest=sha256(bytes); }
   if (current!==generation) return false;
-  scope='phone-use.ui.v1.'+[...new Uint8Array(digest)].map(b=>b.toString(16).padStart(2,'0')).join('');
+  scope='phone-use.ui.v1.'+hex(new Uint8Array(digest));
   if (old && old!==scope) { try { storage?.removeItem(old); } catch {} }
   state=readState(storage,scope) || clean({}); const restoring=state.connected;
   queueMicrotask(() => { if (current!==generation) return; root.querySelector(`#tab-${state.tab}`)?.click(); const handle=root.querySelector('.sheet-handle'); if (handle && (handle.getAttribute('aria-expanded')==='true')!==state.expanded) handle.click(); scan(); });
@@ -149,4 +197,23 @@ export function fadeFrame(image) {
   if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
     image.animate([{opacity},{opacity:1}],{duration:80});
   }
+}
+
+// Shared token access for the workbench and Fleet. Explicit persistence is a separate choice from UI state.
+const TOKEN_KEY='phone-use.access-token', TOKEN_TTL=30*86400000;
+export function readAccessToken() {
+  try {
+    const raw=localStorage.getItem(TOKEN_KEY);
+    if (!raw) return '';
+    const record=JSON.parse(raw), now=Date.now();
+    if (typeof record?.token==='string' && record.token && Number.isFinite(record.expiresAt) && record.expiresAt>now && record.expiresAt<=now+TOKEN_TTL) return record.token;
+  } catch {}
+  clearAccessToken(); return '';
+}
+export function saveAccessToken(token, remember) {
+  clearAccessToken();
+  if(remember) { try { localStorage.setItem(TOKEN_KEY,JSON.stringify({token,expiresAt:Date.now()+TOKEN_TTL})); } catch {} }
+}
+export function clearAccessToken() {
+  try { localStorage.removeItem(TOKEN_KEY); } catch {}
 }
