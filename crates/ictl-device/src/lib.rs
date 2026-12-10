@@ -856,6 +856,56 @@ impl Tunnel {
         self.paste_text_with_check(text, || Ok(())).await
     }
 
+    /// Execution-core transaction: acquire a recoverable clipboard before making any change.
+    /// Unlike legacy paste, unreadable/non-restorable contents reject the operation.
+    pub async fn prepare_text_paste(&mut self, text: &str, budget: Duration) -> Result<PendingRestore> {
+        if self.hid.is_none() || !pasteboard::supported(&self.handshake) {
+            return Err(DeviceError::PasteNotSent("Paste service unavailable".into()));
+        }
+        let saved = limit(
+            "Save pasteboard",
+            budget.min(Duration::from_secs(5)),
+            pasteboard::read(&mut self.adapter, &mut self.handshake),
+        )
+        .await?;
+        let items = saved.items.ok_or_else(|| DeviceError::PasteNotSent("Pasteboard cannot be restored".into()))?;
+        Ok(PendingRestore { items, text: text.into(), change_count: None })
+    }
+
+    /// Caller already owns the restore token, including on partial-write/readback failure.
+    pub async fn stage_text_paste(&mut self, pending: &mut PendingRestore, budget: Duration) -> Result<()> {
+        limit("Stage pasteboard", budget.min(Duration::from_secs(10)), async {
+            pasteboard::write(&mut self.adapter, &mut self.handshake, &pasteboard::text_items(&pending.text)).await?;
+            let written = pasteboard::read(&mut self.adapter, &mut self.handshake).await?;
+            pending.change_count = written.change_count;
+            if written.text.as_deref() != Some(pending.text.as_str()) {
+                return Err(DeviceError::PasteNotSent("Pasteboard verification failed".into()));
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Await after cancellation too. Restore only our own content, including a staged write with no reply.
+    pub async fn restore_text_paste(&mut self, pending: PendingRestore) -> ClipboardRestore {
+        let now = limit(
+            "Inspect pasteboard",
+            Duration::from_secs(5),
+            pasteboard::read(&mut self.adapter, &mut self.handshake),
+        )
+        .await;
+        match now {
+            Ok(now)
+                if now.text.as_deref() != Some(pending.text.as_str())
+                    || pending.change_count.is_some_and(|count| now.change_count != Some(count)) =>
+            {
+                ClipboardRestore::ChangedMeanwhile
+            }
+            Ok(_) => write_back(&mut self.adapter, &mut self.handshake, &pending.items).await,
+            Err(_) => ClipboardRestore::Failed("Pasteboard restore unavailable".into()),
+        }
+    }
+
     /// Checks cancellation before writing the clipboard and again immediately before sending Cmd-V.
     /// On refusal, restores the saved clipboard without sending keyboard input.
     pub async fn paste_text_with_check(

@@ -73,4 +73,31 @@ impl<T: Transport> WdaClient<T> {
         let chars: Vec<String> = text.chars().map(String::from).collect();
         self.in_session("POST", "/wda/keys", Some(json!({"value": chars})), Duration::from_secs(120)).await.map(drop)
     }
+
+    /// Bound execution-core input to the observed session. No session recovery or input replay;
+    /// no follow-up health request may extend the operation budget after unknown delivery.
+    pub async fn text_keys_once(&mut self, text: &str, generation: u64, budget: Duration) -> Result<()> {
+        let sid = self
+            .session
+            .as_ref()
+            .filter(|_| self.session_generation == generation)
+            .ok_or_else(|| WdaError::BeforeInput(Box::new(WdaError::Unavailable("Text session changed".into()))))?;
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        let started = Instant::now();
+        let r = self.send("POST", &format!("/session/{sid}/wda/keys"), Some(json!({"value": chars})), budget).await;
+        self.time("post_text_keys".into(), started);
+        if r.is_err() {
+            self.forget_session();
+        }
+        r.map(drop)
+    }
+
+    /// Missing values stay unreadable instead of being interpreted as an empty verified field.
+    pub async fn text_value(&mut self, field: &FocusedField) -> Result<Option<String>> {
+        let value =
+            self.in_session("GET", &format!("/element/{}/attribute/value", field.id), None, DEFAULT_TIMEOUT).await?;
+        Ok(value
+            .as_str()
+            .map(|v| if !field.placeholder.is_empty() && v == field.placeholder { String::new() } else { v.into() }))
+    }
 }

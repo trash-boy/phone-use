@@ -239,6 +239,178 @@ async fn type_text_reads_the_field_back() {
     assert_eq!(w.count("POST", "/wda/keys"), 2, "the text, then Return");
 }
 
+fn text_field(w: &ScriptedWda, kind: &str, after: Value) {
+    w.on("POST", "/elements", Reply::value(json!([{"ELEMENT":"K"}])));
+    w.on("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+    w.on("GET", "/element/F/attribute/type", Reply::value(json!(format!("XCUIElementType{kind}"))));
+    w.on("GET", "/element/F/attribute/placeholderValue", Reply::value(Value::Null));
+    w.on("GET", "/element/F/attribute/value", Reply::value(after));
+    w.once("GET", "/element/F/attribute/value", Reply::value(json!("")));
+    w.on("POST", "/wda/keys", Reply::value(Value::Null));
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_text_verified_has_two_value_reads_and_no_source_dumps() {
+    for submit in [false, true] {
+        let w = wda();
+        text_field(&w, "TextField", json!("hello"));
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        e.ensure_unlocked().await.unwrap();
+        let sources = w.count("GET", "/source");
+        let r = run(&mut e, Request::TypeText { text: "hello".into(), submit }).await;
+        assert!(matches!(r, Response::Text { outcome: Some(Outcome { field_verified: Some(true), .. }), .. }), "{r:?}");
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
+        assert_eq!(w.count("GET", "/element/active"), 4, "focus brackets both targeted reads");
+        assert_eq!(w.count("GET", "/source"), sources);
+        assert_eq!(w.count("POST", "/wda/keys"), 1 + usize::from(submit));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_text_unreadable_preflight_and_postflight_never_submit() {
+    use ictl_protocol::ErrorCode;
+    for (kind, after, expected, keys) in [
+        ("SecureTextField", json!("masked"), ErrorCode::SubmitNotVerified, 0),
+        ("TextField", Value::Null, ErrorCode::SubmitNotVerified, 1),
+        ("TextField", json!("hel"), ErrorCode::FieldMismatch, 1),
+    ] {
+        let w = wda();
+        text_field(&w, kind, after);
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        let req = Request::TypeText { text: "hello".into(), submit: true };
+        let r = run(&mut e, req.clone()).await;
+        assert!(matches!(&r, Response::Error { error: Some(e), .. } if e.code == expected), "{r:?}");
+        assert_eq!(w.count("POST", "/wda/keys"), keys);
+        assert_eq!(r.delivery(&req), if keys == 0 { Delivery::NotSent } else { Delivery::Sent });
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), if kind == "SecureTextField" { 0 } else { 2 });
+    }
+    for enabled in [false, true] {
+        let w = wda();
+        text_field(&w, "SecureTextField", Value::Null);
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(enabled);
+        let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: true }).await;
+        assert_eq!(w.count("POST", "/wda/keys"), if enabled { 0 } else { 2 }, "legacy behavior stays unchanged: {r:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_text_unknown_and_control_characters_never_replay_or_submit() {
+    for reply in [
+        Reply::interrupted(),
+        Reply::Json(404, json!({"value":{"error":"invalid session id","message":"private-canary"}})),
+    ] {
+        let w = wda();
+        text_field(&w, "TextField", json!("private-canary"));
+        w.on("POST", "/wda/keys", reply);
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        let req = Request::TypeText { text: "private-canary".into(), submit: true };
+        let r = run(&mut e, req.clone()).await;
+        assert_eq!(r.delivery(&req), Delivery::Unknown);
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
+        assert!(!serde_json::to_string(&r).unwrap().contains("private-canary"));
+        e.set_execution_core_enabled(false);
+        run(&mut e, Request::TypeText { text: "again".into(), submit: false }).await;
+        assert_eq!(w.count("POST", "/wda/keys"), 1, "unknown input quarantines even after rollback");
+    }
+    let w = wda();
+    text_field(&w, "TextField", json!("line"));
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let req = Request::TypeText { text: "line\n".into(), submit: false };
+    let r = run(&mut e, req.clone()).await;
+    assert_eq!(r.delivery(&req), Delivery::NotSent);
+    assert_eq!(w.count("POST", "/wda/keys"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_text_errors_and_logs_redact_input_readback_and_sdk_content() {
+    #[derive(Clone)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let output = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = output.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .without_time()
+        .with_writer(move || Log(writer.clone()))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    for sdk_failure in [false, true] {
+        let w = wda();
+        text_field(&w, "TextField", json!("readback-canary"));
+        if sdk_failure {
+            w.on(
+                "POST",
+                "/wda/keys",
+                Reply::Json(500, json!({"value":{"error":"unknown error","message":"sdk-canary input-canary"}})),
+            );
+        }
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        let r = run(&mut e, Request::TypeText { text: "input-canary".into(), submit: true }).await;
+        let error = serde_json::to_string(&r).unwrap();
+        for secret in ["input-canary", "readback-canary", "sdk-canary"] {
+            assert!(!error.contains(secret), "{error}");
+        }
+    }
+    let logs = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    for secret in ["input-canary", "readback-canary", "sdk-canary"] {
+        assert!(!logs.contains(secret), "{logs}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn m3_text_focus_loss_and_read_deadline_never_send_return() {
+    for cancel in [false, true] {
+        let w = wda();
+        text_field(&w, "TextField", json!("hello"));
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        e.ensure_unlocked().await.unwrap();
+        w.on("GET", "/element/F/attribute/value", Reply::Hang);
+        let abort = crate::Abort::new();
+        let signal = abort.clone();
+        let req = Request::TypeText { text: "hello".into(), submit: true };
+        let started = ictl_rt::Instant::now();
+        let (r, ()) = tokio::join!(e.handle_with_abort(req.clone(), crate::Meta::default(), abort), async move {
+            if cancel {
+                ictl_rt::time::sleep(Duration::from_millis(50)).await;
+                signal.cancel();
+            }
+        });
+        assert_eq!(r.delivery(&req), Delivery::Sent, "{r:?}");
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
+        assert!(started.elapsed() <= Duration::from_millis(if cancel { 50 } else { 8000 }));
+        assert!(matches!(r, Response::Error { error: Some(_), .. }));
+    }
+    let w = wda();
+    text_field(&w, "TextField", json!("hello"));
+    // Two preflight focus checks see F; postflight sees no field. Exact text in F is insufficient.
+    w.on("GET", "/element/active", Reply::value(Value::Null));
+    w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+    w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: true }).await;
+    assert!(matches!(r, Response::Error { error: Some(e), .. } if e.code == ictl_protocol::ErrorCode::ContextChanged));
+    assert_eq!(w.count("POST", "/wda/keys"), 1);
+    assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn buttons_go_through_wda() {
     let w = wda();
@@ -724,8 +896,11 @@ async fn cancelled_typing_does_not_send_return_and_reports_sent() {
     let w = wda();
     w.on("POST", "/elements", Reply::value(json!([{"ELEMENT":"keyboard"}])));
     w.on("POST", "/wda/keys", Reply::value(Value::Null));
-    // No readable field: the text is acknowledged but cannot be verified.
-    w.on("GET", "/element/active", Reply::value(Value::Null));
+    // A readable focus authorizes the text on either path; cancellation follows its acknowledgement.
+    w.on("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+    w.on("GET", "/element/F/attribute/type", Reply::value(json!("XCUIElementTypeTextField")));
+    w.on("GET", "/element/F/attribute/placeholderValue", Reply::value(Value::Null));
+    w.on("GET", "/element/F/attribute/value", Reply::value(json!("")));
     let transport = CancelAfterInputs { wda: w, abort: abort.clone(), inputs: Arc::default(), after: 1 };
     let mut e =
         WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());

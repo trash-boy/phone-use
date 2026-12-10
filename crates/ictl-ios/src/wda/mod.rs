@@ -17,6 +17,7 @@ mod screen;
 #[cfg(test)]
 mod tests;
 mod text;
+mod text_core;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -641,6 +642,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             Request::LongPress { x, y, seconds } => self.long_press(x, y, seconds).await,
             Request::Swipe { from, to, seconds, hold } => self.swipe(from, to, seconds, hold, meta.watched).await,
             Request::TypeText { text, submit } => {
+                if self.core.enabled {
+                    return text_core::execute(self, &text, submit).await;
+                }
                 outcome.field_verified = (!text.is_empty()).then_some(false);
                 self.type_text(&text, submit, &mut outcome.field_verified).await
             }

@@ -26,6 +26,7 @@ pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
     matches!(
         req,
         ictl_protocol::Request::WaitFor { .. }
+            | ictl_protocol::Request::TypeText { .. }
             | ictl_protocol::Request::WaitForDisappearance { .. }
             | ictl_protocol::Request::Settle { .. }
             | ictl_protocol::Request::ScrollCollect(_)
@@ -40,6 +41,7 @@ pub(crate) struct CoreState {
     geometry: Option<(u64, u64)>,
     pub settle: Option<ictl_protocol::SettleOutcome>,
     pub stopped: Option<(ictl_rt::Instant, Tree, ictl_protocol::SettleOutcome)>,
+    pub text_readback: Option<(ictl_rt::Instant, Tree)>,
     probe_sequence: u64,
     probe_dimensions: Option<(u32, u32)>,
 }
@@ -54,16 +56,21 @@ impl Default for CoreState {
             geometry: None,
             settle: None,
             stopped: None,
+            text_readback: None,
             probe_sequence: 0,
             probe_dimensions: None,
         }
     }
 }
 impl CoreState {
+    pub fn text_epoch(&self) -> u64 {
+        self.stamp.device_epoch
+    }
     pub fn invalidate(&mut self) {
         self.stamp.device_epoch += 1;
         self.geometry = None;
         self.stopped = None;
+        self.text_readback = None;
     }
     pub fn page(&mut self, tree: Tree, cover: Knowledge<bool>, foreground: Option<String>) -> Page {
         let geometry = tree.screen.map(|s| (s.width.to_bits(), s.height.to_bits()));

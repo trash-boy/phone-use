@@ -33,6 +33,7 @@ tracing.workspace = true
 image = { workspace = true, optional = true }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 ictl-wda = { workspace = true, features = ["test-util"] }
 image.workspace = true
 tokio = { version = "=1.54.1", features = ["rt", "macros", "time", "test-util"] }

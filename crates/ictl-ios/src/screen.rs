@@ -104,6 +104,13 @@ impl IosExecutor {
         } else {
             self.ensure_unlocked().await?;
         }
+        if self.core.enabled
+            && !keep_locked
+            && let Some((at, tree)) = self.core.text_readback.as_ref()
+            && at.elapsed() < SWIPED_TREE_FRESH
+        {
+            return Ok(observe::list_elements(tree, filter, limit, &observe::snapshot_note(None, tree)));
+        }
         let tree = self.tree(max_age).await?;
         Ok(observe::list_elements(&tree, filter, limit, &observe::snapshot_note(None, &tree)))
     }
@@ -322,6 +329,13 @@ impl Screen for IosExecutor {
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        if self.core.enabled
+            && let Some((at, tree)) =
+                self.core.text_readback.as_ref().filter(|(at, _)| at.elapsed() < SWIPED_TREE_FRESH)
+        {
+            self.cache = Some((*at, tree.clone()));
+            return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;
+        }
         if self.core.enabled
             && let Some((at, tree, _)) =
                 self.core.stopped.as_ref().filter(|(at, _, _)| at.elapsed() < SWIPED_TREE_FRESH)

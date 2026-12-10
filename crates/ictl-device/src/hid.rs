@@ -326,6 +326,43 @@ impl HidSession {
         self.command_shortcut(KEY_V, ictl_l10n::tr!("HID 粘贴", "HID paste")).await
     }
 
+    /// One execution-core keyboard chord. Every possible down has an independently awaited up,
+    /// even if its send failed or timed out. The caller must await this future to completion.
+    pub async fn text_key(
+        &mut self,
+        paste: bool,
+        budget: Duration,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let key = if paste { KEY_V } else { 0x28 }; // Return
+        let result = limit("Text key", budget.min(Duration::from_secs(2)), async {
+            check()?;
+            if paste {
+                self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Down).await?;
+            }
+            check()?;
+            self.indigo.send_keyboard(key, ButtonState::Down).await?;
+            Ok(())
+        })
+        .await;
+        let key_up = limit("Release text key", Duration::from_millis(500), async {
+            Ok(self.indigo.send_keyboard(key, ButtonState::Up).await?)
+        })
+        .await;
+        // A timed-out key release must not skip the modifier release.
+        let modifier_up = if paste {
+            limit("Release text modifier", Duration::from_millis(500), async {
+                Ok(self.indigo.send_keyboard(KEY_LEFT_GUI, ButtonState::Up).await?)
+            })
+            .await
+        } else {
+            Ok(())
+        };
+        key_up?;
+        modifier_up?;
+        result
+    }
+
     pub async fn select_all(&mut self) -> Result<()> {
         self.command_shortcut(KEY_A, ictl_l10n::tr!("HID 全选", "HID select all")).await
     }
