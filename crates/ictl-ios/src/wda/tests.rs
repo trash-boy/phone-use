@@ -973,6 +973,7 @@ async fn supervisor_exit_backoff_no_replay_and_fresh_observation() {
     e.maintain().await;
     assert_eq!(launches.get(), 1, "probe wait must not create another worker");
     w.on("GET", "/status", Reply::Json(200, json!({"value":{"ready":true}})));
+    tokio::time::advance(Duration::from_millis(500)).await;
     e.maintain().await;
     assert_eq!(e.status()["supervisor"]["phase"], "ready");
     assert!(e.client.session_generation() > old_generation);
@@ -1115,4 +1116,26 @@ async fn supervisor_session_change_during_preparation_rejects_old_input_before_s
     assert_eq!(response.delivery(&request), Delivery::NotSent);
     assert_eq!(w.count("POST", "/actions"), 0);
     assert_eq!(e.status()["supervisor"]["phase"], "recovering");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p0b_initial_probe_wait_preserves_runner_and_restart_budget() {
+    let w = wda();
+    w.on("GET", "/status", Reply::unavailable());
+    let mut e = WdaExecutor::with_transport(w.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(!e.wait_ready(Duration::from_secs(20)).await);
+    e.set_restart(Box::new(|| panic!("initial runner must not be killed")));
+    assert_eq!(e.status()["supervisor"]["phase"], "launching");
+    assert_eq!(e.status()["supervisor"]["attempt"], 0);
+    for _ in 0..4 {
+        let due = e.next_maintenance().unwrap();
+        assert!(due > Instant::now(), "bounded probe interval");
+        tokio::time::advance(Duration::from_millis(500)).await;
+        e.maintain().await;
+    }
+    w.on("GET", "/status", Reply::Json(200, json!({"value":{"ready":true}})));
+    tokio::time::advance(Duration::from_millis(500)).await;
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "ready");
+    assert_eq!(e.status()["supervisor"]["attempt"], 0);
 }

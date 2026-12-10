@@ -299,6 +299,9 @@ impl WdaLive {
                 }
                 _ => break,
             };
+            if turned.get() {
+                break;
+            }
             if drawing.get() {
                 continue;
             }
@@ -316,10 +319,10 @@ impl WdaLive {
                     )?;
                     let bitmap = js::resolved(js::global_call("createImageBitmap", &[blob])?).await?;
                     let (w, h) = (js::number(&bitmap, "width") as u32, js::number(&bitmap, "height") as u32);
-                    // the interface turned and the frame didn't: its picture would be sideways, its taps wrong
-                    if let Some((pw, ph)) = points.get()
-                        && (pw > ph) != (w > h)
-                    {
+                    // fast_stream on a real iPhone may keep portrait pixels after the device turns.
+                    // Device points are authoritative: fall back to an upright screenshot, never rewrite
+                    // them from the MJPEG dimensions (the phone picture can be sideways inside the frame).
+                    if super::live::wda_frame_turned(points.get(), (w, h)) {
                         turned.set(true);
                     } else if live.get() == generation {
                         if size.get() != (w, h) {
@@ -436,12 +439,13 @@ impl IosSession {
     }
 
     fn start(executor: Executor) -> IosSession {
+        let points = screen_points(&executor);
         let session = IosSession {
             executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
             health: Rc::new(RefCell::new(JsValue::UNDEFINED)),
             alive: Rc::new(Cell::new(true)),
             live: Rc::new(Cell::new(0)),
-            points: Rc::new(Cell::new(None)),
+            points: Rc::new(Cell::new(points)),
         };
         session.maintain_loop();
         session
@@ -449,7 +453,8 @@ impl IosSession {
 
     /// Closes the idle HID session (and the video it carries) when it's due; re-prepares a phone in error
     fn maintain_loop(&self) {
-        let (executor, alive, health) = (self.executor.clone(), self.alive.clone(), self.health.clone());
+        let (executor, alive, health, points) =
+            (self.executor.clone(), self.alive.clone(), self.health.clone(), self.points.clone());
         wasm_bindgen_futures::spawn_local(async move {
             while alive.get() {
                 let wait = {
@@ -462,6 +467,7 @@ impl IosSession {
                 ictl_rt::time::sleep(wait.min(Duration::from_secs(1))).await;
                 if let Some(e) = executor.lock().await.as_mut() {
                     e.maintain().await;
+                    points.set(screen_points(e).or(points.get()));
                     publish_health(&health, e);
                 }
             }
@@ -641,6 +647,12 @@ impl IosSession {
         future_to_promise(async move {
             let wda = match executor.lock().await.as_mut() {
                 Some(Executor::Wda(e)) => {
+                    let status = e.status();
+                    if let (Some(w), Some(h)) =
+                        (status["screen"]["width"].as_f64(), status["screen"]["height"].as_f64())
+                    {
+                        points.set(Some((w, h)));
+                    }
                     e.set_live_viewers(1);
                     Some(e.live_transport())
                 }

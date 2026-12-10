@@ -100,6 +100,7 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     fence: ControlFence,
     restart: Option<RestartWda>,
     restart_deadline: Option<ictl_rt::time::Instant>,
+    launch_probe_due: Option<ictl_rt::time::Instant>,
     restart_job: Option<crate::LocalFuture<'static, std::result::Result<(), String>>>,
     client: WdaClient<CancellableTransport<T>>,
     input: InputContext,
@@ -224,6 +225,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             restart: None,
             restart_job: None,
             restart_deadline: None,
+            launch_probe_due: None,
             client: fast_client(CancellableTransport { transport: transport.clone(), input: input.clone() }),
             input,
             transport,
@@ -305,7 +307,16 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
             Err((problem, message)) => {
                 tracing::debug!("WDA not ready: {message}");
-                self.lost(problem, message);
+                if self.supervisor.phase() == Phase::Launching
+                    && self.restart_deadline.is_some_and(|deadline| ictl_rt::time::Instant::now() < deadline)
+                    && problem != WdaProblem::AutomationPasscode
+                {
+                    self.state = State::Error(problem, message);
+                    self.launch_probe_due = Some(ictl_rt::time::Instant::now() + Duration::from_millis(500));
+                    self.watch_automation();
+                } else {
+                    self.lost(problem, message);
+                }
             }
         }
         self.state == State::Ready
@@ -313,7 +324,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
 
     /// [`Self::prepare`] every half second until WDA is ready or `timeout` is over. Whether it is ready
     pub async fn wait_ready(&mut self, timeout: Duration) -> bool {
-        let t0 = Instant::now();
+        let t0 = ictl_rt::time::Instant::now();
+        if self.supervisor.phase() == Phase::Missing {
+            self.supervisor.begin_launch(t0);
+            self.restart_deadline = Some(t0 + ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT);
+        }
         loop {
             if self.prepare().await {
                 return true;
@@ -469,7 +484,15 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                         .due()
                         .map(|at| Instant::now() + at.saturating_duration_since(ictl_rt::time::Instant::now()));
                 }
-                Phase::Missing | Phase::Launching => return Some(Instant::now()),
+                Phase::Missing => return Some(Instant::now()),
+                Phase::Launching => {
+                    return Some(
+                        Instant::now()
+                            + self.launch_probe_due.map_or(Duration::from_millis(500), |at| {
+                                at.saturating_duration_since(ictl_rt::time::Instant::now())
+                            }),
+                    );
+                }
                 _ => {}
             }
         }
@@ -515,6 +538,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
         }
         if self.supervisor.phase() == Phase::Launching {
+            if self.launch_probe_due.is_some_and(|at| at > ictl_rt::time::Instant::now()) {
+                return true;
+            }
+            self.launch_probe_due = Some(ictl_rt::time::Instant::now() + Duration::from_millis(500));
             let deadline = self.restart_deadline.expect("launch has a bounded probe deadline");
             match ictl_rt::time::timeout_at(deadline, self.probe()).await {
                 Ok(Ok(())) => {
@@ -539,6 +566,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             let job = self.restart.as_ref().expect("host restart configured")();
             let deadline = ictl_rt::time::Instant::now() + ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT;
             self.restart_deadline = Some(deadline);
+            self.launch_probe_due = None;
             self.restart_job = Some(Box::pin(async move {
                 ictl_rt::time::timeout_at(deadline, job)
                     .await

@@ -23,6 +23,20 @@ pub struct Geometry {
     pub offset_y: f64,
 }
 impl Geometry {
+    /// Page translation changes coordinate mapping, not device geometry. Uniform idle resizing is safe;
+    /// during a gesture even a rendered scale change invalidates its frozen mapping.
+    pub fn changed(self, other: Self, active: bool) -> bool {
+        self.width != other.width
+            || self.height != other.height
+            || self.dpt_scale != other.dpt_scale
+            || self.generation != other.generation
+            || self.offset_x != other.offset_x
+            || self.offset_y != other.offset_y
+            || (self.rect.width / self.rect.height - other.rect.width / other.rect.height).abs() > 0.0001
+            || (active
+                && ((self.rect.width - other.rect.width).abs() > 0.5
+                    || (self.rect.height - other.rect.height).abs() > 0.5))
+    }
     pub fn point(self, x: f64, y: f64, clamp: bool) -> Option<Point> {
         if ![
             x,
@@ -171,6 +185,10 @@ pub struct Interaction {
     pub stale: bool,
     pub blocked: bool,
     pub frame_stamp: Option<f64>,
+    /// A verified current observation (on-demand still or healthy static stream), never a retained cache.
+    pub frame_current: bool,
+    pub frame_decoded: bool,
+    pub retired_frame_stamp: Option<f64>,
     pub connected: bool,
     pub video: bool,
     pub next_id: u64,
@@ -186,6 +204,9 @@ impl Default for Interaction {
             stale: false,
             blocked: false,
             frame_stamp: None,
+            frame_current: false,
+            frame_decoded: true,
+            retired_frame_stamp: None,
             connected: true,
             video: false,
             next_id: 0,
@@ -201,11 +222,32 @@ pub enum Event {
     Cancel { now: f64, reason: String },
     Dispatch { now: f64 },
     Reply { now: f64, id: u64, status: Status },
+    CommandReply { now: f64, status: Status },
     Tick { now: f64 },
     Frame { now: f64, stamp: f64, connected: bool, video: bool },
     Reconcile { now: f64 },
 }
 impl Interaction {
+    /// Publish the session and decoder facts together, without device I/O.
+    pub fn observe_frame(&mut self, now: f64, stamp: f64, connected: bool, decoded: bool, video: bool, current: bool) {
+        let was_decoded = self.frame_decoded;
+        self.frame_decoded = decoded;
+        self.connected = connected;
+        if connected && !decoded {
+            // DOM decoding is not a transport loss. Keep the incoming stamp unpublished so
+            // on:load can admit it, but prevent ticks/queued work from authorizing old pixels.
+            self.stale = true;
+            self.tick(now);
+            return;
+        }
+        if !connected {
+            self.frame_current = false;
+        } else if self.frame_stamp != Some(stamp) || !was_decoded {
+            self.frame_current = current && now - stamp <= if video { 2000.0 } else { 5000.0 };
+        }
+        self.apply(Event::Frame { now, stamp, connected, video });
+    }
+
     fn status(&mut self, id: u64, status: Status, now: f64) {
         if let Some(o) = self.overlays.iter_mut().find(|o| o.id == id) {
             o.status = status;
@@ -213,6 +255,9 @@ impl Interaction {
         }
     }
     pub fn cancel(&mut self, now: f64, reason: &str) {
+        if self.active.is_none() && self.queue.is_empty() && self.flight.is_none() {
+            return;
+        }
         if let Some(active) = self.active.take() {
             self.status(active.id, Status::NotSent, now);
         }
@@ -227,8 +272,13 @@ impl Interaction {
     }
     pub fn tick(&mut self, now: f64) {
         if self.frame_stamp.is_some() {
-            self.stale =
-                !self.connected || now - self.frame_stamp.unwrap_or(0.0) > if self.video { 2000.0 } else { 5000.0 };
+            self.stale = !self.connected
+                || !self.frame_decoded
+                || self
+                    .retired_frame_stamp
+                    .is_some_and(|retired| self.frame_stamp.is_some_and(|stamp| stamp <= retired))
+                || (!self.frame_current
+                    && now - self.frame_stamp.unwrap_or(0.0) > if self.video { 2000.0 } else { 5000.0 });
         }
         if self.stale && (self.active.is_some() || !self.queue.is_empty()) {
             self.cancel(now, "画面过期");
@@ -320,14 +370,26 @@ impl Interaction {
                 if status == Status::Unknown {
                     self.blocked = true;
                     self.cancel(now, "结果未知，先核对");
+                    self.notice = "操作结果未知，先核对并刷新画面后再输入".into();
                 }
                 if status == Status::NotSent {
                     self.notice = "操作未发送".into();
                 }
             }
+            Event::CommandReply { now, status } => {
+                if status == Status::Unknown {
+                    self.blocked = true;
+                    self.cancel(now, "结果未知，先核对");
+                    self.notice = "操作结果未知，先核对并刷新画面后再输入".into();
+                }
+            }
             Event::Tick { now } => self.tick(now),
             Event::Frame { now, stamp, connected, video } => {
                 self.frame_stamp = Some(stamp);
+                if !connected {
+                    self.retired_frame_stamp = Some(self.retired_frame_stamp.map_or(stamp, |old| old.max(stamp)));
+                    self.frame_current = false;
+                }
                 self.connected = connected;
                 self.video = video;
                 self.tick(now);
@@ -354,7 +416,13 @@ impl Interaction {
         if g.pointer != id {
             return;
         }
-        if g.geometry != geometry || !g.sample(x, y, now) {
+        if g.geometry.changed(geometry, true) {
+            self.cancel(now, "画面几何改变或捕获失效");
+            return;
+        }
+        g.geometry.rect.left = geometry.rect.left;
+        g.geometry.rect.top = geometry.rect.top;
+        if !g.sample(x, y, now) {
             self.cancel(now, "画面几何改变或捕获失效");
             return;
         }
@@ -384,6 +452,15 @@ impl Interaction {
         } else {
             self.step(event);
         }
+    }
+}
+
+/// Timestamp evidence for a completed observation; `previous` identifies an unchanged capture.
+pub fn observation_stamp(now: f64, requested: f64, cutoff: f64, fresh: bool, age: f64, previous: Option<f64>) -> f64 {
+    if !fresh || !age.is_finite() || !(0.0..=5000.0).contains(&age) || requested < cutoff {
+        -1.0e12
+    } else {
+        previous.unwrap_or(now - age)
     }
 }
 
@@ -418,6 +495,65 @@ pub fn interaction_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn p0b_pending_decode_does_not_retire_the_arriving_frame() {
+        let mut state = Interaction::default();
+        state.observe_frame(100., 100., true, false, false, true);
+        assert!(state.stale, "undecoded pixels cannot authorize input");
+        assert_eq!(state.frame_stamp, None, "do not publish an undecoded frame");
+        assert_eq!(state.retired_frame_stamp, None, "decoding is not a disconnect");
+        state.apply(Event::Tick { now: 105. });
+        assert!(state.stale);
+        state.observe_frame(110., 100., true, true, false, true);
+        assert!(state.frame_current);
+        assert!(!state.stale);
+        // A real disconnect still retires the capture, including while its replacement decodes.
+        state.observe_frame(120., 100., false, false, false, true);
+        state.observe_frame(125., 100., true, true, false, true);
+        assert!(state.stale);
+        state.observe_frame(130., 130., true, false, false, true);
+        state.observe_frame(135., 130., true, true, false, true);
+        assert!(!state.stale);
+    }
+
+    #[test]
+    fn p0b_slow_current_capture_is_valid_but_explicit_old_cache_is_not() {
+        assert_eq!(observation_stamp(6000., 0., 0., true, 0., None), 6000.);
+        assert_eq!(observation_stamp(9000., 9000., 0., true, 6000., Some(0.)), -1.0e12);
+        assert_eq!(observation_stamp(9000., 0., 5000., true, 0., None), -1.0e12);
+        assert_eq!(observation_stamp(1000., 900., 0., true, 100., Some(100.)), 100.);
+    }
+
+    #[test]
+    fn p0b_idle_unmount_does_not_restore_a_notice_after_connection_reset() {
+        let mut state = Interaction::default();
+        state.cancel(1., "组件卸载");
+        assert!(state.notice.is_empty());
+    }
+
+    #[test]
+    fn p0b_page_translation_does_not_cancel_a_gesture() {
+        let mut state = Interaction::default();
+        let g = geometry();
+        state.apply(Event::Begin { now: 0., id: 1, primary: true, x: 100., y: 100., geometry: g, mode: "auto".into() });
+        let moved = Geometry { rect: Rect { top: g.rect.top + 40., left: g.rect.left + 10., ..g.rect }, ..g };
+        state.apply(Event::End { now: 10., id: 1, x: 110., y: 140., geometry: moved });
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].command["tool"], "iphone_tap");
+    }
+
+    #[test]
+    fn p0b_current_still_and_healthy_static_video_do_not_expire() {
+        for video in [false, true] {
+            let mut state: Interaction = serde_json::from_value(json!({"frame_current":true})).unwrap();
+            state.apply(Event::Frame { now: 0., stamp: 0., connected: true, video });
+            state.apply(Event::Tick { now: 60_000. });
+            assert!(!state.stale);
+            state.apply(Event::Frame { now: 60_001., stamp: 0., connected: false, video });
+            assert!(state.stale);
+        }
+    }
+
     #[test]
     fn x1_lifecycle_matrix_clears_only_unsent_work_and_rejects_late_receipts() {
         let fixture: Value =
@@ -493,6 +629,8 @@ mod tests {
         let mut state = Interaction::default();
         state.apply(Event::Frame { now: 0.0, stamp: 0.0, connected: false, video: true });
         assert!(state.stale);
+        state.apply(Event::Frame { now: 1.0, stamp: 0.0, connected: true, video: true });
+        assert!(state.stale, "reconnect cannot authorize even a young retained frame");
         state.apply(Event::Frame { now: 2001.0, stamp: 0.0, connected: true, video: true });
         assert!(state.stale);
         state.apply(Event::Frame { now: 2001.0, stamp: 2001.0, connected: true, video: true });

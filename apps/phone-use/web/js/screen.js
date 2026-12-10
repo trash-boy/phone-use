@@ -83,9 +83,13 @@ async function api(path, body, device = S.udid) {
   if (loggedOut(r)) throw new Error(tr('登录已过期'));
   if (!r.ok) {
     let msg = '';
-    try { msg = (await r.json()).message || ''; } catch { /* 不是 JSON */ }
+    let result;
+    try { result = await r.json(); msg = result.message || ''; } catch { /* 不是 JSON */ }
     if (r.status === 404 && !msg) msg = `viewer ${tr('没有这个接口（')}${path.split('?')[0]}${tr('）')}`;
-    throw new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    const err = new Error(msg || `${tr('请求失败（')}HTTP ${r.status}${tr('）')}`);
+    // Known admission rejections precede dispatch; other HTTP errors retain uncertainty.
+    err.result = { ok: false, ...result, failure: result?.failure || { delivery: [400, 401, 403, 404, 409].includes(r.status) ? 'not_sent' : 'unknown' } };
+    throw err;
   }
   return r.json();
 }
@@ -136,7 +140,7 @@ function touchSend(phase, p) {
     if (phase === 'down' && T.q.filter(e => e.phase === 'down').length >= 4) {
       T.on = false; clearInterval(T.keep); show(tr('输入缓冲达到4项上限，操作未发送'), 'warn'); return;
     }
-    const origin = phase === 'up' && T.contact ? T.contact : { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch };
+    const origin = phase === 'up' && T.contact ? T.contact : { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch, lifecycle: T.lifecycle || 0 };
     T.q.push({ phase, p, ...origin, queued: performance.now() });
   }
   if (phase === 'move') {
@@ -169,13 +173,19 @@ async function touchPump() {
     if (e.phase === 'move') T.nextMoveAt = t0 + 20;
     let v;
     try { v = await api('/api/touch', { phase: e.phase, x: e.p ? e.p.x : 0, y: e.p ? e.p.y : 0, view: e.view }, e.device); }
-    catch (err) { v = { ok: false, message: String(err.message || err) }; }
+    catch (err) { v = { ok: false, message: String(err.message || err), ...err.result }; }
     if (!v.ok && e.phase === 'down') {
-      // Don't send moves from a failed press. Keep its release in case the reply was lost.
-      T.q = T.q.filter(next => next.gesture !== e.gesture || next.phase !== 'move');
+      const notSent = v.retry_as_gesture === true || v.failure?.delivery === 'not_sent';
+      // An uncertain Down still owns a cleanup Up. A rejected Down never established contact.
+      T.q = T.q.filter(next => next.gesture !== e.gesture || (!notSent && next.phase === 'up'));
+      if (notSent && e.gesture === T.gesture) {
+        T.on = false; T.last = null; T.contact = null; clearInterval(T.keep);
+      }
     }
     if (e.phase === 'move' && !v.ok) cancelGestures();
-    if (e.phase === 'up' && !v.ok) {
+    if (e.phase === 'up' && !v.ok && v.failure?.delivery !== 'not_sent'
+        && (e.lifecycle || 0) === (T.lifecycle || 0)
+        && (!T.contact || (e.device === T.contact.device && e.epoch === T.contact.epoch))) {
       T.releaseUnknown = true;
       T.q = T.q.filter(next => next.phase === 'up');
       T.on = false; clearInterval(T.keep);
@@ -216,9 +226,9 @@ function touchWarm() {
   T.warm = Date.now(); touchSend('prepare', null);
 }
 function fingerDown(p) {
-  if (T.releaseUnknown) { show(tr('手指释放结果未知，请重新连接并先核对'), 'warn'); return null; }
+  if (T.releaseUnknown) { show(tr('手指释放结果未知；请核对手机后点刷新，或重新连接'), 'warn'); return null; }
   ++T.gesture; T.on = true; T.last = p;
-  T.contact = { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch };
+  T.contact = { gesture: T.gesture, view: S.display?.id, device: S.udid, epoch: feedEpoch, lifecycle: T.lifecycle || 0 };
   touchSend('down', p);
   if (!T.on) return null;
   clearInterval(T.keep);
@@ -278,9 +288,9 @@ function endPointer(ev, cancelled) {
   if (!dims()) { cancelGestures(); return; }
   hoverDot?.classList.remove('pressed');
   if (start.live && !start.legacy) { fingerUp(toPoints(ev.clientX, ev.clientY, true)); return; }
-  const end = toPoints(ev.clientX, ev.clientY), held = (performance.now() - start.t) / 1000;
+  const end = toPoints(ev.clientX, ev.clientY, true), held = (performance.now() - start.t) / 1000;
   if (!start.p) { show(dims() ? tr('这个位置在画面外面') : tr('还不知道屏幕尺寸，稍后再试'), 'err'); return; }
-  if (Math.hypot(ev.clientX - start.cx, ev.clientY - start.cy) < 8) userGesture(held < 0.5 ? 'tap' : 'long_press', start.p, null, held, start.cx, start.cy);
+  if (end && Math.hypot(end.x - start.p.x, end.y - start.p.y) / (S.display?.dpt_scale || 1) < 8) userGesture(held < 0.5 ? 'tap' : 'long_press', start.p, null, held, start.cx, start.cy);
   else if (end) userGesture('swipe', start.p, end, held);
 }
 stage.addEventListener('pointerup', ev => endPointer(ev, false));
@@ -397,4 +407,22 @@ function cancelGestures() {
   T.q = T.q.filter(e => e.phase === 'up');
   fingerUp(T.last);
   hideHoverDot();
+}
+
+// A human refresh reconciles the daemon fence before allowing another contact. Never reset on a timer.
+async function reconcileTouch() {
+  if (!T.releaseUnknown || T.busy || T.on) return false;
+  await loadDeviceState();
+  const control = S.daemon?.control;
+  if (control?.phase === 'NeedsReconciliation') {
+    if (!Number.isSafeInteger(control.generation)) return false;
+    const result = await act('/api/reconcile', { generation: control.generation });
+    if (!result.ok) return false;
+  } else if (!(typeof control?.phase === 'string' && control.inFlight === 0 && control.contactHeld === false)) {
+    // A missing/partial snapshot is not proof that the original contact was released.
+    return false;
+  }
+  T.q = []; T.contact = null; T.last = null; T.releaseUnknown = false; T.fails = 0;
+  T.lifecycle = (T.lifecycle || 0) + 1;
+  return true;
 }

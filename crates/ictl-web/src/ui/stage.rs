@@ -23,7 +23,9 @@ fn DeviceView(c: Console) -> impl IntoView {
     let position = RwSignal::new(String::new());
     let text = RwSignal::new(String::new());
     let live_pending = RwSignal::new(false);
-    let disabled = Signal::derive(move || !d.can_control() || d.busy.get() || (d.live() && !d.live_fresh()));
+    let disabled = Signal::derive(move || {
+        !d.can_control() || d.busy.get() || d.input.with(|s| s.blocked) || (d.live() && !d.live_fresh())
+    });
     let ios = move || d.platform.get() == Some(Platform::Ios);
     let meta = move || match d.frame.get() {
         Frame::Still(still) => still.meta,
@@ -56,7 +58,9 @@ fn DeviceView(c: Console) -> impl IntoView {
         }
         text.set(String::new());
         spawn_local(async move {
-            let _ = d.type_text(value).await;
+            if d.type_text(value.clone()).await.is_err() && text.get_untracked().is_empty() {
+                text.set(value);
+            }
         });
     };
     let buttons = move || {
@@ -79,7 +83,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                 </span>
             </div>
             <div class="toolbar-actions">
-                <Show when=ios>
+                <Show when=move || crate::interaction::view::live_button_available(ios(), d.platform.get() == Some(Platform::Android), !d.local_session().is_null(), d.live())>
                     <button
                         class="button ghost small"
                         aria-pressed=move || d.live().to_string()
@@ -96,6 +100,12 @@ fn DeviceView(c: Console) -> impl IntoView {
                 </button>
             </div>
         </div>
+        <Show when=move || d.wda_retry_available()>
+            <div class="notice warn" role="status">
+                <p>{move || d.state.with(|s| s.label())}</p>
+                <button class="button secondary small" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>"重试 WDA"</button>
+            </div>
+        </Show>
         <screen::InputControls c />
         <div class="stage-body">
         <div class="screen-area">

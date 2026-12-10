@@ -404,7 +404,7 @@ for (const c of x1Fixture.cancellation) test(`X1 HDC/WASM cancellation: ${c.name
     await harmony.execute({ op: 'screenshot' }, new AbortController().signal);
     if (c.fault === 'before') abort.abort();
     const work = harmony.execute({ op: 'tap', x: 20, y: 20, count: 3 }, abort.signal);
-    if (['before', 'cancel', 'duplicate'].includes(c.fault)) await assert.rejects(work);
+    if (c.fault === 'before') await assert.rejects(work);
     else {
       const r = await work;
       assert.equal(r.failure.delivery, c.delivery, JSON.stringify(r));
@@ -416,5 +416,18 @@ for (const c of x1Fixture.cancellation) test(`X1 HDC/WASM cancellation: ${c.name
       assert.equal(r.error.code, 'OPERATION_NEEDS_RECONCILIATION');
       assert.equal(phone.commands.filter(s => s.startsWith('uitest uiInput')).length, 1);
     }
+  } finally { await harmony.close(); }
+});
+
+test('P0B HDC cancellation after dispatch preserves structured terminal receipt', { timeout: 60000 }, async () => {
+  const abort = new AbortController();
+  const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720), streams: false,
+    onInput: async () => { abort.abort(); return 'ok'; } });
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO', executionCore: true });
+  try {
+    await harmony.execute({ op: 'screenshot' }, new AbortController().signal);
+    const r = await harmony.execute({ op: 'tap', x: 20, y: 20, count: 3 }, abort.signal);
+    assert.equal(r.failure.delivery, 'sent');
+    assert.equal(phone.commands.filter(s => s.startsWith('uitest uiInput')).length, 1);
   } finally { await harmony.close(); }
 });

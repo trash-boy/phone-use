@@ -444,13 +444,13 @@ impl BrowserController {
                     self.0.state.send_modify(|s| {
                         s.detail = json!({"supervisor":wda.constraints,"healthRevision":incoming.revision});
                         // Supervisor health refines an established browser session; it cannot establish one.
-                        if !s.was_ready {
+                        if !s.was_ready && !matches!(phase, "failed" | "needs_human") {
                             return;
                         }
                         s.state = if wda.availability == ictl_protocol::Availability::Available {
                             "ready"
-                        } else if phase == "failed" {
-                            "failed"
+                        } else if matches!(phase, "failed" | "needs_human") {
+                            phase
                         } else {
                             "degraded"
                         }
@@ -661,6 +661,23 @@ mod tests {
             c.request(json!({"op":"tap","x":1,"y":2}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
         assert_eq!(response["error"]["code"], "UNSUPPORTED_CAPABILITY");
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn p0b_initial_terminal_wda_health_is_visible_before_first_ready() {
+        let (c, _) = controller(Platform::Ios);
+        for phase in ["failed", "needs_human"] {
+            let mut h = ictl_execution_core::wda_supervisor::Supervisor::default().health(9);
+            h.revision = if phase == "failed" { 2 } else { 3 };
+            h.capabilities.revision = h.revision;
+            let wda = h.capabilities.entries.get_mut("wda").unwrap();
+            wda.constraints.insert("phase".into(), phase.into());
+            wda.reason = Some("runner requires attention".into());
+            c.handle_event(&event(json!({"type":"health_updated","snapshot":h}))).unwrap();
+            assert_eq!(c.state().state, phase);
+            assert_eq!(c.state().message.as_deref(), Some("runner requires attention"));
+            assert!(!c.state().was_ready);
+        }
     }
 
     #[test]

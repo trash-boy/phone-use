@@ -100,6 +100,12 @@ pub(super) async fn post(
         // signing for the page's device: refused if the daemon has moved on to another one
         return (200, run_action(&ctx.socket, &Request::Resign { force: true }, udid, SIGN).await);
     }
+    if matches!(name, "wda-retry" | "reconcile") {
+        let Some(req) = maintenance_request(name, b, caller) else {
+            return (400, json!({"ok":false,"message":"generation required"}));
+        };
+        return (200, run_action(&ctx.socket, &req, udid, SHORT).await);
+    }
     let Some(req) = action(name, b) else { return (400, json!({"ok": false, "message": "bad action"})) };
     if matches!(req, Request::TapElement { .. }) {
         // The daemon resolves the name in a fresh accessibility tree on this device.
@@ -127,19 +133,28 @@ pub(super) async fn post(
     (200, run_action(&ctx.socket, &req, udid, SHORT).await)
 }
 
+/// Local caller identity is required even for human maintenance: a child agent shares the viewer token.
+pub(super) fn maintenance_request(name: &str, b: &Value, caller: routes::Caller) -> Option<Request> {
+    Some(Request::TaskControl {
+        id: "current".into(),
+        action: match name {
+            "wda-retry" => "retry_wda",
+            "reconcile" => "reconcile",
+            _ => return None,
+        }
+        .into(),
+        step: Some(b.get("generation")?.as_u64()?),
+        approve: true,
+        by: Some(caller.by),
+        for_pid: caller.pid,
+    })
+}
+
 /// Maps a page action to the daemon request it stands for
 pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
     let num = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
     Some(match name {
-        "wda-retry" => Request::TaskControl {
-            id: "current".into(),
-            action: "retry_wda".into(),
-            step: Some(b.get("generation")?.as_u64()?),
-            approve: true,
-            by: None,
-            for_pid: None,
-        },
         "tap" => Request::Tap { x: num("x")?, y: num("y")?, count: 1 },
         "long_press" => Request::LongPress { x: num("x")?, y: num("y")?, seconds: num("seconds")?.clamp(0.3, 5.0) },
         "swipe" => Request::Swipe {
@@ -227,8 +242,10 @@ pub(super) fn action_result(req: &Request, result: Result<Response, impl std::fm
             json!({"ok": !missed, "message": text})
         }
         Ok(Response::Image { caption, .. }) => json!({"ok": true, "message": caption}),
-        Ok(Response::Error { message, retry_as_gesture, .. }) => json!({"ok": false, "message": message,
-            "retry_as_gesture": retry_as_gesture && matches!(req, Request::Touch { phase: TouchPhase::Down, .. })}),
+        Ok(Response::Error { message, retry_as_gesture, failure, error }) => {
+            json!({"ok": false, "message": message, "failure":failure, "error":error,
+            "retry_as_gesture": retry_as_gesture && matches!(req, Request::Touch { phase: TouchPhase::Down, .. })})
+        }
         Err(e) => json!({"ok": false, "message": e.to_string()}),
     }
 }

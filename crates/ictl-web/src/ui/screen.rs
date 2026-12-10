@@ -63,8 +63,8 @@ fn begin(event: PointerEvent, d: DeviceSession, geometry: Option<Geometry>, load
         now: now(),
         id: event.pointer_id(),
         primary: event.is_primary(),
-        x: event.client_x() as f64,
-        y: event.client_y() as f64,
+        x: number(&event, "clientX"),
+        y: number(&event, "clientY"),
         geometry,
         mode: d.input_mode.get_untracked(),
     });
@@ -95,7 +95,7 @@ fn sample(
         d.cancel_input("控制权被收回");
         return;
     }
-    let (x, y) = (event.client_x() as f64, event.client_y() as f64);
+    let (x, y) = (number(&event, "clientX"), number(&event, "clientY"));
     if end || now() - feedback_at.get_value() >= 20.0 {
         position.set(geometry.point(x, y, false).map(|p| format!("{}, {}", p.x, p.y)).unwrap_or_default());
         feedback_at.set_value(now());
@@ -158,9 +158,7 @@ fn LocalLive(
                 }
                 loaded.set(true);
                 landscape.set(w > h);
-                if let Some(size) = d.screen_points(w > h) {
-                    screen_size.set(size);
-                }
+                screen_size.set(d.screen_points(w > h).unwrap_or((w, h)));
             }
             JsValue::UNDEFINED
         });
@@ -274,9 +272,19 @@ pub(super) fn LiveScreen(
     let screen_size = RwSignal::new((0.0_f64, 0.0_f64));
     let image_ref = NodeRef::<leptos::html::Img>::new();
 
+    let load_state = StoredValue::new_local(crate::interaction::view::ScreenLoad::default());
     Effect::new(move |_| {
-        d.frame.track();
-        loaded.set(false);
+        let (local, source) = match d.frame.get() {
+            Frame::Stream(url) => (url == LOCAL_LIVE, Some(url)),
+            Frame::Still(still) => (false, Some(still.src)),
+            Frame::Empty => (false, None),
+        };
+        let decoded = loaded.get_untracked()
+            || (!local
+                && image_ref.get().is_some_and(|image| {
+                    image.get_attribute("src") == source && image.complete() && image.natural_width() > 0
+                }));
+        load_state.update_value(|state| loaded.set(state.sync(local, source, decoded)));
     });
     let at = move |e: &PointerEvent| {
         if !loaded.get_untracked() {
@@ -325,14 +333,22 @@ pub(super) fn LiveScreen(
             {
                 measure(&image);
             }
-            let connected = untrack(|| d.ready()) && loaded.get_untracked();
+            let connected = untrack(|| d.ready());
             let at = d.frame_at.get_untracked();
-            d.input_event(InputEvent::Frame {
-                now: now(),
-                stamp: at.filter(|at| *at >= d.frame_cutoff.get_untracked()).unwrap_or(-1.0e12),
-                connected,
-                video: d.live(),
+            let stamp = at.filter(|at| *at >= d.frame_cutoff.get_untracked()).unwrap_or(-1.0e12);
+            d.input.update(|s| {
+                s.observe_frame(
+                    now(),
+                    stamp,
+                    connected,
+                    loaded.get_untracked(),
+                    d.live(),
+                    !d.live() || (d.platform.get_untracked() == Some(Platform::Android) && d.stream_is_local()),
+                )
             });
+            if d.input.with_untracked(|s| s.active.is_none()) {
+                d.release_capture();
+            }
             if d.reconcile_after.get_untracked().is_some_and(|after| at.is_some_and(|at| at >= after))
                 && loaded.get_untracked()
             {

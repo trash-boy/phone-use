@@ -254,7 +254,7 @@ impl HarmonyDevice {
     }
 
     /// Answer one `ictl_protocol::Request` (JSON object); resolves to the `ictl_protocol::Response` JSON object.
-    /// Errors are returned as `{"kind":"error"}`, except cancellation through `signal`, which rejects.
+    /// Pre-dispatch cancellation rejects; once the executor returns, preserve its structured response.
     pub fn execute(&self, request: JsValue, signal: JsValue) -> Promise {
         let this = self.clone();
         future_to_promise(async move {
@@ -277,7 +277,6 @@ impl HarmonyDevice {
                 let _ = call(&signal, "removeEventListener", &["abort".into(), control_listener.as_ref().clone()]);
             }
             unfollow(&signal, listener);
-            abort_check(&signal)?;
             Ok(json(response))
         })
     }

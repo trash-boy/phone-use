@@ -263,8 +263,14 @@ impl Live {
         }
         set(&self.canvas, "__ictlFrameAt", &now().into());
         let on_size = self.on_size.clone();
-        (resized && on_size.is_function()).then_some(move || {
-            let _ = apply(&on_size, &JsValue::NULL, &[size.0.into(), size.1.into()]);
+        let canvas = self.canvas.clone();
+        let stamp = now();
+        Some(move || {
+            if resized && on_size.is_function() {
+                let _ = apply(&on_size, &JsValue::NULL, &[size.0.into(), size.1.into()]);
+            }
+            // The size callback invalidates the previous geometry; the frame just drawn is valid in the new one.
+            set(&canvas, "__ictlFrameAt", &stamp.into());
         })
     }
 }
@@ -542,6 +548,10 @@ impl AndroidVideoCapture {
             let source_bytes = {
                 let mut i = self.inner.borrow_mut();
                 i.viewport = after.clone();
+                if let Some(live) = &i.live {
+                    // A successful explicit capture verifies a healthy retained scrcpy frame, even without a new packet.
+                    set(&live.canvas, "__ictlFrameAt", &now().into());
+                }
                 let bytes = i.bytes - i.previous_bytes;
                 i.previous_bytes = i.bytes;
                 bytes

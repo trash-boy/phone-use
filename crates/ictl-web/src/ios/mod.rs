@@ -6,6 +6,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod device;
+pub mod live;
 #[cfg(target_arch = "wasm32")]
 pub mod pairing;
 #[cfg(target_arch = "wasm32")]

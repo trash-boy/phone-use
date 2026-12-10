@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix P0-B UI review regressions: distinguish pending image decoding from disconnection, retain decoded state for unchanged image sources, hide unavailable Android live controls, restore upright screenshot fallback when WDA MJPEG orientation differs from device points, and clear viewer-only release uncertainty when the daemon explicitly confirms no in-flight work or held contact.
+
+- Fix P0-B browser/viewer input deadlocks: stabilize notices and geometry, preserve WASM cancellation receipts, initialize WDA live coordinates, keep healthy static video and current on-demand screenshots actionable, bound WDA startup/probes/health heartbeats, expose Retry including DDI remount, and apply review gates to keys/text. Viewer rejects orphan releases, supports explicit reconciliation, and carries caller PID through WDA Retry/reconcile. Add Rust, Node/WASM relay, viewer VM and Chrome DOM regressions.
+
 - Fix P0-A follow-up admission and unlock classification: retain each shared-read waiter’s manual/task admission until its own wait ends, validate admission before joining existing I/O, and preserve Unknown/Send for potentially partial implicit unlock failures, including notification context and the shared-core host adapter.
 
 - Fix P0-A control fencing: MCP waiter cancellation/timeouts retain human ownership; task revocation and reconciliation preserve pending human handoffs. Read-only gateway errors no longer reserve input, shared reads release stopped-task ownership, and fresh observations alone reconcile returned finite actions without reviving revoked grants.

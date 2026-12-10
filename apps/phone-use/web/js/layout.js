@@ -83,7 +83,7 @@ document.addEventListener('click', ev => {
     case 'tap-el': tapElement(+b.dataset.el); break;
     case 'wait-for': waitFor(); break;
     case 'reconnect':
-      if (S.mode === 'live') { connect(); loadInfo(); loadDeviceState(); show(tr('正在重新连接画面…')); }
+      if (S.mode === 'live') { reconcileTouch().then(() => { connect(); loadInfo(); loadDeviceState(); }); show(tr('正在重新连接画面…')); }
       else if (S.mode === 'demo') { renderDemo(); loadDeviceState(); show(tr('已刷新演示画面')); }
       break;
   }

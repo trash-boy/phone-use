@@ -75,7 +75,7 @@ test('two rejected stale downs keep live touch available for the next gesture', 
 test('two confirmed HID connection failures still enable whole-gesture fallback', async () => {
   const S = { liveTouch: true };
   const T = { q: [], busy: false, fails: 0, gesture: 0 };
-  const context = { ...common, S, T, down: null, fingerUp: noop, api: async () => ({ ok: false, retry_as_gesture: true }) };
+  const context = { ...common, S, T, down: null, clearInterval: noop, fingerUp: noop, api: async () => ({ ok: false, retry_as_gesture: true }) };
   const { touchPump } = handlers(['touchPump'], context);
   for (let i = 0; i < 2; i++) {
     context.down = { legacy: false, gesture: T.gesture + 1 };
@@ -276,4 +276,75 @@ test('expired unsent viewer Down cannot be followed by keepalive Move or an unne
   assert.equal(h.context.T.on, false);
   assert.deepEqual(h.sent, []);
   assert.match(h.notices.at(-1), /250ms/);
+});
+
+test('P0B rejected Down drops its whole tail without an orphan Up or release fence', async () => {
+  for (const result of [{ ok: false, failure: { delivery: 'not_sent' } }, { ok: false, retry_as_gesture: true }]) {
+    const sent = [];
+    const h = touchHarness({ api: async (_, b) => { sent.push(b.phase); return result; } });
+    h.context.T.q = ['down', 'move', 'up'].map(phase => ({ phase, gesture: 1, epoch: 1, queued: 0, p: { x: 1, y: 2 } }));
+    await h.touchPump();
+    assert.deepEqual(sent, ['down']);
+    assert.equal(!!h.context.T.releaseUnknown, false);
+    assert.equal(h.context.T.on, false);
+  }
+});
+test('P0B discrete gestures use device points and clamp captured release', () => {
+  const sent = [];
+  const context = { S: { display: {} }, down: { pointerId: 1, p: { x: 10, y: 20 }, t: 0, cx: 10, cy: 20 },
+    performance: { now: () => 100 }, dims: () => ({ W: 390, H: 844 }), hoverDot: null,
+    toPoints: (_x, _y, clamp) => clamp ? { x: 390, y: 20 } : null,
+    userGesture: (...args) => sent.push(args), cancelGestures: noop, show: noop, tr: String };
+  handlers(['endPointer'], context).endPointer({ pointerId: 1, clientX: 15, clientY: 20 }, false);
+  assert.equal(sent[0]?.[0], 'swipe');
+  assert.equal(sent[0][2].x, 390);
+});
+
+test('P0B human refresh clears release uncertainty only after maintenance confirmation', async () => {
+  const sent = [];
+  const h = touchHarness({ S: { mode: 'live', daemon: { control: { generation: 7, phase: 'NeedsReconciliation' } } },
+    loadDeviceState: async () => {}, act: async (path, body) => { sent.push([path, body]); return { ok: true }; } });
+  h.context.T.on = false; h.context.T.releaseUnknown = true;
+  const source = html.match(/^async function reconcileTouch\([^]*?^}/m);
+  assert.ok(source, 'refresh has an explicit reconciliation path');
+  const reconcile = runInNewContext(source[0] + '\nreconcileTouch', h.context);
+  await reconcile();
+  assert.equal(h.context.T.releaseUnknown, false);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent)), [['/api/reconcile', { generation: 7 }]]);
+});
+
+test('P0B an old release failure cannot fence a new device lifecycle', async () => {
+  const h = touchHarness({ api: async () => ({ ok: false }) });
+  h.context.T.lifecycle = 2;
+  h.context.T.q.push({ phase: 'up', gesture: 1, epoch: 1, lifecycle: 1 });
+  await h.touchPump();
+  assert.equal(!!h.context.T.releaseUnknown, false);
+});
+
+
+test('P0B lost Up HTTP reply clears local uncertainty when daemon already confirms release', async () => {
+  const sent = [];
+  const h = touchHarness({ S: { daemon: { control: { phase: 'NeedsReconciliation', generation: 6 } } },
+    loadDeviceState: async () => { h.context.S.daemon.control = { phase: 'ActorOwned', generation: 7, inFlight: 0, contactHeld: false }; },
+    act: async (...args) => { sent.push(args); return { ok: false }; } });
+  h.context.T.on = false; h.context.T.releaseUnknown = true;
+  const { reconcileTouch } = handlers(['reconcileTouch'], h.context);
+  assert.equal(await reconcileTouch(), true);
+  assert.equal(h.context.T.releaseUnknown, false);
+  assert.deepEqual(sent, [], 'a settled daemon must not be sent an invalid reconciliation');
+});
+
+test('P0B refresh keeps the release fence without explicit daemon proof or successful reconciliation', async () => {
+  for (const control of [undefined, {}, { phase: 'ActorOwned', generation: 7 },
+    { phase: 'ActorOwned', generation: 7, inFlight: 1, contactHeld: false },
+    { phase: 'ActorOwned', generation: 7, inFlight: 0, contactHeld: true },
+    { phase: 'NeedsReconciliation', generation: 7, inFlight: 0, contactHeld: false }]) {
+    const sent = [];
+    const h = touchHarness({ S: { daemon: { control } }, loadDeviceState: async () => {},
+      act: async (...args) => { sent.push(args); return { ok: false }; } });
+    h.context.T.on = false; h.context.T.releaseUnknown = true;
+    assert.equal(await handlers(['reconcileTouch'], h.context).reconcileTouch(), false);
+    assert.equal(h.context.T.releaseUnknown, true);
+    assert.equal(sent.length, control?.phase === 'NeedsReconciliation' ? 1 : 0);
+  }
 });
