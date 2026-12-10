@@ -37,17 +37,34 @@ async fn main() -> Result<()> {
     tokio::task::LocalSet::new().run_until(run()).await
 }
 
+struct DeviceTask {
+    handle: JoinHandle<()>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    core: bool,
+}
+impl DeviceTask {
+    fn stop(&mut self) {
+        if self.core {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+        } else {
+            self.handle.abort();
+        }
+    }
+}
+
 async fn run() -> Result<()> {
     let args = Args::parse();
     let node = Node::new(&args.gateway, &args.token, args.origin.as_deref())?;
     let adb = AdbServer::at("127.0.0.1", args.adb_port);
-    let mut running: HashMap<String, JoinHandle<()>> = HashMap::new();
+    let mut running: HashMap<String, DeviceTask> = HashMap::new();
     let mut said = String::new();
     eprintln!("phone-use-node: serving the adb devices on {}", args.gateway);
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     loop {
-        running.retain(|_, task| !task.is_finished());
+        running.retain(|_, task| !task.handle.is_finished());
         let listed = tokio::time::timeout(Duration::from_secs(10), adb.devices())
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the adb server doesn't answer")));
@@ -57,9 +74,10 @@ async fn run() -> Result<()> {
                 running.retain(|serial, task| {
                     let here = devices.iter().any(|d| &d.serial == serial && d.ready());
                     if !here {
-                        task.abort();
+                        task.stop();
                     }
-                    here
+                    // Keep the serial reserved until core cleanup (including unknown release) finishes.
+                    here || task.core
                 });
                 let mut note = String::new();
                 for d in &devices {
@@ -74,16 +92,27 @@ async fn run() -> Result<()> {
                         continue;
                     }
                     let (node, mut device, serial) = (node.clone(), AndroidDevice::adb(&adb, d), d.serial.clone());
+                    let core = device.execution_core_enabled();
+                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                     running.insert(
                         d.serial.clone(),
-                        tokio::task::spawn_local(async move {
-                            match node.serve(&mut device, std::future::pending()).await {
-                                Ok(()) => {}
-                                Err(e) => eprintln!("phone-use-node: {serial}: {e:#}"),
-                            }
-                            // before the next session: a gateway that refuses or restarts isn't hammered
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }),
+                        DeviceTask {
+                            core,
+                            stop: Some(stop_tx),
+                            handle: tokio::task::spawn_local(async move {
+                                match node
+                                    .serve(&mut device, async {
+                                        let _ = stop_rx.await;
+                                    })
+                                    .await
+                                {
+                                    Ok(()) => {}
+                                    Err(e) => eprintln!("phone-use-node: {serial}: {e:#}"),
+                                }
+                                // before the next session: a gateway that refuses or restarts isn't hammered
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }),
+                        },
                     );
                 }
                 if devices.is_empty() {
@@ -107,8 +136,13 @@ async fn run() -> Result<()> {
             _ = &mut stop => break,
         }
     }
+    for task in running.values_mut() {
+        task.stop();
+    }
     for (_, task) in running {
-        task.abort();
+        if task.core {
+            let _ = task.handle.await;
+        }
     }
     Ok(())
 }
@@ -118,5 +152,37 @@ fn hint(state: &str) -> &'static str {
         "unauthorized" => " (allow USB debugging for this computer on the phone)",
         "offline" => " (reconnect the cable or restart adb)",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod gesture_tests {
+    use super::*;
+    #[tokio::test]
+    async fn core_device_stop_retains_task_until_release_finishes() {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let mut task = DeviceTask {
+            core: true,
+            stop: Some(stop_tx),
+            handle: tokio::spawn(async {
+                let _ = stop_rx.await;
+                let _ = start_tx.send(());
+                let _ = release_rx.await;
+            }),
+        };
+        task.stop();
+        let _ = start_rx.await;
+        assert!(!task.handle.is_finished());
+        release_tx.send(()).unwrap();
+        task.handle.await.unwrap();
+    }
+    #[tokio::test]
+    async fn legacy_device_stop_keeps_abort_behavior() {
+        let (stop_tx, _) = tokio::sync::oneshot::channel();
+        let mut task = DeviceTask { core: false, stop: Some(stop_tx), handle: tokio::spawn(std::future::pending()) };
+        task.stop();
+        assert!(task.handle.await.unwrap_err().is_cancelled());
     }
 }

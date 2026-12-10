@@ -57,7 +57,7 @@ fn same_context(a: &StabilityEvidence, b: &StabilityEvidence, source: EvidenceSo
         && a.stamp.control_generation == b.stamp.control_generation
         && a.stamp.geometry_generation == b.stamp.geometry_generation
         && (matches!((&a.foreground, &b.foreground), (Knowledge::Known(a), Knowledge::Known(b)) if a == b)
-            || (source == EvidenceSource::Screenshot
+            || (matches!(source, EvidenceSource::Screenshot | EvidenceSource::Frame)
                 && a.foreground == Knowledge::Unknown
                 && b.foreground == Knowledge::Unknown))
 }
@@ -112,7 +112,8 @@ pub async fn settle<B: DeviceBackend>(
                 || sample.captured_at < started
                 || sample.captured_at > cx.now()
                 || (sample.loading != Knowledge::Known(false)
-                    && !(source == EvidenceSource::Screenshot && sample.loading == Knowledge::Unknown))
+                    && !(matches!(source, EvidenceSource::Screenshot | EvidenceSource::Frame)
+                        && sample.loading == Knowledge::Unknown))
             {
                 anchor = None;
                 break;

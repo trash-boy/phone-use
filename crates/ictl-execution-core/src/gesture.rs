@@ -97,3 +97,67 @@ pub async fn search_drag<B: ContactBackend>(
     };
     GestureReport { result: result.and_then(|()| cx.checkpoint()), delivery: delivery.finish(), release }
 }
+
+/// One bounded OS gesture, including its normal Up. No realtime shell Move stream is implied.
+#[derive(Clone, Copy)]
+pub enum AtomicGesture {
+    Tap { at: (f64, f64) },
+    Stroke { from: (f64, f64), to: (f64, f64), duration: Duration },
+}
+impl AtomicGesture {
+    pub fn end(self) -> (f64, f64) {
+        match self {
+            Self::Tap { at } => at,
+            Self::Stroke { to, .. } => to,
+        }
+    }
+}
+pub trait AtomicGestureBackend {
+    /// Must record possible delivery before awaiting; finite input is awaited through business cancellation.
+    fn execute<'a>(
+        &'a mut self,
+        gesture: AtomicGesture,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>>;
+    fn input_delivery(&self) -> Delivery;
+    /// Independent bounded cleanup, restricted to Up for this actor's old contact.
+    fn release<'a>(
+        &'a mut self,
+        permit: CleanupPermit,
+        point: (f64, f64),
+    ) -> LocalFuture<'a, Result<(), ExecutionError>>;
+}
+pub async fn atomic_gesture<B: AtomicGestureBackend>(
+    b: &mut B,
+    gesture: AtomicGesture,
+    cx: &ExecutionContext<'_>,
+) -> GestureReport {
+    if let Err(e) = cx.checkpoint() {
+        return GestureReport { result: Err(e), delivery: Delivery::NotSent, release: ContactRelease::NotNeeded };
+    }
+    let sent = b.execute(gesture, cx).await;
+    let mut tracker = DeliveryTracker::default();
+    tracker.record(b.input_delivery());
+    if let Ok(d) = sent {
+        tracker.record(d);
+    }
+    let mut delivery = tracker.finish();
+    let mut result = sent.map(|_| ()).and_then(|()| cx.checkpoint());
+    if delivery != Delivery::Sent && result.is_ok() {
+        result = Err(ExecutionError::Backend("Gesture delivery unknown".into()));
+    }
+    let release = if delivery != Delivery::NotSent && result.is_err() {
+        let cleanup = cx.cleanup();
+        if cleanup.run(b.release(ContactGuard.cleanup(), gesture.end())).await.is_ok() {
+            ContactRelease::Released
+        } else {
+            delivery = Delivery::Unknown;
+            ContactRelease::Unknown
+        }
+    } else if delivery == Delivery::Sent {
+        ContactRelease::Released
+    } else {
+        ContactRelease::NotNeeded
+    };
+    GestureReport { result, delivery, release }
+}

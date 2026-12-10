@@ -17,8 +17,8 @@ pub(super) fn next_device_epoch() -> u64 {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct GeometryEvidence {
-    screen: Option<(f64, f64)>,
-    rotation: Option<u32>,
+    pub(super) screen: Option<(f64, f64)>,
+    pub(super) rotation: Option<u32>,
 }
 
 fn map_node(n: &UiNode, i: usize) -> CoreNode {
@@ -48,7 +48,7 @@ fn map_node(n: &UiNode, i: usize) -> CoreNode {
     }
 }
 
-fn mapped(nodes: &[UiNode], stamp: ObservationStamp, captured_at: Duration) -> Snapshot {
+pub(super) fn mapped(nodes: &[UiNode], stamp: ObservationStamp, captured_at: Duration) -> Snapshot {
     Snapshot {
         stamp,
         captured_at,
@@ -60,7 +60,7 @@ fn mapped(nodes: &[UiNode], stamp: ObservationStamp, captured_at: Duration) -> S
 }
 
 /// The legacy visible-node parser is intentionally forgiving. Absence needs stricter raw evidence.
-fn raw_evidence(xml: &str) -> (usize, SnapshotQuality) {
+pub(super) fn raw_evidence(xml: &str) -> (usize, SnapshotQuality) {
     use quick_xml::{Reader, events::Event};
     let mut reader = Reader::from_str(xml);
     let (mut count, mut depth, mut root, mut partial) = (0, 0usize, false, false);
@@ -188,7 +188,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         .await
     }
 
-    async fn dump_core(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
+    pub(super) async fn dump_core(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
         let path = UI_DUMP;
         if self.windows_dump.load(Ordering::Relaxed) {
             let result = self
@@ -216,7 +216,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         .await
     }
 
-    async fn core_view(&self, cx: &ExecutionContext<'_>) -> Result<View> {
+    pub(super) async fn core_view(&self, cx: &ExecutionContext<'_>) -> Result<View> {
         if let Ok(out) = self.core_read("dumpsys input | grep Viewport", DISPLAY, cx).await
             && let Some((w, h, orientation)) = text::input_viewport(&out)
         {

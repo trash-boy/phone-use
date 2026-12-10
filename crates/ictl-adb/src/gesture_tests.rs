@@ -1,0 +1,302 @@
+use super::*;
+use ictl_execution_core::context::CancelHandle;
+
+#[test]
+fn automatic_settle_has_no_slow_dump_or_false_stability() {
+    run(async {
+        for enabled in [false, true] {
+            let mut ex = AndroidExecutor::new("gesture", phone(), FakeImages::default());
+            ex.set_execution_core_enabled(enabled);
+            let at = ictl_rt::time::Instant::now();
+            let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+            assert!(!ran(&ex).iter().any(|c| c.contains("uiautomator")));
+            if enabled {
+                assert_eq!(r["outcome"]["settle"]["status"], "unverified");
+                assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence");
+                assert_eq!(at.elapsed(), Duration::ZERO);
+            } else {
+                assert!(r["outcome"].is_null());
+            }
+        }
+    });
+}
+
+struct GestureShell {
+    phone: FakeShell,
+    cancel: CancelHandle,
+    unknown: bool,
+    up_fails: bool,
+}
+impl Shell for GestureShell {
+    async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let out = self.phone.exec(command, timeout).await?;
+        if command.starts_with("input swipe") {
+            self.cancel.cancel();
+            if self.unknown {
+                anyhow::bail!("sdk-secret-canary");
+            }
+        }
+        if self.up_fails && command.starts_with("input motionevent UP") {
+            anyhow::bail!("release-secret-canary");
+        }
+        Ok(out)
+    }
+}
+#[test]
+fn long_press_cancel_awaits_up_and_unknown_never_replays() {
+    for (unknown, up_fails) in [(false, false), (true, false), (false, true)] {
+        run(async {
+            let cancel = CancelHandle::default();
+            let shell = GestureShell { phone: phone(), cancel: cancel.clone(), unknown, up_fails };
+            let mut ex = AndroidExecutor::new("gesture", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            ex.set_wait_cancel(cancel);
+            let r =
+                serde_json::to_value(ex.handle(Request::LongPress { x: 100., y: 100., seconds: 2. }).await).unwrap();
+            assert_eq!(r["kind"], "error", "{r}");
+            assert_eq!(r["failure"]["delivery"], if unknown || up_fails { "unknown" } else { "sent" }, "{r}");
+            let calls = ex.shell().phone.ran.borrow().clone();
+            assert_eq!(calls.iter().filter(|s| s.starts_with("input swipe")).count(), 1);
+            assert_eq!(calls.iter().filter(|s| s.starts_with("input motionevent UP")).count(), 1);
+            assert!(!r.to_string().contains("canary"));
+            drop(calls);
+            if unknown || up_fails {
+                ex.set_execution_core_enabled(false);
+                ex.set_wait_cancel(CancelHandle::default());
+                assert!(matches!(
+                    ex.handle(Request::PressButton { button: "home".into() }).await,
+                    Response::Error { .. }
+                ));
+            }
+        });
+    }
+}
+
+struct Pixels {
+    mode: &'static str,
+    calls: std::cell::Cell<u64>,
+}
+impl Images for Pixels {
+    type Bitmap = (u32, u32);
+    async fn decode(&self, _: Vec<u8>) -> Result<Self::Bitmap> {
+        Ok((1, 1))
+    }
+    fn size(&self, b: &Self::Bitmap) -> (u32, u32) {
+        *b
+    }
+    async fn render_jpeg(&self, _: &Self::Bitmap, _: Rect, _: u32, _: u32) -> Result<Vec<u8>> {
+        Ok(vec![])
+    }
+    fn stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        vec![ictl_execution_core::settle::EvidenceSource::Screenshot]
+    }
+    async fn stability_pixels(&self) -> Result<Option<crate::PixelEvidence>> {
+        self.calls.set(self.calls.get() + 1);
+        if self.mode == "hang" {
+            std::future::pending::<()>().await;
+        }
+        Ok(Some(crate::PixelEvidence {
+            rgba: vec![if self.mode == "changing" { self.calls.get() as u8 } else { 1 }, 0, 0, 255],
+            width: 1,
+            height: 1,
+            sequence: if self.mode == "old" { 1 } else { self.calls.get() },
+            source_epoch: 0,
+            age: Duration::ZERO,
+            geometry: Some(crate::Display {
+                width: 1080.,
+                height: 2400.,
+                orientation: Some(if self.mode == "geometry" { self.calls.get() as u32 } else { 0 }),
+            }),
+            source: ictl_execution_core::settle::EvidenceSource::Screenshot,
+        }))
+    }
+}
+#[test]
+fn screenshot_hashes_are_bounded_distinct_and_never_dump() {
+    for mode in ["stable", "changing", "hang", "old", "geometry"] {
+        run(async {
+            let mut ex = AndroidExecutor::new("pixels", phone(), Pixels { mode, calls: Default::default() });
+            ex.set_execution_core_enabled(true);
+            let at = ictl_rt::time::Instant::now();
+            let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+            assert_eq!(
+                r["outcome"]["settle"]["status"],
+                if mode == "stable" { "stable" } else { "unverified" },
+                "{mode}: {r}"
+            );
+            assert!(at.elapsed() <= Duration::from_millis(400), "{mode}: {:?}", at.elapsed());
+            assert!(!ex.shell().ran.borrow().iter().any(|s| s.contains("uiautomator") || s.contains("screencap")));
+            assert!(ex.images().calls.get() <= 2);
+        });
+    }
+}
+
+#[test]
+fn shared_native_wasm_scroll_snap_rebound_identity_and_legacy() {
+    let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b-gesture.json")).unwrap();
+    for c in cases.as_array().unwrap() {
+        run(async {
+            for enabled in [false, true] {
+                if !enabled && c["parity"] != true && c["legacyTap"].is_null() {
+                    continue;
+                }
+                let shell = FakeShell {
+                    dumps: RefCell::new(
+                        c["trees"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect(),
+                    ),
+                    ..phone()
+                };
+                let mut ex = AndroidExecutor::new("scroll", shell, FakeImages::default());
+                ex.set_execution_core_enabled(enabled);
+                let r = serde_json::to_value(ex.handle_json(c["request"].clone()).await).unwrap();
+                let calls = ran(&ex);
+                let taps: Vec<_> = calls.iter().filter(|s| s.starts_with("input tap")).cloned().collect();
+                let expected =
+                    if !enabled && !c["legacyTap"].is_null() { c["legacyTap"].as_str() } else { c["tap"].as_str() };
+                assert_eq!(
+                    taps,
+                    expected.map(|s| format!("{s} 2>&1")).into_iter().collect::<Vec<_>>(),
+                    "{} enabled={enabled}: {r}",
+                    c["name"]
+                );
+                if enabled {
+                    assert_eq!(
+                        calls.iter().filter(|s| s.starts_with("input swipe")).count(),
+                        c["scrolls"].as_u64().unwrap() as usize,
+                        "{}: {r}",
+                        c["name"]
+                    );
+                    if let Some(code) = c["code"].as_str() {
+                        assert_eq!(r["error"]["code"], code, "{}: {r}", c["name"]);
+                        assert_eq!(r["failure"]["delivery"], "not_sent");
+                        assert_eq!(r["error"]["sideEffectDelivery"], "sent");
+                    } else {
+                        assert_eq!(r["kind"], "text", "{}: {r}", c["name"]);
+                    }
+                    if let Some(stop) = c["stop"].as_str() {
+                        assert_eq!(r["data"]["stop_reason"], stop, "{}: {r}", c["name"]);
+                        assert_eq!(
+                            r["data"]["rows"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .map(|v| v["label"].clone())
+                                .collect::<Vec<_>>(),
+                            *c["rows"].as_array().unwrap()
+                        );
+                    }
+                    if c["miss"] == true {
+                        assert_eq!(r["outcome"]["tapped_nothing"], true);
+                    }
+                    let strokes: Vec<_> = calls.iter().filter(|s| s.starts_with("input swipe")).collect();
+                    assert!(strokes.iter().all(|s| s.ends_with("1000 2>&1")));
+                    if c["name"] == "rebound needs two small probes" {
+                        assert!(strokes[0].contains("1620 540 780"));
+                        assert!(strokes[1].contains("1620 540 1410"));
+                        assert!(strokes[2].contains("1620 540 1410"));
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn cancelled_search_has_side_effects_but_no_target_and_no_restore_scroll() {
+    run(async {
+        let cancel = CancelHandle::default();
+        let shell = GestureShell { phone: phone(), cancel: cancel.clone(), unknown: false, up_fails: false };
+        let mut ex = AndroidExecutor::new("search-cancel", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        ex.set_wait_cancel(cancel);
+        let r = serde_json::to_value(
+            ex.handle_json(json!({"op":"tap_element","text":"Missing","index":0,"scroll":{"max":3,"down":true}})).await,
+        )
+        .unwrap();
+        assert_eq!(r["failure"]["delivery"], "not_sent");
+        assert_eq!(r["error"]["sideEffectDelivery"], "sent");
+        assert_eq!(r["error"]["code"], "CANCELLED");
+        let calls = ex.shell().phone.ran.borrow().clone();
+        assert_eq!(calls.iter().filter(|s| s.starts_with("input swipe")).count(), 1);
+        assert_eq!(calls.iter().filter(|s| s.starts_with("input motionevent UP")).count(), 1);
+        assert!(!calls.iter().any(|s| s.starts_with("input tap")));
+    });
+}
+
+#[test]
+fn core_honours_ten_second_stroke_and_rejects_unrepresentable_hold_without_input() {
+    run(async {
+        let mut ex = AndroidExecutor::new("duration", phone(), FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        let r = ex.handle(Request::Swipe { from: (50., 100.), to: (50., 300.), seconds: 8., hold: 0. }).await;
+        assert!(matches!(r, Response::Text { .. }), "{r:?}");
+        assert!(ran(&ex).iter().any(|s| s.starts_with("input swipe") && s.ends_with("8000 2>&1")));
+        let before = ran(&ex).len();
+        let r = serde_json::to_value(
+            ex.handle(Request::Swipe { from: (50., 100.), to: (50., 300.), seconds: 1., hold: 1.5 }).await,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"], "UNSUPPORTED_PARAMETER");
+        assert_eq!(r["failure"]["delivery"], "not_sent");
+        assert_eq!(ran(&ex).len(), before);
+    });
+}
+
+#[test]
+fn action_settle_budget_is_not_paid_twice_and_landed_tree_is_reused() {
+    run(async {
+        let mut ex = AndroidExecutor::new("cache", phone(), Pixels { mode: "stable", calls: Default::default() });
+        ex.set_execution_core_enabled(true);
+        ex.handle(Request::Swipe { from: (50., 100.), to: (50., 300.), seconds: 1., hold: 0. }).await;
+        let probes = ex.images().calls.get();
+        assert_eq!(probes, 2);
+        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+        assert_eq!(r["outcome"]["settle"]["status"], "stable");
+        assert_eq!(ex.images().calls.get(), probes);
+        assert!(!ex.shell().ran.borrow().iter().any(|s| s.contains("uiautomator")));
+    });
+    run(async {
+        let cs: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b-gesture.json")).unwrap();
+        let c = cs.as_array().unwrap().iter().find(|c| c["name"] == "short budget is not end").unwrap();
+        let shell = FakeShell {
+            dumps: RefCell::new(c["trees"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().into()).collect()),
+            ..phone()
+        };
+        let mut ex = AndroidExecutor::new("cache", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        ex.handle_json(c["request"].clone()).await;
+        let reads = ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count();
+        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+        assert_eq!(r["outcome"]["settle"]["scope"], "tree");
+        ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
+        assert_eq!(ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count(), reads);
+    });
+}
+
+#[test]
+fn an_embedding_host_that_drops_inflight_input_cannot_start_another_gesture() {
+    struct BusyShell(FakeShell);
+    impl Shell for BusyShell {
+        async fn exec(&self, c: &str, t: Duration) -> Result<Vec<u8>> {
+            let out = self.0.exec(c, t).await?;
+            if c.starts_with("input swipe") {
+                std::future::pending::<()>().await;
+            }
+            Ok(out)
+        }
+    }
+    run(async {
+        let mut ex = AndroidExecutor::new("dropped", BusyShell(phone()), FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        {
+            let work = ex.handle(Request::LongPress { x: 50., y: 100., seconds: 2. });
+            tokio::pin!(work);
+            tokio::select! {_=&mut work=>panic!("test must drop an in-flight gesture"),_=tokio::time::sleep(Duration::from_millis(1))=>{}}
+        }
+        ex.set_execution_core_enabled(false);
+        let r = ex.handle(Request::PressButton { button: "home".into() }).await;
+        assert!(matches!(r, Response::Error { .. }));
+        assert_eq!(ex.shell().0.ran.borrow().iter().filter(|s| s.starts_with("input swipe")).count(), 1);
+        assert!(!ex.shell().0.ran.borrow().iter().any(|s| s.starts_with("input keyevent")));
+    });
+}

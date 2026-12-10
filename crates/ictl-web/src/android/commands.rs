@@ -59,6 +59,14 @@ struct HostState {
 #[derive(Clone)]
 pub struct BrowserHost(Rc<HostState>);
 
+// Synchronous transport abort on timeout/drop; contact release remains explicitly awaited by the actor.
+struct IsolatedShellSignal(JsValue);
+impl Drop for IsolatedShellSignal {
+    fn drop(&mut self) {
+        let _ = call(&self.0, "abort", &[]);
+    }
+}
+
 impl BrowserHost {
     fn signal(&self) -> JsValue {
         self.0.signal.borrow().clone()
@@ -68,6 +76,31 @@ impl BrowserHost {
     }
     fn check(&self) -> anyhow::Result<()> {
         abort_check(&self.signal()).map_err(js_error)
+    }
+    async fn isolated_shell(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+        let abort = IsolatedShellSignal(ctor("AbortController", &[]).map_err(js_error)?);
+        let signal = get(&abort.0, "signal");
+        let read = async {
+            let adb = self.option("adb");
+            if truth(&adb) {
+                return super::sdk::shell_output(adb, command.to_owned(), signal.clone(), timeout.as_millis() as f64)
+                    .await
+                    .map_err(js_error);
+            }
+            let out = invoke(
+                &self.0.options,
+                "shell",
+                &[command.into(), signal, (timeout.as_millis() as f64).into(), true.into()],
+            )
+            .await
+            .map_err(js_error)?;
+            Ok(match out.as_string() {
+                Some(s) => s.into_bytes(),
+                None => Uint8Array::new(&out).to_vec(),
+            })
+        };
+        let result = ictl_rt::time::timeout(timeout, read).await;
+        result.map_err(|_| anyhow!("Android gesture receipt unknown"))?
     }
     async fn paste_impl(&self, text: &str, check_after: bool) -> anyhow::Result<bool> {
         let controller = self.option("controller");
@@ -104,6 +137,19 @@ impl Shell for BrowserHost {
             Some(s) => s.into_bytes(),
             None => Uint8Array::new(&out).to_vec(),
         })
+    }
+
+    async fn gesture(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+        self.check()?;
+        self.isolated_shell(command, timeout).await
+    }
+    async fn release_contact(
+        &self,
+        _permit: ictl_adb::execution_core::gesture::CleanupPermit,
+        point: (f64, f64),
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        self.isolated_shell(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout).await
     }
 
     /// scrcpy's clipboard paste: any text, acknowledged by the phone
@@ -201,6 +247,55 @@ impl Images for BrowserHost {
             }
         }
         anyhow::bail!("Android screenshot exceeds relay limit")
+    }
+
+    fn stability_sources(&self) -> Vec<ictl_adb::execution_core::settle::EvidenceSource> {
+        let video = self.option("video");
+        if truth(&video)
+            && !truth(&get(&video, "closed"))
+            && !truth(&get(&get(&video, "mailbox"), "error"))
+            && truth(&get(&get(&video, "mailbox"), "latest"))
+        {
+            vec![ictl_adb::execution_core::settle::EvidenceSource::Frame]
+        } else {
+            vec![]
+        }
+    }
+    async fn stability_pixels(&self) -> anyhow::Result<Option<ictl_adb::PixelEvidence>> {
+        self.check()?;
+        let video = self.option("video");
+        let frame = get(&get(&video, "mailbox"), "latest");
+        if truth(&get(&video, "closed")) || truth(&get(&get(&video, "mailbox"), "error")) || !truth(&frame) {
+            return Ok(None);
+        }
+        let at = get(&frame, "capturedAt").as_f64();
+        let Some(at) = at.filter(|at| at.is_finite() && *at >= 0. && *at <= now()) else { return Ok(None) };
+        let canvas = ctor("OffscreenCanvas", &[64.into(), 64.into()]).map_err(js_error)?;
+        let context = call(&canvas, "getContext", &["2d".into()]).map_err(js_error)?;
+        call(&context, "drawImage", &[get(&frame, "canvas"), 0.into(), 0.into(), 64.into(), 64.into()])
+            .map_err(js_error)?;
+        let pixels = call(&context, "getImageData", &[0.into(), 0.into(), 64.into(), 64.into()]).map_err(js_error)?;
+        let source_sequence = get(&frame, "sequence").as_f64().filter(|s| *s >= 1. && s.is_finite());
+        let Some(sequence) = source_sequence else { return Ok(None) };
+        // The mailbox epoch invalidates an old source after decoder reconfiguration.
+        if number(&frame, "epoch") != number(&get(&video, "mailbox"), "epoch") {
+            return Ok(None);
+        }
+        let width = number(&frame, "width");
+        let height = number(&frame, "height");
+        if !width.is_finite() || !height.is_finite() || width <= 0. || height <= 0. {
+            return Ok(None);
+        }
+        Ok(Some(ictl_adb::PixelEvidence {
+            rgba: Uint8Array::new(&get(&pixels, "data")).to_vec(),
+            width: 64,
+            height: 64,
+            sequence: sequence as u64,
+            source_epoch: number(&frame, "epoch") as u64,
+            age: Duration::from_secs_f64((now() - at).max(0.) / 1000.),
+            geometry: Some(Display { width, height, orientation: None }),
+            source: ictl_adb::execution_core::settle::EvidenceSource::Frame,
+        }))
     }
 
     /// The latest frame of scrcpy's video, when it plays

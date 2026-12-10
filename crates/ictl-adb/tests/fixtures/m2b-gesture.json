@@ -1,0 +1,330 @@
+[
+  {
+    "name": "initial exact parity",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "selector": {
+        "mode": "auto"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>"
+    ],
+    "tap": "input tap 120 550",
+    "scrolls": 0,
+    "parity": true
+  },
+  {
+    "name": "contains stops immediately",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      },
+      "selector": {
+        "mode": "contains"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "tap": "input tap 120 350",
+    "scrolls": 0,
+    "parity": true
+  },
+  {
+    "name": "snap must settle before click",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      },
+      "selector": {
+        "mode": "auto"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,900][220,1000]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>"
+    ],
+    "tap": "input tap 120 550",
+    "legacyTap": "input tap 120 950",
+    "scrolls": 1
+  },
+  {
+    "name": "rebound needs two small probes",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 3,
+      "filter": "",
+      "until": "",
+      "limit": 50
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "rows": [
+      "A"
+    ],
+    "stop": "end",
+    "scrolls": 3
+  },
+  {
+    "name": "short budget is not end",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 2,
+      "filter": "",
+      "until": "",
+      "limit": 50
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "rows": [
+      "A"
+    ],
+    "stop": "max_scrolls",
+    "scrolls": 2
+  },
+  {
+    "name": "late content resets endpoint",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 3,
+      "filter": "",
+      "until": "",
+      "limit": 50
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"C\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"C\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "rows": [
+      "A",
+      "B",
+      "C"
+    ],
+    "stop": "max_scrolls",
+    "scrolls": 3
+  },
+  {
+    "name": "ambiguous repeated labels reject tap",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      },
+      "selector": {
+        "mode": "auto"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/same\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/><node text=\"Target\" resource-id=\"com.example:id/same\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,550][220,650]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/same\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/><node text=\"Target\" resource-id=\"com.example:id/same\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,550][220,650]\"/></node></hierarchy>"
+    ],
+    "code": "CONTEXT_CHANGED",
+    "scrolls": 1
+  },
+  {
+    "name": "geometry changed after scroll rejects",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      },
+      "selector": {
+        "mode": "auto"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"1\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "code": "CONTEXT_CHANGED",
+    "scrolls": 1
+  },
+  {
+    "name": "duplicate row labels are retained",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 1,
+      "filter": "",
+      "until": "",
+      "limit": 10
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Same\" resource-id=\"com.example:id/id0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,100][220,200]\"/><node text=\"Same\" resource-id=\"com.example:id/id1\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,280][220,380]\"/><node text=\"Same\" resource-id=\"com.example:id/id2\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,460][220,560]\"/><node text=\"Same\" resource-id=\"com.example:id/id3\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,640][220,740]\"/><node text=\"Same\" resource-id=\"com.example:id/id4\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,820][220,920]\"/><node text=\"Same\" resource-id=\"com.example:id/id5\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,1000][220,1100]\"/><node text=\"Same\" resource-id=\"com.example:id/id6\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,1180][220,1280]\"/><node text=\"Same\" resource-id=\"com.example:id/id7\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,1360][220,1460]\"/><node text=\"Same\" resource-id=\"com.example:id/id8\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,1540][220,1640]\"/><node text=\"Same\" resource-id=\"com.example:id/id9\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,1720][220,1820]\"/></node></hierarchy>"
+    ],
+    "rows": [
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same",
+      "Same"
+    ],
+    "stop": "limit",
+    "scrolls": 0
+  },
+  {
+    "name": "exact mode never takes contains",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "selector": {
+        "mode": "exact"
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "scrolls": 0,
+    "miss": true,
+    "parity": true
+  },
+  {
+    "name": "auto prefers exact over initial contains",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "max": 3,
+        "down": true
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>"
+    ],
+    "tap": "input tap 120 550",
+    "scrolls": 1
+  },
+  {
+    "name": "rollback consumes the total gesture budget",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "max": 7,
+        "down": true
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"X\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "tap": "input tap 120 350",
+    "scrolls": 6,
+    "back": 1
+  },
+  {
+    "name": "no extra rollback after maximum",
+    "request": {
+      "op": "tap_element",
+      "text": "Target",
+      "index": 0,
+      "scroll": {
+        "max": 2,
+        "down": true
+      }
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"C\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"C\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "scrolls": 2,
+    "miss": true
+  },
+  {
+    "name": "visible loading cannot prove landed or end",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 1,
+      "filter": "",
+      "until": "",
+      "limit": 50
+    },
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node><node class=\"android.widget.ProgressBar\" bounds=\"[300,300][400,400]\"/></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"A\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node><node class=\"android.widget.ProgressBar\" bounds=\"[300,300][400,400]\"/></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"B\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
+    ],
+    "rows": [
+      "A",
+      "B"
+    ],
+    "stop": "max_scrolls",
+    "scrolls": 1
+  }
+]

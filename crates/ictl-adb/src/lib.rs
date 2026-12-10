@@ -36,6 +36,20 @@ use std::time::Duration;
 pub trait Shell {
     fn exec(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>>;
 
+    /// Finite gesture transport: wait for the atomic OS command independently of business abort.
+    fn gesture(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
+        self.exec(command, timeout)
+    }
+    /// Narrow cleanup entry. Never issue Down/Move here and never inherit business cancellation.
+    fn release_contact(
+        &self,
+        _permit: execution_core::gesture::CleanupPermit,
+        point: (f64, f64),
+        timeout: Duration,
+    ) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
+        async move { self.exec(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout).await }
+    }
+
     /// Types any text into the focused field (scrcpy's clipboard paste: Chinese, emoji). `Ok(false)`: this host
     /// can't, and the shell's `input text` (ASCII) or the ADBKeyBoard input method is used instead
     fn paste(&self, _text: &str) -> impl Future<Output = anyhow::Result<bool>> {
@@ -69,8 +83,28 @@ pub struct Frame<B> {
     pub source_format: String,
 }
 
+/// Already acquired pixels with source provenance; repeated copies of an old video frame keep its sequence/age.
+pub struct PixelEvidence {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub sequence: u64,
+    pub source_epoch: u64,
+    pub age: Duration,
+    pub geometry: Option<Display>,
+    pub source: execution_core::settle::EvidenceSource,
+}
+
 /// Pixels, the host's: the browser uses `createImageBitmap` and `OffscreenCanvas`, a native host the `image` crate
 pub trait Images {
+    /// Only advertise already-arrived frames or a host-measured cheap, cancellable screenshot source.
+    fn stability_sources(&self) -> Vec<execution_core::settle::EvidenceSource> {
+        vec![]
+    }
+    fn stability_pixels(&self) -> impl Future<Output = anyhow::Result<Option<PixelEvidence>>> {
+        async { Ok(None) }
+    }
+
     /// A decoded picture
     type Bitmap;
 

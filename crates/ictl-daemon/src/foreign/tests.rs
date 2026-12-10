@@ -536,3 +536,51 @@ async fn harmony_discovery_does_not_claim_another_instances_usb_interface() {
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn m2b_actor_cancel_waits_for_cleanup_before_next_request() {
+    use ictl_adb::execution_core::context::{CancelHandle, ExecutionContext, RuntimeClock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct CleanupExecutor {
+        cancel: CancelHandle,
+        released: Arc<AtomicBool>,
+        events: mpsc::UnboundedSender<&'static str>,
+    }
+    impl Executor for CleanupExecutor {
+        fn prepare_cancellation(&mut self) -> Option<CancelHandle> {
+            self.cancel = CancelHandle::default();
+            Some(self.cancel.clone())
+        }
+        async fn handle(&mut self, req: Request) -> Response {
+            if matches!(req, Request::Status) {
+                assert!(self.released.load(Ordering::SeqCst));
+                self.events.send("next").unwrap();
+                return Response::text("released");
+            }
+            self.events.send("started").unwrap();
+            let clock = RuntimeClock::default();
+            let cx = ExecutionContext::new(&clock, self.cancel.clone(), Duration::from_secs(2));
+            let _ =
+                cx.run(std::future::pending::<Result<(), ictl_adb::execution_core::context::ExecutionError>>()).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.released.store(true, Ordering::SeqCst);
+            self.events.send("released").unwrap();
+            Response::text("cancelled after release")
+        }
+        fn take_timing(&self) -> String {
+            String::new()
+        }
+    }
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let released = Arc::new(AtomicBool::new(false));
+    let actor = Actor::spawn(move || CleanupExecutor { cancel: Default::default(), released, events: tx }).unwrap();
+    let first = actor.clone();
+    let call =
+        tokio::spawn(async move { first.handle_leased(Request::LongPress { x: 1., y: 1., seconds: 1. }, None).await });
+    assert_eq!(rx.recv().await, Some("started"));
+    call.abort();
+    let _ = call.await;
+    assert_eq!(text(actor.handle_leased(Request::Status, None).await), "released");
+    assert_eq!(rx.recv().await, Some("released"));
+    assert_eq!(rx.recv().await, Some("next"));
+}

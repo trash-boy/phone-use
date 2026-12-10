@@ -77,6 +77,7 @@ impl FrameMailbox {
                 ("width", get(&canvas, "width")),
                 ("height", get(&canvas, "height")),
                 ("sequence", i.sequence.into()),
+                ("capturedAt", crate::js::now().into()),
                 ("epoch", i.epoch.into()),
                 ("epochFrames", i.epoch_frames.into()),
             ]);

@@ -137,6 +137,9 @@ pub struct Outcome {
     /// A replacement can verify the desired value without sending any input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
+    /// Scroll/search input is separate from the target tap, which may never have been sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effect_delivery: Option<Delivery>,
     /// Stability is evidence scoped; pixel stability alone does not verify app/focus/target identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settle: Option<SettleOutcome>,

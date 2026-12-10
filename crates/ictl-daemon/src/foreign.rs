@@ -55,6 +55,9 @@ impl Identity {
 pub(crate) trait Executor: 'static {
     fn handle(&mut self, request: Request) -> impl Future<Output = Response>;
     fn take_timing(&self) -> String;
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        None
+    }
     /// The app scope checks need the foreground identifier. Unknown stays unknown and cannot grant permission.
     fn foreground(&mut self) -> impl Future<Output = Response> {
         async { Response::text("") }
@@ -70,6 +73,9 @@ impl<S: ictl_adb::Shell + 'static, I: ictl_adb::Images + 'static> Executor for i
     }
     fn take_timing(&self) -> String {
         self.take_timing()
+    }
+    fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
+        self.prepare_cancellation()
     }
     async fn foreground(&mut self) -> Response {
         match self.foreground_package().await {
@@ -105,15 +111,23 @@ impl Actor {
                     if call.reply.is_closed() {
                         continue;
                     }
-                    let response = tokio::select! {
-                        biased;
-                        () = call.reply.closed() => continue,
-                        response = ictl_l10n::scope(call.lang, async {
+                    let response = {
+                        let cancel = executor.prepare_cancellation();
+                        let work = ictl_l10n::scope(call.lang, async {
                             match call.operation {
                                 Operation::Handle(request) => executor.handle(request).await,
                                 Operation::Foreground => executor.foreground().await,
                             }
-                        }) => response,
+                        });
+                        tokio::pin!(work);
+                        tokio::select! {
+                            biased;
+                            ()=call.reply.closed()=>{
+                                if let Some(cancel)=cancel {cancel.cancel();let _=work.await;}
+                                continue;
+                            },
+                            response=&mut work=>response,
+                        }
                     };
                     let _ = call.reply.send((response, executor.take_timing()));
                 }
