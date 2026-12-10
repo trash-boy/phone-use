@@ -2,7 +2,7 @@
 //! Input futures must never be raced/dropped by the host. Reads may be cancelled; input/cleanup must quiesce.
 use crate::{
     context::{DeliveryTracker, ExecutionContext, ExecutionError, LocalFuture},
-    model::SensitiveValue,
+    model::{Knowledge, SensitiveValue},
 };
 use ictl_protocol::{Delivery, ErrorCode, FailureStage};
 
@@ -27,6 +27,7 @@ pub struct TextField {
     /// Backend epoch, control/geometry generation and foreground; never a display label.
     pub context: String,
     pub value: Option<SensitiveValue>,
+    pub secure: Knowledge<bool>,
     pub unavailable: Unavailable,
 }
 #[derive(Clone, Copy)]
@@ -58,6 +59,8 @@ pub trait TextBackend {
     /// Backend supplies an independent, bounded cleanup budget. Failure must quarantine further writes.
     fn cleanup(&mut self) -> LocalFuture<'_, Result<(), ExecutionError>>;
     fn submit<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery, ExecutionError>>;
+    /// Start a distinct primitive so earlier clear-key receipts cannot become primary text delivery.
+    fn begin_input(&mut self) {}
     fn input_delivery(&self) -> Delivery {
         Delivery::NotSent
     }
@@ -69,6 +72,7 @@ pub trait TextBackend {
 pub struct TextReport {
     pub verification: Verification,
     pub delivery: Delivery,
+    pub side_effect_delivery: Option<Delivery>,
     pub submitted: bool,
     pub failure: Option<ErrorCode>,
     pub stage: FailureStage,
@@ -102,6 +106,7 @@ pub async fn type_with_policy<B: TextBackend>(
     let mut r = TextReport {
         verification: Verification::Unavailable(Unavailable::Unreadable),
         delivery: Delivery::NotSent,
+        side_effect_delivery: None,
         submitted: false,
         failure: None,
         stage: FailureStage::Preflight,
@@ -115,7 +120,7 @@ pub async fn type_with_policy<B: TextBackend>(
         let before = b.focus(cx).await.map_err(code)?;
         cx.checkpoint().map_err(code)?;
         let mut before = before.ok_or(ErrorCode::FieldUnreadable)?;
-        if before.value.is_none() || before.value.as_ref().is_some_and(|v| masked(v.expose())) {
+        if before.value.is_none() || field_masked(&before) {
             r.verification = Verification::Unavailable(if before.value.is_some() {
                 Unavailable::Secure
             } else {
@@ -125,27 +130,27 @@ pub async fn type_with_policy<B: TextBackend>(
                 return Err(ErrorCode::SubmitNotVerified);
             }
         }
-        if replace && (before.value.is_none() || before.value.as_ref().is_some_and(|v| masked(v.expose()))) {
+        if replace && (before.value.is_none() || field_masked(&before)) {
             return Err(ErrorCode::FieldUnreadable);
         }
         let already_equal = replace && before.value.as_ref().is_some_and(|v| v.expose() == text);
         if replace && !already_equal {
+            let mut side = DeliveryTracker::default();
             for key in [ClearKey::SelectAll, ClearKey::Delete] {
                 cx.checkpoint().map_err(code)?;
                 r.stage = FailureStage::Send;
+                b.begin_input();
                 let sent = b.clear_key(key, cx).await;
-                let mut delivery = DeliveryTracker::default();
-                delivery.record(r.delivery);
-                delivery.record(b.input_delivery());
+                side.record(b.input_delivery());
                 if let Ok(d) = sent {
-                    delivery.record(d);
+                    side.record(d);
                 }
-                r.delivery = delivery.finish();
+                r.side_effect_delivery = Some(side.finish());
                 if b.cleanup().await.is_err() {
-                    r.delivery = Delivery::Unknown;
+                    r.side_effect_delivery = Some(Delivery::Unknown);
                     return Err(ErrorCode::OperationNeedsReconciliation);
                 }
-                if r.delivery == Delivery::Unknown {
+                if side.finish() == Delivery::Unknown {
                     return Err(ErrorCode::DeliveryUnknown);
                 }
                 sent.map_err(code)?;
@@ -169,6 +174,7 @@ pub async fn type_with_policy<B: TextBackend>(
         if !text.is_empty() && !already_equal {
             cx.checkpoint().map_err(code)?;
             r.stage = FailureStage::Send;
+            b.begin_input();
             let sent = b.insert(text, cx).await;
             let mut delivery = DeliveryTracker::default();
             delivery.record(r.delivery);
@@ -213,7 +219,7 @@ pub async fn type_with_policy<B: TextBackend>(
                 }
                 Some(f) => match &f.value {
                     None => Verification::Unavailable(f.unavailable),
-                    Some(v) if masked(v.expose()) => Verification::Unavailable(Unavailable::Secure),
+                    Some(_) if field_masked(f) => Verification::Unavailable(Unavailable::Secure),
                     Some(v) if v.expose() == text => Verification::Verified,
                     Some(_) => Verification::Mismatch,
                 },
@@ -230,6 +236,7 @@ pub async fn type_with_policy<B: TextBackend>(
         if submit {
             cx.checkpoint().map_err(code)?;
             r.stage = FailureStage::Send;
+            b.begin_input();
             let sent = b.submit(cx).await;
             let mut delivery = DeliveryTracker::default();
             delivery.record(r.delivery);
@@ -263,6 +270,7 @@ fn before_value_copy(f: &TextField) -> TextField {
         identity: f.identity.clone(),
         context: f.context.clone(),
         value: f.value.clone(),
+        secure: f.secure,
         unavailable: f.unavailable,
     }
 }
@@ -280,27 +288,30 @@ fn verify(before: &TextField, after: Option<&TextField>, text: &str) -> Verifica
         return Verification::Unavailable(after.unavailable);
     };
     let (old, now) = (old.expose(), now.expose());
-    if masked(old) || masked(now) {
+    if field_masked(before) || field_masked(after) {
         return Verification::Unavailable(Unavailable::Secure);
     }
     if text.is_empty() {
         return Verification::Verified;
     }
-    // Without a cursor, accept only a unique exact insertion. Containment, masked/trimmed values and
-    // ambiguous selection replacements do not prove this operation inserted the text.
+    // Repeated characters can describe several cursor positions for the same exact insertion.
+    // The length increase and removal of one requested substring prove the insertion fact.
     let insertions = now
         .char_indices()
         .filter(|(i, _)| now[*i..].starts_with(text))
         .filter(|(i, _)| old.get(..*i) == now.get(..*i) && old.get(*i..) == now.get(*i + text.len()..))
         .count();
     match insertions {
-        1 => Verification::Verified,
-        2.. => Verification::Unavailable(Unavailable::Ambiguous),
+        1.. if now.len() == old.len() + text.len() => Verification::Verified,
         _ if now.contains(text) && (old == now || !now.starts_with(old)) => {
             Verification::Unavailable(Unavailable::Ambiguous)
         }
         _ => Verification::Mismatch,
     }
+}
+fn field_masked(field: &TextField) -> bool {
+    field.secure == Knowledge::Known(true)
+        || (field.secure != Knowledge::Known(false) && field.value.as_ref().is_some_and(|v| masked(v.expose())))
 }
 fn masked(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|c| matches!(c, '•' | '●' | '◦' | '*'))

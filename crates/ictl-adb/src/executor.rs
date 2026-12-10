@@ -306,7 +306,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     async fn sh(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let t0 = ictl_rt::Instant::now();
         if ictl_execution_core::control::shell_changes_device(command) {
-            ictl_execution_core::control::input_boundary()?;
+            ictl_execution_core::control::shell_input_boundary(command)?;
         }
         let out = self.shell.exec(command, timeout).await;
         let program = command.split_whitespace().next().unwrap_or("sh");

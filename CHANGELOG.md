@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix P1-A execution policies: reserve bounded scroll-search rollback, refresh landed targets once, scope snapshot identity to the target, merge unique anonymous rows after fixed bars, honor explicit settle budgets, reset broken stability evidence, preserve deadline-edge receipts, verify repeated/literal-mask text, separate clear-key side effects, and reject unsent contacts without poisoning release state. Bind cleanup permits to their old scope and exact Up; add core and platform regressions.
+
 - Fix P0-B UI review regressions: distinguish pending image decoding from disconnection, retain decoded state for unchanged image sources, hide unavailable Android live controls, restore upright screenshot fallback when WDA MJPEG orientation differs from device points, and clear viewer-only release uncertainty when the daemon explicitly confirms no in-flight work or held contact.
 
 - Fix P0-B browser/viewer input deadlocks: stabilize notices and geometry, preserve WASM cancellation receipts, initialize WDA live coordinates, keep healthy static video and current on-demand screenshots actionable, bound WDA startup/probes/health heartbeats, expose Retry including DDI remount, and apply review gates to keys/text. Viewer rejects orphan releases, supports explicit reconciliation, and carries caller PID through WDA Retry/reconcile. Add Rust, Node/WASM relay, viewer VM and Chrome DOM regressions.

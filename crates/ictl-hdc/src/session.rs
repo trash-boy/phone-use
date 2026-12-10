@@ -255,7 +255,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if command == CMD_UNITY_EXECUTE {
             let text = String::from_utf8_lossy(payload);
             if ictl_execution_core::control::shell_changes_device(&text) {
-                ictl_execution_core::control::input_boundary()?;
+                ictl_execution_core::control::shell_input_boundary(&text)?;
             }
         }
         for chunk in transfers {

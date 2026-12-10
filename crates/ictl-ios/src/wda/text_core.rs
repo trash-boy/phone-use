@@ -88,6 +88,7 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
                     }
                     self.generation = generation;
                     Ok(Some(TextField {
+                        secure: ictl_execution_core::model::Knowledge::Known(!readable),
                         identity: field.id,
                         context: format!("{app}:{}:{orientation:?}:{screen:?}", self.generation),
                         value: value

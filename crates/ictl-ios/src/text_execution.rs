@@ -30,6 +30,7 @@ pub(crate) async fn execute<B: TextBackend>(
             ..Default::default()
         };
         let mut error = ictl_protocol::ExecutionError::new(code, r.delivery, r.stage, trace);
+        error.side_effect_delivery = r.side_effect_delivery;
         error.reason = Some(
             match r.verification {
                 Verification::Verified => "verified",
@@ -76,6 +77,7 @@ pub(crate) async fn execute<B: TextBackend>(
             if r.submitted { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
         ),
         Outcome {
+            side_effect_delivery: r.side_effect_delivery,
             field_verified: Some(r.verification == Verification::Verified),
             delivery: Some(r.delivery),
             ..Default::default()
@@ -105,6 +107,7 @@ pub fn native_field(screen: &ictl_device::ax::AxScreen, tree: &ictl_ui::Tree, ep
             None
         };
         Some(TextField {
+            secure: ictl_execution_core::model::Knowledge::Known(ictl_ax::node::kind(f) == "SecureTextField"),
             identity: format!("{object:?}"),
             context: format!("{}:{}:{:?}", epoch, screen.app_pid, tree.screen),
             value: reason.is_none().then(|| SensitiveValue::new(crate::text::shown_text(f).into())),

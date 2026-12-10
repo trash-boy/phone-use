@@ -18,6 +18,7 @@ struct FakeBackend {
 }
 fn field(value: Option<&str>) -> Option<TextField> {
     Some(TextField {
+        secure: crate::model::Knowledge::Known(false),
         identity: "field".into(),
         context: "app:epoch:geometry".into(),
         value: value.map(|s| SensitiveValue::new(s.into())),
@@ -187,9 +188,14 @@ async fn cancellation_always_awaits_cleanup_and_unknown_never_replays() {
 async fn ambiguous_masked_and_changed_context_are_not_verified() {
     for submit in [false, true] {
         let clock = FakeClock::default();
-        for (old, after, input) in [("a", "aaa", "aa"), ("same", "same", "same"), ("", "••", "••")] {
+        for (old, after, input) in [("same", "same", "same"), ("", "••", "••")] {
             let mut b = FakeBackend::new(Some(after));
             b.fields[0] = field(Some(old));
+            if after == "••" {
+                for f in b.fields.iter_mut().flatten() {
+                    f.secure = crate::model::Knowledge::Unknown;
+                }
+            }
             let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
             let r = type_and_verify(&mut b, input, submit, &cx).await;
             assert!(matches!(r.verification, Verification::Unavailable(_)));
@@ -263,7 +269,8 @@ async fn replace_confirms_clear_before_inserting_and_uses_three_reads() {
         let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
         let r = type_with_policy(&mut b, "new", true, true, true, &cx).await;
         assert!(r.failure.is_some());
-        assert_eq!(r.delivery, Delivery::Sent);
+        assert_eq!(r.delivery, Delivery::NotSent);
+        assert_eq!(r.side_effect_delivery, Some(Delivery::Sent));
         assert_eq!((b.reads, b.clears, b.inputs, b.submits), (2, 2, 0, 0));
     }
 }
@@ -282,8 +289,43 @@ async fn replace_cancel_and_unknown_stop_after_clear_and_await_release() {
         let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
         let r = type_with_policy(&mut b, "new", true, true, true, &cx).await;
         assert!(r.failure.is_some());
-        assert_eq!(r.delivery, if unknown { Delivery::Unknown } else { Delivery::Sent });
+        assert_eq!(r.delivery, Delivery::NotSent);
+        assert_eq!(r.side_effect_delivery, Some(if unknown { Delivery::Unknown } else { Delivery::Sent }));
         assert_eq!((b.reads, b.clears, b.inputs, b.submits, b.cleanups), (1, 1, 0, 0, 1));
         assert!(!b.held);
     }
+}
+
+#[tokio::test]
+async fn p1a_repeated_character_insertion_is_verified() {
+    for (old, input, after) in [("10", "0", "100"), ("hel", "l", "hell"), ("a", "aa", "aaa")] {
+        let mut b = FakeBackend::new(Some(after));
+        b.fields[0] = field(Some(old));
+        let clock = FakeClock::default();
+        let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+        let r = type_and_verify(&mut b, input, true, &cx).await;
+        assert_eq!(r.verification, Verification::Verified);
+        assert_eq!(b.submits, 1);
+    }
+}
+#[tokio::test]
+async fn p1a_failed_clear_does_not_claim_primary_text_delivery() {
+    let mut b = FakeBackend::new(Some("old"));
+    b.fields[0] = field(Some("old"));
+    let clock = FakeClock::default();
+    let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+    let r = type_with_policy(&mut b, "new", true, true, true, &cx).await;
+    assert_eq!(r.delivery, Delivery::NotSent);
+    assert_eq!(r.side_effect_delivery, Some(Delivery::Sent));
+    assert_eq!((b.clears, b.inputs, b.submits), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn p1a_readable_mask_symbols_can_submit_and_replace() {
+    let mut b = FakeBackend::new(Some("*"));
+    let clock = FakeClock::default();
+    let cx = ExecutionContext::new(&clock, b.cancel.clone(), Duration::from_secs(8));
+    assert_eq!(type_and_verify(&mut b, "*", true, &cx).await.verification, Verification::Verified);
+    b.fields = [field(Some("*")), field(Some("")), field(Some("new"))].into();
+    assert_eq!(type_with_policy(&mut b, "new", true, true, true, &cx).await.verification, Verification::Verified);
 }

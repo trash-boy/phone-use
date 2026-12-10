@@ -58,6 +58,33 @@ impl Page {
         rows
     }
 }
+impl Page {
+    fn collection_rows<'a>(
+        &'a self,
+        before: Option<&Self>,
+        scan: &ScrollCollect,
+    ) -> std::result::Result<Vec<&'a UiNode>, ExecutionError> {
+        let page = self.visible_rows(scan.down);
+        let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
+        // Adjacent-window sequence overlap preserves repeated labels; fixed edges are not new rows.
+        let fixed = |a: &&UiNode, b: &&UiNode| {
+            key(a) == key(b)
+                && a.x == b.x
+                && a.y == b.y
+                && old.iter().filter(|n| key(n) == key(a)).count() == 1
+                && page.iter().filter(|n| key(n) == key(b)).count() == 1
+        };
+        let head = old.iter().zip(&page).take_while(|(a, b)| fixed(a, b)).count();
+        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed(a, b)).count();
+        let old = &old[head..old.len() - tail];
+        let moving = &page[head..page.len() - tail];
+        let overlap = ictl_execution_core::identity::overlap(
+            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+        )?;
+        Ok(moving[overlap..].to_vec())
+    }
+}
 impl ScrollPage for Page {
     type Row = ictl_protocol::ScrollRow;
     fn context_identity(&self) -> Option<String> {
@@ -97,9 +124,6 @@ impl ScrollPage for Page {
         if !ictl_execution_core::identity::unique_target(&self.nodes.iter().map(track_node).collect::<Vec<_>>(), i) {
             return None;
         }
-        if self.nodes.iter().filter(|n| key(n) == identity).count() != 1 {
-            return None;
-        }
         Some(format!(
             "{}:{identity}:{}:{}:{}:{}:{:?}:{:?}",
             self.window,
@@ -112,21 +136,9 @@ impl ScrollPage for Page {
         ))
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Self::Row> {
-        let page = self.visible_rows(scan.down);
-        let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
-        // Adjacent-window sequence overlap preserves repeated labels; fixed edges are not new rows.
-        let fixed = |(a, b): (&&UiNode, &&UiNode)| key(a) == key(b) && a.x == b.x && a.y == b.y;
-        let head = old.iter().zip(&page).take_while(|(a, b)| fixed((a, b))).count();
-        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed((a, b))).count();
-        let old = &old[head..old.len() - tail];
-        let moving = &page[head..page.len() - tail];
-        let overlap = ictl_execution_core::identity::overlap(
-            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-        )
-        .unwrap_or(0);
+        let moving = self.collection_rows(before, scan).unwrap_or_default();
         let filter = scan.filter.to_lowercase();
-        moving[overlap..]
+        moving
             .iter()
             .filter(|n| {
                 filter.is_empty()
@@ -162,8 +174,7 @@ impl ScrollPage for Page {
         self.candidate(text, selector, index).map(|(i, _)| i)
     }
     fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
-        let nodes = |p: &Self| p.visible_rows(scan.down).into_iter().map(track_node).collect::<Vec<_>>();
-        ictl_execution_core::identity::overlap(&nodes(before), &nodes(self)).map(|_| ())
+        self.collection_rows(Some(before), scan).map(|_| ())
     }
 }
 struct Backend<'a, S, I> {
@@ -546,7 +557,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let clock = RuntimeClock::default();
         let budget = match &req {
             Request::Settle { max_ms, automatic: true } => Duration::from_millis((*max_ms).clamp(1, 400)),
-            Request::Settle { max_ms, .. } => Duration::from_millis((*max_ms).clamp(1, 1500)),
+            Request::Settle { max_ms, .. } => Duration::from_millis((*max_ms).clamp(1, 30000)),
             Request::TapElement { scroll: Some(s), .. } => Duration::from_secs(u64::from(s.max) * 8 + 8),
             Request::ScrollCollect(s) => Duration::from_secs(u64::from(s.max_scrolls) * 8 + 8),
             _ => Duration::from_secs(30),

@@ -144,7 +144,7 @@ impl crate::Shell for AdbShell {
         let run = async {
             let mut stream = self.server.open(&format!("host:transport:{}", self.serial)).await?;
             if ictl_execution_core::control::shell_changes_device(command) {
-                ictl_execution_core::control::input_boundary()?;
+                ictl_execution_core::control::shell_input_boundary(command)?;
             }
             request(&mut stream, &format!("exec:{command}")).await?;
             let mut out = Vec::new();

@@ -91,6 +91,9 @@ impl BrowserHost {
                     .await
                     .map_err(js_error);
             }
+            if ictl_adb::execution_core::control::shell_changes_device(command) {
+                ictl_adb::execution_core::control::shell_input_boundary(command)?;
+            }
             let out = invoke(
                 &self.0.options,
                 "shell",
@@ -153,11 +156,14 @@ impl Shell for BrowserHost {
         point: (f64, f64),
         timeout: Duration,
     ) -> anyhow::Result<Vec<u8>> {
+        if permit.point() != point {
+            return Err(ictl_adb::execution_core::context::ExecutionError::ContextChanged.into());
+        }
         ictl_adb::execution_core::control::cleanup_scope(
             permit,
             self.isolated_shell(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout),
         )
-        .await
+        .await?
     }
 
     /// scrcpy's clipboard paste: any text, acknowledged by the phone

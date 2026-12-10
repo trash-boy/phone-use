@@ -247,9 +247,6 @@ impl ScrollPage for Page {
         let candidates = ictl_ui::find_matching(&self.tree.elements, observe::ui_selector(text, selector));
         let e = *candidates.get(index)?;
         let identity = key(e);
-        if self.tree.elements.iter().filter(|other| key(other) == identity).count() != 1 {
-            return None;
-        }
         let at = self.tree.elements.iter().position(|other| std::ptr::eq(e, other))?;
         if !ictl_execution_core::identity::unique_target(
             &self.tree.elements.iter().map(track_node).collect::<Vec<_>>(),

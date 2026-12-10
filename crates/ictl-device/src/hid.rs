@@ -273,6 +273,26 @@ impl HidSession {
             ictl_execution_core::control::input_boundary()?;
         }
         let (hx, hy) = self.hid_point((x, y))?;
+        self.touch_hid(contact, hx, hy).await
+    }
+
+    /// A streaming Down/Move receipt preserves preflight rejection before any HID bytes can be written.
+    pub async fn contact_sample(
+        &mut self,
+        point: (f64, f64),
+        cx: &ictl_execution_core::context::ExecutionContext<'_>,
+    ) -> std::result::Result<(), ictl_execution_core::context::ExecutionError> {
+        use ictl_execution_core::context::ExecutionError;
+        cx.checkpoint().map_err(|e| ExecutionError::BeforeSend(Box::new(e)))?;
+        ictl_execution_core::control::input_boundary()
+            .map_err(|_| ExecutionError::BeforeSend(Box::new(ExecutionError::ContextChanged)))?;
+        let (hx, hy) = self
+            .hid_point(point)
+            .map_err(|e| ExecutionError::BeforeSend(Box::new(ExecutionError::Backend(e.to_string()))))?;
+        self.touch_hid(true, hx, hy).await.map_err(|e| ExecutionError::Backend(e.to_string()))
+    }
+
+    async fn touch_hid(&mut self, contact: bool, hx: u16, hy: u16) -> Result<()> {
         let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
             // A write can reach the phone even if its acknowledgement fails; close must still release it.
@@ -565,5 +585,73 @@ mod p0a_release_tests {
         // Timestamp varies; the report prefix contains the contact state and coordinates.
         let suffix = &report[..44];
         assert!(bytes.windows(suffix.len()).any(|b| b == suffix), "Up must use the pointer endpoint");
+    }
+}
+
+#[cfg(test)]
+mod p1a_contact_tests {
+    use super::*;
+    use ictl_execution_core::{context::*, control::InputScope, gesture::*};
+    use ictl_protocol::Delivery;
+    struct Contact {
+        hid: HidSession,
+        releases: usize,
+        deadline: bool,
+    }
+    impl ContactBackend for Contact {
+        fn contact<'a>(
+            &'a mut self,
+            _: bool,
+            point: (f64, f64),
+            cx: &'a ExecutionContext<'_>,
+        ) -> LocalFuture<'a, std::result::Result<Delivery, ExecutionError>> {
+            Box::pin(async move {
+                if self.deadline {
+                    tokio::time::sleep(cx.remaining()).await;
+                }
+                self.hid.contact_sample(point, cx).await?;
+                Ok(Delivery::Sent)
+            })
+        }
+        fn release<'a>(
+            &'a mut self,
+            _: CleanupPermit,
+            _: (f64, f64),
+        ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+            Box::pin(async move {
+                self.releases += 1;
+                Err(ExecutionError::Backend("should not release an unsent contact".into()))
+            })
+        }
+    }
+    #[tokio::test]
+    async fn p1a_native_rejected_down_has_no_contact_or_release() {
+        for deadline in [false, true] {
+            let (wire, _peer) = tokio::io::duplex(65536);
+            let (other, _other_peer) = tokio::io::duplex(65536);
+            let xpc = idevice::xpc::RemoteXpcClient::new(Box::new(wire) as Box<dyn ReadWrite>).await.unwrap();
+            let xpc2 = idevice::xpc::RemoteXpcClient::new(Box::new(other) as Box<dyn ReadWrite>).await.unwrap();
+            let hid = HidSession {
+                screen: ScreenSize { width: 430., height: 932. },
+                rotation: Rotation::Portrait,
+                contact: None,
+                stream: None,
+                max_bitrate: 0,
+                touch: UniversalHidServiceClient::new(xpc),
+                indigo: IndigoHidClient::new(xpc2),
+            };
+            let mut backend = Contact { hid, releases: 0, deadline };
+            let clock = RuntimeClock::default();
+            let cx = ExecutionContext::new(&clock, CancelHandle::default(), Duration::from_secs(2));
+            let report = if deadline {
+                search_drag(&mut backend, (10., 10.), (10., 100.), &cx).await
+            } else {
+                InputScope::read_only().run(search_drag(&mut backend, (10., 10.), (10., 100.), &cx)).await
+            };
+            assert_eq!(report.delivery, Delivery::NotSent);
+            assert_eq!(report.release, ContactRelease::NotNeeded);
+            assert!(backend.hid.contact.is_none());
+            assert_eq!(backend.releases, 0);
+        }
     }
 }

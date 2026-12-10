@@ -36,6 +36,16 @@ impl ContactGuard {
     }
 }
 impl CleanupPermit {
+    pub(crate) fn valid_for_current_scope(&self) -> bool {
+        self.contact.gesture > 0
+            && self.contact.sequence > 0
+            && self.contact.point.0.is_finite()
+            && self.contact.point.1.is_finite()
+            && crate::control::InputScope::same_cleanup_scope(self.contact.scope.as_ref())
+    }
+    pub fn validate(self) -> bool {
+        self.valid_for_current_scope()
+    }
     pub fn gesture(&self) -> u64 {
         self.contact.gesture
     }
@@ -66,6 +76,8 @@ pub struct GestureReport {
     pub release: ContactRelease,
 }
 pub trait ContactBackend {
+    /// Use BeforeSend (or Ok(NotSent)) only when no bytes for this sample could reach the device.
+    /// Every other error is treated as possibly delivered and requires awaited Up.
     fn contact<'a>(
         &'a mut self,
         initial: bool,
@@ -87,27 +99,47 @@ pub async fn search_drag<B: ContactBackend>(
     if let Err(e) = cx.checkpoint() {
         return GestureReport { result: Err(e), delivery: Delivery::NotSent, release: ContactRelease::NotNeeded };
     }
-    let mut guard = None;
+    let mut guard: Option<ContactGuard> = None;
     let mut delivery = DeliveryTracker::default();
-    let mut last = from;
     let started = cx.now();
     let result = async {
         for i in 0..=50 {
             cx.checkpoint()?;
             let t = if i == 50 { 1. } else { cx.now().saturating_sub(started).as_secs_f64().min(1.) };
-            last = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            let last = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
             // Backend bounds each send. Await its receipt before checking cancellation so an acknowledged
             // Down is not reclassified as Unknown just because cancellation arrived with the reply.
-            guard.get_or_insert_with(|| ContactGuard::new(last)).sample(last);
+            let mut candidate = ContactGuard::new(last);
+            candidate.sample(last);
             let sent = backend.contact(i == 0, last, cx).await;
             match sent {
                 Ok(d) => {
+                    if d != Delivery::NotSent {
+                        if let Some(guard) = &mut guard {
+                            guard.sample(last);
+                        } else {
+                            guard = Some(candidate);
+                        }
+                    }
                     delivery.record(d);
                     if d != Delivery::Sent {
-                        return Err(ExecutionError::Backend("Contact delivery unknown; inspect the screen".into()));
+                        return Err(ExecutionError::Backend(
+                            if d == Delivery::NotSent {
+                                "Contact was not sent"
+                            } else {
+                                "Contact delivery unknown; inspect the screen"
+                            }
+                            .into(),
+                        ));
                     }
                 }
+                Err(ExecutionError::BeforeSend(error)) => return Err(*error),
                 Err(e) => {
+                    if let Some(guard) = &mut guard {
+                        guard.sample(last);
+                    } else {
+                        guard = Some(candidate);
+                    }
                     delivery.record(Delivery::Unknown);
                     return Err(e);
                 }
@@ -128,7 +160,8 @@ pub async fn search_drag<B: ContactBackend>(
     let release = match guard {
         Some(guard) => {
             let cleanup = cx.cleanup();
-            if cleanup.run(backend.release(guard.cleanup(), last)).await.is_ok() {
+            let point = guard.point;
+            if cleanup.run(backend.release(guard.cleanup(), point)).await.is_ok() {
                 ContactRelease::Released
             } else {
                 ContactRelease::Unknown

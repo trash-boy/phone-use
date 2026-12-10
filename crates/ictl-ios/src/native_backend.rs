@@ -144,15 +144,24 @@ impl ContactBackend for NativeContact<'_> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
         Box::pin(async move {
-            cx.checkpoint()?;
-            let h = self.host.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| error("HID session closed"))?;
+            cx.checkpoint().map_err(|e| ExecutionError::BeforeSend(Box::new(e)))?;
+            let h = self
+                .host
+                .tunnel
+                .as_mut()
+                .and_then(|t| t.open_hid())
+                .ok_or_else(|| ExecutionError::BeforeSend(Box::new(error("HID session closed"))))?;
             h.rotation = self.rotation;
-            self.host.input.before_send().map_err(error)?;
+            self.host
+                .input
+                .before_send()
+                .map_err(|_| ExecutionError::BeforeSend(Box::new(ExecutionError::ContextChanged)))?;
             let result =
-                ictl_rt::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.touch(true, point.0, point.1))
+                ictl_rt::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.contact_sample(point, cx))
                     .await;
             self.host.hid_used = Some(ictl_rt::Instant::now());
             match result {
+                Ok(Err(e @ ExecutionError::BeforeSend(_))) => Err(e),
                 Ok(Ok(())) => {
                     self.host.input.sent();
                     Ok(Delivery::Sent)
@@ -166,10 +175,13 @@ impl ContactBackend for NativeContact<'_> {
     }
     fn release<'a>(
         &'a mut self,
-        _permit: CleanupPermit,
+        permit: CleanupPermit,
         point: (f64, f64),
     ) -> LocalFuture<'a, Result<(), ExecutionError>> {
         Box::pin(async move {
+            if permit.point() != point || !permit.validate() {
+                return Err(ExecutionError::ContextChanged);
+            }
             let h = self
                 .host
                 .tunnel
