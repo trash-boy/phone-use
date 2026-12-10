@@ -95,6 +95,7 @@ pub struct LayoutNode {
     /// `text`, else `description`; an empty input shows its `hint`
     pub label: String,
     pub text: String,
+    pub value_readable: bool,
     /// ArkUI `.id()` / `key` / accessibility id: what a selector's `id` matches exactly
     pub ids: Vec<String>,
     pub x: f64,
@@ -143,6 +144,7 @@ pub struct Layout {
     pub has_web: bool,
     /// Structural validity of the received JSON tree, not global window coverage.
     pub core_complete: bool,
+    pub raw_node_count: usize,
     pub core_windows: Vec<String>,
 }
 
@@ -175,7 +177,12 @@ impl Layout {
                 .is_some_and(|a| a.get("bounds").and_then(Value::as_str).and_then(parse_bounds).is_some())
                 && node.get("children").is_none_or(|c| c.as_array().is_some_and(|nodes| nodes.iter().all(complete)))
         }
-        layout.core_complete = complete(root);
+        fn raw_count(node: &Value) -> usize {
+            usize::from(node.get("attributes").is_some())
+                + node.get("children").and_then(Value::as_array).map_or(0, |a| a.iter().map(raw_count).sum())
+        }
+        layout.raw_node_count = raw_count(root);
+        layout.core_complete = complete(root) && layout.raw_node_count < 5000;
         layout.walk(root, None, false);
         layout.core_windows.sort();
         layout.core_windows.dedup();
@@ -202,7 +209,7 @@ impl Layout {
                 if clickable {
                     clickable_area = Some((x, y, width, height));
                 }
-                let text = attr(attrs, "text");
+                let text = attrs.get("text").and_then(Value::as_str).unwrap_or("");
                 let editable = is_editable(kind);
                 let label = [text, attr(attrs, "description")]
                     .into_iter()
@@ -219,6 +226,9 @@ impl Layout {
                     kind: if kind.is_empty() { "Component".into() } else { kind.to_owned() },
                     label: label.to_owned(),
                     text: text.to_owned(),
+                    value_readable: attrs.get("text").is_some_and(Value::is_string)
+                        && !flag(attrs, "truncated")
+                        && !text.ends_with('…'),
                     ids,
                     x,
                     y,

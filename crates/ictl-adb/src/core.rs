@@ -164,7 +164,7 @@ impl<S: Shell, I: Images> DeviceBackend for AndroidBackend<'_, S, I> {
             // Preserve raw evidence separately; truncated or malformed projections cannot prove absence.
             (tree.raw_node_count, tree.quality) = raw_evidence(&xml);
             // Multi-window occlusion filtering cannot rule out a full-screen overlay yet.
-            if xml.contains("<displays") {
+            if text::unresolved_window_cover(&xml) {
                 tree.full_screen_cover = Knowledge::Unknown;
             }
             self.nodes = nodes;
@@ -227,6 +227,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             }));
         }
         cx.checkpoint()?;
+        if let Some(view) = self.view {
+            return Ok(view);
+        }
         let frame =
             cx.run(async { self.images.frame().await.map_err(|e| ExecutionError::Backend(e.to_string())) }).await?;
         if let Some(frame) = frame {

@@ -152,7 +152,7 @@
     "request": {
       "op": "wait_for_disappearance",
       "text": "Missing",
-      "timeout_ms": 1
+      "timeout_ms": 50
     },
     "kind": "error",
     "text": "InsufficientEvidence",
@@ -161,11 +161,11 @@
   },
   {
     "name": "unresolved-window-cover",
-    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"><hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy></window></display></displays>",
+    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"><hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy></window><window id=\"overlay\" layer=\"9\" type=\"TYPE_SYSTEM\" bounds=\"[0,0][100,100]\"/></display></displays>",
     "request": {
       "op": "wait_for_disappearance",
       "text": "Missing",
-      "timeout_ms": 1
+      "timeout_ms": 50
     },
     "kind": "error",
     "text": "InsufficientEvidence",
@@ -211,5 +211,31 @@
     "tap": null,
     "parity": true,
     "noViewport": true
+  },
+  {
+    "name": "single-application-displays-disappears",
+    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"><hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy></window></display></displays>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 50
+    },
+    "kind": "text",
+    "text": "Missing",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "unresolved-application-window-cover",
+    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"><hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy></window><window id=\"overlay\" layer=\"9\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"/></display></displays>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 50
+    },
+    "kind": "error",
+    "text": "InsufficientEvidence",
+    "tap": null,
+    "parity": false
   }
 ]

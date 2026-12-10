@@ -113,6 +113,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// [`ErrorKind::TimedOut`](std::io::ErrorKind::TimedOut) 是发出后没在时限内应答，
 /// [`AFTER_SENT`] 是读应答出错，[注入请求写入失败](WRITE_FAILED) 也可能已经送达；其他 kind 都表示请求没送到
 pub trait Transport: Send + Sync {
+    fn has_cheap_capture(&self) -> bool {
+        false
+    }
     /// An optional one-frame JPEG capture, independent of the control HTTP pool.
     /// Unsupported test/custom transports retain the ordinary screenshot path.
     fn screenshot_jpeg(&self) -> impl Future<Output = std::io::Result<Option<Vec<u8>>>> + Send {
@@ -201,6 +204,9 @@ fn after_sent(e: std::io::Error) -> std::io::Error {
 }
 
 impl Transport for DeviceTransport {
+    fn has_cheap_capture(&self) -> bool {
+        true
+    }
     async fn screenshot_jpeg(&self) -> std::io::Result<Option<Vec<u8>>> {
         let started = Instant::now();
         let capture = async {

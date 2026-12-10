@@ -7,7 +7,7 @@ use ictl_execution_core::{
     scroll::{self, ScrollBackend, ScrollPage, ViewportFingerprint},
     selector::{MatchPurpose, rank_matches},
     settle::{self, SettlePolicy},
-    text::{self, TextBackend, TextField, Unavailable},
+    text::{self, ClearKey, TextBackend, TextField, Unavailable},
     wait,
 };
 use ictl_protocol::{
@@ -118,6 +118,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         state.core_cancel = Some(cancel.clone());
         Some(cancel)
     }
+    /// Call only after human reconciliation, or after confirming destruction of the old injection channel.
+    pub fn reconcile_input(&self) {
+        let mut state = self.0.state.borrow_mut();
+        state.input_unknown = false;
+        state.core_cancel = None;
+        state.geometry_generation += 1;
+    }
     /// Known missing capabilities of the opt-in adapter, independent of transport readiness.
     pub fn execution_core_capabilities(&self) -> ictl_protocol::CapabilitySnapshot {
         use ictl_protocol::{Availability, CapabilitySnapshot, CapabilitySource, CapabilityState, Support};
@@ -156,13 +163,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 "settle.cheap_evidence",
                 ictl_l10n::tr!("尚无经验证的廉价帧或事件源", "No verified cheap frame/event source"),
             ),
-            (
-                "wait.disappeared",
-                ictl_l10n::tr!(
-                    "缺少原始完整性与全屏覆盖证据",
-                    "Missing raw completeness and full-screen coverage evidence"
-                ),
-            ),
         ] {
             snapshot.entries.insert(
                 id.into(),
@@ -193,8 +193,8 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             (
                 "gesture.slow_swipe",
                 ictl_l10n::tr!(
-                    "整数速度 200..40000 px/s，名义时长量化误差不超过 5ms",
-                    "integer speed 200..40000 px/s; <=5ms nominal quantization"
+                    "整数速度 200..40000 px/s，允许 5ms 加半个速度量化步长的时长误差",
+                    "integer speed 200..40000 px/s; 5ms plus half a speed-quantization step"
                 ),
             ),
             (
@@ -377,24 +377,24 @@ impl ScrollPage for Page {
         self.collection_rows(Some(before), scan).map(|_| ())
     }
 }
-/// uitest CLI uses integer native pixels and integer px/s; allow at most 5ms quantization error.
+/// uitest CLI uses integer native pixels and integer px/s; allow 5ms plus half of one integer-speed step.
 fn stroke_command(from: (f64, f64), to: (f64, f64), duration: Duration) -> Result<String> {
     let a = (from.0.round(), from.1.round());
     let b = (to.0.round(), to.1.round());
     let distance = (b.0 - a.0).hypot(b.1 - a.1).floor();
     let seconds = duration.as_secs_f64();
     let speed = (distance / seconds).round();
-    if [a.0, a.1, b.0, b.1].iter().any(|v| *v <= 0.)
+    if [a.0, a.1, b.0, b.1].iter().any(|v| *v < 0.)
         || seconds <= 0.
         || seconds > ictl_protocol::tools::MAX_GESTURE_SECONDS
         || distance < 1.
         || !(200.0..=40_000.0).contains(&speed)
-        || (distance / speed - seconds).abs() > 0.005
+        || (distance / speed - seconds).abs() > 0.005 + seconds / speed / 2. + f64::EPSILON
     {
         return Err(ExecutionError::Backend(
             ictl_l10n::tr!(
-                "HDC 无法用整数速度 200..40000 px/s 表达请求时长（容差 5ms）",
-                "HDC requested duration cannot be represented by integer speed 200..40000 px/s (5ms tolerance)"
+                "HDC 无法用整数速度 200..40000 px/s 表达请求时长（容差 5ms 加半个速度量化步长）",
+                "HDC requested duration cannot be represented by integer speed 200..40000 px/s (5ms plus half a speed-quantization step)"
             )
             .into(),
         ));
@@ -485,8 +485,8 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
             Ok(fixed_hold_response(true))
         } else {
             Ok(Response::text(ictl_l10n::tr!(
-                "已慢滑（速度换算时长，量化误差≤5ms）",
-                "Swiped (speed-derived duration, nominal quantization error ≤5ms)"
+                "已慢滑（按整数速度量化时长）",
+                "Swiped (duration quantized to integer speed)"
             )))
         }
     }
@@ -577,19 +577,34 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
                 })
             }
             Request::TypeText { text, submit } | Request::ReplaceText { text, submit } => {
-                let r = text::type_with_policy(self, &text, submit, replace, false, cx).await;
+                if submit {
+                    let mut r = failure(ErrorCode::SubmitNotVerified, Delivery::NotSent, FailureStage::Preflight);
+                    if let Response::Error { error: Some(e), .. } = &mut r {
+                        e.reason=Some("HDC dumpLayout does not provide reliable password provenance; automatic submit is unavailable".into());
+                    }
+                    return Ok(r);
+                }
+                let r = text::type_with_policy(self, &text, submit, replace, replace || text.contains('\n'), cx).await;
                 if let Some(code) = r.failure {
-                    return Ok(failure(code, r.delivery, r.stage));
+                    let mut response = failure(code, r.delivery, r.stage);
+                    if let Response::Error { error: Some(error), .. } = &mut response {
+                        error.side_effect_delivery = r.side_effect_delivery;
+                    }
+                    return Ok(response);
                 }
                 Ok(Response::Text {
-                    text: ictl_l10n::tr!(
-                        "已输入；字段未核验，请查看屏幕",
-                        "Text entered; field unverified, inspect the screen"
-                    )
+                    text: if r.verification == text::Verification::Verified {
+                        ictl_l10n::tr!("已输入并核验字段内容", "Text entered and field verified")
+                    } else {
+                        ictl_l10n::tr!(
+                            "已输入；字段未核验，请查看屏幕",
+                            "Text entered; field unverified, inspect the screen"
+                        )
+                    }
                     .into(),
                     outcome: Some(Outcome {
                         delivery: Some(r.delivery),
-                        field_verified: Some(false),
+                        field_verified: Some(r.verification == text::Verification::Verified),
                         ..Default::default()
                     }),
                     data: None,
@@ -719,10 +734,13 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
             },
             captured_at: cx.now(),
             nodes,
-            // Existing parser filters nodes and does not preserve raw completeness/coverage provenance.
-            raw_node_count: 0,
-            quality: SnapshotQuality::Partial,
-            full_screen_cover: Knowledge::Unknown,
+            raw_node_count: layout.raw_node_count,
+            quality: if layout.core_complete { SnapshotQuality::Complete } else { SnapshotQuality::Partial },
+            full_screen_cover: if layout.core_complete && layout.overlay.is_none() && layout.core_windows.len() <= 1 {
+                Knowledge::Known(false)
+            } else {
+                Knowledge::Unknown
+            },
         };
         let context = format!("{context}:{:?}", layout.core_windows);
         if self.page.as_ref().is_some_and(|old| old.context != context) {
@@ -746,22 +764,35 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
         self.last = self.delivery.finish();
         report.result
     }
+    fn classify_reply(&mut self, reply: anyhow::Result<String>) -> Result<String> {
+        match reply {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                if matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))) {
+                    self.last = Delivery::NotSent;
+                    self.dev.0.state.borrow_mut().input_unknown = false;
+                }
+                Err(unsupported())
+            }
+        }
+    }
+
     async fn text_input(&mut self, text: &str, cx: &ExecutionContext<'_>) -> Result<Delivery> {
         self.check(cx)?;
         let quoted = crate::parse::shell_quote(text).map_err(|_| unsupported())?;
+        self.cli_input(&format!("uitest uiInput text {quoted}"), cx).await
+    }
+    async fn cli_input(&mut self, command: &str, cx: &ExecutionContext<'_>) -> Result<Delivery> {
+        self.check(cx)?;
         self.last = Delivery::Unknown;
         self.dev.0.state.borrow_mut().input_unknown = true;
         // Finite CLI input is awaited through business Abort, never raced/dropped.
-        let out = self
-            .dev
-            .exec_shell_text(
-                &format!("uitest uiInput text {quoted}"),
-                (cx.remaining().as_millis() as u64).min(15_000),
-                &Abort::new(),
-            )
-            .await
-            .map_err(|_| unsupported())?;
+        let out =
+            self.dev.exec_shell_text(command, (cx.remaining().as_millis() as u64).min(15_000), &Abort::new()).await;
+        let out = self.classify_reply(out)?;
         if !accepted(&out) {
+            self.last = Delivery::NotSent;
+            self.dev.0.state.borrow_mut().input_unknown = false;
             return Err(unsupported());
         }
         self.last = Delivery::Sent;
@@ -868,9 +899,11 @@ impl<T: Transport, H: Host> AtomicGestureBackend for Backend<'_, T, H> {
             let out = self
                 .dev
                 .exec_shell_text(&command, (cx.remaining().as_millis() as u64).min(15_000), &Abort::new())
-                .await
-                .map_err(|_| unsupported())?;
+                .await;
+            let out = self.classify_reply(out)?;
             if !accepted(&out) {
+                self.last = Delivery::NotSent;
+                self.dev.0.state.borrow_mut().input_unknown = false;
                 return Err(unsupported());
             }
             self.last = Delivery::Sent;
@@ -887,6 +920,24 @@ impl<T: Transport, H: Host> AtomicGestureBackend for Backend<'_, T, H> {
     }
 }
 impl<T: Transport, H: Host> TextBackend for Backend<'_, T, H> {
+    fn literal_controls(&self) -> bool {
+        true
+    }
+    fn begin_input(&mut self) {
+        self.last = Delivery::NotSent;
+    }
+    fn clear_key<'a>(&'a mut self, key: ClearKey, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery>> {
+        Box::pin(async move {
+            self.cli_input(
+                match key {
+                    ClearKey::SelectAll => "uitest uiInput keyEvent 2072 2017",
+                    ClearKey::Delete => "uitest uiInput keyEvent 2055",
+                },
+                cx,
+            )
+            .await
+        })
+    }
     fn focus<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Option<TextField>>> {
         Box::pin(async move {
             let page = self.read(cx).await?;
@@ -898,15 +949,16 @@ impl<T: Transport, H: Host> TextBackend for Backend<'_, T, H> {
                 || !page.layout.reports_focus
                 || page.layout.has_web
                 || page.layout.overlay.is_some()
+                || !page.layout.core_complete
             {
                 return Ok(None);
             }
             // No explicit password/completeness/window identity evidence: never verify/submit/replace.
             Ok(Some(TextField {
                 secure: Knowledge::Unknown,
-                identity: field.ids.first().cloned().unwrap_or_default(),
-                context: String::new(),
-                value: None,
+                identity: format!("{:?}", (&field.kind, &field.ids, (field.x, field.y, field.width, field.height))),
+                context: page.context.clone(),
+                value: field.value_readable.then(|| SensitiveValue::new(field.text.clone())),
                 unavailable: Unavailable::Unreadable,
             }))
         })

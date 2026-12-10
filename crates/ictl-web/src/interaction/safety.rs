@@ -9,8 +9,19 @@ pub const LONG_MS: f64 = 500.0;
 pub const QUEUE_LIMIT: usize = 4;
 pub const QUEUE_MS: f64 = 250.0;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GesturePlatform {
+    #[default]
+    Ios,
+    Android,
+    Harmony,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Geometry {
+    #[serde(default)]
+    pub platform: GesturePlatform,
     pub rect: Rect,
     pub width: f64,
     pub height: f64,
@@ -28,6 +39,7 @@ impl Geometry {
     pub fn changed(self, other: Self, active: bool) -> bool {
         self.width != other.width
             || self.height != other.height
+            || self.platform != other.platform
             || self.dpt_scale != other.dpt_scale
             || self.generation != other.generation
             || self.offset_x != other.offset_x
@@ -121,10 +133,18 @@ impl Gesture {
         let long = self.mode == "long_press" || self.mode == "drag" || (self.mode == "auto" && self.hold.is_some());
         let moving = self.mode == "swipe" || self.mode == "drag" || (self.mode == "auto" && self.moving);
         if moving {
-            let hold = if long { self.hold.unwrap_or(0.5) } else { 0.0 };
+            let hold = if long {
+                match self.geometry.platform {
+                    GesturePlatform::Android => 0.,
+                    GesturePlatform::Harmony => 1.,
+                    GesturePlatform::Ios => self.hold.unwrap_or(0.5),
+                }
+            } else {
+                0.
+            };
             json!({"tool":"iphone_swipe","args":{"from_x":self.from.x,"from_y":self.from.y,"to_x":self.to.x,"to_y":self.to.y,"seconds":(seconds-hold).max(0.1),"hold":hold}})
         } else if long {
-            json!({"tool":"iphone_long_press","args":{"x":self.from.x,"y":self.from.y,"seconds":seconds.max(0.5)}})
+            json!({"tool":"iphone_long_press","args":{"x":self.from.x,"y":self.from.y,"seconds":if self.geometry.platform==GesturePlatform::Ios {seconds.max(0.5)} else {ictl_protocol::tools::DEFAULT_LONG_PRESS_SECONDS}}})
         } else {
             json!({"tool":"iphone_tap","args":self.from})
         }
@@ -496,6 +516,33 @@ pub fn interaction_step(
 mod tests {
     use super::*;
     #[test]
+    fn p1b_explicit_modes_use_supported_android_and_harmony_parameters() {
+        for platform in ["android", "harmony"] {
+            for mode in ["drag", "long_press"] {
+                let mut v = serde_json::to_value(geometry()).unwrap();
+                v["platform"] = json!(platform);
+                let g: Geometry = serde_json::from_value(v).unwrap();
+                let mut state = Interaction::default();
+                state.apply(Event::Begin {
+                    now: 0.,
+                    id: 1,
+                    primary: true,
+                    x: 100.,
+                    y: 100.,
+                    geometry: g,
+                    mode: mode.into(),
+                });
+                state.apply(Event::End { now: 700., id: 1, x: 100., y: 120., geometry: g });
+                let c = &state.queue[0].command;
+                if mode == "drag" {
+                    assert_eq!(c["args"]["hold"], if platform == "android" { 0. } else { 1. }, "{c}");
+                } else {
+                    assert_eq!(c["args"]["seconds"], 1., "{c}");
+                }
+            }
+        }
+    }
+    #[test]
     fn p0b_pending_decode_does_not_retire_the_arriving_frame() {
         let mut state = Interaction::default();
         state.observe_frame(100., 100., true, false, false, true);
@@ -600,6 +647,7 @@ mod tests {
     }
     fn geometry() -> Geometry {
         Geometry {
+            platform: GesturePlatform::Ios,
             rect: Rect { left: 20.0, top: 10.0, width: 200.0, height: 200.0 },
             width: 100.0,
             height: 200.0,

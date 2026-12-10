@@ -173,6 +173,9 @@ pub(crate) fn spawn_fake_daemon<F, Fut>(
                         }
                         let scripted = UI.with(|ui| ui.borrow_mut().as_mut().and_then(|ui| ui.answer(&cmd)));
                         if cmd.starts_with("uitest uiInput") {
+                            if UI.with(|ui| ui.borrow().as_ref().is_some_and(|ui| ui.input_error)) {
+                                continue;
+                            }
                             let delay = UI.with(|ui| ui.borrow().as_ref().map_or(0, |ui| ui.input_delay_ms));
                             tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                         }
@@ -220,6 +223,7 @@ struct FakeUi {
     field: String,
     input_abort: Option<Abort>,
     input_error: bool,
+    input_rejected: bool,
     input_delay_ms: u64,
     digits_only: bool,
     select_all: bool,
@@ -283,8 +287,8 @@ impl FakeUi {
         if let Some(abort) = &self.input_abort {
             abort.abort();
         }
-        if self.input_error {
-            return Some(b"error: receipt uncertain".to_vec());
+        if self.input_rejected {
+            return Some(b"error: invalid coordinate parameter".to_vec());
         }
         for part in cmd.split("; ") {
             let part = part.trim_start_matches("uitest uiInput ");
@@ -1150,7 +1154,10 @@ fn m5_wait_missing_cover_and_settle_do_not_invent_evidence() {
     local(async {
         let (dev, seen) = connected().await;
         dev.set_execution_core_enabled(true);
-        script(FakeUi { layout: calculator(vec![]), ..Default::default() });
+        script(FakeUi {
+            layout: calculator(vec![json!({"attributes":{"type":"Dialog","bounds":"[0,0][1260,2720]"}})]),
+            ..Default::default()
+        });
         let r =
             dev.execute(json!({"op":"wait_for_disappearance","text":"missing","timeout_ms":30}), &Abort::new()).await;
         assert_eq!(r["kind"], "error", "{r}");
@@ -1254,7 +1261,6 @@ fn m5_finite_slow_swipe_uses_requested_duration_without_clamping() {
             json!({"op":"long_press","x":100,"y":100,"seconds":4.0}),
             json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":0.5}),
             json!({"op":"swipe","from":[100,100],"to":[100,101],"seconds":1.0}),
-            json!({"op":"swipe","from":[0,100],"to":[0,420],"seconds":1.0}),
             json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":10.1}),
         ] {
             let r = dev.execute(request, &Abort::new()).await;
@@ -1740,5 +1746,107 @@ fn p1a_hdc_unique_target_survives_unrelated_duplicate_controls() {
             .await;
         assert_eq!(r["kind"], "text", "{r}");
         assert_eq!(clicks(&seen), vec!["uitest uiInput click 120 525"]);
+    });
+}
+
+#[test]
+fn p1b_complete_layout_disappears_and_duplicate_labels_do_not_block_unique_target() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let mut page = search_page("Target", 1800);
+        page["children"].as_array_mut().unwrap().extend([
+            json!({"attributes":{"type":"Text","text":"Same","bounds":"[100,200][300,250]"}}),
+            json!({"attributes":{"type":"Text","text":"Same","bounds":"[100,300][300,350]"}}),
+        ]);
+        script(FakeUi { layout: page, ..Default::default() });
+        let r =
+            dev.execute(json!({"op":"wait_for_disappearance","text":"Missing","timeout_ms":100}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Target","index":0,"scroll":{"down":true,"max":2}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(clicks(&seen).len(), 1);
+    });
+}
+
+#[test]
+fn p1b_hdc_replace_and_multiline_readback_and_clean_rejection() {
+    local(async {
+        let (dev, _) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let field = json!({"attributes":{"type":"TextInput","id":"field","hostWindowId":"7","bundleName":"com.huawei.hmos.settings","focused":"true","text":"","bounds":"[100,200][500,300]"}});
+        let layout = json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":[field]});
+        script(FakeUi { layout: layout.clone(), field: "old".into(), select_all: true, ..Default::default() });
+        let r = dev.execute(json!({"op":"replace_text","text":"new\nline","submit":false}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(field_text(), "new\nline");
+        assert_eq!(r["outcome"]["field_verified"], true);
+        script(FakeUi { layout, input_rejected: true, ..Default::default() });
+        let r = dev.execute(json!({"op":"tap","x":10,"y":10,"count":1}), &Abort::new()).await;
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        assert!(!dev.0.state.borrow().input_unknown);
+    });
+}
+
+#[test]
+fn p1b_hdc_zero_edge_and_quantized_slow_swipe() {
+    local(async {
+        let (dev, _) = connected().await;
+        dev.set_execution_core_enabled(true);
+        dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
+        for request in [
+            json!({"op":"swipe","from":[0,100],"to":[0,420],"seconds":1.0}),
+            json!({"op":"swipe","from":[100,0],"to":[100,1036],"seconds":10.0}),
+        ] {
+            let r = dev.execute(request, &Abort::new()).await;
+            assert_eq!(r["kind"], "text", "{r}");
+        }
+    });
+}
+
+#[test]
+fn p1b_hdc_explicit_reconciliation_restores_input() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.0.state.borrow_mut().input_unknown = true;
+        let req = json!({"op":"tap","x":10,"y":10,"count":1});
+        assert_eq!(dev.execute(req.clone(), &Abort::new()).await["kind"], "error");
+        assert!(clicks(&seen).is_empty());
+        dev.reconcile_input();
+        assert_eq!(dev.execute(req, &Abort::new()).await["kind"], "text");
+        assert_eq!(clicks(&seen).len(), 1);
+    });
+}
+
+#[test]
+fn p1b_hdc_failed_clear_keeps_side_effects_and_never_inserts() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        script(FakeUi { layout: calculator(vec![]), field: "old".into(), select_all: false, ..Default::default() });
+        let r = dev.execute(json!({"op":"replace_text","text":"secret-new","submit":false}), &Abort::new()).await;
+        assert_eq!(r["error"]["code"], "FIELD_MISMATCH", "{r}");
+        assert_eq!(r["failure"]["delivery"], "not_sent");
+        assert_eq!(r["error"]["sideEffectDelivery"], "sent", "{r}");
+        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput text")));
+        assert!(!r.to_string().contains("secret-new"));
+    });
+}
+
+#[test]
+fn p1b_hdc_multiline_verification_preserves_whitespace() {
+    local(async {
+        let (dev, _) = connected().await;
+        dev.set_execution_core_enabled(true);
+        script(FakeUi { layout: calculator(vec![]), field: "".into(), select_all: true, ..Default::default() });
+        let r = dev.execute(json!({"op":"replace_text","text":" first\nlast ","submit":false}), &Abort::new()).await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(r["outcome"]["field_verified"], true, "{r}");
+        assert_eq!(field_text(), " first\nlast ");
     });
 }

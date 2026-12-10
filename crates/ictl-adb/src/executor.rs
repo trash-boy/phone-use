@@ -222,6 +222,17 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
     }
 
+    /// Call only after human reconciliation or confirmation that the old injection channel was destroyed.
+    pub fn reconcile_input(&mut self) {
+        self.core_input_unknown = false;
+        self.core_epoch = core::next_device_epoch();
+        self.core_geometry = None;
+        self.core_cancel = Default::default();
+        self.core_text_snapshot = None;
+        self.core_stopped = None;
+        self.core_settle_cache = None;
+    }
+
     pub fn execution_core_enabled(&self) -> bool {
         self.core_enabled
     }

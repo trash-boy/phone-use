@@ -241,21 +241,23 @@ impl IosExecutor {
     /// Taps the `index`th element matching; scrolls to find it when asked. The bool: nothing was tapped
     pub(crate) async fn tap_element(&mut self, target: TapTarget<'_>) -> Result<(String, bool)> {
         let TapTarget { text, index, max_age, scroll, selector } = target;
-        if !(self.core.enabled && scroll.is_some()) {
+        if !self.core.enabled {
             self.ensure_unlocked().await?;
         }
         let sel = observe::ui_selector(text, selector);
         let target_desc = observe::describe_selector(text, selector);
         let mut tree;
         let (mut scrolled, mut back, mut at_end) = (0, 0, false);
-        if self.core.enabled
-            && let Some(s) = scroll
-        {
-            let report = crate::execution::find(self, text, selector, index, s).await?;
-            tree = report.page.tree;
-            scrolled = report.scrolls;
-            back = report.back;
-            at_end = report.at_end;
+        if self.core.enabled {
+            if let Some(s) = scroll {
+                let report = crate::execution::find(self, text, selector, index, s).await?;
+                tree = report.page.tree;
+                scrolled = report.scrolls;
+                back = report.back;
+                at_end = report.at_end;
+            } else {
+                tree = crate::execution::target_tree(self).await?;
+            }
         } else {
             tree = self.tree(max_age).await.map_err(Error::preflight)?;
             if let Some(s) = scroll {
@@ -316,7 +318,11 @@ impl IosExecutor {
             && !search::reachable_exact(&tree, sel, index);
         // the tree just read is the screen before the tap
         self.look.before_action = Some(std::mem::take(&mut self.look.seen));
-        let matches = elements::find_matching(&tree.elements, sel);
+        let matches = if self.core.enabled {
+            crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?
+        } else {
+            elements::find_matching(&tree.elements, sel)
+        };
         if matches.is_empty() {
             let limited = observe::snapshot_note(None, &tree);
             let hint = if scroll.is_some() {

@@ -141,11 +141,21 @@ impl AdbShell {
 
 impl crate::Shell for AdbShell {
     async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+        let writing = std::cell::Cell::new(false);
         let run = async {
-            let mut stream = self.server.open(&format!("host:transport:{}", self.serial)).await?;
+            let mut stream = self.server.open(&format!("host:transport:{}", self.serial)).await.map_err(|e| {
+                ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::Backend(e.to_string()),
+                ))
+            })?;
             if ictl_execution_core::control::shell_changes_device(command) {
-                ictl_execution_core::control::shell_input_boundary(command)?;
+                ictl_execution_core::control::shell_input_boundary(command).map_err(|_| {
+                    ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                        ictl_execution_core::context::ExecutionError::ContextChanged,
+                    ))
+                })?;
             }
+            writing.set(true);
             request(&mut stream, &format!("exec:{command}")).await?;
             let mut out = Vec::new();
             (&mut stream).take(MAX_OUTPUT as u64 + 1).read_to_end(&mut out).await?;
@@ -154,9 +164,16 @@ impl crate::Shell for AdbShell {
             }
             Ok(out)
         };
-        tokio::time::timeout(timeout, run)
-            .await
-            .map_err(|_| anyhow!("adb shell command took longer than {:.0} s", timeout.as_secs_f64()))?
+        tokio::time::timeout(timeout, run).await.map_err(|_| {
+            if writing.get() {
+                anyhow!("adb shell command took longer than {:.0} s", timeout.as_secs_f64())
+            } else {
+                ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::Backend("ADB connection timed out".into()),
+                ))
+                .into()
+            }
+        })?
     }
 }
 
@@ -164,6 +181,7 @@ impl crate::Shell for AdbShell {
 mod tests {
     use super::*;
     use crate::Shell;
+    use ictl_execution_core::context::ExecutionError;
     use tokio::net::TcpListener;
 
     /// A server that answers each connection from `script`: (expected requests, reply bytes after the last OKAY)
@@ -245,6 +263,7 @@ mod tests {
     async fn a_failure_says_why() {
         let server = fake(vec![(vec!["host:transport:missing"], Vec::new())]).await;
         let e = server.shell("missing").exec("true", Duration::from_secs(2)).await.unwrap_err();
+        assert!(matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))), "{e:?}");
         assert!(e.to_string().contains("device not found"), "{e}");
     }
 

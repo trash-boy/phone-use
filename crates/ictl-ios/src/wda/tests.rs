@@ -255,7 +255,11 @@ async fn m3_text_verified_has_two_value_reads_and_no_source_dumps() {
         let r = run(&mut e, Request::TypeText { text: "hello".into(), submit }).await;
         assert!(matches!(r, Response::Text { outcome: Some(Outcome { field_verified: Some(true), .. }), .. }), "{r:?}");
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
-        assert_eq!(w.count("GET", "/element/active"), 4, "focus brackets both targeted reads");
+        assert_eq!(
+            w.count("GET", "/element/active"),
+            if submit { 4 } else { 2 },
+            "append uses targeted focus readback"
+        );
         assert_eq!(w.count("GET", "/source"), sources);
         assert_eq!(w.count("POST", "/wda/keys"), keys);
     }
@@ -731,7 +735,7 @@ async fn m3_unverified_is_structured_and_localized_when_both_evidence_paths_time
             .await;
         let value = serde_json::to_value(&r).unwrap();
         assert_eq!(value["outcome"]["settle"]["status"], "unverified");
-        assert_eq!(value["outcome"]["settle"]["reason"], "budget_exceeded");
+        assert_eq!(value["outcome"]["settle"]["reason"], "no_cheap_evidence");
         let t = text(&r);
         assert!(!t.contains("Unverified") && !t.contains("BudgetExceeded"), "{t}");
         assert!(t.contains(if lang == "en" { "not been confirmed at rest" } else { "尚未确认列表停止" }), "{t}");
@@ -764,7 +768,7 @@ async fn m3_default_then_budget_is_400ms_while_explicit_settle_keeps_its_maximum
         w.on("GET", "/screenshot", Reply::Hang);
         let start = ictl_rt::time::Instant::now();
         let r = run(&mut e, Request::Settle { max_ms: 5000, automatic }).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 400 } else { 5000 }));
+        assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 0 } else { 5000 }));
         assert_eq!(
             serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"],
             if automatic { "unverified" } else { "timed_out" }
@@ -1209,4 +1213,226 @@ async fn p1a_wda_refresh_drift_waits_within_remaining_budget() {
     assert!(matches!(r, Response::Text { .. }), "{r:?}");
     assert_eq!(w.count("GET", "/source") - reads, 6);
     assert_eq!(w.count("POST", "/actions"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_text_errors_have_no_contact_quarantine_and_connect_is_not_sent() {
+    for reply in [
+        Reply::unavailable(),
+        Reply::timeout(),
+        Reply::Json(500, json!({"value":{"error":"unknown error","message":"private-canary"}})),
+    ] {
+        let connect = matches!(reply, Reply::Fail(std::io::ErrorKind::NotConnected));
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        text_field(&w, "TextField", json!("hello"));
+        w.on("POST", "/wda/keys", reply);
+        let r =
+            serde_json::to_value(run(&mut e, Request::TypeText { text: "hello".into(), submit: false }).await).unwrap();
+        assert_eq!(r["failure"]["delivery"], if connect { "not_sent" } else { "unknown" }, "{r}");
+        if connect {
+            assert_eq!(r["failure"]["stage"], "connect", "{r}");
+        }
+        assert!(!e.core.release_unknown, "keys cannot hold a screen contact: {r}");
+        assert_ne!(r["error"]["reason"], "contact_release_unknown");
+        assert!(!r.to_string().contains("canary"));
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_automatic_settle_uses_mjpeg_or_immediately_reports_no_cheap_evidence() {
+    for cheap in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        e.client.capture_policy(cheap, false);
+        if cheap {
+            let img = image::RgbImage::from_pixel(130, 280, image::Rgb([12, 34, 56]));
+            let mut out = std::io::Cursor::new(vec![]);
+            image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
+            w.set_jpeg(Some(Ok(out.into_inner())));
+        }
+        let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await).unwrap();
+        assert_eq!(w.count("GET", "/screenshot"), 0, "automatic probe occupied WDA with PNG: {r}");
+        assert_eq!(r["outcome"]["settle"]["status"], if cheap { "stable" } else { "unverified" }, "{r}");
+        if !cheap {
+            assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_append_caches_geometry_and_rotation_unsupported_is_optional() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    text_field(&w, "TextField", json!("hello"));
+    w.on("GET", "/rotation", Reply::Json(404, json!({"value":{"error":"unknown command"}})));
+    let screens = w.count("GET", "/wda/screen");
+    let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: false }).await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert_eq!(w.count("GET", "/wda/screen"), screens);
+    assert!(w.count("GET", "/element/active") <= 2, "ordinary append repeated heavy focus queries");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_keyboard_focus_can_arrive_after_the_tap() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    text_field(&w, "TextField", json!("hello"));
+    w.once("GET", "/element/active", Reply::value(Value::Null));
+    let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: false }).await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert_eq!(w.count("POST", "/wda/keys"), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_unknown_home_and_lock_never_try_another_mechanism() {
+    for enabled in [false, true] {
+        for button in ["home", "lock"] {
+            let w = wda();
+            let mut e = ready(&w).await;
+            e.set_execution_core_enabled(enabled);
+            w.on("GET", "/alert/text", Reply::value(Value::Null));
+            w.on("POST", "/wda/pressButton", Reply::timeout());
+            w.on("POST", "/wda/performIoHidEvent", Reply::timeout());
+            w.on("POST", "/wda/lock", Reply::timeout());
+            let r = run(&mut e, Request::PressButton { button: button.into() }).await;
+            let v = serde_json::to_value(r).unwrap();
+            assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
+            let writes = w
+                .requests()
+                .iter()
+                .filter(|(m, p)| {
+                    m == "POST" && (p.contains("pressButton") || p.contains("performIoHidEvent") || p == "/wda/lock")
+                })
+                .count();
+            assert_eq!(writes, 1, "{button}: {v}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_replace_uses_shared_verification_and_redacts_mismatch() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    text_field(&w, "TextField", json!("private-readback"));
+    w.on("GET", "/element/F/attribute/value", Reply::value(json!("private-old")));
+    w.on("POST", "/element/F/clear", Reply::value(Value::Null));
+    let r = serde_json::to_value(run(&mut e, Request::ReplaceText { text: "private-new".into(), submit: false }).await)
+        .unwrap();
+    assert_eq!(r["kind"], "error", "{r}");
+    for secret in ["private-old", "private-new", "private-readback"] {
+        assert!(!r.to_string().contains(secret), "{r}");
+    }
+    assert_eq!(w.count("POST", "/wda/keys"), 0, "failed clear must not insert or repair");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_kind_only_taps_unlabelled_text_field_with_or_without_scroll() {
+    for scroll in [None, Some(ictl_protocol::ScrollSearch { down: true, max: 1 })] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        w.on("GET", "/source", Reply::value(json!(xml(&[("TextField", "", 50)]).replace("name=\"fixture-id:\"", ""))));
+        let r = run(
+            &mut e,
+            Request::TapElement {
+                text: String::new(),
+                index: 0,
+                max_age_ms: 0,
+                scroll,
+                selector: ElementSelector { kind: Some("TextField".into()), ..Default::default() },
+            },
+        )
+        .await;
+        assert_eq!(w.count("POST", "/actions"), 1, "{r:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_missing_mjpeg_source_stops_without_png_or_polling() {
+    let w = wda();
+    w.set_jpeg(Some(Err(std::io::ErrorKind::NotConnected)));
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let at = ictl_rt::time::Instant::now();
+    let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await).unwrap();
+    assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence", "{r}");
+    assert_eq!(at.elapsed(), Duration::ZERO);
+    assert_eq!(w.count("GET", "/screenshot"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_wda_gesture_connect_failure_has_no_unknown_contact() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    w.on("POST", "/actions", Reply::unavailable());
+    let r = run(
+        &mut e,
+        Request::TapElement {
+            text: "Missing".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 1 }),
+            selector: Default::default(),
+        },
+    )
+    .await;
+    assert_eq!(r.delivery(&Request::Tap { x: 0., y: 0., count: 1 }), ictl_protocol::Delivery::NotSent, "{r:?}");
+    assert!(!e.core.release_unknown, "a connect failure never held a contact");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_wda_reconcile_resets_both_contact_and_local_fence() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    e.core.release_unknown = true;
+    let lease = e.fence.lease(Owner::Actor).unwrap();
+    e.fence
+        .start(&lease)
+        .unwrap()
+        .finish(ictl_protocol::Delivery::Unknown, ictl_execution_core::control::ContactRelease::Unknown);
+    assert!(e.reconcile_input());
+    run(&mut e, Request::ListElements { filter: String::new(), limit: 20, max_age_ms: 0, keep_locked: false }).await;
+    let r = run(&mut e, Request::Tap { x: 10., y: 10., count: 1 }).await;
+    assert!(matches!(r, Response::Text { .. }), "local fence remains blocked after human reconciliation: {r:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_wda_lock_500_rechecks_state_without_second_power_press() {
+    for enabled in [false, true] {
+        for locked in [false, true] {
+            let w = wda();
+            let mut e = ready(&w).await;
+            e.set_execution_core_enabled(enabled);
+            e.lock_via_wda = true;
+            w.on("GET", "/alert/text", Reply::value(Value::Null));
+            w.on("GET", "/wda/locked", Reply::value(json!(locked)));
+            w.once("GET", "/wda/locked", Reply::value(json!(false)));
+            w.on(
+                "POST",
+                "/wda/lock",
+                Reply::Json(500, json!({"value": {"error": "unknown error", "message": "lock timed out"}})),
+            );
+            let before = w.count("GET", "/wda/locked");
+            let r = run(&mut e, Request::PressButton { button: "lock".into() }).await;
+            let v = serde_json::to_value(&r).unwrap();
+            assert_eq!(w.count("POST", "/wda/lock"), 1, "{v}");
+            assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 0, "{v}");
+            assert_eq!(w.count("POST", "/wda/pressButton"), 0, "{v}");
+            assert_eq!(w.count("GET", "/wda/locked") - before, 2, "must verify after HTTP 500: {v}");
+            if locked {
+                assert!(matches!(r, Response::Text { .. }), "{v}");
+            } else {
+                assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
+            }
+        }
+    }
 }

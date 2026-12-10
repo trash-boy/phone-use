@@ -4072,6 +4072,7 @@ version = "0.3.3"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-channel",
  "futures-util",
  "http",
  "ictl-adb",

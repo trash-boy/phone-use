@@ -46,7 +46,7 @@ use crate::{Abort, ImageCodec, Meta};
 pub struct WdaOptions {
     /// WDA's HTTP server ([`ictl_wda::WDA_PORT`] unless launched with another `USE_PORT`)
     pub port: u16,
-    /// WDA's MJPEG server ([`ictl_wda::MJPEG_PORT`]); not used for screenshots yet
+    /// WDA's MJPEG server ([`ictl_wda::MJPEG_PORT`]); also used by cheap automatic settle probes
     pub mjpeg_port: u16,
     /// [`WdaExecutor::open`] waits this long for WDA to answer before it returns (in `error` if it didn't)
     pub ready_wait: Duration,
@@ -256,6 +256,26 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// The browser host supplies setup/DVT startup, never a business action.
     pub fn set_restart(&mut self, restart: RestartWda) {
         self.restart = Some(restart);
+    }
+
+    /// Confirmed human reconciliation. Retire old evidence and require a fresh observation.
+    pub fn reconcile_input(&mut self) -> bool {
+        let snapshot = self.fence.snapshot();
+        if snapshot.in_flight != 0 {
+            return false;
+        }
+        if snapshot.phase == ictl_execution_core::control::ControlPhase::NeedsReconciliation {
+            if self.fence.reconcile(snapshot.generation).is_err() {
+                return false;
+            }
+        } else {
+            self.fence.backend_lost();
+        }
+        self.core.reconcile_input();
+        self.cache = None;
+        self.swiped = None;
+        self.look = Default::default();
+        true
     }
 
     /// Explicit local human Retry. Routine readiness/prepare calls cannot reset Failed.
@@ -864,6 +884,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 }
                 outcome.field_verified = (!text.is_empty()).then_some(false);
                 self.type_text(&text, submit, &mut outcome.field_verified).await
+            }
+            Request::ReplaceText { text, submit } if self.core.enabled => {
+                return text_core::replace(self, &text, submit).await;
             }
             Request::ReplaceText { text, submit } => self.replace_text(&text, submit).await.map(|(t, delivery)| {
                 outcome.delivery = Some(delivery);

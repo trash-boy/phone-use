@@ -473,7 +473,11 @@ pub(crate) async fn close_hid(g: &mut Inner) {
     g.dev.touch_rotation = None;
     g.dev.touch_updated = None;
     if let Some(t) = g.tunnel.as_mut() {
+        let had_hid = t.hid_open();
         t.close_hid().await;
+        if had_hid && g.wda.is_none() {
+            g.dev.ios_core.reconcile_input();
+        }
     }
     hid_closed(g);
 }
@@ -499,6 +503,9 @@ pub(crate) async fn drop_tunnel(g: &mut Inner) {
     if let Some(t) = g.tunnel.take() {
         // boxed: the future holds the whole tunnel, and every tool that may drop it would carry that
         Box::pin(t.close()).await;
+        if g.wda.is_none() {
+            g.dev.ios_core.reconcile_input();
+        }
     }
     hid_closed(g);
 }

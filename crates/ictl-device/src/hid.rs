@@ -370,13 +370,24 @@ impl HidSession {
 
     /// One execution-core keyboard chord. Every possible down has an independently awaited up,
     /// even if its send failed or timed out. The caller must await this future to completion.
-    pub async fn text_key(
+    pub async fn text_key(&mut self, paste: bool, budget: Duration, check: impl FnMut() -> Result<()>) -> Result<()> {
+        self.text_chord(if paste { KEY_V } else { 0x28 }, paste, budget, check).await
+    }
+    pub async fn text_clear_key(
         &mut self,
+        select_all: bool,
+        budget: Duration,
+        check: impl FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.text_chord(if select_all { KEY_A } else { 0x2a }, select_all, budget, check).await
+    }
+    async fn text_chord(
+        &mut self,
+        key: u64,
         paste: bool,
         budget: Duration,
         mut check: impl FnMut() -> Result<()>,
     ) -> Result<()> {
-        let key = if paste { KEY_V } else { 0x28 }; // Return
         let result = limit("Text key", budget.min(Duration::from_secs(2)), async {
             check()?;
             if paste {

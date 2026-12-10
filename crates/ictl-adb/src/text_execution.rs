@@ -46,6 +46,9 @@ impl<S: Shell, I: Images> Backend<'_, S, I> {
                 self.delivery.record(Delivery::Sent);
                 Ok(Delivery::Sent)
             }
+            Err(e) if matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))) => {
+                Err(ExecutionError::BeforeSend(Box::new(unreadable())))
+            }
             _ => {
                 self.delivery.record(Delivery::Unknown);
                 Err(unreadable())
@@ -61,6 +64,9 @@ impl<S: Shell, I: Images> Backend<'_, S, I> {
                 Ok(Delivery::Sent)
             }
             Ok(false) => self.command(&format!("input keyevent {key}"), cx).await,
+            Err(e) if matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))) => {
+                Err(ExecutionError::BeforeSend(Box::new(unreadable())))
+            }
             Err(_) => {
                 self.delivery.record(Delivery::Unknown);
                 Err(unreadable())
@@ -99,7 +105,16 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
                 return Ok(None);
             };
             let package = text::foreground_package(&window).ok_or_else(unreadable)?;
-            let identity = format!("{:?}", (&node.window, &node.id, &node.raw_type, &node.package));
+            let identity = format!(
+                "{:?}",
+                (
+                    &node.window,
+                    &node.id,
+                    &node.raw_type,
+                    &node.package,
+                    if node.id.is_empty() { Some((node.x, node.y, node.right, node.bottom)) } else { None }
+                )
+            );
             let geometry =
                 xml.split_once("<hierarchy").and_then(|(_, s)| s.split_once('>')).map(|(s, _)| s).unwrap_or_default();
             let screen = text::ui_nodes(&xml).and_then(|(_, screen)| screen);
@@ -111,11 +126,8 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
             } else {
                 Unavailable::Unreadable
             };
-            let readable = node.password == Some(false)
-                && node.text_complete
-                && node.identity_complete
-                && !node.id.is_empty()
-                && node.package == package;
+            let readable =
+                node.password == Some(false) && node.text_complete && node.identity_complete && node.package == package;
             self.binding = Some((identity.clone(), window));
             self.executor.core_text_snapshot = Some((ictl_rt::Instant::now(), xml));
             Ok(Some(TextField {
@@ -157,6 +169,9 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
                     return Ok(Delivery::Sent);
                 }
                 Ok(false) => {} // Explicitly NotSent: only this case permits another mechanism.
+                Err(e) if matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))) => {
+                    return Err(ExecutionError::BeforeSend(Box::new(unreadable())));
+                }
                 Err(_) => {
                     self.delivery.record(Delivery::Unknown);
                     return Err(unreadable());

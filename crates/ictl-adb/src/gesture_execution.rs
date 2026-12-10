@@ -191,6 +191,7 @@ struct Backend<'a, S, I> {
     target: DeliveryTracker,
     scrolling: bool,
     stage: FailureStage,
+    coordinates_fresh: bool,
 }
 impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
     fn new(ex: &'a mut AndroidExecutor<S, I>) -> Self {
@@ -208,16 +209,27 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
             target: Default::default(),
             scrolling: false,
             stage: FailureStage::Preflight,
+            coordinates_fresh: false,
         }
     }
     async fn read_window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
-        let out = self.ex.core_read("dumpsys window | grep -E 'mCurrentFocus'", DISPLAY, cx).await?;
-        out.lines()
-            .map(str::trim)
-            .find(|s| s.starts_with("mCurrentFocus=Window{") && text::foreground_package(s).is_some())
-            .map(str::to_owned)
+        let out = self.ex.core_read("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", DISPLAY, cx).await?;
+        if let Some(line) = out.lines().find(|line| text::foreground_package(line).is_some()) {
+            return Ok(line.trim().to_owned());
+        }
+        // Empty diagnostics on restricted devices may retain an established screenshot mapping.
+        if out.trim().is_empty() && self.ex.view.is_some() {
+            return Ok(String::new());
+        }
+        let activity =
+            self.ex.core_read("dumpsys activity activities | grep -m1 topResumedActivity", DISPLAY, cx).await?;
+        activity
+            .lines()
+            .find(|line| text::foreground_package(line).is_some())
+            .map(|s| s.trim().to_owned())
             .ok_or_else(unavailable)
     }
+
     async fn recheck(&self, cx: &ExecutionContext<'_>) -> std::result::Result<(), ExecutionError> {
         cx.checkpoint()?;
         if let Some(window) = &self.window
@@ -243,6 +255,7 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         if self.window.is_none() {
             self.window = Some(self.read_window(cx).await?);
         }
+        self.coordinates_fresh = true;
         Ok(view)
     }
     async fn input(
@@ -326,7 +339,10 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
     ) -> LocalFuture<'a, std::result::Result<Delivery, ExecutionError>> {
         Box::pin(async move {
             self.last_delivery = Delivery::NotSent;
-            self.recheck(cx).await?;
+            if !std::mem::take(&mut self.coordinates_fresh) {
+                self.recheck(cx).await?;
+            }
+            cx.checkpoint()?;
             let command = match intent {
                 AtomicGesture::Tap { at } => format!("input tap {:.0} {:.0} 2>&1", at.0, at.1),
                 AtomicGesture::Stroke { from, to, duration } => format!(
@@ -347,6 +363,16 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
             // Persist possible contact ownership before the send, even if an embedding host wrongly drops us.
             self.ex.core_input_unknown = true;
             let out = self.ex.shell.gesture(&command, SHELL.min(cx.remaining())).await;
+            if out
+                .as_ref()
+                .err()
+                .is_some_and(|e| matches!(e.downcast_ref::<ExecutionError>(), Some(ExecutionError::BeforeSend(_))))
+            {
+                self.last_delivery = Delivery::NotSent;
+                self.ex.core_input_unknown = false;
+                self.stage = FailureStage::Connect;
+                return Err(unavailable());
+            }
             if let Ok(out) = out
                 && accepted(&out)
             {
@@ -463,7 +489,7 @@ impl<S: Shell, I: Images> ScrollBackend for Backend<'_, S, I> {
                 cx.now(),
             );
             (snapshot.raw_node_count, snapshot.quality) = core::raw_evidence(&xml);
-            if xml.contains("<displays") {
+            if text::unresolved_window_cover(&xml) {
                 snapshot.full_screen_cover = Knowledge::Unknown;
             }
             let page = Page { nodes, snapshot, view, window: window.clone(), xml };

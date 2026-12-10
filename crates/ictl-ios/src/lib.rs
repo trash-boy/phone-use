@@ -268,6 +268,14 @@ impl IosExecutor {
         &self.info
     }
     /// Fixed for the life of the browser session; switch only with an idle request queue.
+    /// Host-confirmed human reconciliation; ordinary observations never clear an unknown contact.
+    pub fn reconcile_input(&mut self) {
+        self.core.reconcile_input();
+        self.cache = None;
+        self.swiped = None;
+        self.look = Default::default();
+    }
+
     pub fn set_execution_core_enabled(&mut self, enabled: bool) {
         self.core.enabled = enabled;
     }
@@ -354,7 +362,7 @@ impl IosExecutor {
     }
 
     pub async fn handle(&mut self, req: Request) -> Response {
-        self.handle_with(req, Meta::default()).await
+        Box::pin(self.handle_with(req, Meta::default())).await
     }
 
     /// Where the last request's time went, stage by stage (`png=1x3412 ax=2x380`; empty when nothing was timed)
@@ -365,7 +373,7 @@ impl IosExecutor {
     }
 
     pub async fn handle_with(&mut self, req: Request, meta: Meta) -> Response {
-        self.handle_with_abort(req, meta, Abort::new()).await
+        Box::pin(self.handle_with_abort(req, meta, Abort::new())).await
     }
 
     pub async fn handle_with_abort(&mut self, req: Request, meta: Meta, abort: Abort) -> Response {
@@ -391,10 +399,11 @@ impl IosExecutor {
             Plan::Read | Plan::Act => {}
         }
         let independent = self.core.enabled
-            && self.screen.is_some()
             && matches!(
                 req,
                 Request::Screenshot { .. }
+                    | Request::Observe { .. }
+                    | Request::PressButton { .. }
                     | Request::Tap { .. }
                     | Request::TapSequence { .. }
                     | Request::LongPress { .. }
@@ -402,7 +411,7 @@ impl IosExecutor {
                     | Request::Touch { .. }
             );
         let budgeted = self.core.enabled && execution::owns_budget(&req);
-        if self.state != State::Ready && !independent && !budgeted && !self.prepare().await {
+        if self.state != State::Ready && !independent && !budgeted && !Box::pin(self.prepare()).await {
             let State::Error(e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("手机还没准备好:{e}", "The phone isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
@@ -491,35 +500,37 @@ impl IosExecutor {
         let mut data = None;
         let r: Result<String> = match req {
             Request::Status => {
-                let (text, status) = self.status_text().await;
+                let (text, status) = Box::pin(self.status_text()).await;
                 data = Some(Data::Status(status));
                 Ok(text)
             }
-            Request::Screenshot { region } => return self.screenshot(region).await.unwrap_or_else(Error::response),
+            Request::Screenshot { region } => {
+                return Box::pin(self.screenshot(region)).await.unwrap_or_else(Error::response);
+            }
             Request::Observe { limit, snapshot_timeout_ms } => {
-                return self
-                    .observe(limit, snapshot_timeout_ms)
+                return Box::pin(self.observe(limit, snapshot_timeout_ms))
                     .await
                     .map(Response::text)
                     .unwrap_or_else(Error::response);
             }
-            Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
-                .list_elements(&filter, limit, Duration::from_millis(max_age_ms), keep_locked)
-                .await
-                .map(|(t, d)| {
-                    data = Some(d);
-                    t
-                }),
-            Request::ScrollCollect(ref scan) => self.scroll_collect(scan).await.map(|(t, d)| {
+            Request::ListElements { filter, limit, max_age_ms, keep_locked } => {
+                Box::pin(self.list_elements(&filter, limit, Duration::from_millis(max_age_ms), keep_locked)).await.map(
+                    |(t, d)| {
+                        data = Some(d);
+                        t
+                    },
+                )
+            }
+            Request::ScrollCollect(ref scan) => Box::pin(self.scroll_collect(scan)).await.map(|(t, d)| {
                 data = Some(d);
                 t
             }),
-            Request::Tap { x, y, count } => self.tap(x, y, count).await,
-            Request::TapSequence { points } => self.tap_sequence(&points).await,
+            Request::Tap { x, y, count } => Box::pin(self.tap(x, y, count)).await,
+            Request::TapSequence { points } => Box::pin(self.tap_sequence(&points)).await,
             Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
                 let target =
                     actions::TapTarget { text, index, max_age: Duration::from_millis(max_age_ms), scroll, selector };
-                self.tap_element(target).await.map(|(t, missed)| {
+                Box::pin(self.tap_element(target)).await.map(|(t, missed)| {
                     outcome.tapped_nothing = missed;
                     if missed {
                         self.look.before_action = None;
@@ -527,28 +538,40 @@ impl IosExecutor {
                     t
                 })
             }
-            Request::LongPress { x, y, seconds } => self.long_press(x, y, seconds).await,
-            Request::Swipe { from, to, seconds, hold } => self.swipe(from, to, seconds, hold, meta.watched).await,
+            Request::LongPress { x, y, seconds } => Box::pin(self.long_press(x, y, seconds)).await,
+            Request::Swipe { from, to, seconds, hold } => {
+                Box::pin(self.swipe(from, to, seconds, hold, meta.watched)).await
+            }
             Request::TypeText { text, submit } => {
                 if self.core.enabled {
-                    return crate::text_execution::native(self, &text, submit).await;
+                    return Box::pin(crate::text_execution::native(self, &text, submit)).await;
                 }
                 outcome.field_verified = (!text.is_empty()).then_some(false);
-                self.type_text(&text, submit, &mut outcome.field_verified).await
+                Box::pin(self.type_text(&text, submit, &mut outcome.field_verified)).await
             }
-            Request::ReplaceText { text, submit } => self.replace_text(&text, submit).await.map(|(t, delivery)| {
-                outcome.delivery = Some(delivery);
-                outcome.field_verified = Some(true);
-                t
-            }),
-            Request::PressButton { button } => self.press_button(&button, meta.watched).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
-                t
-            }),
+            Request::ReplaceText { text, submit } if self.core.enabled => {
+                return Box::pin(text_execution::native_replace(self, &text, submit)).await;
+            }
+            Request::ReplaceText { text, submit } => {
+                Box::pin(self.replace_text(&text, submit)).await.map(|(t, delivery)| {
+                    outcome.delivery = Some(delivery);
+                    outcome.field_verified = Some(true);
+                    t
+                })
+            }
+            Request::PressButton { button } => {
+                Box::pin(self.press_button(&button, meta.watched)).await.map(|(t, alert)| {
+                    outcome.alert_reported = alert;
+                    t
+                })
+            }
             Request::Touch { phase, x, y } => {
-                return self.touch(phase, x, y).await.map(|()| Response::text_with("", outcome)).unwrap_or_else(|e| e);
+                return Box::pin(self.touch(phase, x, y))
+                    .await
+                    .map(|()| Response::text_with("", outcome))
+                    .unwrap_or_else(|e| e);
             }
-            Request::ListApps { include_system } => self.list_apps(include_system).await.map(|a| {
+            Request::ListApps { include_system } => Box::pin(self.list_apps(include_system)).await.map(|a| {
                 let apps = a
                     .iter()
                     .map(|a| ictl_protocol::AppData { name: a.name.clone(), bundle_id: a.bundle_id.clone() })
@@ -556,12 +579,12 @@ impl IosExecutor {
                 data = Some(Data::Apps { apps });
                 a.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
             }),
-            Request::LaunchApp { app } => self.launch_app(&app).await.map(|(t, alert)| {
+            Request::LaunchApp { app } => Box::pin(self.launch_app(&app)).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::TerminateApp { app } => self.terminate_app(&app).await,
-            Request::OpenUrl { url } => self.open_url(&url).await.map(|(t, alert)| {
+            Request::TerminateApp { app } => Box::pin(self.terminate_app(&app)).await,
+            Request::OpenUrl { url } => Box::pin(self.open_url(&url)).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;
                 t
             }),
@@ -569,18 +592,18 @@ impl IosExecutor {
                 if self.core.enabled && automatic {
                     crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
                 } else {
-                    self.settle(Duration::from_millis(max_ms)).await
+                    Box::pin(self.settle(Duration::from_millis(max_ms))).await
                 }
             }
-            Request::AlertCheck => self.alert().await.map(|(text, alert)| {
+            Request::AlertCheck => Box::pin(self.alert()).await.map(|(text, alert)| {
                 data = Some(Data::Alert { text: alert });
                 text
             }),
             Request::WaitFor { ref text, timeout_ms, ref selector } => {
-                self.wait_for(text, selector, Duration::from_millis(timeout_ms), false).await
+                Box::pin(self.wait_for(text, selector, Duration::from_millis(timeout_ms), false)).await
             }
             Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
-                self.wait_for(text, selector, Duration::from_millis(timeout_ms), true).await
+                Box::pin(self.wait_for(text, selector, Duration::from_millis(timeout_ms), true)).await
             }
             other => return Response::error(format!("unexpected request {other:?}")),
         };

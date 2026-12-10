@@ -18,6 +18,32 @@ fn error(e: impl std::fmt::Display) -> ExecutionError {
     ExecutionError::Backend(e.to_string())
 }
 impl Host for IosExecutor {
+    fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        if self.images.decodes_video() && self.tunnel.as_ref().is_some_and(|t| t.hid_open()) {
+            vec![ictl_execution_core::settle::EvidenceSource::Frame]
+        } else {
+            vec![]
+        }
+    }
+    fn probe_cheap_image<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<crate::Bitmap, ExecutionError>> {
+        Box::pin(async move {
+            let feed = self
+                .tunnel
+                .as_mut()
+                .and_then(|t| t.open_hid())
+                .and_then(|h| h.screen_feed())
+                .ok_or_else(|| error("No existing video stream"))?;
+            let image = cx
+                .run(async { self.images.video_frame(&feed).await.map_err(error) })
+                .await?
+                .ok_or_else(|| error("No fresh video frame"))?;
+            self.look.settled_frame = Some((ictl_rt::Instant::now(), image.clone()));
+            Ok(image)
+        })
+    }
     fn input(&self) -> &InputContext {
         &self.input
     }
@@ -32,20 +58,13 @@ impl Host for IosExecutor {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<crate::Bitmap, ExecutionError>> {
         Box::pin(async move {
-            let result = cx
-                .run(async {
-                    let png = self.tunnel().await.map_err(error)?.screenshot_png().await.map_err(error)?;
-                    let image = self.images.decode_png(&png).await.map_err(error)?;
-                    self.look.settled_frame = Some((ictl_rt::Instant::now(), image.clone()));
-                    Ok(image)
-                })
-                .await;
-            if result.is_err()
-                && let Some(t) = self.tunnel.as_mut()
-            {
-                t.discard_screenshot();
-            }
-            result
+            cx.run(async {
+                let png = self.tunnel().await.map_err(error)?.screenshot_png().await.map_err(error)?;
+                let image = self.images.decode_png(&png).await.map_err(error)?;
+                self.look.settled_frame = Some((ictl_rt::Instant::now(), image.clone()));
+                Ok(image)
+            })
+            .await
         })
     }
     fn capture<'a>(

@@ -255,7 +255,11 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if command == CMD_UNITY_EXECUTE {
             let text = String::from_utf8_lossy(payload);
             if ictl_execution_core::control::shell_changes_device(&text) {
-                ictl_execution_core::control::shell_input_boundary(&text)?;
+                ictl_execution_core::control::shell_input_boundary(&text).map_err(|_| {
+                    ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                        ictl_execution_core::context::ExecutionError::ContextChanged,
+                    ))
+                })?;
             }
         }
         for chunk in transfers {
@@ -512,17 +516,30 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     /// Run a non-interactive shell command (`CMD_UNITY_EXECUTE`) and collect its output.
     pub async fn exec_shell(&self, cmd: &str, timeout_ms: u64, abort: &Abort) -> Result<Vec<u8>> {
-        abort.check()?;
+        abort.check().map_err(|_| {
+            ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                ictl_execution_core::context::ExecutionError::Cancelled,
+            ))
+        })?;
         let (channel_id, rx) = {
             let mut st = self.0.state.borrow_mut();
             if st.closed {
-                bail!("{}", st.failed.clone().unwrap_or_else(|| "HarmonyOS session closed".into()));
+                return Err(ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::ContextChanged,
+                ))
+                .into());
             }
             if !st.ready {
-                bail!("HarmonyOS HDC handshake is not ready yet");
+                return Err(ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::ContextChanged,
+                ))
+                .into());
             }
             if st.channels.len() >= MAX_OPEN_CHANNELS {
-                bail!("HarmonyOS command queue full");
+                return Err(ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::ContextChanged,
+                ))
+                .into());
             }
             let id = st.next_channel;
             st.next_channel = st.next_channel.checked_add(1).filter(|n| *n != 0).unwrap_or(1);

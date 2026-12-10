@@ -55,6 +55,7 @@ impl Identity {
 pub(crate) trait Executor: 'static {
     fn handle(&mut self, request: Request) -> impl Future<Output = Response>;
     fn take_timing(&self) -> String;
+    fn reconcile_input(&mut self) {}
     fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
         None
     }
@@ -73,6 +74,9 @@ impl<S: ictl_adb::Shell + 'static, I: ictl_adb::Images + 'static> Executor for i
     }
     fn take_timing(&self) -> String {
         self.take_timing()
+    }
+    fn reconcile_input(&mut self) {
+        ictl_adb::AndroidExecutor::reconcile_input(self);
     }
     fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
         self.prepare_cancellation()
@@ -100,6 +104,7 @@ pub(crate) async fn track_flight<T>(
 }
 
 enum Operation {
+    Reconcile,
     Handle(Request),
     Foreground,
 }
@@ -128,7 +133,7 @@ impl Actor {
                         if let Some(flight) = call.flight.take() { flight.finish(Delivery::NotSent, ictl_execution_core::control::ContactRelease::NotNeeded); }
                         continue;
                     }
-                    let request = match &call.operation { Operation::Handle(req) => Some(req.clone()), Operation::Foreground => None };
+                    let request = match &call.operation { Operation::Handle(req) => Some(req.clone()), Operation::Foreground | Operation::Reconcile => None };
                     let response = {
                         let input = matches!(&call.operation, Operation::Handle(req) if req.requires_control());
                         let cancel = executor.prepare_cancellation();
@@ -136,6 +141,7 @@ impl Actor {
                             match call.operation {
                                 Operation::Handle(request) => executor.handle(request).await,
                                 Operation::Foreground => executor.foreground().await,
+                                Operation::Reconcile => {executor.reconcile_input();Response::text("Input reconciled")},
                             }
                         });
                         let work = async {
@@ -165,6 +171,10 @@ impl Actor {
 
     pub(crate) async fn handle_leased(&self, request: Request, pass: Option<crate::admission::Pass>) -> Response {
         self.call(Operation::Handle(request), pass).await
+    }
+
+    pub(crate) async fn reconcile_input(&self) -> Response {
+        self.call(Operation::Reconcile, None).await
     }
 
     pub(crate) async fn foreground(&self, pass: crate::admission::Pass) -> Response {

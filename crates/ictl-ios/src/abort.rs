@@ -78,6 +78,9 @@ impl InputContext {
     pub(crate) fn before_cleanup(&self) {
         self.delivery.store(2, Ordering::SeqCst);
     }
+    pub fn not_sent(&self) {
+        self.delivery.store(0, Ordering::SeqCst);
+    }
     pub fn sent(&self) {
         self.delivery.store(1, Ordering::SeqCst);
     }
@@ -108,6 +111,9 @@ pub struct CancellableTransport<T> {
 }
 
 impl<T: ictl_wda::http::Transport> ictl_wda::http::Transport for CancellableTransport<T> {
+    fn has_cheap_capture(&self) -> bool {
+        self.transport.has_cheap_capture()
+    }
     async fn send(
         &self,
         method: &str,

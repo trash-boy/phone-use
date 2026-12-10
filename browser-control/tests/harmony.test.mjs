@@ -394,7 +394,7 @@ for (const c of x1Fixture.cancellation) test(`X1 HDC/WASM cancellation: ${c.name
   const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720), streams: false, onInput: async (_cmd, complete) => {
     if (['cancel', 'duplicate'].includes(c.fault)) abort.abort();
     if (c.fault === 'duplicate') abort.abort();
-    if (c.fault === 'lost') return 'error: receipt uncertain';
+    if (c.fault === 'lost') return null; // Lost receipt: no clean process-exit response.
     if (['timeout', 'late'].includes(c.fault)) { completeLate = complete; return null; }
     return 'ok';
   }});

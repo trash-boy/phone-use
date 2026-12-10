@@ -149,7 +149,7 @@ impl Daemon {
     /// The tree read as the last swipe's list stopped, if still fresh ([`SWIPED_TREE_FRESH`]) and confirmed still by
     /// two reads (a screen with few elements isn't); taken. Under native control that read was of the app alone: what
     /// SpringBoard shows over it (an alert) is read now
-    async fn swiped(&self, g: &mut Inner) -> Option<Tree> {
+    pub(crate) async fn swiped(&self, g: &mut Inner) -> Option<Tree> {
         let usable = |at: &Instant, still: bool| still && at.elapsed() < SWIPED_TREE_FRESH;
         if let Some(s) = g.swiped_tree.take().filter(|s| usable(&s.at, s.still)) {
             return Some(s.read);
@@ -254,7 +254,11 @@ impl Daemon {
             && !reachable_exact_matching(&tree, sel, index);
         // 点之前刚读的树就是操作前的界面（比操作开始前记下的更新）
         g.dev.before_action = Some(std::mem::take(&mut g.dev.seen));
-        let matches = elements::find_matching(&tree.elements, sel);
+        let matches = if scope.is_some() {
+            ictl_ios::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?
+        } else {
+            elements::find_matching(&tree.elements, sel)
+        };
         if matches.is_empty() {
             let limited = self.snapshot_note(g, &tree);
             let hint = if scroll.is_some() {

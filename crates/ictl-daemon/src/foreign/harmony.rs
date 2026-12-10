@@ -78,6 +78,11 @@ impl HarmonyExecutor {
 }
 
 impl Executor for HarmonyExecutor {
+    fn reconcile_input(&mut self) {
+        if let Ok(device) = self.device() {
+            device.reconcile_input();
+        }
+    }
     fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
         self.device().ok().and_then(|device| device.prepare_cancellation())
     }
@@ -100,6 +105,9 @@ impl Executor for HarmonyExecutor {
 }
 
 impl<T: ictl_hdc::Transport + 'static, H: Host + 'static> Executor for HdcDevice<T, H> {
+    fn reconcile_input(&mut self) {
+        HdcDevice::reconcile_input(self);
+    }
     fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
         HdcDevice::prepare_cancellation(self)
     }

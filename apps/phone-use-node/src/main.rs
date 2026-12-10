@@ -100,17 +100,23 @@ async fn run() -> Result<()> {
                             core,
                             stop: Some(stop_tx),
                             handle: tokio::task::spawn_local(async move {
-                                match node
-                                    .serve(&mut device, async {
-                                        let _ = stop_rx.await;
-                                    })
-                                    .await
-                                {
-                                    Ok(()) => {}
-                                    Err(e) => eprintln!("phone-use-node: {serial}: {e:#}"),
+                                let mut stop_rx = stop_rx;
+                                loop {
+                                    match node
+                                        .serve(&mut device, async {
+                                            let _ = (&mut stop_rx).await;
+                                        })
+                                        .await
+                                    {
+                                        Ok(()) => break,
+                                        Err(e) => eprintln!("phone-use-node: {serial}: {e:#}"),
+                                    }
+                                    // Reconnect the relay with the same executor and its unresolved input state.
+                                    tokio::select! {
+                                        _= &mut stop_rx=>break,
+                                        _=tokio::time::sleep(Duration::from_secs(5))=>{},
+                                    }
                                 }
-                                // before the next session: a gateway that refuses or restarts isn't hammered
-                                tokio::time::sleep(Duration::from_secs(5)).await;
                             }),
                         },
                     );

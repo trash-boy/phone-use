@@ -128,21 +128,23 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// Taps the `index`th element matching; scrolls to find it when asked. The bool: nothing was tapped
     pub(super) async fn tap_element(&mut self, target: TapTarget<'_>) -> Result<(String, bool)> {
         let TapTarget { text, index, max_age, scroll, selector } = target;
-        if !(self.core.enabled && scroll.is_some()) {
+        if !self.core.enabled {
             self.ensure_unlocked().await?;
         }
         let sel = observe::ui_selector(text, selector);
         let target_desc = observe::describe_selector(text, selector);
         let mut tree;
         let (mut scrolled, mut back, mut at_end) = (0, 0, false);
-        if self.core.enabled
-            && let Some(s) = scroll
-        {
-            let report = crate::execution::find(self, text, selector, index, s).await?;
-            tree = report.page.tree;
-            scrolled = report.scrolls;
-            back = report.back;
-            at_end = report.at_end;
+        if self.core.enabled {
+            if let Some(s) = scroll {
+                let report = crate::execution::find(self, text, selector, index, s).await?;
+                tree = report.page.tree;
+                scrolled = report.scrolls;
+                back = report.back;
+                at_end = report.at_end;
+            } else {
+                tree = crate::execution::target_tree(self).await?;
+            }
         } else {
             tree = self.tree(max_age).await.map_err(|e| Error::preflight(e.message))?;
             if let Some(s) = scroll {
@@ -201,7 +203,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             && !text.is_empty()
             && !search::reachable_exact(&tree, sel, index);
         self.look.before_action = Some(std::mem::take(&mut self.look.seen));
-        let matches = elements::find_matching(&tree.elements, sel);
+        let matches = if self.core.enabled {
+            crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?
+        } else {
+            elements::find_matching(&tree.elements, sel)
+        };
         if matches.is_empty() {
             let limited = self.snapshot_note(&tree);
             let hint = if scroll.is_some() {
@@ -335,7 +341,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             match sent {
                 Ok(()) => {}
                 Err(e @ WdaError::Unavailable(_)) => return Err(wda_input(e)),
-                Err(e) if !last => {
+                Err(e @ WdaError::BeforeInput(_)) if !last => {
                     tracing::info!("pressing Home via {} failed: {e}", if via_hid { "IOHID" } else { "XCTest" });
                     continue;
                 }
@@ -390,7 +396,12 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                     self.unlocked_at = None;
                     return Ok(ictl_l10n::tr!("已锁屏", "Locked").into());
                 }
-                Err(why) => failed.push(why),
+                Err(why) => {
+                    if !matches!(why.failure, Some((ictl_protocol::Delivery::NotSent, _))) {
+                        return Err(why);
+                    }
+                    failed.push(why.message);
+                }
             }
         }
         Err(ictl_l10n::trf!(
@@ -401,18 +412,24 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         .into())
     }
 
-    async fn lock_by_wda(&mut self) -> std::result::Result<(), String> {
+    async fn lock_by_wda(&mut self) -> Result<()> {
         match self.client.lock().await {
             Ok(()) => Ok(()),
-            // it sometimes answers 500 after 5 s with the phone locked all the same
-            Err(_) if self.client.wda_reports_locked().await.unwrap_or(false) => Ok(()),
-            Err(e) => Err(ictl_l10n::trf!("WDA 的锁屏报错：{e}", "WDA's lock returned an error: {e}")),
+            Err(e) => {
+                if !matches!(e, WdaError::BeforeInput(_) | WdaError::Unavailable(_))
+                    && self.client.wda_reports_locked().await.unwrap_or(false)
+                {
+                    Ok(())
+                } else {
+                    Err(wda_input(e))
+                }
+            }
         }
     }
 
-    async fn lock_by_power_key(&mut self) -> std::result::Result<(), String> {
+    async fn lock_by_power_key(&mut self) -> Result<()> {
         if let Err(e) = self.client.press_power_hid().await {
-            return Err(ictl_l10n::trf!("经 IOHID 按电源键报错：{e}", "pressing the power key via IOHID failed: {e}"));
+            return Err(wda_input(e));
         }
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
@@ -421,10 +438,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
             if Instant::now() >= deadline {
                 let secs = LOCK_WAIT.as_secs();
-                return Err(ictl_l10n::trf!(
+                return Err(Error::readback(ictl_l10n::trf!(
                     "经 IOHID 按电源键后 {secs} 秒还没锁屏",
                     "still not locked {secs} s after pressing the power key via IOHID"
-                ));
+                )));
             }
             ictl_rt::time::sleep(Duration::from_millis(200)).await;
         }

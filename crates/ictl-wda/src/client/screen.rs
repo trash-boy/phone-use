@@ -259,6 +259,18 @@ impl<T: Transport> WdaClient<T> {
         Self::decode_screenshot(self.get("/screenshot").await?)
     }
 
+    pub fn has_cheap_capture(&self) -> bool {
+        self.transport.has_cheap_capture()
+    }
+    /// MJPEG only, on the independent frame channel; never fall back to control-thread PNG.
+    pub async fn cheap_frame(&self, budget: Duration) -> Result<Vec<u8>> {
+        ictl_rt::time::timeout(budget, self.transport.screenshot_jpeg())
+            .await
+            .map_err(|_| WdaError::Unavailable("Cheap frame timed out".into()))?
+            .map_err(|_| WdaError::Unavailable("Cheap frame unavailable".into()))?
+            .ok_or_else(|| WdaError::Unavailable("No cheap frame source".into()))
+    }
+
     /// Optional, short-budget visual evidence. A local 200ms probe timeout is not evidence that XCTest is
     /// stuck: bypass long-request health probes/counters, preserving independent source/input readiness.
     pub async fn screenshot_probe(&self, budget: Duration) -> Result<Vec<u8>> {

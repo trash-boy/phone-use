@@ -52,8 +52,7 @@ fn image_geometry_serialises_like_the_daemon() {
     assert_eq!(v["geometry"]["region"]["width"], 430.0);
 }
 
-#[tokio::test]
-async fn p0a_native_zero_age_read_never_returns_text_readback_cache() {
+fn offline_executor() -> IosExecutor {
     use idevice::{Idevice, IdeviceError, pairing_file::PairingFile, provider::IdeviceProvider};
     use std::{future::Future, pin::Pin, sync::Arc};
     #[derive(Debug)]
@@ -76,7 +75,7 @@ async fn p0a_native_zero_age_read_never_returns_text_readback_cache() {
     let mut core = execution::CoreState::default();
     core.enabled = true;
     core.text_readback = Some((std::time::Instant::now(), tree));
-    let mut executor = IosExecutor {
+    IosExecutor {
         core,
         input: Default::default(),
         device: Device::with_provider("TEST", Arc::new(Offline)),
@@ -106,7 +105,32 @@ async fn p0a_native_zero_age_read_never_returns_text_readback_cache() {
         rotation: None,
         timings: Default::default(),
         video_off_until: None,
-    };
+    }
+}
+
+#[tokio::test]
+async fn p1b_ax_failure_does_not_gate_independent_inputs_or_observation() {
+    let mut executor = offline_executor();
+    for request in [
+        Request::PressButton { button: "volume_up".into() },
+        Request::Observe { limit: 0, snapshot_timeout_ms: 0 },
+        Request::Screenshot { region: None },
+    ] {
+        executor.state = State::Error("AX unavailable".into());
+        executor.screen = Some(ScreenSize { width: 430., height: 932. });
+        let r = Box::pin(executor.handle(request)).await;
+        let v = serde_json::to_value(r).unwrap();
+        let message = v["message"].as_str().unwrap_or("");
+        assert!(
+            !message.contains("还没准备好") && !message.contains("isn't ready"),
+            "independent action attempted AX preparation: {v}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn p0a_native_zero_age_read_never_returns_text_readback_cache() {
+    let mut executor = offline_executor();
     assert!(executor.list_elements("", 20, std::time::Duration::from_secs(1), false).await.is_ok());
     assert!(
         executor.list_elements("", 20, std::time::Duration::ZERO, false).await.is_err(),
