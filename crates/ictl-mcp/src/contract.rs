@@ -1,13 +1,9 @@
 //! The shared, side-effect-free tool contract. Types and URL trust are independent.
-use crate::{Step, ThenOpts, confirm_tool, legacy_batch_steps, parse_then, tools_with};
+use crate::{Step, ThenOpts, confirm_tool, contract_batch_steps, parse_then, tools_with};
 pub use ictl_protocol::ArgPolicy;
 use ictl_protocol::{Delivery, ErrorCode, ExecutionError, FailureStage, Request};
 use serde_json::{Map, Value};
 
-pub const LEGACY_PARSER_ENV: &str = ictl_protocol::env::LEGACY_TOOL_PARSER;
-pub fn legacy_parser_enabled() -> bool {
-    std::env::var(LEGACY_PARSER_ENV).is_ok_and(|v| v == "1")
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustPolicy {
     Local,
@@ -357,9 +353,9 @@ pub fn convert_tool_call(
                 e
             })?;
         }
-        return Ok(ParsedInvocation::Batch { steps: legacy_batch_steps(&a).map_err(|_| invalid())?, then, settle });
+        return Ok(ParsedInvocation::Batch { steps: contract_batch_steps(&a).map_err(|_| invalid())?, then, settle });
     }
-    let request = crate::args::parse_legacy_request(name, &a).map_err(|_| {
+    let request = crate::args::request_from_args(name, &a).map_err(|_| {
         if name == "iphone_screenshot"
             && ["x", "y", "width", "height"].iter().filter(|k| a.contains_key(**k)).count() != 4
         {

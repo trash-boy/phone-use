@@ -84,9 +84,7 @@ pub const FIXTURE_WDA_SIGN: &str = "ICTL_FIXTURE_WDA_SIGN";
 pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
 /// Read by `ictl_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = ictl_l10n::ENV;
-pub const LEGACY_TOOL_PARSER: &str = "PHONE_USE_LEGACY_TOOL_PARSER";
-/// Experimental browser iOS wait/settle/search; disabled until device baselines pass.
-pub const IOS_EXECUTION_CORE: &str = "PHONE_USE_IOS_EXECUTION_CORE";
+/// Enable developer tools.
 pub const DEV_TOOLS: &str = "PHONE_USE_DEV_TOOLS";
 
 // notifications
@@ -189,8 +187,6 @@ pub const ALL: &[Var] = &[
     var(QPS, Kind::Dev, false),
     var(EVENT_LOG_DIR, Kind::Dev, false),
     var(FIXTURE_WDA_SIGN, Kind::Dev, false),
-    var(LEGACY_TOOL_PARSER, Kind::Experiment, false),
-    var(IOS_EXECUTION_CORE, Kind::Experiment, false),
 ];
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a

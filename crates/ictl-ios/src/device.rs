@@ -70,9 +70,8 @@ impl IosExecutor {
         overlays: bool,
         restart_stuck: bool,
     ) -> Result<AxScreen> {
-        if self.core.enabled {
-            self.core.text_readback = None;
-        }
+        self.core.text_readback = None;
+
         let t0 = Instant::now();
         let r = self.ax_snapshot_inner(wait, overlays, restart_stuck).await;
         self.timings.add("ax", t0);
@@ -173,28 +172,10 @@ impl IosExecutor {
         Ok(tree)
     }
 
-    /// `s`, a read of the app alone, with what SpringBoard shows over it
-    pub(crate) async fn with_overlays(&mut self, mut s: AxScreen) -> Result<Tree> {
-        if let Some(t) = self.tunnel.as_mut() {
-            let (overlays, cutoff) = t.ax_overlays_report(s.app_pid).await;
-            s.overlays = overlays;
-            s.overlays_complete = cutoff.is_none();
-            s.overlays_cutoff = cutoff;
-        }
-        self.snapshot_tree(&s).await
-    }
-
     /// The screen's elements, SpringBoard's over the app included
     pub(crate) async fn ax_tree(&mut self) -> Result<Tree> {
         let s = self.ax_snapshot(AX_WAIT, true).await?;
         self.snapshot_tree(&s).await
-    }
-
-    /// The frontmost app's elements alone, as a read and as a tree
-    pub(crate) async fn ax_app_read(&mut self) -> Result<(AxScreen, Tree)> {
-        let s = self.ax_snapshot(AX_WAIT, false).await?;
-        let (src, size, _) = self.ax_render(&s).await?;
-        Ok((s, Tree::of(&src, size)))
     }
 
     /// The screen's tree; the last one if it is no older than `max_age` (0: always read)
@@ -204,12 +185,10 @@ impl IosExecutor {
             && t.elapsed() <= max_age
         {
             let tree = tree.clone();
-            self.look.seen.saw_tree(&tree);
             return Ok(tree);
         }
         let tree = self.ax_tree().await?;
         self.cache = Some((Instant::now(), tree.clone()));
-        self.look.seen.saw_tree(&tree);
         Ok(tree)
     }
 

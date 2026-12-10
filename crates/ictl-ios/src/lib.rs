@@ -90,14 +90,6 @@ enum State {
     Error(String),
 }
 
-/// The last swipe's read of the list as it stopped: the next look at the screen starts from it
-struct Swiped {
-    at: Instant,
-    read: ictl_device::ax::AxScreen,
-    /// two reads agreed it stood still (a screen with few elements is read once)
-    still: bool,
-}
-
 pub struct IosExecutor {
     core: execution::CoreState,
     input: abort::InputContext,
@@ -112,9 +104,6 @@ pub struct IosExecutor {
     /// The tree last read, for requests that accept a recent one (`max_age_ms`)
     cache: Option<(Instant, Tree)>,
     look: crate::look::Look,
-    /// When the current action started: the screen is read after it reacted
-    acted_at: Option<Instant>,
-    swiped: Option<Swiped>,
     apps: HashMap<bool, Vec<AppInfo>>,
     bundles: HashMap<i64, String>,
     web_pids: HashMap<i64, bool>,
@@ -168,8 +157,6 @@ impl IosExecutor {
             screen: None,
             cache: None,
             look: crate::look::Look::default(),
-            acted_at: None,
-            swiped: None,
             apps: HashMap::new(),
             bundles: HashMap::new(),
             web_pids: HashMap::new(),
@@ -189,34 +176,14 @@ impl IosExecutor {
     /// Opens the tunnel if needed and reads the screen through the accessibility service: ready when it reads.
     /// Whether it is ready
     pub async fn prepare(&mut self) -> bool {
+        use execution::Host;
+        use ictl_execution_core::context::{ExecutionContext, RuntimeClock};
         self.state = State::Preparing;
-        if self.core.enabled {
-            use execution::Host;
-            use ictl_execution_core::context::{ExecutionContext, RuntimeClock};
-            let clock = RuntimeClock::default();
-            let cx = ExecutionContext::new(&clock, self.input.core_cancel(), device::AX_WAIT);
-            self.state = match self.read_page(false, &cx).await {
-                Ok(_) => State::Ready,
-                Err(e) => State::Error(e.to_string()),
-            };
-            return self.state == State::Ready;
-        }
-        let r = async {
-            let t = self.tunnel().await?;
-            if !t.ax_supported() {
-                return Err(Error::from(ictl_l10n::tr!(
-                    "手机没有提供无障碍服务(remoteAXService):开发者镜像没挂载,或没开开发者模式",
-                    "The phone offers no accessibility service (remoteAXService): the developer disk image isn't mounted, or Developer Mode is off"
-                )));
-            }
-            let s = self.ax_snapshot(device::AX_WAIT, false).await?;
-            self.ax_render(&s).await?;
-            Ok(())
-        }
-        .await;
-        self.state = match r {
-            Ok(()) => State::Ready,
-            Err(e) => State::Error(e.message),
+        let clock = RuntimeClock::default();
+        let cx = ExecutionContext::new(&clock, self.input.core_cancel(), device::AX_WAIT);
+        self.state = match self.read_page(false, &cx).await {
+            Ok(_) => State::Ready,
+            Err(e) => State::Error(e.to_string()),
         };
         self.state == State::Ready
     }
@@ -267,17 +234,11 @@ impl IosExecutor {
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }
-    /// Fixed for the life of the browser session; switch only with an idle request queue.
     /// Host-confirmed human reconciliation; ordinary observations never clear an unknown contact.
     pub fn reconcile_input(&mut self) {
         self.core.reconcile_input();
         self.cache = None;
-        self.swiped = None;
         self.look = Default::default();
-    }
-
-    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
-        self.core.enabled = enabled;
     }
 
     /// How many live viewers watch the screen video. While any does, the HID session (which carries the video)
@@ -308,7 +269,7 @@ impl IosExecutor {
     /// Housekeeping between requests: closes the HID session once it has been idle ([`Options::hid_idle`]) with no
     /// live viewer
     pub async fn maintain(&mut self) {
-        if self.state != State::Ready && !(self.core.enabled && self.screen.is_some()) {
+        if self.state != State::Ready && self.screen.is_none() {
             self.prepare().await;
         }
         if self.hid_due(Instant::now()) == Due::Now
@@ -398,19 +359,18 @@ impl IosExecutor {
             Plan::Local => return self.local(&req),
             Plan::Read | Plan::Act => {}
         }
-        let independent = self.core.enabled
-            && matches!(
-                req,
-                Request::Screenshot { .. }
-                    | Request::Observe { .. }
-                    | Request::PressButton { .. }
-                    | Request::Tap { .. }
-                    | Request::TapSequence { .. }
-                    | Request::LongPress { .. }
-                    | Request::Swipe { .. }
-                    | Request::Touch { .. }
-            );
-        let budgeted = self.core.enabled && execution::owns_budget(&req);
+        let independent = matches!(
+            req,
+            Request::Screenshot { .. }
+                | Request::Observe { .. }
+                | Request::PressButton { .. }
+                | Request::Tap { .. }
+                | Request::TapSequence { .. }
+                | Request::LongPress { .. }
+                | Request::Swipe { .. }
+                | Request::Touch { .. }
+        );
+        let budgeted = execution::owns_budget(&req);
         if self.state != State::Ready && !independent && !budgeted && !Box::pin(self.prepare()).await {
             let State::Error(e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("手机还没准备好:{e}", "The phone isn't ready: {e}");
@@ -423,16 +383,11 @@ impl IosExecutor {
         if acted {
             self.core.stopped = None;
             self.core.text_readback = None;
-            self.look.start_action(&req);
-            self.acted_at = Some(Instant::now());
-            self.swiped = None;
+            self.look.settled_frame = None;
         }
         let r = Box::pin(self.dispatch(req, meta)).await;
-        if acted {
-            self.look.end_action();
-            if !keeps_cache {
-                self.cache = None;
-            }
+        if acted && !keeps_cache {
+            self.cache = None;
         }
         if !self.input.cancelled()
             && let Response::Error { message, failure, .. } = &r
@@ -527,14 +482,10 @@ impl IosExecutor {
             }),
             Request::Tap { x, y, count } => Box::pin(self.tap(x, y, count)).await,
             Request::TapSequence { points } => Box::pin(self.tap_sequence(&points)).await,
-            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
-                let target =
-                    actions::TapTarget { text, index, max_age: Duration::from_millis(max_age_ms), scroll, selector };
+            Request::TapElement { ref text, index, scroll, ref selector, .. } => {
+                let target = actions::TapTarget { text, index, scroll, selector };
                 Box::pin(self.tap_element(target)).await.map(|(t, missed)| {
                     outcome.tapped_nothing = missed;
-                    if missed {
-                        self.look.before_action = None;
-                    }
                     t
                 })
             }
@@ -543,21 +494,10 @@ impl IosExecutor {
                 Box::pin(self.swipe(from, to, seconds, hold, meta.watched)).await
             }
             Request::TypeText { text, submit } => {
-                if self.core.enabled {
-                    return Box::pin(crate::text_execution::native(self, &text, submit)).await;
-                }
-                outcome.field_verified = (!text.is_empty()).then_some(false);
-                Box::pin(self.type_text(&text, submit, &mut outcome.field_verified)).await
-            }
-            Request::ReplaceText { text, submit } if self.core.enabled => {
-                return Box::pin(text_execution::native_replace(self, &text, submit)).await;
+                return Box::pin(crate::text_execution::native(self, &text, submit)).await;
             }
             Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(&text, submit)).await.map(|(t, delivery)| {
-                    outcome.delivery = Some(delivery);
-                    outcome.field_verified = Some(true);
-                    t
-                })
+                return Box::pin(text_execution::native_replace(self, &text, submit)).await;
             }
             Request::PressButton { button } => {
                 Box::pin(self.press_button(&button, meta.watched)).await.map(|(t, alert)| {
@@ -589,7 +529,7 @@ impl IosExecutor {
                 t
             }),
             Request::Settle { max_ms, automatic } => {
-                if self.core.enabled && automatic {
+                if automatic {
                     crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
                 } else {
                     Box::pin(self.settle(Duration::from_millis(max_ms))).await

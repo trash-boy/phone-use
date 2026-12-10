@@ -429,28 +429,28 @@ fn prepare_request(request: JsValue, trace: &JsValue) -> Result<JsValue, JsValue
     };
     let mut value: serde_json::Value = serde_wasm_bindgen::from_value(request)
         .map_err(|_| preflight_error("Invalid relay request", context.clone().unwrap_or_default()))?;
-    if !ictl_mcp::contract::legacy_parser_enabled() {
-        let parsed = ictl_mcp::contract::read_payload(
-            value.clone(),
-            &ictl_mcp::contract::ParseContext::new(
-                ictl_protocol::ArgPolicy::Compatible,
-                ictl_mcp::contract::TrustPolicy::Remote,
-            ),
+
+    let parsed = ictl_mcp::contract::read_payload(
+        value.clone(),
+        &ictl_mcp::contract::ParseContext::new(
+            ictl_protocol::ArgPolicy::Compatible,
+            ictl_mcp::contract::TrustPolicy::Remote,
+        ),
+    )
+    .map_err(|error| {
+        json(
+            serde_json::to_value(ictl_protocol::Response::execution_error(
+                error.envelope(context.clone().unwrap_or_default()),
+            ))
+            .unwrap(),
         )
-        .map_err(|error| {
-            json(
-                serde_json::to_value(ictl_protocol::Response::execution_error(
-                    error.envelope(context.clone().unwrap_or_default()),
-                ))
-                .unwrap(),
-            )
-        })?;
-        let watched = value.get("watched").cloned();
-        value = serde_json::to_value(parsed).unwrap();
-        if let Some(watched) = watched {
-            value["watched"] = watched;
-        }
+    })?;
+    let watched = value.get("watched").cloned();
+    value = serde_json::to_value(parsed).unwrap();
+    if let Some(watched) = watched {
+        value["watched"] = watched;
     }
+
     if let Some(context) = context {
         value["trace"] = serde_json::to_value(context).unwrap();
     }

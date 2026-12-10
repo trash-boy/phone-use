@@ -91,6 +91,7 @@ impl Daemon {
             sampled.filter(|s| g.runner.as_ref().is_some_and(|r| r.diagnostics().snapshot().identity.runner_id == s.0));
         let g = &mut *g;
 
+        Box::pin(self.restore_deferred_paste(g, true)).await;
         if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
             && g.screen_viewers == 0
             && g.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
@@ -110,7 +111,6 @@ impl Daemon {
             t.close_ax().await;
             tracing::info!("{}", ictl_l10n::log_tr!("无障碍会话空闲，已关闭", "Accessibility session idle, closed it"));
         }
-        self.restore_pasteboard(g, true).await;
         self.poll_start(g).await;
 
         let devices = match listed {

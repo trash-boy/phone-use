@@ -158,13 +158,32 @@ pub trait NativeHost: Host {
 }
 pub async fn native<H: NativeHost>(host: &mut H, text: &str, submit: bool) -> Response {
     let input = host.input().clone();
-    execute(&mut NativeText { host, pending: None, before: None, clipboard_not_restorable: false }, input, text, submit)
-        .await
+    execute(
+        &mut NativeText {
+            host,
+            pending: None,
+            before: None,
+            clipboard_not_restorable: false,
+            paste: None,
+            field: None,
+        },
+        input,
+        text,
+        submit,
+    )
+    .await
 }
 pub async fn native_replace<H: NativeHost>(host: &mut H, text: &str, submit: bool) -> Response {
     let input = host.input().clone();
     execute_policy(
-        &mut NativeText { host, pending: None, before: None, clipboard_not_restorable: false },
+        &mut NativeText {
+            host,
+            pending: None,
+            before: None,
+            clipboard_not_restorable: false,
+            paste: None,
+            field: None,
+        },
         input,
         text,
         submit,
@@ -182,6 +201,8 @@ struct NativeText<'a, H: NativeHost> {
     pending: Option<ictl_device::PendingRestore>,
     before: Option<ictl_device::ax::AxScreen>,
     clipboard_not_restorable: bool,
+    paste: Option<crate::text::PasteReadback>,
+    field: Option<TextField>,
 }
 impl<H: NativeHost> NativeText<'_, H> {
     async fn check_focus(&mut self, cx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
@@ -306,6 +327,9 @@ impl<H: NativeHost> NativeText<'_, H> {
                     return Err(unreadable("Prompt contact release unknown"));
                 }
                 pause?;
+                if let Some(paste) = &mut self.paste {
+                    paste.answered = Some(cx.now());
+                }
                 cx.sleep(Duration::from_millis(300)).await?;
                 return Ok(());
             }
@@ -317,6 +341,9 @@ impl<H: NativeHost> NativeText<'_, H> {
     }
 }
 impl<H: NativeHost> TextBackend for NativeText<'_, H> {
+    fn verification(&self, before: &TextField, after: Option<&TextField>, input: &str, replace: bool) -> Verification {
+        crate::text::paste_verification(self.paste, before, after, input, replace)
+    }
     fn clipboard_not_restorable(&self) -> bool {
         self.clipboard_not_restorable
     }
@@ -350,13 +377,15 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
             // A daemon unlock is a state machine with its own cleanup. Never drop it on cancellation.
             self.host.text_unlock(cx).await?;
             self.host.recheck(cx).await?;
-            let result = cx
+            let prior = self.field.clone();
+            let read_cx = cx.child(self.paste.map_or(cx.remaining(), |p| p.remaining(cx.now())));
+            let result = read_cx
                 .run(async {
                     self.host.text_tunnel(cx).await?;
                     self.host.recheck(cx).await?;
                     let t = self.host.open_text_tunnel().ok_or_else(|| unreadable("Tunnel closed"))?;
                     let screen =
-                        t.ax_screen(cx.remaining().min(crate::device::AX_WAIT), true).await.map_err(unreadable)?;
+                        t.ax_screen(read_cx.remaining().min(crate::device::AX_WAIT), true).await.map_err(unreadable)?;
                     let tree = self.host.text_tree(&screen).await?;
                     self.host.recheck(cx).await?;
                     let result = native_field(&screen, &tree, self.host.state().text_epoch());
@@ -369,6 +398,23 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
                 && let Some(t) = self.host.open_text_tunnel()
             {
                 t.discard_ax();
+            }
+            let result = match result {
+                Err(ExecutionError::BudgetExhausted | ExecutionError::Backend(_)) if self.paste.is_some() => {
+                    Ok(prior.clone().map(|mut field| {
+                        field.value = None;
+                        field.unavailable = Unavailable::Unreadable;
+                        field
+                    }))
+                }
+                result => result,
+            };
+            if let Ok(field) = &result {
+                if let Some(paste) = &self.paste {
+                    paste.wait_if_uncertain(prior.as_ref(), field.as_ref(), cx).await?;
+                }
+                self.host.recheck(cx).await?;
+                self.field = field.clone();
             }
             result
         })
@@ -406,6 +452,7 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
             cx.checkpoint()?;
             let delivery = self.key(NativeKey::Paste, cx).await?;
             if delivery == Delivery::Sent {
+                self.paste = Some(crate::text::PasteReadback { started: cx.now(), answered: None });
                 self.paste_prompt(cx).await?;
             }
             Ok(delivery)
@@ -489,4 +536,6 @@ mod tests {
         screen.app.push(screen.app[0].clone());
         assert!(native_field(&screen, &tree, 1).is_none(), "duplicate focus cannot bind a field");
     }
+
+    include!("text_regression_tests.rs");
 }

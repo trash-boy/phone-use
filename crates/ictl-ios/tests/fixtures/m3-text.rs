@@ -17,6 +17,6 @@ fn text_scenes() -> [TextScene; 6] {
         ("SecureTextField", json!("masked"), true, Some(ErrorCode::SubmitNotVerified), 0),
         ("SecureTextField", Value::Null, false, None, 1),
         ("TextField", Value::Null, true, Some(ErrorCode::SubmitNotVerified), 1),
-        ("TextField", json!("hel"), true, Some(ErrorCode::FieldMismatch), 1),
+        ("TextField", json!("hel"), true, Some(ErrorCode::FieldMismatch), 2),
     ]
 }

@@ -208,6 +208,8 @@ pub struct InstanceIdentity {
 /// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value
 #[derive(Default)]
 pub(crate) struct PerDevice {
+    /// A blind HID paste leaves its prompt up until the user answers it.
+    pub pending_paste: Option<(Instant, ictl_device::PendingRestore)>,
     pub ios_core: ictl_ios::execution::CoreState,
     pub ios_input: ictl_ios::InputContext,
     pub ios_connection_generation: u64,
@@ -237,18 +239,6 @@ pub(crate) struct PerDevice {
     pub apps: HashMap<bool, Vec<AppInfo>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
-    /// HID 粘贴前存下的剪贴板和粘贴的时间，等着写回（[`Daemon::restore_pasteboard`]）
-    pub pending_paste: Option<(Instant, ictl_device::PendingRestore)>,
-    /// 上一个操作做完以后读过的界面（元素树、截图的指纹）
-    pub seen: crate::tools::Seen,
-    /// 最近一个操作开始前的界面：操作做完、界面稳定时和它比，告诉调用方界面变没变（`Daemon::settle`）。
-    /// 按名字点击会在点之前读树，用那棵树
-    pub before_action: Option<crate::tools::Seen>,
-    /// 最近一个操作原样是什么（请求的 JSON），和它连续几次做完界面都没变：同一个操作原样重做、界面还是不变，
-    /// 结果里说是第几次了（[`crate::tools::Repeats`]）
-    pub repeats: crate::tools::Repeats,
-    /// 最近一个操作开始的时间：原生控制等界面稳定时，从这之后的推送算起
-    pub acted_at: Option<Instant>,
     /// 原生控制：上次因为无障碍服务不应答而重启手机上 axauditd 的时间（`tools::native::AX_RESTART_EVERY` 内只重启一次）
     pub ax_restarted: Option<Instant>,
     /// Whether taking over the WDA another instance left on this device was tried ([`Daemon::take_over_wda`]): once
@@ -316,21 +306,6 @@ impl<V> PidCache<V> {
 pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
 
-/// A read taken as a swiped list stopped ([`Inner::swiped_tree`])
-pub(crate) struct Swiped<T> {
-    pub at: Instant,
-    pub read: T,
-    /// Two reads in a row agreed the list stood still. A screen with few elements isn't waited for: its single read
-    /// only serves as a starting point for waiting, not as the screen now
-    pub still: bool,
-}
-
-impl<T> Swiped<T> {
-    pub fn now(read: T, still: bool) -> Self {
-        Self { at: Instant::now(), read, still }
-    }
-}
-
 pub(crate) struct Inner {
     pub mux: crate::machine::MuxWatch,
     pub usbmuxd: Option<tokio::process::Child>,
@@ -391,11 +366,6 @@ pub(crate) struct Inner {
     pub low_bandwidth_viewers: usize,
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
     pub elements_cache: Option<(Instant, ictl_ui::Tree)>,
-    /// 滑动等列表停下时最后读到的树（[`crate::tools`] 的 `settle` 拿来当比较的起点）
-    pub swiped_tree: Option<Swiped<ictl_ui::Tree>>,
-    /// The same under native control: the frontmost app's last read once the list stopped, without what SpringBoard
-    /// shows over it (that is read once by whoever uses it)
-    pub swiped_snap: Option<Swiped<ictl_device::ax::AxScreen>>,
     pub dedup: Dedup,
     /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
     /// 不再自动重签同一台，免得重签也治不好时反复签
@@ -641,8 +611,6 @@ impl Daemon {
             screen_viewers: 0,
             low_bandwidth_viewers: 0,
             elements_cache: None,
-            swiped_tree: None,
-            swiped_snap: None,
             dedup: Dedup::default(),
             cert_heals: HashMap::new(),
             own_cert: None,
@@ -808,6 +776,7 @@ impl Daemon {
 
     /// 丢掉整个会话：runner、WDA 客户端、正在后台启动的任务、隧道（先停 HID 媒体流）
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
+        Box::pin(self.restore_deferred_paste(g, false)).await;
         crate::diagnostics::lock(&self.diagnostics).stop(ictl_wda::diagnostics::StopReason::Unattributed);
         if let Some(h) = g.starting.take() {
             h.abort();
@@ -822,8 +791,6 @@ impl Daemon {
         g.dev.display = None;
         g.dev.display_verified_at = None;
         g.elements_cache = None;
-        g.swiped_tree = None;
-        g.swiped_snap = None;
         drop_tunnel(g).await;
         g.wda_misses.reset();
         g.health_misses.reset();
@@ -851,10 +818,7 @@ impl Daemon {
         } else {
             ictl_wda::diagnostics::StopReason::DeviceOffline
         });
-        // 还连着就先把 HID 粘贴前的剪贴板写回去：之后就没人管它了
-        if g.dev.pending_paste.is_some() && g.tunnel.is_some() {
-            self.restore_pasteboard(g, false).await;
-        }
+        Box::pin(self.restore_deferred_paste(g, false)).await;
         self.drop_session(g).await;
         g.wda_supervisor = Default::default();
         g.wda_health_epoch += 1;

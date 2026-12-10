@@ -392,20 +392,10 @@ fn screen_points(e: &Executor) -> Option<(f64, f64)> {
     Some((status["screen"]["width"].as_f64()?, status["screen"]["height"].as_f64()?))
 }
 
-// Snapshot the opt-in at connection time; storage denied by the browser keeps the legacy path.
-fn execution_core_enabled() -> bool {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok().flatten())
-        .and_then(|s| s.get_item(ictl_protocol::env::IOS_EXECUTION_CORE).ok().flatten())
-        .as_deref()
-        == Some("1")
-}
-
 impl IosSession {
     pub(crate) async fn open(provider: MuxProvider, udid: String) -> Result<IosSession, String> {
         let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
-        let mut executor = IosExecutor::open(device, Box::new(BrowserCodec)).await?;
-        executor.set_execution_core_enabled(execution_core_enabled());
+        let executor = IosExecutor::open(device, Box::new(BrowserCodec)).await?;
         Ok(Self::start(Executor::Native(executor)))
     }
 
@@ -420,7 +410,6 @@ impl IosSession {
     ) -> Result<IosSession, String> {
         let device = ictl_device::Device::with_provider(udid, Arc::new(provider));
         let mut executor = WdaExecutor::open(device, Box::new(BrowserCodec), options).await?;
-        executor.set_execution_core_enabled(execution_core_enabled());
         if restart.is_function() {
             executor.set_restart(Box::new(move || {
                 let restart = restart.clone();

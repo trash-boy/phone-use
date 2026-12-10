@@ -13,6 +13,10 @@ pub trait ScrollPage: Clone {
     fn reachable(&self, text: &str, selector: &ElementSelector, index: usize, exact: bool) -> bool;
     /// Unique local candidate identity including provenance/neighbours. Ambiguous identities return None.
     fn target_identity(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<String>;
+    /// Exact target center/size when a platform needs a final target-at-rest window (not viewport tolerance).
+    fn target_geometry(&self, _text: &str, _selector: &ElementSelector, _index: usize) -> Option<[i64; 4]> {
+        None
+    }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Self::Row>;
     fn contains(&self, scan: &ScrollCollect) -> bool;
     fn identity_frame(&self, _at: Duration) -> Option<crate::identity::IdentityFrame> {
@@ -142,8 +146,6 @@ pub async fn find_with_scroll<B: ScrollBackend>(
     if scrolls + back > 0 && page.reachable(text, selector, index, false) {
         let identity = page.target_identity(text, selector, index).ok_or(ExecutionError::AmbiguousIdentity)?;
         let old_frame = page.identity_frame(cx.now());
-        // Landing already provided stable samples. Pay for one independent refresh.
-        let mut fresh = cx.run(b.page(cx)).await?;
         let validate = |fresh: &B::Page| -> Result<String, ExecutionError> {
             if page.context_identity() != fresh.context_identity() {
                 return Err(ExecutionError::ContextChanged);
@@ -162,11 +164,36 @@ pub async fn find_with_scroll<B: ScrollBackend>(
             }
             Ok(found)
         };
-        if validate(&fresh)? != identity {
+        let mut fresh;
+        if page.target_geometry(text, selector, index).is_some() {
+            let budget = cx.child(Duration::from_secs(2));
+            let mut previous = page.clone();
+            loop {
+                cx.checkpoint()?;
+                // Stop at the most recent authorized sample within two seconds, even if it keeps moving.
+                if budget.remaining() <= Duration::from_millis(250) {
+                    fresh = previous;
+                    break;
+                }
+                budget.sleep(Duration::from_millis(250)).await?;
+                let next = budget.run(b.page(&budget)).await?;
+                validate(&next)?;
+                if next.target_geometry(text, selector, index) == previous.target_geometry(text, selector, index) {
+                    fresh = next;
+                    break;
+                }
+                previous = next;
+            }
+        } else {
+            // Other platforms retain their independent, identity-checked refresh after landing.
+            fresh = cx.run(b.page(cx)).await?;
+        }
+        if page.target_geometry(text, selector, index).is_none() && validate(&fresh)? != identity {
             // Only an associated, still-moving target pays for another landing window.
             fresh = landed_from(b, fresh, cx).await?;
             validate(&fresh)?;
         }
+        cx.checkpoint()?;
         page = fresh;
     }
     Ok(SearchReport { page, scrolls, back, at_end })

@@ -38,7 +38,6 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
     }
     fn keep_stopped(&mut self, tree: ictl_ui::Tree, proof: ictl_protocol::SettleOutcome) {
         let at = ictl_rt::Instant::now();
-        self.swiped = Some(super::Swiped { at, tree: tree.clone(), still: true });
         self.core.stopped = Some((at, tree, proof));
     }
     fn probe_image<'a>(
@@ -140,7 +139,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                     self.screen = Some(s);
                 }
                 self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
-                self.look.seen.saw_tree(&page.tree);
                 Ok(page)
             })
             .await;

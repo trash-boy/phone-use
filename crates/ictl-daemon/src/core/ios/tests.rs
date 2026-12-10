@@ -187,7 +187,6 @@ async fn m4_wda_uses_m3_scenes_facts_and_source_counts() {
         let mut browser =
             ictl_ios::WdaExecutor::with_transport(transport, info(), None, Box::new(NativeCodec), Default::default());
         assert!(browser.prepare().await);
-        browser.set_execution_core_enabled(true);
         let before = browser_wda.count("GET", "/source");
         let browser_response = ictl_l10n::scope(ictl_l10n::Lang::En, browser.handle(req.clone())).await;
         let browser_reads = browser_wda.count("GET", "/source") - before;
@@ -200,7 +199,7 @@ async fn m4_wda_uses_m3_scenes_facts_and_source_counts() {
         let before = w.count("GET", "/source");
         let response = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true),
         )
         .await;
         assert_eq!(facts(response), facts(browser_response), "{}", scene["name"]);
@@ -222,7 +221,8 @@ async fn m4_auto_unlock_uses_daemon_passcode_and_retains_unlock_note() {
     std::fs::create_dir_all(code.parent().unwrap()).unwrap();
     std::fs::write(code, "1234").unwrap();
     let req = Request::WaitFor { text: "不存在".into(), timeout_ms: 30000, selector: Default::default() };
-    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(!lock.state().locked, "{response:?}");
     assert_eq!(lock.state().digits_typed, 4);
     let text = match response {
@@ -250,7 +250,8 @@ async fn m4_missing_lease_refuses_before_unlock_or_device_reads() {
     };
     let before = w.requests().len();
     let req = Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: Default::default() };
-    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(matches!(response, Response::Error {failure:Some(f),..} if f.delivery == Delivery::NotSent));
     assert_eq!(w.requests().len(), before);
     drop(g);
@@ -275,7 +276,7 @@ async fn m4_scope_change_during_scroll_refuses_target_tap() {
     };
     let w2 = w.clone();
     let response = d
-        .dispatch_ios_core(&mut g, &req, &admission, false, &mut |_| {
+        .dispatch_ios_core(&mut g, &req, &admission, Default::default(), &mut |_| {
             if w2.count("POST", "/actions") > 0 {
                 w2.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"outside.scope"})));
             }
@@ -290,18 +291,14 @@ async fn m4_scope_change_during_scroll_refuses_target_tap() {
 }
 
 #[test]
-fn m4_routes_migrated_slices_and_retains_fallback() {
-    assert!(selected(true, &Request::Settle { max_ms: 400, automatic: true }));
+fn m4_routes_core_owned_requests() {
+    assert!(selected(&Request::Settle { max_ms: 400, automatic: true }));
     let text = Request::TypeText { text: "x".into(), submit: false };
-    assert!(selected(true, &text));
-    assert!(!selected(false, &text));
-    assert!(selected(true, &Request::ReplaceText { text: "x".into(), submit: false }));
-    for req in
-        [Request::Daemon, Request::ListDevices, Request::Swipe { from: (0., 0.), to: (0., 1.), seconds: 1., hold: 0. }]
-    {
-        assert!(!selected(true, &req));
+    assert!(selected(&text));
+    assert!(selected(&Request::ReplaceText { text: "x".into(), submit: false }));
+    for req in [Request::Daemon, Request::ListDevices] {
+        assert!(!selected(&req));
     }
-    assert!(!selected(false, &Request::Settle { max_ms: 400, automatic: true }));
 }
 
 #[tokio::test(start_paused = true)]
@@ -316,7 +313,7 @@ async fn m4_settle_has_browser_evidence_and_zero_extra_sources() {
         let before = w.count("GET", "/source");
         let response = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true),
         )
         .await;
         assert_eq!(
@@ -334,7 +331,6 @@ async fn m4_settle_has_browser_evidence_and_zero_extra_sources() {
             Default::default(),
         );
         assert!(browser.prepare().await);
-        browser.set_execution_core_enabled(true);
         let before = browser_wda.count("GET", "/source");
         let expected = ictl_l10n::scope(ictl_l10n::Lang::En, browser.handle(req)).await;
         assert_eq!(browser_wda.count("GET", "/source"), before);
@@ -360,7 +356,7 @@ async fn m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe() {
         selector: Default::default(),
     };
     let response = d
-        .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+        .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| {
             w.count("POST", "/actions") == 0
         })
         .await;
@@ -374,7 +370,7 @@ async fn m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn m4_unknown_release_blocks_legacy_text_and_touch_too() {
+async fn m4_unknown_release_blocks_text_and_touch_too() {
     let (d, dir) = test_daemon("m4-unknown");
     let mut g = d.inner.lock().await;
     let w = scripted();
@@ -391,7 +387,8 @@ async fn m4_unknown_release_blocks_legacy_text_and_touch_too() {
         until: "Page 1".into(),
         x: None,
     });
-    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(response.delivery(&req), Delivery::Unknown);
     assert!(g.dev.ios_core.release_unknown);
     assert_eq!(w.count("POST", "/session"), sessions, "Unknown must not recreate a session to restore settings");
@@ -432,7 +429,7 @@ async fn x1_shared_daemon_wda_cancellation_fixture() {
             selector: Default::default(),
         };
         let r = d
-            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| {
                 fault != "before" && w.count("POST", "/actions") == 0
             })
             .await;
@@ -441,7 +438,6 @@ async fn x1_shared_daemon_wda_cancellation_fixture() {
         assert_eq!(g.dev.ios_core.release_unknown, case["blocked"] == true, "{case}");
         if case["blocked"] == true {
             w.on("POST", "/actions", Reply::value(json!({})));
-            g.dev.ios_core.enabled = false;
             drop(g);
             assert!(matches!(
                 d.handle(Request::Tap { x: 1., y: 1., count: 1 }, Instant::now(), Default::default()).await,
@@ -589,7 +585,8 @@ async fn m4_valid_initial_collection_is_one_source_and_no_gesture() {
         until: "Wi-Fi".into(),
         x: None,
     });
-    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(
         matches!(
             response,
@@ -631,6 +628,8 @@ async fn m4_connection_replacement_invalidates_the_admitted_host() {
         request: &req,
         unknown_approved: false,
         connection_generation: g.dev.ios_connection_generation,
+        view: None,
+        watched: false,
     };
     scope.recheck(&mut g).await.unwrap();
     super::super::drop_tunnel(&mut g).await;
@@ -649,7 +648,7 @@ async fn m4_settle_reuses_last_png_for_then_screenshot() {
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     let req = Request::Settle { max_ms: 400, automatic: false };
-    d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(w.count("GET", "/screenshot"), 2);
     assert!(matches!(d.screenshot(&mut g, None).await, Ok(Response::Image { .. })));
     assert_eq!(w.count("GET", "/screenshot"), 2, "then uses the already collected evidence frame");
@@ -670,7 +669,8 @@ async fn m4_bounded_remote_settle_never_requests_full_resolution_or_fallback() {
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     let before = w.count("GET", "/source");
     let req = Request::Settle { max_ms: 400, automatic: true };
-    let response = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(
         matches!(
             response,
@@ -706,11 +706,24 @@ async fn m4_text_uses_m3_backend_fixtures_and_facts() {
         let source_reads = w.count("GET", "/source");
         let response = ictl_l10n::scope(
             ictl_l10n::Lang::En,
-            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true),
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true),
         )
         .await;
         assert_eq!(w.count("GET", "/source"), source_reads, "text must not dump the tree");
-        assert_eq!(w.count("GET", "/element/active"), if submit { if keys == 0 { 2 } else { 4 } } else { 2 });
+        assert_eq!(
+            w.count("GET", "/element/active"),
+            if submit {
+                if keys == 0 {
+                    2
+                } else if code == Some(ictl_protocol::ErrorCode::FieldMismatch) {
+                    8
+                } else {
+                    4
+                }
+            } else {
+                2
+            }
+        );
         let browser = scripted();
         text_field(&browser, kind, after);
         let mut e = ictl_ios::WdaExecutor::with_transport(
@@ -720,14 +733,19 @@ async fn m4_text_uses_m3_backend_fixtures_and_facts() {
             Box::new(NativeCodec),
             Default::default(),
         );
-        e.set_execution_core_enabled(true);
         let expected = ictl_l10n::scope(ictl_l10n::Lang::En, e.handle(req.clone())).await;
         for (r, fixture) in [(&response, &w), (&expected, &browser)] {
             assert_eq!(fixture.count("POST", "/wda/keys"), keys, "{r:?}");
             assert_eq!(r.delivery(&req), if keys == 0 { Delivery::NotSent } else { Delivery::Sent });
             assert_eq!(
                 fixture.count("GET", "/element/F/attribute/value"),
-                if kind == "SecureTextField" { 0 } else { 2 }
+                if kind == "SecureTextField" {
+                    0
+                } else if code == Some(ictl_protocol::ErrorCode::FieldMismatch) {
+                    4
+                } else {
+                    2
+                }
             );
             if let Some(code) = code {
                 assert!(matches!(r, Response::Error {error:Some(e),..} if e.code == code), "{r:?}");
@@ -763,7 +781,7 @@ async fn m4_text_auto_unlock_finishes_before_verified_input() {
     std::fs::create_dir_all(code.parent().unwrap()).unwrap();
     std::fs::write(code, "1234").unwrap();
     let req = Request::TypeText { text: "hello".into(), submit: true };
-    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(!lock.state().locked);
     assert_eq!(lock.state().digits_typed, 4);
     assert!(
@@ -792,7 +810,7 @@ async fn m4_text_scope_changes_refuse_insert_and_submit() {
         for _ in 0..good {
             w.once("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.Preferences"})));
         }
-        let r = d.dispatch_ios_core(&mut g, &req, &admission, false, &mut |_| true).await;
+        let r = d.dispatch_ios_core(&mut g, &req, &admission, Default::default(), &mut |_| true).await;
         assert!(matches!(r, Response::Error { .. }), "{r:?}");
         assert_eq!(w.count("POST", "/wda/keys"), usize::from(after_input));
         assert_eq!(r.delivery(&req), if after_input { Delivery::Sent } else { Delivery::NotSent });
@@ -818,7 +836,8 @@ async fn m4_text_unknown_never_replays_and_quarantines_both_routes() {
         let req = Request::TypeText { text: "input-canary".into(), submit: true };
         d.wda(&mut g).unwrap().active_element().await.unwrap();
         let sessions = w.count("POST", "/session");
-        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        let r =
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
         assert_eq!(r.delivery(&req), Delivery::Unknown, "{r:?}");
         assert!(!g.dev.ios_core.release_unknown, "text keys never hold a screen contact");
         assert_eq!(w.count("POST", "/wda/keys"), 1);
@@ -873,7 +892,7 @@ async fn m4_text_cancel_and_deadline_await_input_without_return() {
         let req = Request::TypeText { text: "hello".into(), submit: true };
         let start = tokio::time::Instant::now();
         let r = d
-            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| {
                 !cancel || w.count("POST", "/wda/keys") == 0
             })
             .await;
@@ -924,7 +943,8 @@ async fn m4_text_trace_and_errors_exclude_input_readback_and_sdk_content() {
         let mut g = d.inner.lock().await;
         connect(&d, &mut g, Phone::Scene(w, false), true).await;
         let req = Request::TypeText { text: "input-canary".into(), submit: true };
-        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+        let r =
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
         assert!(matches!(r, Response::Error { .. }));
         let response = serde_json::to_string(&r).unwrap();
         for secret in ["input-canary", "readback-canary", "sdk-canary"] {
@@ -941,7 +961,7 @@ async fn m4_text_trace_and_errors_exclude_input_readback_and_sdk_content() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn m4_native_text_readback_reuses_then_tree_and_expires_on_rollback_or_fresh_read() {
+async fn m4_native_text_readback_reuses_then_tree_and_expires_on_fresh_read() {
     let (d, dir) = test_daemon("m4-text-readback");
     let w = scripted();
     let mut g = d.inner.lock().await;
@@ -949,15 +969,13 @@ async fn m4_native_text_readback_reuses_then_tree_and_expires_on_rollback_or_fre
     let sample = ax_sample(&["Cached text field"]);
     let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
     let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 430., height: 932. });
-    g.dev.ios_core.enabled = true;
     g.dev.ios_core.text_readback = Some((Instant::now(), tree.clone()));
     let before = w.count("GET", "/source");
     let (text, _) = d.list_elements(&mut g, "Cached", 50, Duration::from_millis(1000), false).await.unwrap();
     assert!(text.contains("Cached text field"));
     assert_eq!(w.count("GET", "/source"), before);
-    // Readback reuse belongs to the new path; off, expired, and keep_locked reads use the old route.
-    for (enabled, age, keep_locked) in [(false, 0, false), (true, 2, false), (true, 0, true)] {
-        g.dev.ios_core.enabled = enabled;
+    // Expired and keep_locked reads require a fresh tree.
+    for (age, keep_locked) in [(2, false), (0, true)] {
         g.dev.ios_core.text_readback = Some((Instant::now() - Duration::from_secs(age), tree.clone()));
         let before = w.count("GET", "/source");
         let (text, _) = d.list_elements(&mut g, "", 50, Duration::ZERO, keep_locked).await.unwrap();
@@ -971,33 +989,28 @@ async fn m4_native_text_readback_reuses_then_tree_and_expires_on_rollback_or_fre
 }
 
 #[tokio::test(start_paused = true)]
-async fn m4_text_control_characters_and_focus_loss_follow_m3_rejection() {
-    for focus_loss in [false, true] {
-        let (d, dir) = test_daemon(&format!("m4-text-focus-{focus_loss}"));
-        let w = scripted();
-        text_field(&w, "TextField", json!("hello"));
-        if focus_loss {
-            w.on("GET", "/element/active", Reply::value(Value::Null));
-            for _ in 0..2 {
-                w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
-            }
-        }
-        let mut g = d.inner.lock().await;
-        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-        let req = Request::TypeText { text: if focus_loss { "hello" } else { "hello\n" }.into(), submit: focus_loss };
-        let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
-        let expected = if focus_loss {
-            ictl_protocol::ErrorCode::ContextChanged
-        } else {
-            ictl_protocol::ErrorCode::UnsupportedParameter
-        };
-        assert!(matches!(r, Response::Error {error:Some(e), ..} if e.code == expected));
-        assert_eq!(w.count("POST", "/wda/keys"), usize::from(focus_loss));
-        assert_eq!(w.count("GET", "/element/F/attribute/value"), usize::from(focus_loss));
-        drop(g);
-        drop(d);
-        std::fs::remove_dir_all(dir).unwrap();
+async fn m4_text_focus_loss_never_replays_or_submits() {
+    let (d, dir) = test_daemon("m4-text-focus-loss");
+    let w = scripted();
+    text_field(&w, "TextField", json!("hello"));
+    w.on("GET", "/element/active", Reply::value(Value::Null));
+    for _ in 0..2 {
+        w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
     }
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let req = Request::TypeText { text: "hello".into(), submit: true };
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+    assert!(
+        matches!(r, Response::Error { error: Some(ref e), .. } if e.code == ictl_protocol::ErrorCode::ContextChanged),
+        "{r:?}"
+    );
+    assert_eq!(r.delivery(&req), Delivery::Sent);
+    assert_eq!(w.count("POST", "/wda/keys"), 1);
+    assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -1034,7 +1047,6 @@ async fn p0a_zero_age_elements_bypass_text_readback_cache() {
     let mut g = d.inner.lock().await;
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-    g.dev.ios_core.enabled = true;
     w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "OLD-CACHE", 50)]))));
     let old = g.wda.as_mut().unwrap().tree().await.unwrap();
     w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "NEW", 50)]))));
@@ -1047,18 +1059,15 @@ async fn p0a_zero_age_elements_bypass_text_readback_cache() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn p0a_wait_timeout_without_unlock_and_missing_app_are_preflight_not_sent() {
+async fn p0a_wait_timeout_and_missing_app_are_not_sent() {
     let (d, dir) = test_daemon("readonly-preflight");
     let mut g = d.inner.lock().await;
     connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
     let req = Request::WaitFor { text: "MISSING".into(), timeout_ms: 1, selector: Default::default() };
-    let error = d
-        .wait_for(&mut g, "MISSING", &Default::default(), Duration::ZERO, false, &mut || true)
-        .await
-        .unwrap_err()
-        .response();
+    let error =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(error.delivery(&req), Delivery::NotSent);
-    assert_eq!(error.failure_stage(), Some(FailureStage::Preflight));
+    assert_eq!(error.failure_stage(), Some(FailureStage::Readback));
     for system in [false, true] {
         g.dev.apps.insert(system, vec![]);
     }
@@ -1176,7 +1185,7 @@ async fn p1b_slow_unlock_finishes_before_the_eight_second_text_budget() {
     std::fs::create_dir_all(code.parent().unwrap()).unwrap();
     std::fs::write(code, "1234").unwrap();
     let req = Request::TypeText { text: "hello".into(), submit: true };
-    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(!lock.state().locked);
     assert_eq!(lock.state().digits_typed, 4);
     assert!(
@@ -1197,14 +1206,23 @@ async fn p1b_settle_reuses_swipe_tree_and_retains_alert_note() {
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     let source = ictl_ui::Source::from_xml(&xml(&[("Alert", "Allow access?", 50), ("Button", "Allow", 100)]));
     let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 130., height: 280. });
-    g.swiped_tree = Some(crate::core::Swiped::now(tree, true));
+    g.dev.ios_core.stopped = Some((
+        Instant::now(),
+        tree,
+        ictl_protocol::SettleOutcome {
+            status: ictl_protocol::SettleStatus::Stable,
+            scope: Some(ictl_protocol::SettleScope::Tree),
+            reason: None,
+            samples: 2,
+        },
+    ));
     let before = w.requests().len();
     let r = d
         .dispatch_ios_core(
             &mut g,
             &Request::Settle { max_ms: 400, automatic: true },
             &crate::tasks::Admission::Free,
-            false,
+            Default::default(),
             &mut |_| true,
         )
         .await;
@@ -1229,7 +1247,7 @@ async fn p1b_daemon_automatic_settle_never_uses_full_png() {
             &mut g,
             &Request::Settle { max_ms: 400, automatic: true },
             &crate::tasks::Admission::Free,
-            false,
+            Default::default(),
             &mut |_| true,
         )
         .await;
@@ -1272,39 +1290,144 @@ async fn p1b_daemon_lock_500_rechecks_state_without_second_power_press() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wait_hot_daemon_http_counts_match_legacy() {
-    for disappeared in [false, true] {
-        let mut sequences = Vec::new();
-        for enabled in [false, true] {
-            let (d, dir) = test_daemon(&format!("wait-count-{disappeared}-{enabled}"));
-            let mut g = d.inner.lock().await;
-            let w = scripted();
-            connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-            let client = g.wda.as_mut().unwrap();
-            client.tree().await.unwrap();
-            client.begin_polling().await.unwrap();
-            client.end_polling().await;
-            let before = w.requests().len();
-            let text = if disappeared { "absent" } else { "Wi-Fi" };
-            if enabled {
-                let req = if disappeared {
-                    Request::WaitForDisappearance { text: text.into(), timeout_ms: 1000, selector: Default::default() }
-                } else {
-                    Request::WaitFor { text: text.into(), timeout_ms: 1000, selector: Default::default() }
-                };
-                let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
-                assert!(matches!(r, Response::Text { .. }), "{r:?}");
-            } else {
-                d.wait_for(&mut g, text, &Default::default(), Duration::from_millis(1000), disappeared, &mut || true)
-                    .await
-                    .unwrap();
-            }
-            sequences.push(w.requests()[before..].to_vec());
-            drop(g);
-            drop(d);
-            std::fs::remove_dir_all(dir).unwrap();
-        }
-        assert_eq!(sequences[1], sequences[0], "disappeared={disappeared}");
-        eprintln!("daemon disappeared={disappeared}: legacy={:?}, core={:?}", sequences[0], sequences[1]);
+async fn sole_core_coordinate_gestures_refuse_cancellation_before_input() {
+    for req in [
+        Request::Tap { x: 10., y: 10., count: 1 },
+        Request::TapSequence { points: vec![(10., 10.), (20., 20.)] },
+        Request::LongPress { x: 10., y: 10., seconds: 1. },
+        Request::Swipe { from: (10., 100.), to: (10., 50.), seconds: 0.3, hold: 0. },
+    ] {
+        assert!(selected(&req));
+        let (d, dir) = test_daemon("sole-core-gesture-cancel");
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let response =
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| false).await;
+        assert_eq!(response.delivery(&req), Delivery::NotSent, "{response:?}");
+        assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+        assert_eq!(w.count("POST", "/actions"), 0);
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sole_core_coordinate_unknown_is_not_replayed_or_followed_by_more_input() {
+    let (d, dir) = test_daemon("sole-core-gesture-unknown");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    w.on("POST", "/actions", Reply::interrupted());
+    let req = Request::Tap { x: 10., y: 10., count: 1 };
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+    assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
+    assert_eq!(w.count("POST", "/actions"), 1);
+    w.on("POST", "/actions", Reply::value(json!({})));
+    let response =
+        d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+    assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
+    assert_eq!(w.count("POST", "/actions"), 1);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn core_hid_tree_requests_preserve_actionable_wda_down_guidance() {
+    let (mut d, dir) = test_daemon("hid-tree-hints");
+    Arc::get_mut(&mut d).unwrap().cfg.ios_backend = crate::config::IosBackend::Wda;
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    g.info.as_mut().unwrap().product_version = "27.2.1".into();
+    g.runner = None;
+    g.state = crate::core::DeviceState::Ready;
+    let requests = [
+        Request::TapElement {
+            text: "Wi-Fi".into(),
+            selector: Default::default(),
+            index: 0,
+            scroll: None,
+            max_age_ms: 0,
+        },
+        Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 2000, selector: Default::default() },
+        Request::WaitForDisappearance { text: "Wi-Fi".into(), timeout_ms: 2000, selector: Default::default() },
+        Request::ScrollCollect(ictl_protocol::ScrollCollect {
+            down: true,
+            max_scrolls: 1,
+            filter: String::new(),
+            until: String::new(),
+            limit: 10,
+            x: None,
+        }),
+    ];
+    let expected = crate::core::wda_down(&g.state, g.info.as_ref());
+    for req in requests {
+        let r =
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+        assert_eq!(r.delivery(&req), Delivery::NotSent, "{r:?}");
+        let Response::Error { message, .. } = r else { panic!("{r:?}") };
+        assert!(message.contains(&expected), "{req:?}: {message}");
+    }
+    assert_eq!(w.count("POST", "/actions"), 0);
+    assert_eq!(w.count("GET", "/source"), 0);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn core_hid_real_dispatch_connect_failure_is_not_sent() {
+    let (mut d, dir) = test_daemon("hid-connect-failure");
+    Arc::get_mut(&mut d).unwrap().cfg.ios_backend = crate::config::IosBackend::Wda;
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
+    g.info.as_mut().unwrap().product_version = "27.2.1".into();
+    g.runner = None;
+    let req = Request::TypeText { text: "hello".into(), submit: false };
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+    assert_eq!(r.delivery(&req), Delivery::NotSent, "{r:?}");
+    assert!(
+        matches!(
+            r,
+            Response::Error { failure: Some(ictl_protocol::ActionFailure { stage: FailureStage::Connect, .. }), .. }
+        ),
+        "{r:?}"
+    );
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn core_daemon_wda_multiline_is_sent_once_and_unverified_newline_is_not_replayed() {
+    for (input, after, verified) in [("北京\n上海", "北京\n上海", true), ("北京\n", "北京 ", false)] {
+        let (d, dir) = test_daemon(&format!("wda-multiline-{verified}"));
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        w.on("POST", "/elements", Reply::value(json!([{"ELEMENT":"K"}])));
+        w.on("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
+        w.on("GET", "/element/F/attribute/type", Reply::value(json!("XCUIElementTypeTextView")));
+        w.on("GET", "/element/F/attribute/placeholderValue", Reply::value(Value::Null));
+        w.on("GET", "/element/F/attribute/value", Reply::value(json!(after)));
+        w.once("GET", "/element/F/attribute/value", Reply::value(json!("")));
+        w.on("POST", "/wda/keys", Reply::value(Value::Null));
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        let req = Request::TypeText { text: input.into(), submit: false };
+        let r =
+            d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
+        assert_eq!(r.delivery(&req), Delivery::Sent, "{r:?}");
+        assert!(
+            matches!(r, Response::Text { outcome: Some(Outcome { field_verified: Some(v), .. }), .. } if v == verified),
+            "{r:?}"
+        );
+        assert_eq!(w.count("POST", "/wda/keys"), 1);
+        assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -684,8 +684,6 @@ impl Daemon {
                         if pass.current() {
                             g.dev.apps.clear();
                             g.elements_cache = None;
-                            g.swiped_tree = None;
-                            g.swiped_snap = None;
                         }
                         drop(g);
                         *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -739,7 +737,6 @@ impl Daemon {
         if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        g.dev.ios_core.enabled = std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1");
         if g.dev.ios_core.release_unknown && req.is_device_action() {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
@@ -800,30 +797,26 @@ impl Daemon {
         } else {
             let acted = req.is_device_action();
             if acted {
-                // 这个操作之前读过的界面就是「操作前」；操作期间读的（按名字点击先读树）也是操作前，操作完都不再算
-                g.dev.before_action = g.dev.seen.take_fresh();
-                g.dev.repeats.start(&req);
-                // 原生控制等界面稳定时，从这之后手机推来的树算起
-                g.dev.acted_at = Some(Instant::now());
                 // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
-                g.swiped_tree = None;
-                g.swiped_snap = None;
                 g.dev.ios_core.stopped = None;
                 g.dev.ios_core.text_readback = None;
                 g.dev.ios_settled_frame = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = if super::ios::selected(g.dev.ios_core.enabled, &req)
-                && g.foreign_selected.is_none()
-                && matches!(self.route(g), Route::Native | Route::Wda(_))
-            {
-                Box::pin(self.dispatch_ios_core(g, &req, admission, unknown_approved, &mut may_continue)).await
+            let r = if super::ios::selected(&req) && g.foreign_selected.is_none() {
+                Box::pin(self.dispatch_ios_core(
+                    g,
+                    &req,
+                    admission,
+                    super::ios::DispatchOptions { unknown_approved, view, watched: ctx.watched },
+                    &mut may_continue,
+                ))
+                .await
             } else {
                 Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await
             };
             if acted {
-                g.dev.seen = Default::default();
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             }
             r
@@ -843,8 +836,6 @@ impl Daemon {
                 self.wda_lost(g, "WDA session changed; observe after recovery");
             }
             g.dev.ios_core.invalidate();
-            g.swiped_tree = None;
-            g.swiped_snap = None;
         }
         if invalidates || session_changed {
             g.elements_cache = None;
@@ -961,45 +952,19 @@ impl Daemon {
                     data = Some(elements);
                     text
                 }),
-            Request::ScrollCollect(ref scan) => {
-                self.scroll_collect(g, scan, || may_continue(&req)).await.map(|(text, collection)| {
-                    data = Some(collection);
-                    text
-                })
-            }
-            Request::Tap { x, y, count } => self.tap(g, x, y, count, view).await,
-            Request::TapSequence { points } => self.tap_sequence(g, &points).await,
-            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
-                let target = crate::tools::TapTarget {
-                    text,
-                    index,
-                    max_age: Duration::from_millis(max_age_ms),
-                    scroll,
-                    selector,
-                };
-                let r = self.tap_element(g, target, &mut || may_continue(&req)).await;
-                r.map(|(t, missed)| {
-                    outcome.tapped_nothing = missed;
-                    // nothing was tapped: there is no "before the action" to compare the screen with, or the next
-                    // settle would say the tap may not have taken effect
-                    if missed {
-                        g.dev.before_action = None;
-                    }
-                    t
-                })
-            }
-            Request::LongPress { x, y, seconds } => self.long_press(g, x, y, seconds, view).await,
-            Request::Swipe { from, to, seconds, hold } => {
-                self.swipe(g, crate::tools::Stroke { from, to, seconds, hold }, view, watched).await
-            }
-            Request::TypeText { text, submit } => self.type_text(g, &text, submit, &mut outcome.field_verified).await,
-            Request::ReplaceText { text, submit } => {
-                Box::pin(self.replace_text(g, &text, submit)).await.map(|(message, delivery)| {
-                    outcome.delivery = Some(delivery);
-                    outcome.field_verified = Some(true);
-                    message
-                })
-            }
+
+            Request::Tap { .. }
+            | Request::TapSequence { .. }
+            | Request::LongPress { .. }
+            | Request::Swipe { .. }
+            | Request::TapElement { .. }
+            | Request::ScrollCollect(_)
+            | Request::TypeText { .. }
+            | Request::ReplaceText { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::Settle { .. } => unreachable!("iOS execution core owns this request"),
+
             Request::PressButton { button } => self.press_button(g, &button, watched).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;
                 t
@@ -1028,19 +993,11 @@ impl Daemon {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::Settle { max_ms, .. } => self.settle(g, Duration::from_millis(max_ms)).await,
             Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
                 data = Some(crate::protocol::Data::Alert { text: alert });
                 text
             }),
-            Request::WaitFor { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), false, &mut || may_continue(&req))
-                    .await
-            }
-            Request::WaitForDisappearance { ref text, timeout_ms, ref selector } => {
-                self.wait_for(g, text, selector, Duration::from_millis(timeout_ms), true, &mut || may_continue(&req))
-                    .await
-            }
+
             // answered before the device lock is waited for (`Daemon::unlock_reset_now`)
             Request::UnlockReset | Request::UnlockResetDevice { .. } => unreachable!("unlock_reset_now"),
             Request::ListDevices => Ok(self.list_devices_text(g)),

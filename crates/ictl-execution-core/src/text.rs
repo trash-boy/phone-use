@@ -22,6 +22,7 @@ pub enum Verification {
 }
 
 /// No Debug implementation: backend identities and foregrounds are device content too.
+#[derive(Clone)]
 pub struct TextField {
     pub identity: String,
     /// Backend epoch, control/geometry generation and foreground; never a display label.
@@ -36,6 +37,14 @@ pub enum ClearKey {
     Delete,
 }
 pub trait TextBackend {
+    /// Platform evidence may distinguish a confirmed insertion from a selection/formatting ambiguity.
+    fn verification(&self, before: &TextField, after: Option<&TextField>, text: &str, replace: bool) -> Verification {
+        verify_input(before, after, text, replace)
+    }
+    /// Opt in only to an exact, observed append prefix. The policy confirms it with another fresh read.
+    fn repair_suffix<'t>(&self, _before: &TextField, _after: &TextField, _text: &'t str) -> Option<&'t str> {
+        None
+    }
     /// A fixed mechanism reason, never SDK messages or device content.
     fn clipboard_not_restorable(&self) -> bool {
         false
@@ -53,7 +62,7 @@ pub trait TextBackend {
         &'a mut self,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Option<TextField>, ExecutionError>>;
-    /// One input attempt, no automatic repair/replay. Check cx at each non-atomic send boundary.
+    /// One input attempt, never replay Unknown. Policy may complete a proven stable suffix; each send checks cx.
     fn insert<'a>(
         &'a mut self,
         text: &'a str,
@@ -216,28 +225,52 @@ pub async fn type_with_policy<B: TextBackend>(
             b.focus(cx).await.map_err(code)?
         };
         cx.checkpoint().map_err(code)?;
-        r.verification = if already_equal {
-            Verification::Verified
-        } else if replace {
-            match after.as_ref() {
-                None => Verification::Unavailable(Unavailable::FocusChanged),
-                Some(f) if f.identity != before.identity || f.context != before.context => {
-                    Verification::Unavailable(Unavailable::FocusChanged)
+        r.verification = b.verification(&before, after.as_ref(), text, replace);
+        if r.verification == Verification::Mismatch
+            && let Some(first) = after.as_ref()
+            && let Some(suffix) = b.repair_suffix(&before, first, text)
+        {
+            let suffix = suffix.to_owned();
+            cx.sleep(std::time::Duration::from_millis(300)).await.map_err(code)?;
+            let second = b.focus(cx).await.map_err(code)?;
+            cx.checkpoint().map_err(code)?;
+            r.verification = b.verification(&before, second.as_ref(), text, replace);
+            if r.verification == Verification::Mismatch
+                && let Some(second) = second.as_ref()
+                && first.identity == second.identity
+                && first.context == second.context
+                && b.repair_suffix(&before, second, text) == Some(suffix.as_str())
+            {
+                r.stage = FailureStage::Send;
+                b.begin_input();
+                let sent = b.insert(&suffix, cx).await;
+                let mut delivery = DeliveryTracker::default();
+                delivery.record(r.delivery);
+                delivery.record(b.input_delivery());
+                if let Ok(d) = sent {
+                    delivery.record(d);
                 }
-                Some(f) => match &f.value {
-                    None => Verification::Unavailable(f.unavailable),
-                    Some(_) if field_masked(f) => Verification::Unavailable(Unavailable::Secure),
-                    Some(v) if v.expose() == text => Verification::Verified,
-                    Some(_) => Verification::Mismatch,
-                },
+                r.delivery = delivery.finish();
+                if b.cleanup().await.is_err() {
+                    r.delivery = Delivery::Unknown;
+                    return Err(ErrorCode::OperationNeedsReconciliation);
+                }
+                if r.delivery == Delivery::Unknown {
+                    return Err(ErrorCode::DeliveryUnknown);
+                }
+                sent.map_err(code)?;
+                r.stage = FailureStage::Readback;
+                cx.checkpoint().map_err(code)?;
+                let final_field = b.focus(cx).await.map_err(code)?;
+                cx.checkpoint().map_err(code)?;
+                r.verification = b.verification(&before, final_field.as_ref(), text, replace);
             }
-        } else {
-            verify(&before, after.as_ref(), text)
-        };
+        }
         match r.verification {
             Verification::Mismatch => return Err(ErrorCode::FieldMismatch),
             Verification::Unavailable(Unavailable::FocusChanged) => return Err(ErrorCode::ContextChanged),
             Verification::Unavailable(_) if submit => return Err(ErrorCode::SubmitNotVerified),
+            Verification::Unavailable(_) if replace => return Err(ErrorCode::FieldUnreadable),
             _ => {}
         }
         if submit {
@@ -281,7 +314,7 @@ fn before_value_copy(f: &TextField) -> TextField {
         unavailable: f.unavailable,
     }
 }
-fn verify(before: &TextField, after: Option<&TextField>, text: &str) -> Verification {
+pub fn verify_input(before: &TextField, after: Option<&TextField>, text: &str, replace: bool) -> Verification {
     let Some(after) = after else {
         return Verification::Unavailable(Unavailable::FocusChanged);
     };
@@ -297,6 +330,9 @@ fn verify(before: &TextField, after: Option<&TextField>, text: &str) -> Verifica
     let (old, now) = (old.expose(), now.expose());
     if field_masked(before) || field_masked(after) {
         return Verification::Unavailable(Unavailable::Secure);
+    }
+    if replace {
+        return if now == text { Verification::Verified } else { Verification::Mismatch };
     }
     if text.is_empty() {
         return Verification::Verified;

@@ -3,30 +3,23 @@
 
 use std::time::Duration;
 
-use ictl_device::ax::AxScreen;
 use ictl_device::{Button, DeviceError, apps};
-use ictl_look::settle::{HOME_SETTLE, SWIPED_TREE_FRESH};
-use ictl_protocol::{
-    Data, Delivery, ElementSelector, FailureStage, Response, ScrollCollect, ScrollMatch, ScrollRow, ScrollSearch,
-    ScrollStop, TouchPhase,
-};
+use ictl_look::settle::HOME_SETTLE;
+use ictl_protocol::{Data, Delivery, ElementSelector, FailureStage, Response, ScrollCollect, ScrollSearch, TouchPhase};
 use ictl_rt::Instant;
 use ictl_ui::{self as elements, TapPoint, Tree};
 
 use crate::device::AX_WAIT;
 use crate::error::{Error, Result};
 use crate::imaging::fmt_g;
-use crate::search::{self, SEARCH_SWIPE_SECONDS};
-use crate::text::{self, PasteTarget, Pasted};
-use crate::{IosExecutor, SPRINGBOARD, scroll};
+use crate::search;
+
+use crate::{IosExecutor, SPRINGBOARD};
 use ictl_look::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 
 /// Between the taps of a multi-tap, and of a tap sequence (WDA's gaps)
 const MULTI_TAP_GAP: Duration = Duration::from_millis(100);
 const SEQUENCE_GAP: Duration = Duration::from_millis(40);
-/// After a search found its target, read again this often until it stays put, at most this long
-const TARGET_REST_GAP: Duration = Duration::from_millis(250);
-const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
 /// Home is answered no sooner than this after it was pressed (what it closes still animates)
 const HOME_ANIMATION: Duration = Duration::from_millis(600);
 /// How long an app may take to come to the front, and its zoom-in (a tap during it is lost)
@@ -34,23 +27,11 @@ const LAUNCH_WAIT: Duration = Duration::from_secs(8);
 const LAUNCH_SETTLE: Duration = Duration::from_millis(800);
 /// How long a killed app's processes may take to be gone
 const TERMINATE_WAIT: Duration = Duration::from_secs(2);
-/// After Cmd-V: how long for the text to show in the field, answering the paste prompt meanwhile
-const PASTE_WAIT: Duration = Duration::from_secs(5);
-/// A field emptied by select all and Delete reads as empty within this
-const CLEAR_WAIT: Duration = Duration::from_millis(1500);
-/// After Cmd-V, only SpringBoard is looked at for the paste prompt this long (an app pasting into a web page
-/// doesn't answer reads until the prompt is answered)
-const PROMPT_GRACE: Duration = Duration::from_millis(2500);
-/// After the prompt was answered, at least this long for the text to show
-const PASTE_AFTER_ANSWER: Duration = Duration::from_millis(2500);
-/// The prompt takes taps only about a second after it can be read
-const PROMPT_SHOWN: Duration = Duration::from_millis(800);
 
 /// What `iphone_tap_element` taps
 pub(crate) struct TapTarget<'a> {
     pub text: &'a str,
     pub index: usize,
-    pub max_age: Duration,
     pub scroll: Option<ScrollSearch>,
     pub selector: &'a ElementSelector,
 }
@@ -127,13 +108,7 @@ impl IosExecutor {
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));
         }
-        self.swiped = None;
-        let note = if watched {
-            String::new()
-        } else {
-            let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
-            Box::pin(self.scrolled(vertical)).await
-        };
+        let note = if watched { String::new() } else { Box::pin(self.scrolled()).await };
         Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))
     }
 
@@ -203,106 +178,25 @@ impl IosExecutor {
 
     // --------------------------------------------------------------------------------------- tapping by text
 
-    /// One slow search swipe, then a fresh tree (the read that saw the list stop, if any). `x`: where to swipe
-    /// across (an iPad's sidebar), the middle if not given
-    async fn search_scroll(&mut self, down: bool, x: Option<f64>) -> Result<Tree> {
-        let screen = self.screen_now().await.map_err(Error::preflight)?;
-        let (mut from, mut to) = search::search_stroke(screen.width, screen.height, down);
-        if let Some(x) = x {
-            (from.0, to.0) = (x, x);
-        }
-        Box::pin(self.swipe(from, to, SEARCH_SWIPE_SECONDS, 0.0, false)).await?;
-        if let Some(s) = self.swiped.take().filter(|s| s.still && s.at.elapsed() < SWIPED_TREE_FRESH)
-            && let Ok(tree) = self.with_overlays(s.read).await
-        {
-            self.cache = Some((Instant::now(), tree.clone()));
-            self.look.seen.saw_tree(&tree);
-            return Ok(tree);
-        }
-        self.tree(Duration::ZERO).await
-    }
-
-    /// Read again until the match to tap stays put (a list still easing out moves it), at most [`TARGET_REST_MAX`]
-    async fn target_at_rest(&mut self, mut tree: Tree, sel: elements::Selector<'_>, index: usize) -> Tree {
-        let t0 = Instant::now();
-        while t0.elapsed() < TARGET_REST_MAX {
-            let Some(was) = search::target_place(&tree, sel, index) else { break };
-            ictl_rt::time::sleep(TARGET_REST_GAP).await;
-            let Ok(next) = self.tree(Duration::ZERO).await else { break };
-            let still = search::target_place(&next, sel, index) == Some(was);
-            tree = next;
-            if still {
-                break;
-            }
-        }
-        tree
-    }
-
     /// Taps the `index`th element matching; scrolls to find it when asked. The bool: nothing was tapped
     pub(crate) async fn tap_element(&mut self, target: TapTarget<'_>) -> Result<(String, bool)> {
-        let TapTarget { text, index, max_age, scroll, selector } = target;
-        if !self.core.enabled {
-            self.ensure_unlocked().await?;
-        }
+        let TapTarget { text, index, scroll, selector } = target;
+
         let sel = observe::ui_selector(text, selector);
         let target_desc = observe::describe_selector(text, selector);
-        let mut tree;
+        let tree;
         let (mut scrolled, mut back, mut at_end) = (0, 0, false);
-        if self.core.enabled {
-            if let Some(s) = scroll {
-                let report = crate::execution::find(self, text, selector, index, s).await?;
-                tree = report.page.tree;
-                scrolled = report.scrolls;
-                back = report.back;
-                at_end = report.at_end;
-            } else {
-                tree = crate::execution::target_tree(self).await?;
-            }
+
+        if let Some(s) = scroll {
+            let report = crate::execution::find(self, text, selector, index, s).await?;
+            tree = report.page.tree;
+            scrolled = report.scrolls;
+            back = report.back;
+            at_end = report.at_end;
         } else {
-            tree = self.tree(max_age).await.map_err(Error::preflight)?;
-            if let Some(s) = scroll {
-                let failed_scroll = |e: Error, completed: u32| {
-                    let message = ictl_l10n::trf!(
-                        "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
-                        "Scroll search failed after {completed} completed swipes; the target was not tapped. Inspect the screen: {e}"
-                    );
-                    e.with_message(message)
-                };
-                let mut partial_at = None;
-                loop {
-                    self.input.check()?;
-                    if search::reachable_exact(&tree, sel, index) {
-                        break;
-                    }
-                    if partial_at.is_none() && search::reachable(&tree, sel, index) {
-                        partial_at = Some(scrolled);
-                    }
-                    if at_end || scrolled >= s.max {
-                        break;
-                    }
-                    let next =
-                        Box::pin(self.search_scroll(s.down, None)).await.map_err(|e| failed_scroll(e, scrolled))?;
-                    scrolled += 1;
-                    at_end = scroll::unchanged_viewport(&tree, &next);
-                    tree = next;
-                }
-                // only one that contains it, scrolled past: back to where it was seen
-                if !search::reachable_exact(&tree, sel, index)
-                    && !search::reachable(&tree, sel, index)
-                    && let Some(k) = partial_at
-                {
-                    while back <= scrolled - k && !search::reachable(&tree, sel, index) {
-                        tree = Box::pin(self.search_scroll(!s.down, None))
-                            .await
-                            .map_err(|e| failed_scroll(e, scrolled + back))?;
-                        back += 1;
-                    }
-                }
-            }
+            tree = crate::execution::target_tree(self).await?;
         }
-        if !self.core.enabled && scrolled + back > 0 {
-            tree = self.target_at_rest(tree, sel, index).await;
-        }
+
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
             (n, _, b @ 1..) => ictl_l10n::trf!(
@@ -317,12 +211,7 @@ impl IosExecutor {
             && !text.is_empty()
             && !search::reachable_exact(&tree, sel, index);
         // the tree just read is the screen before the tap
-        self.look.before_action = Some(std::mem::take(&mut self.look.seen));
-        let matches = if self.core.enabled {
-            crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?
-        } else {
-            elements::find_matching(&tree.elements, sel)
-        };
+        let matches = crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?;
         if matches.is_empty() {
             let limited = observe::snapshot_note(None, &tree);
             let hint = if scroll.is_some() {
@@ -429,315 +318,6 @@ impl IosExecutor {
     }
 
     // ------------------------------------------------------------------------------------------------ typing
-
-    /// Typing: all text is pasted (HID keys go through the hardware keyboard's input source, which composed «wifi»
-    /// as pinyin), the paste prompt answered, the field read back before the pasteboard is put back and Return
-    /// pressed
-    pub(crate) async fn type_text(
-        &mut self,
-        text: &str,
-        submit: bool,
-        field_verified: &mut Option<bool>,
-    ) -> Result<String> {
-        self.ensure_unlocked().await?;
-        let n = text.chars().count();
-        let before = self.ax_snapshot(AX_WAIT, false).await.map_err(Error::preflight)?;
-        if !text::keyboard_up(&self.snapshot_tree(&before).await.map_err(Error::preflight)?) {
-            return Err(Error::preflight(ictl_l10n::tr!(
-                "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入",
-                "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
-            )));
-        }
-        let old = text::focused_text_field(&before).and_then(|f| Some((f.object?, text::shown_text(f).to_owned())));
-        let mut note = String::new();
-        if !text.is_empty() {
-            let target = PasteTarget::Append(old.as_ref().map(|(o, s)| (*o, s.as_str())));
-            let (typed, prompt) = self.paste(text, &before, target).await?;
-            if prompt {
-                note += ictl_l10n::tr!("(已替你点了「允许粘贴」)", " (“Allow Paste” was tapped for you)");
-            }
-            match typed {
-                Pasted::Typed => *field_verified = Some(true),
-                Pasted::Trimmed | Pasted::Unreadable => {
-                    note += ictl_l10n::tr!(
-                        "(无法核对输入框内容，请查看屏幕确认)",
-                        " (field contents could not be verified; inspect the screen)"
-                    )
-                }
-                Pasted::Unchanged => {
-                    note += ictl_l10n::tr!(
-                        "(输入框里原来就是这段文字,粘贴后看不出变化,截图确认)",
-                        " (the field already held this text, so the paste shows no change; check with a screenshot)"
-                    )
-                }
-                Pasted::Missing => {
-                    return Err(Error::readback(ictl_l10n::trf!(
-                        "粘贴了 {n} 个字符,但 {} 秒内输入框里没有这段文字{};截图看看:输入框可能没有焦点,或 App 不接受粘贴",
-                        "Pasted {n} characters, but the field didn't show the text within {} s{}; take a screenshot: the field may not have focus, or the app doesn't take pastes",
-                        PASTE_WAIT.as_secs(),
-                        if submit { ictl_l10n::tr!(",没有按回车", ", Return not pressed") } else { "" }
-                    )));
-                }
-            }
-        }
-        if submit {
-            let rot = self.touch_rotation().await.unwrap_or_default();
-            self.hid_do(rot, |h| Box::pin(h.type_ascii("\n"))).await.map_err(|e| {
-                if text.is_empty() {
-                    return e;
-                }
-                Error::action(
-                    Delivery::Sent,
-                    FailureStage::Send,
-                    ictl_l10n::trf!("文字已输入{note},按回车失败:{e}", "Text typed{note}, pressing Return failed: {e}"),
-                )
-            })?;
-        }
-        Ok(ictl_l10n::trf!(
-            "已输入 {n} 个字符{note}{}",
-            "Typed {n} characters{note}{}",
-            if submit { ictl_l10n::tr!(",并按了回车", " and pressed Return") } else { "" }
-        ))
-    }
-
-    /// Replaces the focused field's text, verified in full before Return
-    pub(crate) async fn replace_text(&mut self, text: &str, submit: bool) -> Result<(String, Delivery)> {
-        self.ensure_unlocked().await?;
-        let before = self.ax_snapshot(AX_WAIT, false).await.map_err(Error::preflight)?;
-        if !text::keyboard_up(&self.snapshot_tree(&before).await.map_err(Error::preflight)?) {
-            return Err(Error::preflight(ictl_l10n::tr!(
-                "屏幕上没有键盘，先点一下要替换的输入框",
-                "No keyboard on screen; tap the field you want to replace first"
-            )));
-        }
-        let (target, old) = text::focused_text_field(&before)
-            .and_then(|f| Some((f.object?, text::shown_text(f).to_owned())))
-            .ok_or_else(|| {
-                Error::preflight(ictl_l10n::tr!(
-                    "无法确认当前聚焦的是可读的普通输入框，没有替换文字",
-                    "Couldn't identify a readable focused text field; no text was replaced"
-                ))
-            })?;
-        let rot = self.touch_rotation().await.unwrap_or_default();
-        if old != text {
-            let result = async {
-                self.hid_do(rot, |h| Box::pin(h.select_all())).await?;
-                let seen = if text.is_empty() {
-                    self.hid_do(rot, |h| Box::pin(h.delete_backward())).await?;
-                    self.field_emptied(target).await.map_err(Error::readback)?
-                } else {
-                    self.paste(text, &before, PasteTarget::Replace(target)).await?.0
-                };
-                if seen != Pasted::Typed {
-                    return Err(Error::readback(ictl_l10n::tr!(
-                        "替换后无法核对输入框全文，未按回车；请查看手机界面",
-                        "Couldn't verify the full field value after the replacement; Return was not pressed"
-                    )));
-                }
-                Ok(())
-            }
-            .await;
-            if let Err(err) = result {
-                if let Err(cause) = self.collapse_selection(target).await {
-                    let message = ictl_l10n::trf!(
-                        "{err}（无法收起原输入框的选区，请在重试前查看屏幕：{cause}）",
-                        "{err} (couldn't collapse the original selection; inspect the screen before retrying: {cause})"
-                    );
-                    return Err(err.with_message(message));
-                }
-                return Err(err);
-            }
-        }
-        if submit {
-            self.hid_do(rot, |h| Box::pin(h.type_ascii("\n")))
-                .await
-                .map_err(|e| if old == text { e } else { Error::action(Delivery::Sent, FailureStage::Send, e) })?;
-        }
-        let delivery = if old != text || submit { Delivery::Sent } else { Delivery::NotSent };
-        Ok((text::replaced(text, submit), delivery))
-    }
-
-    async fn field_emptied(&mut self, target: ictl_ax::ObjectRef) -> Result<Pasted> {
-        let deadline = Instant::now() + CLEAR_WAIT;
-        loop {
-            let screen = self.ax_snapshot(AX_WAIT, false).await?;
-            let seen = text::replacement_seen(&screen, target, "");
-            if seen == Pasted::Typed || Instant::now() >= deadline {
-                return Ok(seen);
-            }
-            ictl_rt::time::sleep(Duration::from_millis(150)).await;
-        }
-    }
-
-    async fn collapse_selection(&mut self, target: ictl_ax::ObjectRef) -> Result<()> {
-        let screen = self.ax_snapshot(AX_WAIT, true).await?;
-        if text::focused_text_field(&screen).and_then(|f| f.object) != Some(target)
-            || self.snapshot_tree(&screen).await?.alert().is_some()
-        {
-            return Err(ictl_l10n::tr!("输入焦点已改变或被弹窗遮挡", "Focus changed or an alert is in front").into());
-        }
-        let rot = self.touch_rotation().await.unwrap_or_default();
-        self.hid_do(rot, |h| Box::pin(h.collapse_selection())).await
-    }
-
-    /// Puts `text` on the pasteboard, presses Cmd-V, answers the paste prompt, and reads the field until it shows the
-    /// edit; then puts the pasteboard back. What the field shows, and whether the prompt was answered
-    async fn paste(&mut self, text: &str, before: &AxScreen, target: PasteTarget<'_>) -> Result<(Pasted, bool)> {
-        self.hid().await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
-        let input = self.input.clone();
-        input.check()?;
-        let r = Box::pin(self.tunnel.as_mut().expect("hid() opened it").paste_text_with_check(text, || {
-            input.before_send().map_err(|e| DeviceError::PasteNotSent(e.message.into()))
-        }))
-        .await;
-        self.hid_used = Some(Instant::now());
-        let pending = match r {
-            Ok(p) => {
-                self.input.sent();
-                p
-            }
-            Err(e @ (DeviceError::InvalidInput(_) | DeviceError::PasteNotSent(_))) => return Err(Error::preflight(e)),
-            Err(e) => {
-                self.drop_tunnel().await;
-                return Err(Error::action(
-                    Delivery::Unknown,
-                    FailureStage::Send,
-                    ictl_l10n::trf!("粘贴失败:{e}", "Paste failed: {e}"),
-                ));
-            }
-        };
-        let result = self.answer_paste(text, before, target).await;
-        if let Some(p) = pending
-            && let Some(t) = self.tunnel.as_mut()
-        {
-            let r = Box::pin(t.restore_pasteboard(p)).await;
-            tracing::debug!(
-                event = "pasteboard_restore",
-                restored = matches!(r, ictl_device::ClipboardRestore::Restored)
-            );
-        }
-        result
-    }
-
-    async fn answer_paste(&mut self, text: &str, before: &AxScreen, target: PasteTarget<'_>) -> Result<(Pasted, bool)> {
-        let pasted = Instant::now();
-        let mut deadline = pasted + PASTE_WAIT;
-        let mut answered: Option<Instant> = None;
-        let mut seen_at: Option<Instant> = None;
-        let mut renewed = false;
-        let typed = loop {
-            self.input.check()?;
-            let late = Instant::now() >= deadline;
-            let mut prompt = match self.paste_prompt(before).await {
-                Ok(p) => p,
-                Err(e) => {
-                    if !self.unstick_while_pasting(&mut renewed, &e).await && late {
-                        return Err(Error::readback(e));
-                    }
-                    continue;
-                }
-            };
-            if prompt.is_none() && answered.is_none() && pasted.elapsed() < PROMPT_GRACE && !late {
-                ictl_rt::time::sleep(Duration::from_millis(150)).await;
-                continue;
-            }
-            let mut screen = None;
-            if prompt.is_none() {
-                match self.ax_snapshot_with(AX_WAIT, true, false).await {
-                    Ok(s) => {
-                        let tree = self.snapshot_tree(&s).await.map_err(Error::readback)?;
-                        prompt = text::paste_allow(&tree);
-                        screen = Some(s);
-                    }
-                    Err(e) => {
-                        if !self.unstick_while_pasting(&mut renewed, &e.message).await && late {
-                            return Err(Error::readback(e));
-                        }
-                        continue;
-                    }
-                }
-            }
-            if prompt.is_some() && seen_at.get_or_insert_with(Instant::now).elapsed() < PROMPT_SHOWN && !late {
-                ictl_rt::time::sleep(Duration::from_millis(150)).await;
-                continue;
-            }
-            if let Some((x, y)) = prompt {
-                let rot = self.touch_rotation().await.unwrap_or_default();
-                self.hid_do(rot, move |h| Box::pin(h.tap(x, y)))
-                    .await
-                    .map_err(|e| Error::action(Delivery::Sent, FailureStage::Send, e))?;
-                answered = Some(Instant::now());
-                let latest = pasted + PASTE_WAIT + PASTE_AFTER_ANSWER;
-                deadline = deadline.max((Instant::now() + PASTE_AFTER_ANSWER).min(latest));
-                ictl_rt::time::sleep(Duration::from_millis(300)).await;
-                if Instant::now() >= deadline {
-                    break Pasted::Missing;
-                }
-                continue;
-            }
-            let Some(screen) = screen else { continue };
-            let focused = text::focused_text_field(&screen);
-            let seen = match target {
-                PasteTarget::Append(Some((_, old))) if renewed => {
-                    text::paste_seen(focused.map(text::shown_text), old, text)
-                }
-                PasteTarget::Append(Some((object, old))) => text::append_seen(focused, object, old, text),
-                PasteTarget::Append(None) => Pasted::Unreadable,
-                PasteTarget::Replace(_) if renewed => {
-                    if focused.is_some_and(|f| text::shown_text(f) == text) {
-                        Pasted::Typed
-                    } else {
-                        Pasted::Missing
-                    }
-                }
-                PasteTarget::Replace(object) => text::replacement_seen(&screen, object, text),
-            };
-            if let Some(done) = text::paste_outcome(seen, answered.map(|t| t.elapsed()), Instant::now() >= deadline) {
-                break done;
-            }
-            ictl_rt::time::sleep(Duration::from_millis(250)).await;
-        };
-        Ok((typed, answered.is_some()))
-    }
-
-    /// The paste prompt's "Allow Paste" without reading the app pasted into (it may wait for the answer). `Err`:
-    /// remoteAXService didn't answer
-    async fn paste_prompt(&mut self, before: &AxScreen) -> std::result::Result<Option<(f64, f64)>, String> {
-        let Some(t) = self.tunnel.as_mut() else { return Ok(None) };
-        let s = match t.ax_frontmost_pid(Duration::from_secs(1)).await {
-            Ok(pid) if pid != before.app_pid => {
-                self.ax_snapshot_with(AX_WAIT, false, false).await.map_err(|e| e.message)?
-            }
-            Ok(_) => {
-                let mut s = before.clone();
-                let (overlays, cutoff) = t.ax_overlays_report(before.app_pid).await;
-                s.overlays = overlays;
-                s.overlays_complete = cutoff.is_none();
-                s.overlays_cutoff = cutoff;
-                s
-            }
-            Err(e @ (DeviceError::AxUnanswered(_) | DeviceError::Timeout(_))) => {
-                t.close_ax().await;
-                return Err(e.to_string());
-            }
-            Err(e) => {
-                tracing::debug!("paste prompt: the app in front: {e}");
-                return Ok(None);
-            }
-        };
-        Ok(self.snapshot_tree(&s).await.ok().as_ref().and_then(text::paste_allow))
-    }
-
-    /// remoteAXService stopped answering after a paste: axauditd restarted once (its elements then get new
-    /// references, so the field is known as the focused one: `renewed`)
-    async fn unstick_while_pasting(&mut self, renewed: &mut bool, why: &str) -> bool {
-        tracing::debug!("reading the screen after pasting: {why}");
-        if *renewed {
-            return false;
-        }
-        *renewed = self.restart_stuck_ax(why).await;
-        *renewed
-    }
 
     // ------------------------------------------------------------------------------------------------ buttons
 
@@ -951,89 +531,6 @@ impl IosExecutor {
     // --------------------------------------------------------------------------------------- collecting rows
 
     pub(crate) async fn scroll_collect(&mut self, scan: &ScrollCollect) -> Result<(String, Data)> {
-        if self.core.enabled {
-            return crate::execution::collect(self, scan).await;
-        }
-        self.ensure_unlocked().await?;
-        if let Some(x) = scan.x {
-            let width = self.screen_now().await.map_err(Error::preflight)?.width;
-            if x > width {
-                return Err(Error::preflight(ictl_l10n::trf!(
-                    "x 超出了屏幕宽度（{} 点），什么都没做",
-                    "x is past the screen's width ({} points); nothing was done",
-                    width
-                )));
-            }
-        }
-        let filter = scan.filter.to_lowercase();
-        let until = scan.until.to_lowercase();
-        let limit = scan.limit;
-        let mut tree = self.tree(Duration::ZERO).await?;
-        let mut previous: Option<Tree> = None;
-        let mut rows = Vec::new();
-        let mut lines = Vec::new();
-        let mut scrolls = 0;
-        loop {
-            let page = scroll::visible_page(&tree, scan.down);
-            let matched = scroll::visible_match(&page, &until);
-            let before = previous.as_ref().map(|t| scroll::visible_page(t, scan.down)).unwrap_or_default();
-            for e in scroll::new_rows(&before, &page)
-                .into_iter()
-                .filter(|e| e.matches_filter(&filter))
-                .take(limit - rows.len())
-            {
-                lines.push(e.describe_text());
-                rows.push(ScrollRow {
-                    kind: e.kind.clone(),
-                    label: e.label.clone(),
-                    name: e.name.clone(),
-                    value: e.value.clone(),
-                });
-            }
-            let end = previous.as_ref().is_some_and(|p| scroll::unchanged_viewport(p, &tree));
-            if let Some(reason) =
-                scroll::stop_reason(matched.is_some(), rows.len() == limit, end, scrolls == scan.max_scrolls)
-            {
-                let why = match reason {
-                    ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
-                    ScrollStop::Found => ictl_l10n::tr!("找到目标", "found the target"),
-                    ScrollStop::End => {
-                        ictl_l10n::tr!("滚动后可见内容没有变化", "visible content stayed the same after scrolling")
-                    }
-                    ScrollStop::Limit => ictl_l10n::tr!("已达到行数上限", "row limit reached"),
-                    ScrollStop::MaxScrolls => ictl_l10n::tr!("已达到滚动次数上限", "scroll limit reached"),
-                };
-                let n = rows.len();
-                let mut text = ictl_l10n::trf!(
-                    "滑动 {scrolls} 次，收集 {n} 行，{why}",
-                    "Scrolled {scrolls} times, collected {n} rows, {why}"
-                );
-                let matched = matched.and_then(|e| {
-                    let point = match tree.tap_point(e) {
-                        TapPoint::Center(p) | TapPoint::Moved { at: p, .. } => p,
-                        TapPoint::Covered { .. } => return None,
-                    };
-                    text += &format!("\n{} @({},{})", e.describe_text(), point.0, point.1);
-                    let r = e.visible;
-                    let element = ictl_protocol::ElementData {
-                        x: r.x,
-                        y: r.y,
-                        width: r.w,
-                        height: r.h,
-                        ..observe::element_data(e)
-                    };
-                    Some(Box::new(ScrollMatch { element, point }))
-                });
-                for line in lines {
-                    text.push('\n');
-                    text.push_str(&line);
-                }
-                text += &observe::snapshot_note(None, &tree);
-                return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
-            }
-            previous = Some(tree);
-            tree = Box::pin(self.search_scroll(scan.down, scan.x)).await?;
-            scrolls += 1;
-        }
+        crate::execution::collect(self, scan).await
     }
 }

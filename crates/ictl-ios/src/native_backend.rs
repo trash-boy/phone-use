@@ -104,7 +104,6 @@ impl Host for IosExecutor {
                     };
                     let page = crate::execution::native_page(&mut self.core, &source, size, &snap, cover);
                     self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
-                    self.look.seen.saw_tree(&page.tree);
                     Ok(page)
                 })
                 .await;

@@ -242,8 +242,6 @@ impl Daemon {
         self.tasks.fence.backend_lost();
         g.dev.ios_core.invalidate();
         g.elements_cache = None;
-        g.swiped_tree = None;
-        g.swiped_snap = None;
     }
 
     pub(crate) fn health_loss(&self, g: &mut Inner, confirmed: bool) {
@@ -259,8 +257,6 @@ impl Daemon {
             self.tasks.fence.backend_lost();
             g.dev.ios_core.invalidate();
             g.elements_cache = None;
-            g.swiped_tree = None;
-            g.swiped_snap = None;
             let state = if g.wda_supervisor.phase() == Phase::Failed {
                 DeviceState::WdaFailed { last_error: reason.into() }
             } else {

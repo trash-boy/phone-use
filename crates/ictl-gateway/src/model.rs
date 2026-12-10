@@ -1214,9 +1214,7 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
     let tool = value["tool"].as_str().ok_or_else(|| invalid_reply("tool must be text"))?;
     let args = value.get("args").cloned().unwrap_or(json!({}));
     command_request(tool, &args).map_err(|error| {
-        if error.contract_code == Some(ictl_protocol::ErrorCode::UnsupportedCapability)
-            || (ictl_mcp::contract::legacy_parser_enabled() && error.message.starts_with("Unknown or unsupported tool"))
-        {
+        if error.contract_code == Some(ictl_protocol::ErrorCode::UnsupportedCapability) {
             invalid_reply("tool is not supported")
         } else {
             invalid_reply(&format!("args: {}", error.message))

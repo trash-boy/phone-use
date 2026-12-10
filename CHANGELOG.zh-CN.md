@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **BREAKING:** iOS daemon 与浏览器 native/WDA 统一使用唯一执行内核；移除 `PHONE_USE_IOS_EXECUTION_CORE`、同名 localStorage 与会话 setter，以及 `PHONE_USE_LEGACY_TOOL_PARSER` 和旧工具解析器。M1 契约为唯一解析路径，保留 Compatible 输入；旧执行策略和解析器均无回退。
+
 - **BREAKING：** Android／鸿蒙执行内核成为唯一路径，移除 `PHONE_USE_ANDROID_EXECUTION_CORE`、`PHONE_USE_HDC_EXECUTION_CORE`、同名 localStorage 项及 `executionCore` 构造选项；删除旧实现，无回退。维护者接受完整真机基线未完成的风险；iOS 不变。
 
 - 修复 iOS 新内核 settle 文案，区分元素树与像素证据；复用本次 source 的前台及覆盖证据，移除 wait 冗余请求。自动与显式 settle 在单次请求内复用一条 MJPEG 流并保留帧到达序号，遵守取消、剩余预算及 250 ms 证据窗口，无廉价流时显式等待回退 PNG。

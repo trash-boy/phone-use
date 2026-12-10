@@ -3,24 +3,22 @@
 use std::time::Duration;
 
 use ictl_device::ScreenSize;
-use ictl_look::settle::{self, REACT, SCROLL_SETTLE, STILL_TOLERANCE, SWIPED_TREE_FRESH};
+
+use ictl_look::settle::SWIPED_TREE_FRESH;
 use ictl_protocol::{Data, ElementSelector, StatusData};
 use ictl_rt::Instant;
-use ictl_ui::Tree;
 
 use crate::codec::{Bitmap, ImageCodec};
-use crate::device::{AX_WAIT, lock_text};
+use crate::device::lock_text;
 use crate::error::Result;
 use crate::imaging::{self, fmt_g};
 use crate::look::{Look, Screen};
 use crate::timing::Timings;
 use crate::{IosExecutor, State};
-use ictl_look::observe::{self, Cover, Waited};
+use ictl_look::observe;
 
 /// After the live video failed or didn't fit, screenshots take the PNG this long
 const VIDEO_RETRY: Duration = Duration::from_secs(60);
-/// How often a wait for text to disappear asks lockdown whether the phone is locked
-const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 
 impl IosExecutor {
     /// `iphone_status`, natively
@@ -104,8 +102,7 @@ impl IosExecutor {
         } else {
             self.ensure_unlocked().await?;
         }
-        if self.core.enabled
-            && !keep_locked
+        if !keep_locked
             && !max_age.is_zero()
             && let Some((at, tree)) = self.core.text_readback.as_ref()
             && at.elapsed() < SWIPED_TREE_FRESH
@@ -131,77 +128,14 @@ impl IosExecutor {
     /// nothing is loading, at most `max`; a screen with few elements by its picture. Says whether the screen
     /// changed since before the action, and notes an alert
     pub(crate) async fn settle(&mut self, max: Duration) -> Result<String> {
-        if self.core.enabled {
-            return crate::execution::settle(self, max).await;
-        }
-        let t0 = Instant::now();
-        let seed = self.swiped.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
-        let (msg, tree) = self.settle_tree(max, seed).await?;
-        self.settled(t0, max, msg, tree).await
+        crate::execution::settle(self, max).await
     }
 
-    /// The tree part of [`Self::settle`]: an empty text when the screen has few elements that stay the same (the
-    /// picture decides then)
-    async fn settle_tree(&mut self, max: Duration, seed: Option<ictl_device::ax::AxScreen>) -> Result<(String, Tree)> {
-        let t0 = Instant::now();
-        if let Some(left) = self.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
-            ictl_rt::time::sleep(left).await;
-        }
-        let mut snap = match seed {
-            Some(s) => s,
-            None => self.ax_snapshot(AX_WAIT, false).await?,
-        };
-        let mut prev = self.snapshot_tree(&snap).await?;
-        if settle::few_elements(&prev) {
-            ictl_rt::time::sleep(settle::SPARSE_AGAIN).await;
-            let again = self.ax_snapshot(AX_WAIT, false).await?;
-            let cur = self.snapshot_tree(&again).await?;
-            let sparse = settle::sparse(&prev, &cur);
-            (snap, prev) = (again, cur);
-            if sparse {
-                return Ok((String::new(), self.with_overlays(snap).await?));
-            }
-        }
-        loop {
-            if t0.elapsed() >= max {
-                let msg = settle::tree_kept_changing(&prev, max);
-                return Ok((msg, self.with_overlays(snap).await?));
-            }
-            snap = self.ax_snapshot(AX_WAIT, false).await?;
-            let cur = self.snapshot_tree(&snap).await?;
-            let still = settle::tree_still(&prev, &cur);
-            prev = cur;
-            if still {
-                let tree = self.with_overlays(snap).await?;
-                return Ok((settle::tree_settled(t0), tree));
-            }
-        }
-    }
-
-    /// After a swipe, waits for the list to stop (at most [`SCROLL_SETTLE`]): two reads in a row
-    /// with the elements in the same place along the swipe. Says when it was still moving; keeps the read that saw
-    /// it stop for the next look at the screen
-    pub(crate) async fn scrolled(&mut self, vertical: bool) -> String {
-        if self.core.enabled {
-            return crate::execution::settle_after_scroll(self)
-                .await
-                .unwrap_or_else(|_| crate::execution::unconfirmed_scroll_note());
-        }
-        let t0 = Instant::now();
-        let Ok((snap, mut prev)) = self.ax_app_read().await else { return String::new() };
-        if settle::few_elements(&prev) {
-            self.swiped = Some(crate::Swiped { at: Instant::now(), read: snap, still: false });
-            return String::new();
-        }
-        while t0.elapsed() < SCROLL_SETTLE {
-            let Ok((snap, cur)) = self.ax_app_read().await else { return String::new() };
-            if cur.still_along_common(&prev, vertical, STILL_TOLERANCE) {
-                self.swiped = Some(crate::Swiped { at: Instant::now(), read: snap, still: true });
-                return String::new();
-            }
-            prev = cur;
-        }
-        settle::still_scrolling()
+    /// Shared bounded settle after a swipe, retaining confirmed evidence for the next observation.
+    pub(crate) async fn scrolled(&mut self) -> String {
+        crate::execution::settle_after_scroll(self)
+            .await
+            .unwrap_or_else(|_| crate::execution::unconfirmed_scroll_note())
     }
 
     // ------------------------------------------------------------------------------------------------- waiting
@@ -214,47 +148,7 @@ impl IosExecutor {
         timeout: Duration,
         disappeared: bool,
     ) -> Result<String> {
-        if self.core.enabled {
-            return crate::execution::wait(self, text, selector, timeout, disappeared).await;
-        }
-        self.ensure_unlocked().await?;
-        let t0 = Instant::now();
-        let sel = observe::ui_selector(text, selector);
-        let desc = observe::describe_selector(text, selector);
-        let mut lock: Option<(Instant, Option<bool>)> = None;
-        loop {
-            let screen = self.ax_snapshot(AX_WAIT, true).await?;
-            let (src, size, _) = self.ax_render(&screen).await?;
-            let mut tree = Tree::of(&src, size);
-            crate::device::apply_completeness(&mut tree, &screen);
-            let why = match observe::wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
-                Some(result) if !disappeared => return Ok(result),
-                Some(result) => {
-                    let cover = observe::cover(&src, screen.springboard_front, &tree);
-                    if cover == Cover::Locked {
-                        return Err(observe::wait_locked().into());
-                    }
-                    let locked = match lock {
-                        Some((at, answer)) if at.elapsed() < LOCK_ASK_EVERY => answer,
-                        _ => {
-                            let answer = self.locked().await.ok();
-                            lock = Some((Instant::now(), answer));
-                            answer
-                        }
-                    };
-                    match (cover, locked) {
-                        (_, Some(true)) => return Err(observe::wait_locked().into()),
-                        (Cover::None, Some(false)) => return Ok(result),
-                        _ => Waited::Covered,
-                    }
-                }
-                None => Waited::after(&tree, sel, disappeared),
-            };
-            if t0.elapsed() >= timeout {
-                return Err(observe::wait_timeout(&desc, !selector.is_empty(), timeout, why).into());
-            }
-            ictl_rt::time::sleep(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
-        }
+        crate::execution::wait(self, text, selector, timeout, disappeared).await
     }
 }
 
@@ -275,10 +169,6 @@ impl Screen for IosExecutor {
 
     fn udid(&self) -> &str {
         &self.info.udid
-    }
-
-    fn keep_tree(&mut self, tree: Tree) {
-        self.cache = Some((Instant::now(), tree));
     }
 
     async fn unlocked(&mut self) -> Result<()> {
@@ -330,17 +220,11 @@ impl Screen for IosExecutor {
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
-        if self.core.enabled
-            && let Some((at, tree)) =
-                self.core.text_readback.as_ref().filter(|(at, _)| at.elapsed() < SWIPED_TREE_FRESH)
-        {
+        if let Some((at, tree)) = self.core.text_readback.as_ref().filter(|(at, _)| at.elapsed() < SWIPED_TREE_FRESH) {
             self.cache = Some((*at, tree.clone()));
             return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;
         }
-        if self.core.enabled
-            && let Some((at, tree, _)) =
-                self.core.stopped.as_ref().filter(|(at, _, _)| at.elapsed() < SWIPED_TREE_FRESH)
-        {
+        if let Some((at, tree, _)) = self.core.stopped.as_ref().filter(|(at, _, _)| at.elapsed() < SWIPED_TREE_FRESH) {
             self.cache = Some((*at, tree.clone()));
             self.timings.add("reused_tree", Instant::now());
             return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;
