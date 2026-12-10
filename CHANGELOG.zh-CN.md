@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+- 恢复 MCP 与 command 共享解析中的远程按键、工具和 URL scheme 限制，保留仅 pool 可切换设备的范围；Strict 模式下可选参数 null 恢复为缺省值。
+
+- 修复 M1 原生任务步骤被误当作设备工具的问题；Android relay 参数错误按请求回复并保持队列可用，恢复字段诊断及定向脱敏后的设备错误，明确共享读取的 I/O 归属。
+
+- M1 将工具转换统一到 `ictl-mcp::contract`，分离参数兼容与 URL 信任，追加保守的能力／错误和 operation／trace 事实，追踪跨越网关 Job 与 relay 队列，移除 relay 运行日志里的 SDK 内容；本机短期回切开关为 `PHONE_USE_LEGACY_TOOL_PARSER=1`。
+
 - 本机控制页失焦或隐藏时抬起实时手指，触摸来源失联时由守护进程尝试清理。
 
 - MCP 人工接管期间阻止 AI 动作并隔离网页批准凭据；远程保留投递与回读结果，取消 iOS 组合动作的后续输入，如实上报浏览器降级健康状态，Android/鸿蒙滚动查找优先精确项。

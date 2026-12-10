@@ -77,6 +77,40 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let trace = fresh_trace();
+        if !contract::legacy_parser_enabled()
+            && let Err(error) = contract::convert_tool_call(
+                &request.name,
+                &request.arguments.clone().unwrap_or_default(),
+                &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+            )
+        {
+            return Ok(contract_error_result(&error, &trace).into());
+        }
+        let result = protocol::with_trace(trace.clone(), self.call_tool_scoped(request, context)).await?;
+        Ok(match result {
+            CallToolResponse::Complete(result) => with_execution_result(result, &trace, None).into(),
+            other => other,
+        })
+    }
+}
+
+fn fresh_trace() -> protocol::TraceContext {
+    let id = uuid::Uuid::new_v4().to_string();
+    protocol::TraceContext {
+        trace_id: id.clone(),
+        operation_id: id,
+        span_id: uuid::Uuid::new_v4().to_string(),
+        ..Default::default()
+    }
+}
+
+impl McpServer {
+    async fn call_tool_scoped(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
         // an idle server holds nothing (an update can go ahead between calls); a call holds the lease to its end
         let _lease = match self.lease {
             Some(take) => hold(take).await,
@@ -89,9 +123,6 @@ impl ServerHandler for McpServer {
         // every request of this call goes out with the HTTP request's token (over stdio: the process's)
         protocol::as_task(token, None, self.call_tool_in_task(request, context)).await
     }
-}
-
-impl McpServer {
     /// [`ServerHandler::call_tool`] for a task's agent
     async fn call_tool_in_task(
         &self,
@@ -148,6 +179,24 @@ impl McpServer {
     }
 
     pub(crate) async fn call_tool_inner(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
+        let trace = protocol::current_trace().unwrap_or_else(fresh_trace);
+        if !contract::legacy_parser_enabled()
+            && let Err(error) = contract::convert_tool_call(
+                &request.name,
+                &request.arguments.clone().unwrap_or_default(),
+                &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+            )
+        {
+            return Ok(contract_error_result(&error, &trace).into());
+        }
+        let result = protocol::with_trace(trace.clone(), self.execute_tool_inner(request)).await?;
+        Ok(match result {
+            CallToolResponse::Complete(result) => with_execution_result(result, &trace, None).into(),
+            other => other,
+        })
+    }
+
+    async fn execute_tool_inner(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
         if let Err(e) = check_args(&request.name, &args, &[], true) {
             return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into());

@@ -207,13 +207,10 @@ impl Daemon {
                     "The pasteboard changed after the HID paste; not restored"
                 )
             ),
-            ClipboardRestore::Failed(e) => tracing::warn!(
-                "{}",
-                ictl_l10n::log_trf!(
-                    "还原 HID 粘贴前的剪贴板失败：{e}",
-                    "Restoring the pasteboard from before the HID paste failed: {e}"
-                )
-            ),
+            // Failed(String) may contain an opaque remote XPC error: HttpGoAway includes the
+            // peer's raw debug-data bytes (idevice xpc/http2/frame.rs). We cannot certify that
+            // it excludes clipboard content; keep the event, never log that payload verbatim.
+            ClipboardRestore::Failed(_) => tracing::warn!(event = "pasteboard_restore_failed"),
         }
     }
 }

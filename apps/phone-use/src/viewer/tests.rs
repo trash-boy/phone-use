@@ -901,7 +901,12 @@ async fn only_daemon_confirmed_pre_contact_failure_allows_gesture_retry() {
     let ctx = Arc::new(ctx);
     for (phase, daemon_retry, allow) in [("down", false, false), ("down", true, true), ("move", true, false)] {
         let body = json!({"phase":phase, "x":1, "y":2, "view":"portrait"});
-        let reply = Response::Error { message: "touch failed".into(), retry_as_gesture: daemon_retry, failure: None };
+        let reply = Response::Error {
+            message: "touch failed".into(),
+            retry_as_gesture: daemon_retry,
+            failure: None,
+            error: None,
+        };
         // The result comes directly from the action, with no follow-up status request.
         let ((_, result), req) = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(

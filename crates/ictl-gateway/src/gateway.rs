@@ -98,6 +98,11 @@ type JobResult = watch::Sender<Option<Result<Output>>>;
 struct CachedCommand {
     fingerprint: String,
     result: JobResult,
+    trace: Arc<crate::mcp::CallTrace>,
+}
+struct SharedRead {
+    result: JobResult,
+    links: Arc<std::sync::Mutex<Vec<ictl_protocol::TraceContext>>>,
 }
 #[derive(Default)]
 struct Commands {
@@ -106,6 +111,8 @@ struct Commands {
     used: HashSet<String>,
 }
 struct Job {
+    links: Arc<std::sync::Mutex<Vec<ictl_protocol::TraceContext>>>,
+    trace: Arc<crate::mcp::CallTrace>,
     request: JobRequest,
     result: JobResult,
     cancel: CancellationToken,
@@ -176,7 +183,7 @@ pub struct Session {
     pub(crate) control: crate::control::Control,
     jobs: mpsc::Sender<Job>,
     /// Queued or running shared reads by [`JobRequest::shared_key`].
-    shared_reads: Mutex<HashMap<String, JobResult>>,
+    shared_reads: Mutex<HashMap<String, SharedRead>>,
     service_calls: Arc<Semaphore>,
     /// `wdaSign` runs for up to minutes: one per session, beside the other service calls.
     sign_calls: Arc<Semaphore>,
@@ -518,15 +525,25 @@ impl Session {
         };
         let mut shared = self.shared_reads.lock().await;
         if let Some(existing) = shared.get(&key)
-            && existing.borrow().is_none()
+            && existing.result.borrow().is_none()
         {
-            return Ok(existing.clone());
+            let mut links = existing.links.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(owner) = links.first() {
+                eprintln!(
+                    "event=shared_read_waiter trace={} operation={} io_trace={} shared=true io_accounting=owned device_requests=0",
+                    job.trace.context.trace_id, job.trace.context.operation_id, owner.trace_id
+                );
+            }
+            links.push(job.trace.context.clone());
+            return Ok(existing.result.clone());
         }
         // A shared read outlives any one waiter's cancellation; each waiter still stops waiting on its own.
         job.cancel = self.cancel.clone();
         let result = job.result.clone();
+        let links = job.links.clone();
+        links.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(job.trace.context.clone());
         self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
-        shared.insert(key, result.clone());
+        shared.insert(key, SharedRead { result: result.clone(), links });
         Ok(result)
     }
     pub async fn run_command(&self, input: Value, cancel: CancellationToken) -> Result<Value> {
@@ -609,11 +626,12 @@ impl Session {
         let deadline = typed.requires_control().then_some(deadline);
         let fingerprint = request.to_string();
         let mut commands = self.commands.lock().await;
-        let receiver = if let Some(entry) = commands.cached.get(request_id) {
+        let trace = crate::mcp::CallTrace::capture();
+        let (receiver, trace) = if let Some(entry) = commands.cached.get(request_id) {
             if entry.fingerprint != fingerprint {
                 return Err(ApiError::new(409, "requestId already used for another command"));
             }
-            entry.result.subscribe()
+            (entry.result.subscribe(), entry.trace.clone())
         } else {
             if commands.used.contains(request_id) {
                 return Err(ApiError::new(409, "requestId result expired; command cannot be replayed"));
@@ -640,6 +658,8 @@ impl Session {
             };
             let sender = self
                 .enqueue(Job {
+                    links: Default::default(),
+                    trace: trace.clone(),
                     request: JobRequest::Command(request, false),
                     result: watch::channel(None).0,
                     cancel: cancel.clone(),
@@ -651,11 +671,23 @@ impl Session {
             let receiver = sender.subscribe();
             commands.used.insert(request_id.to_owned());
             commands.order.push_back(request_id.to_owned());
-            commands.cached.insert(request_id.to_owned(), CachedCommand { fingerprint, result: sender });
-            receiver
+            commands
+                .cached
+                .insert(request_id.to_owned(), CachedCommand { fingerprint, result: sender, trace: trace.clone() });
+            (receiver, trace)
         };
         drop(commands);
-        self.wait_result(receiver, cancel).await.map(|output| output.value)
+        self.wait_result(receiver, cancel).await.map(|mut output| {
+            if output.value.is_object() {
+                output.value["operationId"] = json!(trace.context.operation_id);
+                output.value["trace"] = json!(trace.context);
+                if let Some(error) = output.value.get_mut("error").filter(|e| e.is_object()) {
+                    error["operationId"] = json!(trace.context.operation_id);
+                    error["traceId"] = json!(trace.context.trace_id);
+                }
+            }
+            output.value
+        })
     }
     pub(crate) async fn summary(&self) -> SessionSummary {
         let session_state = self.state.lock().await.clone();
@@ -705,6 +737,8 @@ impl Session {
             serde_json::to_value(&fresh_request).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
         let receiver = self
             .enqueue(Job {
+                links: Default::default(),
+                trace: crate::mcp::CallTrace::capture(),
                 request: JobRequest::Command(request_value, true),
                 result: watch::channel(None).0,
                 cancel: cancel.clone(),
@@ -773,6 +807,8 @@ impl Session {
         });
         let receiver = self
             .enqueue(Job {
+                links: Default::default(),
+                trace: crate::mcp::CallTrace::capture(),
                 request: JobRequest::Observe { include_elements },
                 result: watch::channel(None).0,
                 cancel: cancel.clone(),
@@ -813,6 +849,8 @@ impl Session {
         };
         let receiver = self
             .enqueue(Job {
+                links: Default::default(),
+                trace: crate::mcp::CallTrace::capture(),
                 request: JobRequest::Preview,
                 result: watch::channel(None).0,
                 cancel: self.cancel.clone(),
@@ -841,23 +879,88 @@ impl Session {
     async fn work(self: Arc<Self>, mut jobs: mpsc::Receiver<Job>) {
         loop {
             let job = tokio::select! {biased;_=self.cancel.cancelled()=>break,job=jobs.recv()=>match job{Some(j)=>j,None=>break}};
+            let typed = match &job.request {
+                JobRequest::Command(v, _) => serde_json::from_value::<ictl_protocol::Request>(v.clone()).ok(),
+                _ => None,
+            };
             let queue_ms = job.queued_at.elapsed().as_millis() as u64;
             let mut result =
                 if job.cancel.is_cancelled() || job.admission.as_ref().is_some_and(|a| !a.valid(&self.control)) {
-                    Err(ApiError::new(409, "Request cancelled; sent action is not retried"))
+                    Err(ApiError::new(409, "Request cancelled; sent action is not retried").with_execution(
+                        ictl_protocol::ExecutionError::new(
+                            ictl_protocol::ErrorCode::Cancelled,
+                            ictl_protocol::Delivery::NotSent,
+                            ictl_protocol::FailureStage::Preflight,
+                            job.trace.context.clone(),
+                        ),
+                    ))
                 } else {
-                    self.execute(job.request, job.cancel, job.deadline, job.queued_at).await
+                    crate::mcp::CALL_TRACE
+                        .scope(job.trace.clone(), self.execute(job.request, job.cancel, job.deadline, job.queued_at))
+                        .await
                 };
             if let Ok(Output { value, .. }) = &mut result
                 && value.is_object()
             {
                 value["timings"]["queueMs"] = json!(queue_ms);
+                value["trace"] = json!(job.trace.context);
+                let links = job.links.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if links.len() > 1 {
+                    value["traceLinks"] = json!(
+                        links
+                            .iter()
+                            .enumerate()
+                            .map(|(index, context)| {
+                                let mut link = json!(context);
+                                link["shared"] = json!(true);
+                                link["role"] = json!(if index == 0 { "owner" } else { "waiter" });
+                                link["ioTraceId"] = json!(job.trace.context.trace_id);
+                                link
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                }
+                value["operationId"] = json!(job.trace.context.operation_id);
+                if let Some(request) = typed
+                    && let Ok(response) = serde_json::from_value::<ictl_protocol::Response>(value.clone())
+                {
+                    let facts = ictl_protocol::ExecutionResponse::new(response, &request, job.trace.context.clone());
+                    value["delivery"] = json!(facts.delivery);
+                    if value.get("error").is_none()
+                        && let Some(error) = facts.error
+                    {
+                        value["error"] = json!(error);
+                    }
+                }
             }
+            let result = result.map_err(|error| {
+                if error.execution.is_some() {
+                    error
+                } else {
+                    error.with_execution(ictl_protocol::ExecutionError::legacy_error_adapter(
+                        None,
+                        job.trace.context.clone(),
+                    ))
+                }
+            });
+            eprintln!(
+                "event=execution_job trace={} operation={} queue_ms={queue_ms} ok={}",
+                job.trace.context.trace_id,
+                job.trace.context.operation_id,
+                result.is_ok()
+            );
             job.result.send_replace(Some(result));
-            self.shared_reads.lock().await.retain(|_, result| result.borrow().is_none());
+            self.shared_reads.lock().await.retain(|_, read| read.result.borrow().is_none());
         }
         while let Ok(job) = jobs.try_recv() {
-            job.result.send_replace(Some(Err(ApiError::new(410, "Session closed"))));
+            job.result.send_replace(Some(Err(ApiError::new(410, "Session closed").with_execution(
+                ictl_protocol::ExecutionError::new(
+                    ictl_protocol::ErrorCode::DeviceDisconnected,
+                    ictl_protocol::Delivery::NotSent,
+                    ictl_protocol::FailureStage::Preflight,
+                    job.trace.context.clone(),
+                ),
+            ))));
         }
         self.shared_reads.lock().await.clear();
     }
@@ -877,7 +980,14 @@ impl Session {
                 self.namespace,
                 entered.elapsed().as_millis()
             );
-            return Err(ApiError::new(409, "Action expired before dispatch; request was not sent"));
+            return Err(ApiError::new(409, "Action expired before dispatch; request was not sent").with_execution(
+                ictl_protocol::ExecutionError::new(
+                    ictl_protocol::ErrorCode::DeadlineExceeded,
+                    ictl_protocol::Delivery::NotSent,
+                    ictl_protocol::FailureStage::Preflight,
+                    crate::mcp::CallTrace::capture().context.clone(),
+                ),
+            ));
         }
         Ok(())
     }
@@ -2099,6 +2209,25 @@ mod boundary_tests {
     }
 
     #[tokio::test]
+    async fn mcp_reads_are_not_shared_and_each_trace_counts_its_own_io() {
+        use crate::mcp::{CALL_TRACE, CallTrace};
+        let (_gateway, session, sent, _dir) = fixture().await;
+        let first = CallTrace::fresh();
+        let second = CallTrace::fresh();
+        let request = ictl_protocol::Request::Screenshot { region: None };
+        let (a, b) = tokio::join!(
+            CALL_TRACE.scope(first.clone(), session.execute_mcp_request(&request, session.cancel.clone())),
+            CALL_TRACE.scope(second.clone(), session.execute_mcp_request(&request, session.cancel.clone())),
+        );
+        assert!(matches!(a.unwrap(), ictl_protocol::Response::Image { .. }));
+        assert!(matches!(b.unwrap(), ictl_protocol::Response::Image { .. }));
+        assert_eq!(sent.load(Ordering::SeqCst), 2);
+        assert_eq!(first.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(second.requests.load(Ordering::Relaxed), 1);
+        session.cancel.cancel();
+    }
+
+    #[tokio::test]
     async fn identical_queued_reads_share_one_device_call() {
         let (_gateway, session, sent, _dir) = fixture().await;
         let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_screenshot","args":{}});
@@ -2107,9 +2236,17 @@ mod boundary_tests {
             session.run_command(shot("shot-b"), session.cancel.clone()),
             session.run_command(shot("shot-c"), session.cancel.clone()),
         );
-        assert_eq!(a.unwrap()["kind"], "image");
-        assert_eq!(b.unwrap()["kind"], "image");
-        assert_eq!(c.unwrap()["kind"], "image");
+        let (a, b, c) = (a.unwrap(), b.unwrap(), c.unwrap());
+        for result in [&a, &b, &c] {
+            assert_eq!(result["kind"], "image");
+            let links = result["traceLinks"].as_array().unwrap();
+            assert_eq!(links.len(), 3);
+            assert!(links.iter().all(|link| link["shared"] == true && link["ioTraceId"] == links[0]["traceId"]));
+            assert_eq!(links[0]["role"], "owner");
+            assert!(links[1..].iter().all(|link| link["role"] == "waiter"));
+        }
+        assert_ne!(a["operationId"], b["operationId"]);
+        assert_ne!(b["operationId"], c["operationId"]);
         assert_eq!(sent.load(Ordering::SeqCst), 1, "identical reads must not each reach the device");
         assert!(session.shared_reads.lock().await.is_empty());
         // Once finished, the next read is a fresh device call; actions are never shared.

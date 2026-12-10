@@ -294,6 +294,7 @@ pub async fn exchange_on(
                 o.insert(f.into(), true.into());
             }
             add_task_keys(o);
+            add_trace_keys(o);
         }
         let mut line = v.to_string();
         line.push('\n');
@@ -366,6 +367,7 @@ async fn open_stream(socket: &std::path::Path, req: &Request) -> std::io::Result
     if let Some(o) = v.as_object_mut() {
         o.insert(LANG.into(), ictl_l10n::lang().code().into());
         add_task_keys(o);
+        add_trace_keys(o);
     }
     let mut line = v.to_string();
     line.push('\n');
@@ -417,5 +419,18 @@ pub async fn task_list(socket: &std::path::Path) -> Result<Vec<TaskInfo>, String
         Response::Text { text, .. } => serde_json::from_str(&text).map_err(|e| e.to_string()),
         Response::Error { message, .. } => Err(message),
         Response::Image { caption, .. } => Err(caption),
+    }
+}
+
+tokio::task_local! { static CALL_EXECUTION_TRACE: crate::TraceContext; }
+pub fn current_trace() -> Option<crate::TraceContext> {
+    CALL_EXECUTION_TRACE.try_with(Clone::clone).ok()
+}
+pub async fn with_trace<F: std::future::Future>(trace: crate::TraceContext, f: F) -> F::Output {
+    CALL_EXECUTION_TRACE.scope(trace, f).await
+}
+fn add_trace_keys(o: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Ok(trace) = CALL_EXECUTION_TRACE.try_with(Clone::clone) {
+        o.insert(crate::TRACE_CONTEXT.into(), serde_json::json!(trace));
     }
 }

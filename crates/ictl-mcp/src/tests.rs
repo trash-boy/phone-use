@@ -500,10 +500,11 @@ fn unknown_arguments_are_refused() {
 fn batch_steps_refuse_unknown_arguments() {
     let bad = |step: Value| batch_steps(&args(json!({"steps": [step]}))).unwrap_err();
     let e = bad(json!({"tool": "iphone_wait_for", "text": "x", "until": "disappeared"}));
-    assert!(e.contains("第 1 步") && e.contains("until"), "{e}");
+    assert!(e.contains("第 1 步") && e.contains("Unsupported tool parameter") && !e.contains("until"), "{e}");
     // a step's then would be ignored (the batch's then applies): refused, not dropped
     assert!(bad(json!({"tool": "iphone_tap", "x": 1, "y": 2, "then": "elements"})).contains("then"));
-    assert!(bad(json!({"tool": "wait", "seconds": 1, "secs": 2})).contains("secs"));
+    let e = bad(json!({"tool": "wait", "seconds": 1, "secs": 2}));
+    assert!(e.contains("Unsupported tool parameter") && !e.contains("secs"), "{e}");
 }
 
 #[test]

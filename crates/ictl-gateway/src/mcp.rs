@@ -29,7 +29,7 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
         CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InitializeResult, ListToolsResult,
-        PaginatedRequestParams, ServerCapabilities, Tool, ToolAnnotations,
+        PaginatedRequestParams, ServerCapabilities, Tool,
     },
     service::RequestContext,
     transport::streamable_http_server::{
@@ -53,15 +53,8 @@ pub const MAX_MCP_BODY: usize = 1024 * 1024;
 /// Optional header on `/mcp` to target a specific active gateway session.
 pub const SESSION_HEADER: &str = "x-phone-session";
 
-/// Host-local developer tools are never exposed on the remote gateway.
-const BLOCKED_TOOLS: [&str; 6] = [
-    "iphone_app_logs",
-    "iphone_crash_reports",
-    "iphone_install_app",
-    "iphone_uninstall_app",
-    "iphone_web_targets",
-    "iphone_web_eval",
-];
+// The rollback path uses the same conservative host-only tool boundary.
+use ictl_mcp::contract::REMOTE_BLOCKED_TOOLS as BLOCKED_TOOLS;
 
 /// Human-in-the-loop takeover tool for external MCP agents.
 pub const TAKEOVER_TOOL: &str = "phone_request_human_takeover";
@@ -129,70 +122,25 @@ fn header_session(context: &RequestContext<RoleServer>) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn takeover_tool() -> Tool {
-    let schema = json!({
-        "type": "object",
-        "properties": {
-            "reason": {
-                "type": "string",
-                "description": ictl_l10n::tr!(
-                    "告诉操作者需要帮忙完成什么（例如：请输入短信验证码、完成刷脸/支付或账号登录）",
-                    "What the human should do on the phone (e.g. enter SMS code, complete Face ID / payment, or sign in)"
-                )
-            },
-            "timeout_seconds": {
-                "type": "number",
-                "default": DEFAULT_TAKEOVER_TIMEOUT_SECS,
-                "description": ictl_l10n::tr!(
-                    "最长等待人工操作多少秒（默认 300，范围 1–600）",
-                    "Maximum seconds to wait for the human (default 300, range 1–600)"
-                )
-            },
-            "then": {
-                "type": "string",
-                "enum": ["none", "screenshot", "elements"],
-                "default": "screenshot",
-                "description": ictl_l10n::tr!(
-                    "人工交回后是否顺带返回最新屏幕（默认 screenshot）",
-                    "Whether to return the updated screen when the human hands control back (default screenshot)"
-                )
-            }
-        },
-        "required": ["reason"]
+fn remote_context(include_select: bool) -> ictl_mcp::contract::ParseContext<'static> {
+    use ictl_mcp::contract::{ArgPolicy, ParseContext, RemoteScope, TrustPolicy};
+    ParseContext::new(ArgPolicy::Compatible, TrustPolicy::Remote).with_remote_scope(if include_select {
+        RemoteScope::Pool
+    } else {
+        RemoteScope::Device
     })
-    .as_object()
-    .cloned()
-    .unwrap_or_default();
-    Tool::new(
-        TAKEOVER_TOOL,
-        ictl_l10n::tr!(
-            "遇到登录、短信/图形验证码、人脸识别、付款或敏感确认等必须由人手操作的步骤时调用。\
-             调用后会挂起等待，并在网页控制台高亮提示用户接管手机；用户在网页直接操作完手机并点击「交回给 AI」后，\
-             本工具立即返回（附带用户留言与最新屏幕），以便继续后续任务。",
-            "Pause and ask a human to operate the phone directly (for logins, SMS/CAPTCHA codes, Face ID, payments, or sensitive steps). \
-             The web console highlights the request and lets the human control the screen; once they click Resume, this tool returns with their optional note and the updated screen."
-        ),
-        Arc::new(schema),
-    )
-    .with_annotations(
-        ToolAnnotations::with_title("Request Human Takeover")
-            .read_only(false)
-            .destructive(false)
-            .idempotent(false)
-            .open_world(true),
-    )
 }
-
+fn remote_invocation(
+    name: &str,
+    args: &Map<String, Value>,
+    include_select: bool,
+) -> Result<ictl_mcp::contract::ParsedInvocation, ictl_mcp::contract::ToolContractError> {
+    ictl_mcp::contract::convert_tool_call(name, args, &remote_context(include_select))
+}
 fn remote_tools(include_select: bool) -> Vec<Tool> {
-    let mut list: Vec<Tool> = tools()
-        .into_iter()
-        .filter(|t| {
-            let name = t.name.as_ref();
-            !BLOCKED_TOOLS.contains(&name) && (include_select || name != "iphone_select_device")
-        })
-        .collect();
-    list.push(takeover_tool());
-    list
+    let mut catalog = tools();
+    catalog.push(ictl_mcp::takeover_tool());
+    ictl_mcp::contract::advertised_tools(catalog, &remote_context(include_select))
 }
 
 fn num_arg(args: &Map<String, Value>, key: &str) -> Option<f64> {
@@ -282,8 +230,29 @@ fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
 /// in their own `event=device_request` lines), so its log line says exactly which requests were its own
 pub(crate) struct CallTrace {
     pub(crate) call: u64,
+    pub(crate) context: ictl_protocol::TraceContext,
     pub(crate) requests: AtomicU32,
     pub(crate) device_ms: AtomicU64,
+}
+
+impl CallTrace {
+    pub(crate) fn fresh() -> Arc<Self> {
+        let id = uuid::Uuid::new_v4().to_string();
+        Arc::new(Self {
+            call: 0,
+            context: ictl_protocol::TraceContext {
+                trace_id: id.clone(),
+                operation_id: id,
+                span_id: uuid::Uuid::new_v4().to_string(),
+                ..Default::default()
+            },
+            requests: AtomicU32::new(0),
+            device_ms: AtomicU64::new(0),
+        })
+    }
+    pub(crate) fn capture() -> Arc<Self> {
+        CALL_TRACE.try_with(Clone::clone).unwrap_or_else(|_| Self::fresh())
+    }
 }
 
 tokio::task_local! {
@@ -326,9 +295,21 @@ impl ToolCallLog {
         let keep = |s: &str, n| s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(n).collect();
         Self {
             session: session.clone(),
-            tool: keep(name, 48),
-            then: keep(args.get("then").and_then(Value::as_str).unwrap_or(""), 16),
-            trace: Arc::new(CallTrace { call, requests: AtomicU32::new(0), device_ms: AtomicU64::new(0) }),
+            tool: if tools().iter().any(|t| t.name == name) || name == TAKEOVER_TOOL {
+                keep(name, 48)
+            } else {
+                "unknown".into()
+            },
+            then: match args.get("then").and_then(Value::as_str) {
+                Some(s @ ("none" | "elements" | "screenshot")) => s.into(),
+                _ => String::new(),
+            },
+            trace: Arc::new(CallTrace {
+                call,
+                context: CallTrace::capture().context.clone(),
+                requests: AtomicU32::new(0),
+                device_ms: AtomicU64::new(0),
+            }),
             since_prev,
             started: Instant::now(),
             ok: None,
@@ -350,10 +331,12 @@ impl Drop for ToolCallLog {
             Some(Some(ms)) => ms.to_string(),
         };
         eprintln!(
-            "{} event=mcp_tool session={} call={} tool={}{} ok={} duration_ms={} device_requests={} device_ms={} since_prev_ms={since_prev}",
+            "{} event=mcp_tool session={} call={} trace={} operation={} tool={}{} ok={} duration_ms={} device_requests={} device_ms={} io_accounting=owned since_prev_ms={since_prev}",
             chrono::Utc::now().to_rfc3339(),
             self.session.id,
             self.trace.call,
+            self.trace.context.trace_id,
+            self.trace.context.operation_id,
             self.tool,
             if self.then.is_empty() { String::new() } else { format!(" then={}", self.then) },
             self.ok.map_or("cancelled", |ok| if ok { "true" } else { "false" }),
@@ -374,7 +357,7 @@ fn first_text(result: &CallToolResult) -> Option<String> {
 /// Remote MCP input is held to the strict parser's bounds ([`Request::validate`] under `ArgPolicy::Strict`: text,
 /// numbers, link schemes), and to what the session's platform has
 fn validate_remote_request(req: &Request, platform: Platform) -> Result<(), String> {
-    req.validate(ictl_protocol::ArgPolicy::Strict)?;
+    ictl_mcp::contract::validate_request(req, &remote_context(false)).map_err(|error| error.to_string())?;
     if let Request::PressButton { button } = req
         && platform == Platform::Ios
         && button == "back"
@@ -472,8 +455,33 @@ impl GatewayMcp {
         context: &RequestContext<RoleServer>,
         cancel: CancellationToken,
     ) -> CallToolResult {
+        let trace = CallTrace::fresh();
+        let result = CALL_TRACE.scope(trace.clone(), self.execute_tool_inner(request, context, cancel)).await;
+        {
+            let mut result = ictl_mcp::with_execution_result(result, &trace.context, None);
+            // ToolCallLog owns the counter Arc for the device work; it writes its totals below.
+            if let Some(data) = &mut result.structured_content
+                && data.get("deviceRequests").is_none()
+            {
+                data["deviceRequests"] = json!(trace.requests.load(Ordering::Relaxed));
+            }
+            result
+        }
+    }
+
+    async fn execute_tool_inner(
+        &self,
+        request: CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+        cancel: CancellationToken,
+    ) -> CallToolResult {
         let name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
+        if !ictl_mcp::contract::legacy_parser_enabled()
+            && let Err(error) = remote_invocation(name, &args, matches!(self.target, Target::Pool { .. }))
+        {
+            return ictl_mcp::contract_error_result(&error, &CallTrace::capture().context);
+        }
 
         if BLOCKED_TOOLS.contains(&name) {
             return to_result(Response::error(format!("Tool '{name}' is disabled on the remote gateway")));
@@ -517,7 +525,7 @@ impl GatewayMcp {
         let event_id =
             session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
-        let result = CALL_TRACE
+        let mut result = CALL_TRACE
             .scope(log.trace.clone(), async {
                 if name == "iphone_batch" {
                     self.handle_batch(&session, &args, then, cancel).await
@@ -536,6 +544,11 @@ impl GatewayMcp {
             })
             .await;
 
+        if let Some(data) = &mut result.structured_content {
+            data["deviceRequests"] = json!(log.trace.requests.load(Ordering::Relaxed));
+        } else {
+            result.structured_content = Some(json!({"deviceRequests":log.trace.requests.load(Ordering::Relaxed)}));
+        }
         let ok = result.is_error != Some(true);
         let err_text = (!ok).then(|| first_text(&result)).flatten();
         session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
@@ -550,39 +563,60 @@ impl GatewayMcp {
         args: &Map<String, Value>,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        if let Some(unknown) = args.keys().find(|k| !matches!(k.as_str(), "reason" | "timeout_seconds" | "then")) {
-            return to_result(Response::error(format!("Unknown argument '{unknown}' for {TAKEOVER_TOOL}")));
-        }
-        let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").trim();
-        if reason.is_empty() || reason.chars().count() > MAX_TAKEOVER_REASON_CHARS || reason.contains('\0') {
-            return to_result(Response::error(format!(
-                "Parameter 'reason' must be a non-empty string (at most {MAX_TAKEOVER_REASON_CHARS} characters)"
-            )));
-        }
-        let timeout_secs = match args.get("timeout_seconds") {
-            None | Some(Value::Null) => DEFAULT_TAKEOVER_TIMEOUT_SECS,
-            Some(_) => match num_arg(args, "timeout_seconds") {
-                Some(v) if (MIN_TAKEOVER_TIMEOUT_SECS..=MAX_TAKEOVER_TIMEOUT_SECS).contains(&v) => v,
-                _ => {
-                    return to_result(Response::error(format!(
-                        "Parameter 'timeout_seconds' must be a number between {MIN_TAKEOVER_TIMEOUT_SECS} and {MAX_TAKEOVER_TIMEOUT_SECS}"
-                    )));
-                }
-            },
-        };
-        let then_mode = match args.get("then") {
-            None | Some(Value::Null) => Then::Screenshot(None),
-            Some(Value::String(s)) => match s.as_str() {
-                "none" | "" => Then::None,
-                "screenshot" => Then::Screenshot(None),
-                "elements" => Then::Elements(String::new()),
-                other => {
-                    return to_result(Response::error(format!(
-                        "Parameter 'then' must be none, screenshot, or elements (got '{other}')"
-                    )));
-                }
-            },
-            Some(_) => return to_result(Response::error("Parameter 'then' must be a string")),
+        let (reason, timeout_secs, then_mode) = if ictl_mcp::contract::legacy_parser_enabled() {
+            if let Some(_unknown) = args.keys().find(|k| !matches!(k.as_str(), "reason" | "timeout_seconds" | "then")) {
+                return to_result(Response::error("Unknown takeover parameter"));
+            }
+            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").trim();
+            if reason.is_empty() || reason.chars().count() > MAX_TAKEOVER_REASON_CHARS || reason.contains('\0') {
+                return to_result(Response::error(format!(
+                    "Parameter 'reason' must be a non-empty string (at most {MAX_TAKEOVER_REASON_CHARS} characters)"
+                )));
+            }
+            let timeout_secs = match args.get("timeout_seconds") {
+                None | Some(Value::Null) => DEFAULT_TAKEOVER_TIMEOUT_SECS,
+                Some(_) => match num_arg(args, "timeout_seconds") {
+                    Some(v) if (MIN_TAKEOVER_TIMEOUT_SECS..=MAX_TAKEOVER_TIMEOUT_SECS).contains(&v) => v,
+                    _ => {
+                        return to_result(Response::error(format!(
+                            "Parameter 'timeout_seconds' must be a number between {MIN_TAKEOVER_TIMEOUT_SECS} and {MAX_TAKEOVER_TIMEOUT_SECS}"
+                        )));
+                    }
+                },
+            };
+            let then_mode = match args.get("then") {
+                None | Some(Value::Null) => Then::Screenshot(None),
+                Some(Value::String(s)) => match s.as_str() {
+                    "none" | "" => Then::None,
+                    "screenshot" => Then::Screenshot(None),
+                    "elements" => Then::Elements(String::new()),
+                    other => {
+                        return to_result(Response::error(format!(
+                            "Parameter 'then' must be none, screenshot, or elements (got '{other}')"
+                        )));
+                    }
+                },
+                Some(_) => return to_result(Response::error("Parameter 'then' must be a string")),
+            };
+
+            (reason.to_owned(), timeout_secs, then_mode)
+        } else {
+            match ictl_mcp::contract::convert_tool_call(
+                TAKEOVER_TOOL,
+                args,
+                &ictl_mcp::contract::ParseContext::new(
+                    ictl_protocol::ArgPolicy::Compatible,
+                    ictl_mcp::contract::TrustPolicy::Remote,
+                ),
+            ) {
+                Ok(ictl_mcp::contract::ParsedInvocation::Host(ictl_mcp::contract::HostCommand::HumanTakeover {
+                    reason,
+                    timeout_seconds,
+                    then,
+                })) => (reason, timeout_seconds, then),
+                Err(error) => return ictl_mcp::contract_error_result(&error, &CallTrace::capture().context),
+                _ => unreachable!("takeover catalog entry"),
+            }
         };
 
         let started = Instant::now();
@@ -800,7 +834,17 @@ impl GatewayMcp {
     async fn dispatch(&self, session: &Session, req: &Request, cancel: CancellationToken) -> Response {
         match session.execute_mcp_request(req, cancel).await {
             Ok(resp) => resp,
-            Err(api_err) => Response::error(api_err.message),
+            Err(api_err) => {
+                if let Some(error) = api_err.execution {
+                    let mut response = Response::execution_error(*error);
+                    if let Response::Error { message, .. } = &mut response {
+                        *message = api_err.message;
+                    }
+                    response
+                } else {
+                    Response::error(api_err.message)
+                }
+            }
         }
     }
 
@@ -921,6 +965,28 @@ mod tests {
     use std::collections::{HashMap, HashSet};
     use tempfile::TempDir;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn remote_mcp_rejects_legacy_boundary_table_without_socket() {
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../../ictl-mcp/tests/fixtures/remote-denied.json")).unwrap();
+        for row in rows {
+            let tool = row["tool"].as_str().unwrap();
+            let args = row["args"].as_object().unwrap();
+            assert!(remote_invocation(tool, args, false).is_err(), "{}", row["label"]);
+            if row["legacy"] == "gateway_device_scope" {
+                assert!(remote_invocation(tool, args, true).is_ok());
+            } else {
+                assert!(remote_invocation(tool, args, true).is_err(), "{}", row["label"]);
+            }
+        }
+        for include_select in [false, true] {
+            let listed = remote_tools(include_select);
+            let button = listed.iter().find(|tool| tool.name == "iphone_press_button").unwrap();
+            assert_eq!(button.input_schema["properties"]["button"]["enum"], json!(ictl_protocol::tools::BUTTONS));
+            assert_eq!(listed.iter().any(|tool| tool.name == "iphone_select_device"), include_select);
+        }
+    }
 
     const ADMIN_TOKEN: &str = "test-admin-token-0123456789";
 
@@ -1336,6 +1402,50 @@ mod tests {
             http_call(&g, Method::POST, &pinned, &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))], "{}").await;
         assert_eq!(st, 401);
 
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn m1_real_mcp_queue_preserves_trace_and_counts_each_call() {
+        let (g, _dir) = test_gateway().await;
+        let (session, token, mut rx) = g.create_test_android_session("android:m1-trace").await;
+        let controller = session.controller.get().unwrap().clone();
+        let relay = tokio::spawn(async move {
+            let mut traces = Vec::new();
+            while traces.len() < 2 {
+                let frame = rx.recv().await.unwrap();
+                if frame.kind != relay::REQUEST {
+                    continue;
+                }
+                let payload: Value = serde_json::from_slice(&frame.payload).unwrap();
+                traces.push(payload["trace"].clone());
+                controller
+                    .handle_result(Frame::json(
+                        relay::RESULT,
+                        frame.request_id,
+                        &json!({"deviceId":"android:m1-trace","result":{"kind":"text","text":"ready"}}),
+                    ))
+                    .await
+                    .unwrap();
+            }
+            traces
+        });
+        let path = format!("/api/sessions/{}/mcp", session.id);
+        let sid = init_mcp(&g, &path, &token).await;
+        let payload = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}});
+        let (a, b) = tokio::join!(
+            mcp_post(&g, &path, &token, &sid, &[], payload(101)),
+            mcp_post(&g, &path, &token, &sid, &[], payload(102))
+        );
+        let traces = relay.await.unwrap();
+        let a = &a.1["result"]["structuredContent"];
+        let b = &b.1["result"]["structuredContent"];
+        assert_ne!(a["operationId"], b["operationId"]);
+        for result in [a, b] {
+            assert!(traces.contains(&result["trace"]));
+            assert!(result["operationId"].is_string());
+            assert_eq!(result["deviceRequests"], 1);
+        }
         g.close().await;
     }
 

@@ -131,23 +131,65 @@ test("relay service calls (frame 19) resolve with the gateway's frame 18 reply a
 });
 test("Android relay serializes actions, cancels queued work, and rejects duplicate action IDs without replay", async () => {
   let release; const gate = new Promise((resolve) => { release = resolve; }); const calls = [];
-  const { socket, relay } = relayFixture(async (request) => { calls.push(request.op); if (request.op === "first") await gate; return { kind: "text", text: "ok" }; });
+  const { socket, relay } = relayFixture(async (request) => { calls.push(request.x); if (request.x === 1) await gate; return { kind: "text", text: "ok" }; });
   await relay.ready;
-  socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "first" } });
-  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "cancelled" } });
+  socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } });
+  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "tap", x:2, y:2 } });
   socket.receive(16, 2, null); await turn(); release(); await relay.chain;
-  assert.deepEqual(calls, ["first"]); assert.deepEqual(socket.sent.map((f) => f.requestId), [1]);
-  socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "first" } });
-  assert.equal(relay.closed, true); assert.deepEqual(calls, ["first"]);
+  assert.deepEqual(calls, [1]); assert.deepEqual(socket.sent.map((f) => f.requestId), [1]);
+  socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } });
+  assert.equal(relay.closed, true); assert.deepEqual(calls, [1]);
 });
 test("Android cancellation frees relay queue even if an input ack is stalled", async () => {
   let started; const start = new Promise((resolve) => { started = resolve; }); const calls = [];
-  const { socket, relay } = relayFixture(async (r) => { calls.push(r.op); if (r.op === "stalled") { started(); await new Promise(() => {}); } return { kind: "text", text: "ok" }; });
-  await relay.ready; socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "stalled" } }); await start;
+  const { socket, relay } = relayFixture(async (r) => { calls.push(r.x); if (r.x === 1) { started(); await new Promise(() => {}); } return { kind: "text", text: "ok" }; });
+  await relay.ready; socket.receive(14, 1, { deviceId: "android:ABC", request: { op: "tap", x:1, y:1 } }); await start;
   socket.receive(16, 1, null);
-  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "next" } }); await relay.chain;
-  assert.deepEqual(calls, ["stalled", "next"]); assert.equal(socket.sent.length, 1); assert.equal(socket.sent[0].requestId, 2); relay.close();
+  socket.receive(14, 2, { deviceId: "android:ABC", request: { op: "tap", x:2, y:2 } }); await relay.chain;
+  assert.deepEqual(calls, [1, 2]); assert.equal(socket.sent.length, 1); assert.equal(socket.sent[0].requestId, 2); relay.close();
 });
+test("Android relay replies to malformed requests and keeps its queue usable", {timeout:3000}, async () => {
+  const calls=[];
+  const {socket,relay}=relayFixture(async request=>{calls.push(request.op);return {kind:"text",text:"ok"};});
+  await relay.ready;
+  const invalid=[{op:"first"},{op:"tap",x:"invalid",y:2},null,undefined];
+  invalid.forEach((request,index)=>socket.receive(14,index+1,{deviceId:"android:ABC",request}));
+  socket.receive(14,5,{deviceId:"android:ABC",request:{op:"status"},trace:{traceId:"password_SECRET"}});
+  socket.receive(14,6,{deviceId:"android:ABC",request:{op:"status"}});
+  await relay.chain;
+  assert.equal(relay.closed,false); assert.deepEqual(calls,["status"]);
+  assert.deepEqual(socket.sent.map(frame=>frame.requestId),[1,2,3,4,5,6]);
+  for(const frame of socket.sent.slice(0,5)) {
+    assert.equal(frame.value.result.kind,"error");
+    assert.equal(frame.value.result.failure.delivery,"not_sent");
+    assert.equal(frame.value.result.error.code,"INVALID_ARGUMENT");
+    assert.ok(!JSON.stringify(frame.value.result).includes("password_SECRET"));
+  }
+  socket.receive(14,2,{deviceId:"android:ABC",request:{op:"status"}});
+  assert.equal(relay.closed,true,"a rejected ID must never replay");
+  assert.deepEqual(calls,["status"]);
+});
+
+test("Android relay preserves device diagnostics while redacting request secrets before truncation", {timeout:3000}, async () => {
+  const secret="type_text_PRIVATE_密码",token="token_PRIVATE",pair="pairRecord_PRIVATE";
+  const {socket,relay}=relayFixture(async request=>{
+    if(request.op==="type_text") throw new Error(`ADB disconnected while typing ${secret}; token=${token}; pairRecord=${pair}`);
+    if(request.op==="replace_text") return {kind:"error",message:`Field unreadable after ${secret}`,failure:{delivery:"unknown",stage:"readback"}};
+    throw new Error("Target not found: accessibility tree unavailable");
+  });
+  await relay.ready;
+  socket.receive(14,1,{deviceId:"android:ABC",request:{op:"type_text",text:secret,submit:false,token,pairRecord:{data:pair}}});
+  socket.receive(14,2,{deviceId:"android:ABC",request:{op:"replace_text",text:secret,submit:false}});
+  socket.receive(14,3,{deviceId:"android:ABC",request:{op:"status"}});
+  await relay.chain;
+  assert.match(socket.sent[0].value.result.message,/ADB disconnected/);
+  assert.match(socket.sent[1].value.result.message,/Field unreadable/);
+  assert.equal(socket.sent[1].value.result.failure.delivery,"unknown");
+  assert.equal(socket.sent[2].value.result.message,"Target not found: accessibility tree unavailable");
+  for(const frame of socket.sent) for(const value of [secret,token,pair]) assert.ok(!JSON.stringify(frame.value.result).includes(value));
+  relay.close();
+});
+
 test("BrowserClient routes Android to its SDK without Apple pair records and closes the same SDK", async () => {
   let chosen = false, closed = false; const posts = [];
   const sdk = { requestUSBAccess() { chosen = true; return Promise.resolve({ device: {}, hello: { platform: "android", serialNumber: "ABC", vendorId: 123, productId: 456 } }); }, getPairRecord: async () => undefined,
@@ -421,9 +463,9 @@ test('relay uses the gateway timeoutMs and keeps the 40-second default when omit
   const { socket, relay } = relayFixture(async () => ({ kind: 'text', text: 'ok' }));
   await relay.ready;
   delays.length = 0;
-  socket.receive(14, 1, { deviceId: 'android:ABC', request: { op: 'first' }, timeoutMs: 1234 });
+  socket.receive(14, 1, { deviceId: 'android:ABC', request: { op: 'status' }, timeoutMs: 1234 });
   await relay.chain;
-  socket.receive(14, 2, { deviceId: 'android:ABC', request: { op: 'second' } });
+  socket.receive(14, 2, { deviceId: 'android:ABC', request: { op: 'status' } });
   await relay.chain;
   relay.close();
   assert.deepEqual(delays, [1234, 40000]);

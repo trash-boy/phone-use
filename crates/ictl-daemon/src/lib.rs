@@ -359,11 +359,13 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
             Ok(_) => {}
         }
         let queued_at = Instant::now();
+        let mut execution = None;
         let resp = if line.len() as u64 > MAX_REQUEST_LINE {
             protocol::Response::error(ictl_l10n::tr!("请求太长", "request too long"))
         } else {
             let parsed = parse_request(&line).map(|(r, cancel, mut ctx, lang)| {
                 ctx.peer = peer;
+                execution = ctx.trace.clone().map(|trace| (r.clone(), trace));
                 (r, cancel, ctx, lang)
             });
             // Status snapshots remain available throughout maintenance (including health probes).
@@ -440,7 +442,12 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
                 }
             }
         };
-        let mut out = serde_json::to_string(&resp).unwrap_or_default();
+        let mut out = if let Some((request, trace)) = execution {
+            serde_json::to_string(&protocol::ExecutionResponse::new(resp, &request, trace))
+        } else {
+            serde_json::to_string(&resp)
+        }
+        .unwrap_or_default();
         out.push('\n');
         if w.write_all(out.as_bytes()).await.is_err() || line.len() as u64 > MAX_REQUEST_LINE {
             break;
@@ -452,6 +459,15 @@ async fn serve_conn(daemon: Arc<Daemon>, stream: tokio::net::UnixStream) {
 /// No language (an older client) means Chinese, which is what those clients expect and parse
 fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, core::CallCtx, ictl_l10n::Lang)> {
     let mut v: serde_json::Value = serde_json::from_slice(line)?;
+    let trace = v
+        .as_object_mut()
+        .and_then(|o| o.remove(protocol::TRACE_CONTEXT))
+        .map(serde_json::from_value::<protocol::TraceContext>)
+        .transpose()
+        .map_err(|_| serde::de::Error::custom("Invalid trace context"))?;
+    if trace.as_ref().is_some_and(|trace| !trace.is_valid()) {
+        return Err(serde::de::Error::custom("Invalid trace context"));
+    }
     let diagnostic_id = v.as_object_mut().and_then(|o| o.remove(protocol::DIAGNOSTIC_ID)).and_then(|v| v.as_u64());
     let action_deadline = v
         .as_object_mut()
@@ -474,10 +490,22 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
         None => (false, None, None, None, None, None, false, false, false),
     };
     Ok((
-        serde_json::from_value(v)?,
+        if ictl_mcp::contract::legacy_parser_enabled() {
+            serde_json::from_value(v)?
+        } else {
+            ictl_mcp::contract::read_payload(
+                v,
+                &ictl_mcp::contract::ParseContext::new(
+                    protocol::ArgPolicy::Compatible,
+                    ictl_mcp::contract::TrustPolicy::Local,
+                ),
+            )
+            .map_err(serde::de::Error::custom)?
+        },
         cancel,
         core::CallCtx {
             diagnostic_id,
+            trace,
             action_deadline,
             gone: None,
             expect_udid: udid,
@@ -922,6 +950,51 @@ mod tests {
         drop(first);
         assert!(single_instance(&socket, std::time::Duration::ZERO).await.is_ok(), "free again");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_task_step_remains_host_metadata_after_a_failed_device_step() {
+        use protocol::{Request, Response};
+        let (daemon, dir) = core::tests::test_daemon("task-step-contract");
+        let phone = "00008150-000A";
+        daemon.fake_controlled(phone);
+        let task = daemon.tasks.open("看看设置", "test", Some(phone), vec![], None).unwrap();
+        let token = crate::tasks::Tasks::token_of(&task).to_owned();
+        let payload = |op: serde_json::Value| {
+            let mut op = op;
+            op["task"] = serde_json::json!(token);
+            op.to_string()
+        };
+        let (tap, _, ctx, _) = parse_request(payload(serde_json::json!({"op":"tap","x":1,"y":2})).as_bytes()).unwrap();
+        assert!(matches!(daemon.handle(tap, Instant::now(), ctx).await, Response::Error { .. }));
+        let line = payload(serde_json::json!({"op":"task_step","tool":"iphone_tap","args":{"x":1,"y":2}}));
+        let (step, _, ctx, _) = parse_request(line.as_bytes()).unwrap();
+        assert!(matches!(step, Request::TaskStep { .. }));
+        assert_eq!(ctx.task.as_deref(), Some(token.as_str()));
+        assert_eq!(daemon.handle(step, Instant::now(), ctx).await, Response::text("2"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn m1_parse_trace_and_legacy_tool_payloads_without_echoing_secrets() {
+        let trace = protocol::TraceContext {
+            trace_id: "a".repeat(32),
+            span_id: "b".repeat(32),
+            operation_id: "c".repeat(32),
+            ..Default::default()
+        };
+        let payload = serde_json::json!({"tool":"iphone_type_text","args":{"text":"type_text_SECRET"},"trace":trace,"diagnostic_id":42});
+        let (req, _, ctx, _) = parse_request(payload.to_string().as_bytes()).unwrap();
+        assert!(matches!(req, protocol::Request::TypeText { text, .. } if text == "type_text_SECRET"));
+        assert_eq!(ctx.trace, Some(trace));
+        assert_eq!(ctx.diagnostic_id, Some(42));
+        let bad = br#"{"op":"tap","x":1,"y":2,"trace":{"traceId":"password_SECRET"}}"#;
+        let err = parse_request(bad).err().unwrap();
+        assert!(!err.to_string().contains("password_SECRET"));
+        let err = parse_request(br#"{"op":"status","trace":"approvalToken_SECRET"}"#).err().unwrap();
+        assert!(!err.to_string().contains("approvalToken_SECRET"));
+        let (_, _, ctx, _) = parse_request(br#"{"op":"status"}"#).unwrap();
+        assert!(ctx.trace.is_none());
     }
 
     /// `Resign` names its device with the top-level `expect_udid` every request has (taken off before the request is

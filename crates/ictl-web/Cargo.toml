@@ -20,6 +20,7 @@ base64.workspace = true
 tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "sync"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+ictl-mcp = { workspace = true, default-features = false }
 ictl-hdc.workspace = true
 ictl-ios.workspace = true
 ictl-device.workspace = true

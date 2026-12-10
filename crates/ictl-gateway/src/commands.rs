@@ -1,19 +1,27 @@
+#![allow(deprecated)] // the old parser is used only by the explicit rollback switch
 use crate::error::{ApiError, Result};
 use ictl_protocol::{ArgPolicy, tool_to_request};
 use serde_json::Value;
-
-/// 网关不提供的工具：切换设备只能在本机做
-const UNSUPPORTED: [&str; 1] = ["iphone_select_device"];
 
 /// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查使用 `ictl_protocol::tool_to_request`，
 /// 按严格口径：只收 JSON 原生类型、不认识的参数报错、网址只许 http/https/tel/sms/mailto
 pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
     let values = args.as_object().ok_or_else(|| ApiError::new(400, "Invalid command args"))?;
-    if UNSUPPORTED.contains(&tool) {
-        return Err(ApiError::new(400, format!("Unknown or unsupported tool {tool}")));
-    }
-    let request =
-        tool_to_request(tool, values, ArgPolicy::Strict).map_err(|error| ApiError::new(400, error.code_message()))?;
+    let request = if ictl_mcp::contract::legacy_parser_enabled() {
+        // Legacy protocol accepts SelectDevice; this device endpoint never did (pool MCP handles selection).
+        if tool == "iphone_select_device" {
+            return Err(ApiError::new(400, "Unknown or unsupported tool"));
+        }
+        tool_to_request(tool, values, ArgPolicy::Strict).map_err(|error| ApiError::new(400, error.code_message()))?
+    } else {
+        ictl_mcp::contract::convert_tool_call(
+            tool,
+            values,
+            &ictl_mcp::contract::ParseContext::new(ArgPolicy::Strict, ictl_mcp::contract::TrustPolicy::Remote),
+        )
+        .and_then(ictl_mcp::contract::ParsedInvocation::into_plain_request)
+        .map_err(|e| ApiError::contract(&e))?
+    };
     serde_json::to_value(request).map_err(|_| ApiError::new(400, "Invalid command args"))
 }
 
@@ -21,6 +29,26 @@ pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn remote_command_rejects_legacy_boundary_table_without_socket() {
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../../ictl-mcp/tests/fixtures/remote-denied.json")).unwrap();
+        for row in rows {
+            let error =
+                command_request(row["tool"].as_str().unwrap(), &row["args"]).expect_err(row["label"].as_str().unwrap());
+            assert_eq!(error.status, 400);
+        }
+    }
+    #[test]
+    fn model_swipe_optional_nulls_are_defaults_and_required_nulls_are_invalid() {
+        let swipe =
+            command_request("iphone_swipe", &json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null})).unwrap();
+        assert_eq!(swipe["seconds"], 0.3);
+        assert_eq!(
+            command_request("iphone_swipe", &json!({"from_x":null,"from_y":2,"to_x":3,"to_y":4})).unwrap_err().message,
+            "Invalid from_x"
+        );
+    }
     #[test]
     fn native_protocol_and_limits() {
         assert_eq!(command_request("iphone_tap", &json!({"x":2,"y":3})).unwrap()["op"], "tap");

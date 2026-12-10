@@ -70,6 +70,9 @@ pub enum Response {
         retry_as_gesture: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         failure: Option<ActionFailure>,
+        /// Stable, content-free diagnostics. Absent on legacy responses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Box<crate::ExecutionError>>,
     },
 }
 
@@ -250,7 +253,15 @@ impl Response {
         Self::Text { text: s.into(), outcome: Some(outcome), data }
     }
     pub fn error(s: impl Into<String>) -> Self {
-        Self::Error { message: s.into(), retry_as_gesture: false, failure: None }
+        Self::Error { message: s.into(), retry_as_gesture: false, failure: None, error: None }
+    }
+    pub fn execution_error(error: crate::ExecutionError) -> Self {
+        Self::Error {
+            message: error.message.clone(),
+            retry_as_gesture: false,
+            failure: Some(ActionFailure { delivery: error.delivery, stage: error.stage }),
+            error: Some(Box::new(error)),
+        }
     }
     pub fn with_failure(mut self, delivery: Delivery, stage: FailureStage) -> Self {
         if let Self::Error { failure, .. } = &mut self {

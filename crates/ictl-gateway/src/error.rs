@@ -9,10 +9,25 @@ use serde_json::json;
 pub struct ApiError {
     pub status: u16,
     pub message: String,
+    pub contract_code: Option<ictl_protocol::ErrorCode>,
+    pub execution: Option<Box<ictl_protocol::ExecutionError>>,
 }
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self { status, message: message.into(), contract_code: None, execution: None }
+    }
+    pub fn contract(error: &ictl_mcp::contract::ToolContractError) -> Self {
+        Self {
+            status: 400,
+            message: error.to_string(),
+            contract_code: Some(error.code),
+            execution: Some(Box::new(error.envelope(crate::mcp::CallTrace::capture().context.clone()))),
+        }
+    }
+    pub fn with_execution(mut self, error: ictl_protocol::ExecutionError) -> Self {
+        self.contract_code = Some(error.code);
+        self.execution = Some(Box::new(error));
+        self
     }
     pub fn unavailable(message: impl Into<String>) -> Self {
         Self::new(503, message)
@@ -26,11 +41,15 @@ impl std::fmt::Display for ApiError {
 impl std::error::Error for ApiError {}
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (
-            StatusCode::from_u16(self.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-            Json(json!({"error":self.message})),
-        )
-            .into_response();
+        let mut value = json!({"error":self.message});
+        if let Some(code) = self.contract_code {
+            value["code"] = json!(code);
+        }
+        if let Some(error) = self.execution {
+            value["executionError"] = json!(error);
+        }
+        let mut response =
+            (StatusCode::from_u16(self.status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE), Json(value)).into_response();
         response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
         response
     }

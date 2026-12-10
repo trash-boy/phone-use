@@ -9,11 +9,20 @@ repository.workspace = true
 homepage.workspace = true
 description = "MCP stdio 服务（18 个 iphone_* 工具）"
 
+[features]
+default = ["server"]
+server = ["dep:rmcp", "dep:tokio", "dep:http", "dep:anyhow", "dep:uuid"]
+
 [dependencies]
 ictl-l10n.workspace = true
 ictl-protocol.workspace = true
-tokio.workspace = true
-rmcp.workspace = true
-http.workspace = true
+tokio = { workspace = true, optional = true }
+rmcp = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
 serde_json.workspace = true
-anyhow.workspace = true
+anyhow = { workspace = true, optional = true }
+serde.workspace = true
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true

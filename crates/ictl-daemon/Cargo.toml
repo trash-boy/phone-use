@@ -35,5 +35,7 @@ base64.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 
+ictl-mcp = { workspace = true }
+
 [dev-dependencies]
-ictl-mcp.workspace = true
+ictl-mcp = { workspace = true, features = ["server"] }

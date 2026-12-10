@@ -546,10 +546,10 @@ impl Model {
         match ocr {
             Some(Ok(ocr)) => evidence["ocr"] = ocr,
             Some(Err(_)) if cancel.is_cancelled() => return Err(ApiError::unavailable("Model request cancelled")),
-            Some(Err(error)) => {
+            Some(Err(_error)) => {
                 eprintln!(
                     "event=ocr_degraded metrics={}",
-                    json!({"observation_id":observation_id,"reason":error.message})
+                    json!({"observation_id":observation_id,"reason":"OCR_UNAVAILABLE"})
                 );
                 evidence["ocrError"] = json!("OCR unavailable");
             }
@@ -1212,7 +1212,9 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
     let tool = value["tool"].as_str().ok_or_else(|| invalid_reply("tool must be text"))?;
     let args = value.get("args").cloned().unwrap_or(json!({}));
     command_request(tool, &args).map_err(|error| {
-        if error.message.starts_with("Unknown or unsupported tool") {
+        if error.contract_code == Some(ictl_protocol::ErrorCode::UnsupportedCapability)
+            || (ictl_mcp::contract::legacy_parser_enabled() && error.message.starts_with("Unknown or unsupported tool"))
+        {
             invalid_reply("tool is not supported")
         } else {
             invalid_reply(&format!("args: {}", error.message))
@@ -1234,6 +1236,14 @@ mod ocr_tests {
     use axum::{Json, Router, extract::State, routing::post};
     use base64::Engine;
     use std::io::Cursor;
+
+    #[test]
+    fn model_reply_optional_null_swipe_reaches_the_command_validator_without_socket() {
+        let value=validate_reply(json!({"type":"action","tool":"iphone_swipe","args":{"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null},"reason":"Fixture swipe"})).unwrap();
+        let request = command_request(value["tool"].as_str().unwrap(), &value["args"]).unwrap();
+        assert_eq!(request["op"], "swipe");
+        assert_eq!(request["seconds"], 0.3);
+    }
 
     fn png() -> String {
         let mut bytes = Cursor::new(Vec::new());

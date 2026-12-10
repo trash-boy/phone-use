@@ -10,10 +10,15 @@
 //! - `result`：守护进程的回答到工具结果，输入的投递状态
 //! - `server`：[`McpServer`]（stdio 和 HTTP），工具调用的执行
 
+#[cfg(feature = "server")]
 use std::path::PathBuf;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
-use ictl_protocol::{self as protocol, Delivery, FailureStage, MAX_TAP_COUNT, Request, Response};
+use ictl_protocol::{self as protocol, MAX_TAP_COUNT, Request};
+#[cfg(feature = "server")]
+use ictl_protocol::{Delivery, FailureStage, Response};
+#[cfg(feature = "server")]
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt,
     model::{
@@ -24,18 +29,32 @@ use rmcp::{
 };
 use serde_json::{Map, Value, json};
 
+#[cfg(feature = "server")]
 pub mod task;
+#[cfg(not(feature = "server"))]
+pub mod task {
+    pub const CONFIRM_TOOL: &str = "iphone_confirm";
+}
+pub mod contract;
+#[cfg(not(feature = "server"))]
+mod portable_catalog;
+#[cfg(not(feature = "server"))]
+use portable_catalog::{Tool, ToolAnnotations};
 
 mod args;
 mod batch;
+#[cfg(feature = "server")]
 mod result;
 mod schema;
+#[cfg(feature = "server")]
 mod server;
 pub use args::*;
 pub use batch::*;
+#[cfg(feature = "server")]
 pub use result::*;
 pub use schema::*;
+#[cfg(feature = "server")]
 pub use server::*;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "server"))]
 mod tests;
