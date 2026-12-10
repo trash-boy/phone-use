@@ -1,0 +1,78 @@
+[
+  {
+    "name": "appeared",
+    "request": {
+      "op": "wait_for",
+      "text": "Wi-Fi",
+      "timeout_ms": 1000
+    },
+    "source_reads": 1,
+    "actions": 0
+  },
+  {
+    "name": "disappeared",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Absent",
+      "timeout_ms": 1000
+    },
+    "source_reads": 1,
+    "actions": 0
+  },
+  {
+    "name": "initial_hit",
+    "request": {
+      "op": "tap_element",
+      "text": "Bluetooth",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      }
+    },
+    "source_reads": 1,
+    "actions": 1
+  },
+  {
+    "name": "zero_collect",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 0,
+      "limit": 50,
+      "filter": "",
+      "until": "",
+      "x": null
+    },
+    "source_reads": 0,
+    "actions": 0
+  },
+  {
+    "name": "scroll_hit",
+    "request": {
+      "op": "tap_element",
+      "text": "Page 1",
+      "index": 0,
+      "scroll": {
+        "down": true,
+        "max": 3
+      }
+    },
+    "source_reads": 5,
+    "actions": 2
+  },
+  {
+    "name": "scroll_collect",
+    "request": {
+      "op": "scroll_collect",
+      "down": true,
+      "max_scrolls": 3,
+      "limit": 50,
+      "filter": "",
+      "until": "Page 1",
+      "x": null
+    },
+    "source_reads": 3,
+    "actions": 1
+  }
+]

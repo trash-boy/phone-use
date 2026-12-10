@@ -115,7 +115,7 @@ impl Daemon {
     }
 
     /// A read as an element tree like WDA's, the screen (as turned now) and the frontmost app's process
-    async fn ax_render(
+    pub(crate) async fn ax_render(
         &self,
         g: &mut Inner,
         s: &ictl_device::ax::AxScreen,

@@ -20,7 +20,7 @@ mod check;
 mod codec;
 mod device;
 mod error;
-mod execution;
+pub mod execution;
 mod idle;
 mod imaging;
 mod look;
@@ -41,11 +41,12 @@ use ictl_protocol::{Data, Delivery, FailureStage, Outcome, Request, Response};
 use ictl_rt::Instant;
 use ictl_ui::Tree;
 
-pub use abort::Abort;
+pub use abort::{Abort, InputContext};
 pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]
 pub use codec::NativeCodec;
 pub use codec::{Bitmap, Crop, ImageCodec, LocalFuture};
+pub use error::Error as ExecutionFailure;
 pub use ictl_wda::{MjpegStream, http::DeviceTransport};
 pub use idle::{DEFAULT_HID_IDLE, Due, hid_close_due};
 pub use wda::{WdaExecutor, WdaOptions, WdaProblem};
@@ -586,3 +587,6 @@ impl IosExecutor {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod host_tests;

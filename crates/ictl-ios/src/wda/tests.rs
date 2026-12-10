@@ -646,25 +646,9 @@ async fn cancelled_scroll_search_sends_no_more_swipes_or_target_tap() {
 
 #[tokio::test(start_paused = true)]
 async fn m3_scripted_wait_and_initial_scroll_matches_preserve_legacy_results() {
-    for req in [
-        Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: ElementSelector::default() },
-        Request::WaitForDisappearance { text: "Absent".into(), timeout_ms: 1000, selector: ElementSelector::default() },
-        Request::TapElement {
-            text: "Bluetooth".into(),
-            index: 0,
-            max_age_ms: 0,
-            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector::default(),
-        },
-        Request::ScrollCollect(ictl_protocol::ScrollCollect {
-            down: true,
-            max_scrolls: 0,
-            limit: 50,
-            filter: String::new(),
-            until: String::new(),
-            x: None,
-        }),
-    ] {
+    let scenes: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/m3-scenes.json")).unwrap();
+    for scene in &scenes[..4] {
+        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
         let mut results = Vec::new();
         for enabled in [false, true] {
             let w = wda();
@@ -679,23 +663,9 @@ async fn m3_scripted_wait_and_initial_scroll_matches_preserve_legacy_results() {
 
 #[tokio::test(start_paused = true)]
 async fn m3_scripted_scroll_search_and_collect_preserve_legacy_results() {
-    for req in [
-        Request::TapElement {
-            text: "Page 1".into(),
-            index: 0,
-            max_age_ms: 0,
-            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
-            selector: ElementSelector::default(),
-        },
-        Request::ScrollCollect(ictl_protocol::ScrollCollect {
-            down: true,
-            max_scrolls: 3,
-            limit: 50,
-            filter: String::new(),
-            until: "Page 1".into(),
-            x: None,
-        }),
-    ] {
+    let scenes: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/m3-scenes.json")).unwrap();
+    for scene in &scenes[4..] {
+        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
         let mut results = Vec::new();
         for enabled in [false, true] {
             let transport =

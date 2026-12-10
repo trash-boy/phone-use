@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- daemon 的 iOS native/WDA wait、settle 与滚动查找/收集在 `PHONE_USE_IOS_EXECUTION_CORE=1` 下复用 M3 backend 和策略，保留本机租约、自动解锁、scope、fallback 与 MCP 事实；text 和旧路径保留，继续遵守受限截图、显式抬手清理及截图复用。真机验收前默认关闭。
+
 - 浏览器 iOS native/WDA 的 `type_text` 在 `PHONE_USE_IOS_EXECUTION_CORE` 下迁入共享焦点／回读／提交策略；密码／不可读字段的 `submit=true` 在输入前拒绝，仅核验成功才提交。取消时等待释放按键及还原剪贴板，Unknown 文字投递不重试，输入／回读／SDK 错误脱敏。真机成本基线未验证前默认关闭，关开关保留旧行为。
 
 - 新增默认关闭的浏览器 iOS native/WDA 共享内核切片，迁移 wait、证据预算 settle 与滚动查找/收集；保留命中保护，搜索触摸取消时显式等待抬手，Unknown 投递不重发。本机设 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器将同名 localStorage 项设为 `1` 后重连；真机基线尚未验证，因此默认不开启；settle 接入预算内截图哈希和结构化证据，滚动保留停止列表回退及缓存复用。daemon 去重留待后续 PR。

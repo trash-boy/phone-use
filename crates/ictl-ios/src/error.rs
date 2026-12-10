@@ -5,7 +5,7 @@ use ictl_device::DeviceError;
 use ictl_protocol::{Delivery, FailureStage, Response};
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Error {
+pub struct Error {
     pub message: String,
     pub failure: Option<(Delivery, FailureStage)>,
 }

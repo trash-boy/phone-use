@@ -591,6 +591,10 @@ impl Daemon {
         if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
+        if g.dev.ios_core.release_unknown && req.is_device_action() {
+            return Response::error("Contact release unknown; reconnect and reconcile before sending input")
+                .with_failure(Delivery::Unknown, FailureStage::Preflight);
+        }
         let view = ctx.expect_view.as_deref();
         // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
@@ -634,9 +638,20 @@ impl Daemon {
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
                 g.swiped_tree = None;
                 g.swiped_snap = None;
+                g.dev.ios_core.stopped = None;
+                g.dev.ios_settled_frame = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await;
+            let r = if super::ios::selected(
+                std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1"),
+                &req,
+            ) && g.foreign_selected.is_none()
+                && matches!(self.route(g), Route::Native | Route::Wda(_))
+            {
+                Box::pin(self.dispatch_ios_core(g, &req, admission, unknown_approved, &mut may_continue)).await
+            } else {
+                Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await
+            };
             if acted {
                 g.dev.seen = Default::default();
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
