@@ -262,6 +262,10 @@ impl HidSession {
         let (hx, hy) = self.hid_point((x, y))?;
         let state = if contact { TOUCHSCREEN_STATE_CONTACT } else { TOUCHSCREEN_STATE_RELEASE };
         limit(ictl_l10n::text!("HID 触摸", "HID touch"), Duration::from_secs(5), async {
+            // A write can reach the phone even if its acknowledgement fails; close must still release it.
+            if contact {
+                self.contact = Some((hx, hy));
+            }
             self.touch.send_touchscreen(state, hx, hy, None).await?;
             self.contact = contact.then_some((hx, hy));
             Ok(())

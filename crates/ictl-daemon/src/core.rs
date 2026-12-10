@@ -218,6 +218,8 @@ pub(crate) struct PerDevice {
     pub last_lock: Option<Instant>,
     /// The orientation of the finger the web viewer is moving (`Request::Touch`), worked out when it touched down
     pub touch_rotation: Option<Rotation>,
+    /// Only live touch reports renew this deadline; video/AX traffic must not keep a lost pointer alive.
+    pub touch_updated: Option<Instant>,
     pub apps: HashMap<bool, Vec<AppInfo>>,
     /// Log capture for `AppLogs` (developer tools), started by the first request
     pub log_capture: Option<crate::devtools::Capture>,
@@ -452,6 +454,7 @@ impl Daemon {
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) {
     g.dev.touch_rotation = None;
+    g.dev.touch_updated = None;
     if let Some(t) = g.tunnel.as_mut() {
         t.close_hid().await;
     }
@@ -472,6 +475,7 @@ fn hid_closed(g: &mut Inner) {
 /// 丢掉隧道。一律走这里：先停 HID 媒体流再断（见 [`close_hid`]）
 pub(crate) async fn drop_tunnel(g: &mut Inner) {
     g.dev.touch_rotation = None;
+    g.dev.touch_updated = None;
     if let Some(t) = g.tunnel.take() {
         // boxed: the future holds the whole tunnel, and every tool that may drop it would carry that
         Box::pin(t.close()).await;

@@ -167,6 +167,7 @@ impl Daemon {
             g.hid_used = Some(Instant::now());
             return Ok(());
         }
+        self.release_expired_touch(g).await;
         let measured = self.prepare_coordinates(g, view, phase == TouchPhase::Down).await.map_err(Response::error)?;
         if phase == TouchPhase::Down {
             let rotation = if let Some(rotation) = measured {
@@ -212,6 +213,8 @@ impl Daemon {
                 "No finger is down; send down first"
             )));
         };
+        // Register before a possibly delivered write, including one whose reply is lost.
+        g.dev.touch_updated = Some(Instant::now());
         // Reuse the open session without another WDA screen-size lookup on every move.
         let h = match g.tunnel.as_mut().and_then(|t| t.open_hid()) {
             Some(h) => h,
@@ -250,6 +253,15 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    /// Independent of the viewer connection and screen viewers: a dead page cannot send its own Up.
+    pub(crate) async fn release_expired_touch(&self, g: &mut Inner) {
+        if g.dev.touch_rotation.is_some()
+            && g.dev.touch_updated.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+        {
+            crate::core::close_hid(g).await;
+        }
     }
 
     pub(crate) async fn long_press(

@@ -18,6 +18,36 @@ function handlers(names, context) {
 const noop = () => {};
 const common = { performance, tr: String, show: noop, renderFeed: noop, refreshStatusSoon: noop, feedEpoch: 1 };
 
+test('pointer and page lifecycle cancellation releases once and drops unsent moves', async () => {
+  for (const event of ['pointercancel', 'lostpointercapture', 'blur', 'pagehide', 'visibilitychange']) {
+    const listeners = {}, sent = [];
+    const listen = { addEventListener: (name, fn) => { listeners[name] = fn; } };
+    const T = { on: true, last: { x: 10, y: 20 }, keep: 1, gesture: 1,
+      q: [{ phase: 'move', gesture: 1 }, { phase: 'move', gesture: 1 }], busy: false };
+    const context = { ...common, T, W: { on: false, pend: {}, idle: 1, raf: 1 },
+      stage: listen, window: listen, document: { ...listen, hidden: true },
+      down: { pointerId: 1, live: true, legacy: false }, S: { display: { id: 'view' }, udid: 'original-device' },
+      dims: () => ({ W: 100, H: 100 }), toPoints: () => null, hideHoverDot: noop,
+      hoverDot: null, alertQuiet: noop, clearInterval: noop, clearTimeout: noop, cancelAnimationFrame: noop,
+      api: async (_url, body, device) => { sent.push([body.phase, device, body.view]); return { ok: true }; },
+    };
+    const functions = ['endPointer', 'cancelGestures', 'fingerUp', 'touchSend', 'touchPump'].map(name => {
+      const first = html.match(new RegExp(`^(?:async )?function ${name}\\([^\\n]+`, 'm'))[0];
+      return first.endsWith('}') ? first : html.match(new RegExp(`^(?:async )?function ${name}\\([^]*?^}`, 'm'))[0];
+    });
+    const events = html.slice(html.indexOf("stage.addEventListener('pointerup'"), html.indexOf('/* ---------- 滚轮'));
+    runInNewContext(functions.join('\n') + '\n' + events, context);
+    // Every cancellation discards unsent normal samples; the release retains its original device/view.
+    listeners[event]({ pointerId: 1, clientX: 10, clientY: 20 });
+    listeners[event]({ pointerId: 1 });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(sent.filter(([phase]) => phase === 'up').length, 1, event);
+    assert.deepEqual(sent.at(-1), ['up', 'original-device', 'view']);
+    assert.equal(T.on, false);
+    assert.equal(sent.length, 1);
+  }
+});
+
 test('two rejected stale downs keep live touch available for the next gesture', async () => {
   for (const reply of [new Error('HTTP 409'), { ok: false }, { ok: false, retry_as_gesture: false }]) {
     const S = { liveTouch: true };

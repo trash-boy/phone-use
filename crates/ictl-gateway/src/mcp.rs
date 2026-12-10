@@ -965,6 +965,11 @@ mod tests {
                     "open_url" => {
                         json!({"kind": "text", "text": format!("opened {}", req["url"].as_str().unwrap_or(""))})
                     }
+                    "type_text" if req["text"] == "m0-readback-failure" => json!({"kind":"error",
+                        "message":"fixture field readback failed", "failure":{"delivery":"unknown","stage":"readback"}}),
+                    "scroll_collect" => json!({"kind":"text","text":"fixture collected",
+                        "data":{"type":"scroll_collection","stop_reason":"max_scrolls","scrolls":2,
+                            "rows":[{"type":"Cell","label":"row","name":"row-id","value":"value"}],"matched":null}}),
                     _ => json!({"kind": "text", "text": format!("ok {op} on {device_id}")}),
                 };
                 let reply =
@@ -1018,6 +1023,134 @@ mod tests {
         assert_eq!(serde_json::to_value(remote).unwrap(), serde_json::to_value(ictl_mcp::to_result(resp)).unwrap());
         assert!(seen.lock().await.is_empty());
         gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn http_mcp_old_observation_cannot_unlock_handoff_and_results_keep_delivery() {
+        let (g, _dir) = test_gateway().await;
+        let (session, token, mut rx) = g.create_test_android_session("android:m0-contract").await;
+        let path = format!("/api/sessions/{}/mcp", session.id);
+        let sid = init_mcp(&g, &path, &token).await;
+        let old = tokio::spawn({
+            let (g, path, token, sid) = (g.clone(), path.clone(), token.clone(), sid.clone());
+            async move {
+                mcp_post(
+                    &g,
+                    &path,
+                    &token,
+                    &sid,
+                    &[],
+                    json!({"jsonrpc":"2.0","id":2,
+                    "method":"tools/call","params":{"name":"iphone_screenshot","arguments":{}}}),
+                )
+                .await
+            }
+        });
+        // The old read is already at the device boundary, but its reply is deliberately delayed.
+        let frame = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(frame.kind, relay::REQUEST);
+        let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+        let route = format!("/api/sessions/{}/takeover/{id}/resume", session.id);
+        for (auth, status) in [(token.as_str(), 403), (ADMIN_TOKEN, 200)] {
+            assert_eq!(
+                http_call(
+                    &g,
+                    Method::POST,
+                    &route,
+                    &[("Authorization", &format!("Bearer {auth}")), ("Content-Type", "application/json")],
+                    r#"{"approved":true}"#
+                )
+                .await
+                .0,
+                status
+            );
+        }
+        session
+            .controller
+            .get()
+            .unwrap()
+            .handle_result(Frame::json(
+                relay::RESULT,
+                frame.request_id,
+                &json!({"deviceId":session.device.serial_number,"result":{"kind":"image",
+                "jpeg_base64":base64::engine::general_purpose::STANDARD.encode(b"old"),"caption":"old"}}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(old.await.unwrap().0, 200);
+        let (_, blocked) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":3,
+            "method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":5,"y":7}}}),
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], true);
+        assert_eq!(blocked["result"]["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(blocked["result"]["structuredContent"]["stage"], "preflight");
+        assert!(rx.try_recv().is_err(), "blocked MCP input must never reach the device");
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(session.clone(), rx, seen.clone());
+        let (_, fresh) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":4,
+            "method":"tools/call","params":{"name":"iphone_screenshot","arguments":{}}}),
+        )
+        .await;
+        assert_ne!(fresh["result"]["isError"], true);
+        let (_, tapped) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":5,
+            "method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":5,"y":7,"then":"screenshot"}}}),
+        )
+        .await;
+        assert_ne!(tapped["result"]["isError"], true);
+        assert_eq!(tapped["result"]["structuredContent"]["delivery"], "sent");
+        assert_eq!(tapped["result"]["structuredContent"]["readback"]["screen"], "ok");
+        assert_eq!(seen.lock().await.iter().filter(|r| r["op"] == "tap").count(), 1);
+        let (_, failed) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":6,
+            "method":"tools/call","params":{"name":"iphone_type_text","arguments":{"text":"m0-readback-failure"}}}),
+        )
+        .await;
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(failed["result"]["structuredContent"]["delivery"], "unknown");
+        assert_eq!(failed["result"]["structuredContent"]["stage"], "readback");
+        assert_eq!(failed["result"]["structuredContent"]["readback"]["field"], "failed");
+        let (_, scan) = mcp_post(
+            &g,
+            &path,
+            &token,
+            &sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":7,
+            "method":"tools/call","params":{"name":"iphone_scroll_collect","arguments":{}}}),
+        )
+        .await;
+        assert_ne!(scan["result"]["isError"], true);
+        let data = &scan["result"]["structuredContent"];
+        assert_eq!(data["stop_reason"], "max_scrolls");
+        assert_eq!(data["scrolls"], 2);
+        assert_eq!(data["rows"][0]["name"], "row-id");
+        assert_eq!(seen.lock().await.iter().filter(|r| r["op"] == "type_text").count(), 1, "Unknown never retries");
+        g.close().await;
     }
 
     #[tokio::test]

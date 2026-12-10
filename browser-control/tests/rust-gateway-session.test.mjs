@@ -14,6 +14,21 @@ import {
 
 // Session lifecycle: authentication, identities, browser-reported setup, manual commands, pair records and static files.
 
+contract('device degradation reaches HTTP summary and fleet while safe observations remain dispatchable', async t => {
+  const app = await harness(t), s = await app.session();
+  const usb = await peer(t, s); await ready(app, s);
+  usb.event({ type: 'state', state: 'degraded', message: 'fixture AX unavailable', detail: { prepare: false } });
+  const route = `/api/sessions/${s.id}`;
+  await until(async () => (await (await app.api(route, s.token)).json()).ready === false);
+  const fleet = await (await app.api('/api/fleet')).json();
+  assert.equal(fleet.devices.find(d => d.id === s.id).ready, false);
+  assert.equal((await app.api(route + '/preview', s.token)).status, 200);
+  assert.equal(usb.requests.filter(r => r.request?.op === 'tap').length, 0);
+  usb.event({ type: 'ready' });
+  await ready(app, s);
+  assert.equal((await (await app.api('/api/fleet')).json()).devices.find(d => d.id === s.id).ready, true);
+});
+
 contract('preview avoids accessibility snapshots and observation bounds slow element reads', async t => {
   const app = await harness(t, { FIXTURE_ELEMENTS_DELAY_MS: '4000' });
   const s = await app.session(); await peer(t, s); await ready(app, s);
