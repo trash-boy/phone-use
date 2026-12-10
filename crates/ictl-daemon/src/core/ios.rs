@@ -1,4 +1,5 @@
 //! M4 routes device wait/settle/search/text. Daemon admission, discovery, lease, unlock and caches stay here.
+mod text;
 use super::{Daemon, Inner, Route, dispatch::with_unlock_note};
 use ictl_execution_core::{
     context::{ExecutionContext, ExecutionError, LocalFuture},
@@ -23,6 +24,24 @@ fn message(r: Response) -> ExecutionError {
     }
 }
 
+fn gesture_error(e: crate::error::Error) -> ictl_ios::ExecutionFailure {
+    match e.response() {
+        Response::Error { message, failure, .. } => {
+            let (delivery, stage) =
+                failure.map(|f| (f.delivery, f.stage)).unwrap_or((Delivery::Unknown, FailureStage::Reply));
+            ictl_ios::ExecutionFailure::action(delivery, stage, message)
+        }
+        _ => unreachable!("gesture error"),
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DispatchOptions<'a> {
+    pub unknown_approved: bool,
+    pub view: Option<&'a str>,
+    pub watched: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'a> {
     d: &'a Daemon,
@@ -30,6 +49,8 @@ pub(crate) struct Scope<'a> {
     request: &'a Request,
     unknown_approved: bool,
     connection_generation: u64,
+    view: Option<&'a str>,
+    watched: bool,
 }
 impl Scope<'_> {
     async fn recheck(&self, g: &mut Inner) -> Result<(), ExecutionError> {
@@ -52,18 +73,21 @@ impl Scope<'_> {
     }
 }
 
-pub(super) fn selected(enabled: bool, req: &Request) -> bool {
-    enabled
-        && matches!(
-            req,
-            Request::TypeText { .. }
-                | Request::ReplaceText { .. }
-                | Request::WaitFor { .. }
-                | Request::WaitForDisappearance { .. }
-                | Request::Settle { .. }
-                | Request::ScrollCollect(_)
-                | Request::TapElement { .. }
-        )
+pub(super) fn selected(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Tap { .. }
+            | Request::TapSequence { .. }
+            | Request::LongPress { .. }
+            | Request::Swipe { .. }
+            | Request::TypeText { .. }
+            | Request::ReplaceText { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::Settle { .. }
+            | Request::ScrollCollect(_)
+            | Request::TapElement { .. }
+    )
 }
 
 struct Services<'a> {
@@ -81,7 +105,7 @@ impl Daemon {
         g: &mut Inner,
         req: &Request,
         admission: &crate::tasks::Admission,
-        unknown_approved: bool,
+        options: DispatchOptions<'_>,
         may_continue: &mut dyn FnMut(&Request) -> bool,
     ) -> Response {
         if let Err(e) = super::dispatch::check_request(req) {
@@ -95,11 +119,12 @@ impl Daemon {
             d: self,
             admission,
             request: req,
-            unknown_approved,
+            unknown_approved: options.unknown_approved,
+            view: options.view,
+            watched: options.watched,
             connection_generation: g.dev.ios_connection_generation,
         };
-        let mut core = std::mem::take(&mut g.dev.ios_core);
-        core.enabled = true;
+        let core = std::mem::take(&mut g.dev.ios_core);
         let mut host = Services { scope, g, core, input, unlocked: false, polling: false, unlock_failure: None };
         host.core.settle = None;
         let result = {
@@ -138,7 +163,7 @@ impl Daemon {
         with_unlock_note(response, host.g.dev.unlocked.take())
     }
 
-    /// Final target input retains the legacy hit protection, but prepares first, rechecks scope, then sends once.
+    /// Final target input retains Tree hit protection, but prepares first, rechecks scope, then sends once.
     pub(crate) async fn ios_core_tap(
         &self,
         g: &mut Inner,
@@ -199,36 +224,88 @@ impl Daemon {
     }
 }
 impl Services<'_> {
+    fn gesture_result(&mut self, result: crate::error::Result<String>) -> Result<String, ictl_ios::ExecutionFailure> {
+        match result {
+            Ok(text) => {
+                self.input.sent();
+                Ok(text)
+            }
+            Err(error) => {
+                let error = gesture_error(error);
+                match error.failure.map(|f| f.0).unwrap_or(Delivery::Unknown) {
+                    Delivery::NotSent => self.input.not_sent(),
+                    Delivery::Sent => self.input.sent(),
+                    Delivery::Unknown => {
+                        self.input.unknown();
+                        self.core.release_unknown = true;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
     async fn run(&mut self, req: &Request) -> Response {
         if self.core.release_unknown && req.is_device_action() {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
+        }
+        if matches!(
+            req,
+            Request::Tap { .. } | Request::TapSequence { .. } | Request::LongPress { .. } | Request::Swipe { .. }
+        ) {
+            if let Err(error) = Daemon::check_coordinate_view(self.g, self.scope.view) {
+                return error.response();
+            }
+            if let Err(error) = self.input.check() {
+                return error.response();
+            }
+            if let Err(error) = self.scope.recheck(self.g).await {
+                return Response::error(error.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
         }
         if let Request::TypeText { text, submit } | Request::ReplaceText { text, submit } = req {
             self.core.text_readback = None;
             if let Err(e) = self.scope.recheck(self.g).await {
                 return Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
-            // Unlock and flush the previous clipboard transaction before starting the eight-second text budget.
+            // Unlock before starting the eight-second text budget; shared text execution owns clipboard cleanup.
             if let Err(e) = self.scope.d.ensure_unlocked(self.g).await {
                 return e.response();
             }
             self.unlocked = true;
-            self.scope.d.restore_pasteboard(self.g, false).await;
             let replace = matches!(req, Request::ReplaceText { .. });
-            return match self.scope.d.route(self.g) {
-                Route::Wda(_) if replace => ictl_ios::wda_text::replace(self, text, *submit).await,
-                Route::Native if replace => ictl_ios::text_execution::native_replace(self, text, *submit).await,
-                Route::Wda(_) => ictl_ios::wda_text::execute(self, text, *submit).await,
-                Route::Native => ictl_ios::text_execution::native(self, text, *submit).await,
-                Route::Hid | Route::Unavailable => {
-                    Response::error("Text backend unavailable").with_failure(Delivery::NotSent, FailureStage::Preflight)
-                }
-            };
+            // Tunnel/paste and native AX futures are large; keep them off every daemon dispatch frame.
+            return Box::pin(self.text(text, *submit, replace)).await;
         }
         let mut outcome = Outcome::default();
         let mut data = None;
         let result = match req {
+            Request::Tap { x, y, count } => {
+                let result = self.scope.d.tap(self.g, *x, *y, *count, self.scope.view).await;
+                self.gesture_result(result)
+            }
+            Request::TapSequence { points } => {
+                let result = self.scope.d.tap_sequence(self.g, points).await;
+                self.gesture_result(result)
+            }
+            Request::LongPress { x, y, seconds } => {
+                let result = self.scope.d.long_press(self.g, *x, *y, *seconds, self.scope.view).await;
+                self.gesture_result(result)
+            }
+            Request::Swipe { from, to, seconds, hold } => {
+                let stroke = crate::tools::Stroke { from: *from, to: *to, seconds: *seconds, hold: *hold };
+                let result = self.scope.d.swipe(self.g, stroke, self.scope.view).await;
+                match self.gesture_result(result) {
+                    Ok(text) if self.scope.watched => Ok(text),
+                    Ok(text) => {
+                        let note = execution::settle_after_scroll(self)
+                            .await
+                            .unwrap_or_else(|_| execution::unconfirmed_scroll_note());
+                        Ok(text + &note)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Request::WaitFor { text, timeout_ms, selector } => {
                 execution::wait(self, text, selector, Duration::from_millis(*timeout_ms), false).await
             }
@@ -236,21 +313,6 @@ impl Services<'_> {
                 execution::wait(self, text, selector, Duration::from_millis(*timeout_ms), true).await
             }
             Request::Settle { max_ms, automatic } => {
-                if *max_ms > 0
-                    && self.core.stopped.is_none()
-                    && let Some(tree) = self.scope.d.swiped(self.g).await
-                {
-                    self.core.stopped = Some((
-                        Instant::now(),
-                        tree,
-                        ictl_protocol::SettleOutcome {
-                            status: ictl_protocol::SettleStatus::Stable,
-                            scope: Some(ictl_protocol::SettleScope::Tree),
-                            reason: None,
-                            samples: 2,
-                        },
-                    ));
-                }
                 let note = self
                     .core
                     .stopped
@@ -268,7 +330,7 @@ impl Services<'_> {
                 data = Some(rows);
                 text
             }),
-            Request::TapElement { text, index, max_age_ms, scroll, selector } => {
+            Request::TapElement { text, index, scroll, selector, .. } => {
                 let found = if let Some(search) = scroll {
                     execution::find(self, text, selector, *index, *search)
                         .await
@@ -279,13 +341,7 @@ impl Services<'_> {
                 match found {
                     Err(e) => Err(e),
                     Ok((tree, scrolls, back, at_end)) => {
-                        let target = crate::tools::TapTarget {
-                            text,
-                            index: *index,
-                            max_age: Duration::from_millis(*max_age_ms),
-                            scroll: *scroll,
-                            selector,
-                        };
+                        let target = crate::tools::TapTarget { text, index: *index, scroll: *scroll, selector };
                         let input = self.input.clone();
                         // Publish quarantine before the target's independently awaited Up; merge it back afterwards.
                         self.g.dev.ios_core.release_unknown = self.core.release_unknown;
@@ -297,7 +353,7 @@ impl Services<'_> {
                                 target,
                                 crate::tools::TapResolution { tree, scrolls, back, at_end },
                                 &mut || !input.cancelled(),
-                                Some(self.scope),
+                                self.scope,
                             )
                             .await;
                         self.core.release_unknown |= self.g.dev.ios_core.release_unknown;
@@ -434,10 +490,11 @@ impl Host for Services<'_> {
                             };
                             execution::native_page(&mut self.core, &source, size, &snap, cover)
                         }
-                        Route::Hid | Route::Unavailable => return Err(error(super::wda_unavailable(self.g))),
+                        Route::Hid | Route::Unavailable => {
+                            return Err(error(super::wda_down(&self.g.state, self.g.info.as_ref())));
+                        }
                     };
                     self.g.elements_cache = Some((Instant::now(), page.tree.clone()));
-                    self.g.dev.seen.saw_tree(&page.tree);
                     Ok(page)
                 })
                 .await;
@@ -523,7 +580,9 @@ impl Host for Services<'_> {
                             .await
                             .map_err(error)?
                     }
-                    Route::Hid | Route::Unavailable => return Err(error(super::wda_unavailable(self.g))),
+                    Route::Hid | Route::Unavailable => {
+                        return Err(error(super::wda_down(&self.g.state, self.g.info.as_ref())));
+                    }
                 };
                 let image = NativeCodec.decode_png(&png).await.map_err(error)?;
                 self.g.dev.ios_settled_frame = Some((Instant::now(), png, if native { "CoreDevice" } else { "WDA" }));
@@ -592,7 +651,6 @@ impl ictl_ios::text_execution::NativeHost for Services<'_> {
     }
     fn text_readback(&mut self, tree: ictl_ui::Tree) {
         self.g.elements_cache = Some((Instant::now(), tree.clone()));
-        self.g.dev.seen.saw_tree(&tree);
         self.core.text_readback = Some((Instant::now(), tree));
     }
 }

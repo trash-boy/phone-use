@@ -861,30 +861,3 @@ async fn system_fixed_hold_survives_mcp_direct_and_then_results() {
     let legacy = to_result(Response::text("Legacy long-press"));
     assert!(legacy.structured_content.is_none());
 }
-
-#[test]
-fn p2_legacy_parser_bounds_and_errors_are_redacted() {
-    for (name, args) in [
-        ("iphone_tap", json!({"x":-1,"y":0})),
-        ("iphone_screenshot", json!({"x":0,"y":0,"width":0,"height":1})),
-        ("iphone_type_text", json!({"text":"bad\0"})),
-    ] {
-        assert!(legacy_to_request(name, args.as_object().unwrap()).is_err());
-    }
-    for args in
-        [json!({"then":"screenshot","then_region":[-1,0,1,1]}), json!({"then":"elements","then_filter":"bad\0"})]
-    {
-        assert!(parse_then(args.as_object().unwrap()).is_err());
-    }
-    let secret = "SYNTHETIC_SECRET";
-    for error in [
-        check_args("iphone_tap", json!({secret:secret}).as_object().unwrap(), &[], true).unwrap_err(),
-        parse_then(json!({"then":secret}).as_object().unwrap()).unwrap_err(),
-        legacy_to_request(secret, &Map::new()).unwrap_err(),
-        legacy_batch_steps(json!({"steps":[{"tool":"wait","seconds":0,secret:secret}]}).as_object().unwrap())
-            .unwrap_err(),
-        legacy_batch_steps(json!({"steps":[{"tool":secret}]}).as_object().unwrap()).unwrap_err(),
-    ] {
-        assert!(!error.contains(secret), "{error}");
-    }
-}

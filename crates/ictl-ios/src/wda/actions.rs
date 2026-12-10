@@ -5,10 +5,10 @@
 use std::time::Duration;
 
 use ictl_device::{AppInfo, Button, apps};
-use ictl_look::settle::{HOME_SETTLE, SWIPED_TREE_FRESH};
-use ictl_protocol::{Data, ScrollCollect, ScrollMatch, ScrollRow, ScrollStop};
+use ictl_look::settle::HOME_SETTLE;
+use ictl_protocol::{Data, ScrollCollect};
 use ictl_rt::Instant;
-use ictl_ui::{self as elements, TapPoint, Tree};
+use ictl_ui::{self as elements, TapPoint};
 use ictl_wda::client::SPRINGBOARD;
 use ictl_wda::http::Transport;
 use ictl_wda::{Launch, WdaError};
@@ -17,13 +17,10 @@ use super::{WdaExecutor, wda_input};
 use crate::actions::TapTarget;
 use crate::error::{Error, Result};
 use crate::imaging::fmt_g;
-use crate::scroll;
-use crate::search::{self, SEARCH_SWIPE_SECONDS};
+
+use crate::search;
 use ictl_look::observe::{self, TAP_ALERT, TAP_ALERT_EN, blocking};
 
-/// After a search found its target, read again this often until it stays put, at most this long
-const TARGET_REST_GAP: Duration = Duration::from_millis(250);
-const TARGET_REST_MAX: Duration = Duration::from_millis(2000);
 /// After the power key, at most this long for WDA to report the lock
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -78,117 +75,37 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         if hold > 0.0 {
             desc = ictl_l10n::trf!("{desc},先按住 {} 秒", "{desc}, held {} s first", fmt_g(hold));
         }
-        self.swiped = None;
         self.client.swipe_into_polling(from, to, ms(hold), ms(seconds)).await.map_err(wda_input)?;
         let note = if watched {
             self.client.end_polling().await;
             String::new()
         } else {
-            let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
-            self.scrolled(vertical).await
+            self.scrolled().await
         };
         Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))
     }
 
     // --------------------------------------------------------------------------------------- tapping by text
 
-    /// One slow search swipe, then a fresh tree (the read that saw the list stop, if any). `x`: where to swipe
-    /// across, the middle if not given
-    async fn search_scroll(&mut self, down: bool, x: Option<f64>) -> Result<Tree> {
-        let screen = self.screen_now().await.map_err(|e| Error::preflight(e.message))?;
-        let (mut from, mut to) = search::search_stroke(screen.width, screen.height, down);
-        if let Some(x) = x {
-            (from.0, to.0) = (x, x);
-        }
-        Box::pin(self.swipe(from, to, SEARCH_SWIPE_SECONDS, 0.0, false)).await?;
-        if let Some(s) = self.swiped.take().filter(|s| s.still && s.at.elapsed() < SWIPED_TREE_FRESH) {
-            self.cache = Some((Instant::now(), s.tree.clone()));
-            self.look.seen.saw_tree(&s.tree);
-            return Ok(s.tree);
-        }
-        self.tree(Duration::ZERO).await
-    }
-
-    /// Read again until the match to tap stays put (a list still easing out moves it), at most [`TARGET_REST_MAX`]
-    async fn target_at_rest(&mut self, mut tree: Tree, sel: elements::Selector<'_>, index: usize) -> Tree {
-        let t0 = Instant::now();
-        while t0.elapsed() < TARGET_REST_MAX {
-            let Some(was) = search::target_place(&tree, sel, index) else { break };
-            ictl_rt::time::sleep(TARGET_REST_GAP).await;
-            let Ok(next) = self.tree(Duration::ZERO).await else { break };
-            let still = search::target_place(&next, sel, index) == Some(was);
-            tree = next;
-            if still {
-                break;
-            }
-        }
-        tree
-    }
-
     /// Taps the `index`th element matching; scrolls to find it when asked. The bool: nothing was tapped
     pub(super) async fn tap_element(&mut self, target: TapTarget<'_>) -> Result<(String, bool)> {
-        let TapTarget { text, index, max_age, scroll, selector } = target;
-        if !self.core.enabled {
-            self.ensure_unlocked().await?;
-        }
+        let TapTarget { text, index, scroll, selector } = target;
+
         let sel = observe::ui_selector(text, selector);
         let target_desc = observe::describe_selector(text, selector);
-        let mut tree;
+        let tree;
         let (mut scrolled, mut back, mut at_end) = (0, 0, false);
-        if self.core.enabled {
-            if let Some(s) = scroll {
-                let report = crate::execution::find(self, text, selector, index, s).await?;
-                tree = report.page.tree;
-                scrolled = report.scrolls;
-                back = report.back;
-                at_end = report.at_end;
-            } else {
-                tree = crate::execution::target_tree(self).await?;
-            }
+
+        if let Some(s) = scroll {
+            let report = crate::execution::find(self, text, selector, index, s).await?;
+            tree = report.page.tree;
+            scrolled = report.scrolls;
+            back = report.back;
+            at_end = report.at_end;
         } else {
-            tree = self.tree(max_age).await.map_err(|e| Error::preflight(e.message))?;
-            if let Some(s) = scroll {
-                let failed_scroll = |e: Error, completed: u32| {
-                    let message = ictl_l10n::trf!(
-                        "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
-                        "Scroll search failed after {completed} completed swipes; the target was not tapped. Inspect the screen: {e}"
-                    );
-                    e.with_message(message)
-                };
-                let mut partial_at = None;
-                loop {
-                    self.input.check()?;
-                    if search::reachable_exact(&tree, sel, index) {
-                        break;
-                    }
-                    if partial_at.is_none() && search::reachable(&tree, sel, index) {
-                        partial_at = Some(scrolled);
-                    }
-                    if at_end || scrolled >= s.max {
-                        break;
-                    }
-                    let next =
-                        Box::pin(self.search_scroll(s.down, None)).await.map_err(|e| failed_scroll(e, scrolled))?;
-                    scrolled += 1;
-                    at_end = scroll::unchanged_viewport(&tree, &next);
-                    tree = next;
-                }
-                if !search::reachable_exact(&tree, sel, index)
-                    && !search::reachable(&tree, sel, index)
-                    && let Some(k) = partial_at
-                {
-                    while back <= scrolled - k && !search::reachable(&tree, sel, index) {
-                        tree = Box::pin(self.search_scroll(!s.down, None))
-                            .await
-                            .map_err(|e| failed_scroll(e, scrolled + back))?;
-                        back += 1;
-                    }
-                }
-            }
+            tree = crate::execution::target_tree(self).await?;
         }
-        if !self.core.enabled && scrolled + back > 0 {
-            tree = self.target_at_rest(tree, sel, index).await;
-        }
+
         let searched = match (scrolled, at_end, back) {
             (0, ..) => String::new(),
             (n, _, b @ 1..) => ictl_l10n::trf!(
@@ -202,12 +119,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             && sel.mode == elements::MatchMode::Auto
             && !text.is_empty()
             && !search::reachable_exact(&tree, sel, index);
-        self.look.before_action = Some(std::mem::take(&mut self.look.seen));
-        let matches = if self.core.enabled {
-            crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?
-        } else {
-            elements::find_matching(&tree.elements, sel)
-        };
+        let matches = crate::execution::ranked_elements(&tree, text, selector).map_err(Error::preflight)?;
         if matches.is_empty() {
             let limited = self.snapshot_note(&tree);
             let hint = if scroll.is_some() {
@@ -540,89 +452,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     // --------------------------------------------------------------------------------------- collecting rows
 
     pub(super) async fn scroll_collect(&mut self, scan: &ScrollCollect) -> Result<(String, Data)> {
-        if self.core.enabled {
-            return crate::execution::collect(self, scan).await;
-        }
-        self.ensure_unlocked().await?;
-        if let Some(x) = scan.x {
-            let width = self.screen_now().await.map_err(|e| Error::preflight(e.message))?.width;
-            if x > width {
-                return Err(Error::preflight(ictl_l10n::trf!(
-                    "x 超出了屏幕宽度（{} 点），什么都没做",
-                    "x is past the screen's width ({} points); nothing was done",
-                    width
-                )));
-            }
-        }
-        let filter = scan.filter.to_lowercase();
-        let until = scan.until.to_lowercase();
-        let limit = scan.limit;
-        let mut tree = self.tree(Duration::ZERO).await?;
-        let mut previous: Option<Tree> = None;
-        let mut rows = Vec::new();
-        let mut lines = Vec::new();
-        let mut scrolls = 0;
-        loop {
-            let page = scroll::visible_page(&tree, scan.down);
-            let matched = scroll::visible_match(&page, &until);
-            let before = previous.as_ref().map(|t| scroll::visible_page(t, scan.down)).unwrap_or_default();
-            for e in scroll::new_rows(&before, &page)
-                .into_iter()
-                .filter(|e| e.matches_filter(&filter))
-                .take(limit - rows.len())
-            {
-                lines.push(e.describe_text());
-                rows.push(ScrollRow {
-                    kind: e.kind.clone(),
-                    label: e.label.clone(),
-                    name: e.name.clone(),
-                    value: e.value.clone(),
-                });
-            }
-            let end = previous.as_ref().is_some_and(|p| scroll::unchanged_viewport(p, &tree));
-            if let Some(reason) =
-                scroll::stop_reason(matched.is_some(), rows.len() == limit, end, scrolls == scan.max_scrolls)
-            {
-                let why = match reason {
-                    ScrollStop::Interrupted => ictl_l10n::tr!("滚动已中断", "collection interrupted"),
-                    ScrollStop::Found => ictl_l10n::tr!("找到目标", "found the target"),
-                    ScrollStop::End => {
-                        ictl_l10n::tr!("滚动后可见内容没有变化", "visible content stayed the same after scrolling")
-                    }
-                    ScrollStop::Limit => ictl_l10n::tr!("已达到行数上限", "row limit reached"),
-                    ScrollStop::MaxScrolls => ictl_l10n::tr!("已达到滚动次数上限", "scroll limit reached"),
-                };
-                let n = rows.len();
-                let mut text = ictl_l10n::trf!(
-                    "滑动 {scrolls} 次，收集 {n} 行，{why}",
-                    "Scrolled {scrolls} times, collected {n} rows, {why}"
-                );
-                let matched = matched.and_then(|e| {
-                    let point = match tree.tap_point(e) {
-                        TapPoint::Center(p) | TapPoint::Moved { at: p, .. } => p,
-                        TapPoint::Covered { .. } => return None,
-                    };
-                    text += &format!("\n{} @({},{})", e.describe_text(), point.0, point.1);
-                    let r = e.visible;
-                    let element = ictl_protocol::ElementData {
-                        x: r.x,
-                        y: r.y,
-                        width: r.w,
-                        height: r.h,
-                        ..observe::element_data(e)
-                    };
-                    Some(Box::new(ScrollMatch { element, point }))
-                });
-                for line in lines {
-                    text.push('\n');
-                    text.push_str(&line);
-                }
-                text += &self.snapshot_note(&tree);
-                return Ok((text, Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }));
-            }
-            previous = Some(tree);
-            tree = Box::pin(self.search_scroll(scan.down, scan.x)).await?;
-            scrolls += 1;
-        }
+        crate::execution::collect(self, scan).await
     }
 }

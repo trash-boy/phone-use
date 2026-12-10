@@ -15,7 +15,6 @@ mod tests;
 
 use ictl_device::DeviceInfo;
 
-use super::observe;
 use super::*;
 use crate::config::IosBackend;
 

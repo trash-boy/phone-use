@@ -149,7 +149,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 |---|---|---|
 | `ictl-device` | `Device` 句柄：usbmux 发现与监听、lockdown、配对状态、开发者模式状态、隧道（`Tunnel`，持有 HID 会话和显示媒体流）、开发者镜像（含下载缓存）、截图、App 列表/启动/结束、安装 IPA；所有设备调用都有时限 | `idevice`（锁上游 git 提交） |
 | `ictl-wda` | `WdaRunner`（XCUITestService 启动/停止）、`WdaClient`（会话、点击、W3C actions、keys、source、screenshot、appium settings、锁屏核对）、经 usbmuxd 直连设备 8100 端口的 HTTP 传输（区分连不上和请求超时）、元素树解析（纯函数，可单测） | `idevice`（`xctest`）、`quick-xml` |
-| `ictl-protocol` | 控制接口的 `Request`/`Response` 类型和客户端 `call(socket, req, timeout)`；工具参数到请求的转换和检查 `tool_to_request`（MCP、网关共用，网关用严格口径）；组合请求 `Request::Then`（操作 + 等稳定 + 看界面，守护进程一次持锁做完） | `serde`、`tokio` |
+| `ictl-protocol` | 控制接口的 `Request`/`Response` 类型和客户端 `call(socket, req, timeout)`；工具参数范围与 `Request::validate` 检查；工具转换由 `ictl-mcp::contract` 唯一负责；组合请求 `Request::Then`（操作 + 等稳定 + 看界面，守护进程一次持锁做完） | `serde`、`tokio` |
 | `ictl-sign` | Apple ID 登录（含双重认证交互）、会话持久化、注册设备、App ID、描述文件、签名 `.app`/`.ipa`（**包括 `.xctest`**；bundle 逻辑改写自 plume_utils）、签后自检 | vendored 的 `plume_core`/`plume_store`（MPL-2.0/MIT；经 plume_core 用 vendored 的 `omnisette` 和打过补丁的 `apple-codesign`） |
 | `ictl-unlock` | 锁屏密码键盘定位、逐位输入并核对密码栏、从第 2 位起先写停用标记 | `ictl-wda` |
 | `ictl-daemon` | `core`（共享状态、请求分发、快照）、`supervise`（巡检、usbmuxd 看护、后台启动 WDA、重签、会话检查）、`tools`（工具的实现、HID 后备）、`devices`（列出、选择设备）、`doctor`；通知（Bark/Telegram）、截图缩放/裁剪、控制接口服务端 | 以上全部、`tokio`、`reqwest`、`image` |
@@ -218,11 +218,11 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
 
-### M1 tool contract rollout
+### M1 唯一工具契约路径
 
 `ictl-mcp::contract` owns tool conversion, including host tools, batch and then fields. Native MCP uses Compatible types; remote model commands use Strict types. URL trust is selected independently by the authenticated host: Compatible never grants remote app/file URL schemes. Both modes reject unknown tool fields and treat optional tool arguments set to null as omitted; required null arguments return `Invalid <field>`. Compatible additionally reads string numbers/booleans and empty `then`. Native v1 Request payloads still ignore unknown optional metadata.
 
-`PHONE_USE_LEGACY_TOOL_PARSER=1` temporarily selects the previous native MCP/model-command/daemon parser paths. Unset (default) selects the shared contract. It does not disable P0 control, cancellation, deadline or approval checks. The WASM relay uses the contract with `ictl-mcp` default features disabled; `server` isolates rmcp, HTTP and native client code. Browser rollback requires the previous page build, rather than an environment variable in the page.
+Native MCP, model commands, daemon payloads and the WASM relay use `ictl-mcp::contract` exclusively. `PHONE_USE_LEGACY_TOOL_PARSER` and the previous parsers have been removed with no rollback. Compatible input remains part of the current contract. The WASM relay disables `ictl-mcp` default features; `server` isolates rmcp, HTTP and native client code.
 
 ### Android 唯一执行内核路径
 
@@ -239,10 +239,13 @@ Android native daemon/node 与 WASM 浏览器的 selector/wait、文本、有限
 
 Android 文本使用唯一内核路径：focused/password/完整性与唯一字段绑定进入共享 append/replace 策略；可读字段核验成功才提交，密码／未知提交在输入前拒绝。普通不提交 append 只做一份焦点树，报告未核验；核验 append/replace 通常 2R/3R，窗口守卫成本另计。取消等待浏览器按键 Up，未知投递禁写且不重发。同一路径执行有限原子 tap/swipe/long_press、scroll search/collect 和证据 settle：自动 400ms／零 dump、新视频帧像素哈希、共享视口指纹／终点滞回、独立 UP 及 Unknown 禁写。daemon/node 取消时持有执行 future 等待收尾，未启用实时 shell Move 流；可变 hold 无精确机制时拒绝。真机成本与物理释放仍未验证，不宣布完整 v2；验收及剩余范围见 [M2b 文本验收](design/m2b-validation.md)。
 
-浏览器 iOS native/WDA 的 wait/settle/滚动查找实验使用 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器读取同名 localStorage 项并在重连时固定选择。
-实验仍默认关闭，iOS 真机基线未测；预算内尝试截图哈希，未确认稳定时保留滚动定位/停止列表回读。验证与回切见 [M3 验收记录](design/m3-validation.md)。
+### iOS 唯一执行内核路径
 
-M1 preserves v1 execution behavior. The parsed plan retains Auto versus Explicit then-settle intent, but the existing settle executor/default remains until its platform migration; this is not full execution semantics v2. Health/capability snapshots default to Unknown, carry per-capability TTL and epoch/revision, and are consumed as complete `health_updated` snapshots. Legacy ready/state events remain readable without inventing streaming-touch support. Initial probe/TTL constants are 2/10 seconds; browser background performance is not validated yet.
+iOS daemon 与浏览器的 native/WDA 后端统一使用 `ictl-ios::execution` 和共享文本策略，覆盖 selector/tap_element、wait/消失等待、证据 settle、scroll search/collect 与 type/replace。`PHONE_USE_IOS_EXECUTION_CORE`、同名 localStorage 和会话 setter 已删除，不提供旧策略或回退开关。手势机制保留各宿主的 HID/WDA 适配，搜索触摸通过共享内核等待抬手；Unknown 不重放，控制栅栏禁写，settle 只报告证据支持的范围。iPhone 13 / iOS 26.3.1 真机基线见 [2026-12-10 记录](design/m0-baseline.md)；历史验收记录保持原样。
+
+文本路由保留传输后备：只有 WDA 在任何清空/按键前返回 Unavailable 才允许改走可用的原生控制，追加输入还可改走 HID；清空已发送、部分输入、Unknown 或读回失败均不重做。HID ASCII 按键和非 ASCII 剪贴板粘贴的结果始终为 readback unverified，HID 连接失败为 NotSent；没有可读字段时不盲目替换。粘贴提示交给用户截图确认，45 秒后按事务令牌还原未被其他复制操作改动的剪贴板，粘贴时不另发 Return。WDA 的多行/Tab 原样输入，空白变换导致无法核验时不补发控制字符，也不据此另发 submit。
+
+M1 preserves v1 wire compatibility. The parsed plan retains Auto versus Explicit then-settle intent, which the platform execution cores apply; this does not claim full execution semantics v2. Health/capability snapshots default to Unknown, carry per-capability TTL and epoch/revision, and are consumed as complete `health_updated` snapshots. Legacy ready/state events remain readable without inventing streaming-touch support. Initial probe/TTL constants are 2/10 seconds; browser background performance is not validated yet.
 
 MCP responses append `operationId`, `trace`, `delivery` and optional `error` to structured content, preserving existing geometry, elements, delivery/readback/stage and collection fields. Native traced daemon responses use the same optional facts on the existing flat Response wire format. Every MCP call receives a new server ID; these IDs provide correlation only, not cross-call or restart idempotency. No client `_meta` or query-operation tool is required. Legacy errors retain their user-facing message but receive a content-free conservative `OPERATION_NEEDS_RECONCILIATION` envelope; no message substring grants a retry. Runtime relay logs record lengths, durations, IDs and fixed error codes, never SDK error/timing strings or argument contents.
 
@@ -273,6 +276,6 @@ Remote trust audit (shared by MCP, `/command` and native relay validation):
 | Gateway blocked/local tools | Remote rejects app logs, crash reports, install/uninstall, Web Inspector and local task confirmation, including native request payloads. Other local host operations (signing, unlock reset, task metadata/control, WDA forwarding) cannot enter via remote native payloads. Safe discovery/cached daemon diagnostics remain readable; human takeover remains the explicit remote MCP host workflow. |
 | Device endpoint selection guard | `RemoteScope::Device` is the default and cannot select another device. Only authenticated pool MCP supplies `RemoteScope::Pool`; tool arguments cannot grant it. |
 
-The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table compares the legacy Strict parser and gateway scope guard, then drives both gateway entry parsers without sockets. Optional-null handling is independent of argument coercion: `iphone_swipe.seconds: null` is the legacy 0.3-second default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
+The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table verifies the sole contract parser in Strict and Compatible modes and the gateway scope guard, then drives both gateway entry points without sockets. Optional-null handling is independent of argument coercion: `iphone_swipe.seconds: null` keeps the 0.3-second contract default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
 
 HDC native/WASM 共享执行内核现为唯一路径：selector/wait、文本、有限手势、scroll search/collect 和 settle 不再保留旧实现或开关，无回退。完整真机基线仍未完成，维护者接受此风险；能力与历史未验证项见 [M5 验收](design/m5-validation.md)。

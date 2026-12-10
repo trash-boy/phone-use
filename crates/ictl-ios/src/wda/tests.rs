@@ -249,7 +249,6 @@ async fn m3_text_verified_has_two_value_reads_and_no_source_dumps() {
         let w = wda();
         text_field(&w, kind, after);
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         e.ensure_unlocked().await.unwrap();
         let sources = w.count("GET", "/source");
         let r = run(&mut e, Request::TypeText { text: "hello".into(), submit }).await;
@@ -272,26 +271,26 @@ async fn m3_text_unreadable_preflight_and_postflight_never_submit() {
         let w = wda();
         text_field(&w, kind, after);
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         let req = Request::TypeText { text: "hello".into(), submit: true };
         let r = run(&mut e, req.clone()).await;
         assert!(matches!(&r, Response::Error { error: Some(e), .. } if e.code == expected), "{r:?}");
         assert_eq!(w.count("POST", "/wda/keys"), keys);
         assert_eq!(r.delivery(&req), if keys == 0 { Delivery::NotSent } else { Delivery::Sent });
-        assert_eq!(w.count("GET", "/element/F/attribute/value"), if kind == "SecureTextField" { 0 } else { 2 });
-    }
-    for enabled in [false, true] {
-        let w = wda();
-        text_field(&w, "SecureTextField", Value::Null);
-        let mut e = ready(&w).await;
-        e.set_execution_core_enabled(enabled);
-        let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: true }).await;
-        assert_eq!(w.count("POST", "/wda/keys"), if enabled { 0 } else { 2 }, "legacy behavior stays unchanged: {r:?}");
+        assert_eq!(
+            w.count("GET", "/element/F/attribute/value"),
+            if kind == "SecureTextField" {
+                0
+            } else if expected == ictl_protocol::ErrorCode::FieldMismatch {
+                4
+            } else {
+                2
+            }
+        );
     }
 }
 
 #[tokio::test(start_paused = true)]
-async fn m3_text_unknown_and_control_characters_never_replay_or_submit() {
+async fn m3_text_unknown_never_replays_or_submits() {
     for reply in [
         Reply::interrupted(),
         Reply::Json(404, json!({"value":{"error":"invalid session id","message":"private-canary"}})),
@@ -300,25 +299,15 @@ async fn m3_text_unknown_and_control_characters_never_replay_or_submit() {
         text_field(&w, "TextField", json!("private-canary"));
         w.on("POST", "/wda/keys", reply);
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         let req = Request::TypeText { text: "private-canary".into(), submit: true };
         let r = run(&mut e, req.clone()).await;
         assert_eq!(r.delivery(&req), Delivery::Unknown);
         assert_eq!(w.count("POST", "/wda/keys"), 1);
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
         assert!(!serde_json::to_string(&r).unwrap().contains("private-canary"));
-        e.set_execution_core_enabled(false);
         run(&mut e, Request::TypeText { text: "again".into(), submit: false }).await;
-        assert_eq!(w.count("POST", "/wda/keys"), 1, "unknown input quarantines even after rollback");
+        assert_eq!(w.count("POST", "/wda/keys"), 1, "unknown input quarantines on the next request");
     }
-    let w = wda();
-    text_field(&w, "TextField", json!("line"));
-    let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
-    let req = Request::TypeText { text: "line\n".into(), submit: false };
-    let r = run(&mut e, req.clone()).await;
-    assert_eq!(r.delivery(&req), Delivery::NotSent);
-    assert_eq!(w.count("POST", "/wda/keys"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -353,7 +342,6 @@ async fn m3_text_errors_and_logs_redact_input_readback_and_sdk_content() {
             );
         }
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         let r = run(&mut e, Request::TypeText { text: "input-canary".into(), submit: true }).await;
         let error = serde_json::to_string(&r).unwrap();
         for secret in ["input-canary", "readback-canary", "sdk-canary"] {
@@ -372,7 +360,6 @@ async fn m3_text_focus_loss_and_read_deadline_never_send_return() {
         let w = wda();
         text_field(&w, "TextField", json!("hello"));
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         e.ensure_unlocked().await.unwrap();
         w.on("GET", "/element/F/attribute/value", Reply::Hang);
         let abort = crate::Abort::new();
@@ -398,7 +385,6 @@ async fn m3_text_focus_loss_and_read_deadline_never_send_return() {
     w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
     w.once("GET", "/element/active", Reply::value(json!({"ELEMENT":"F"})));
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: true }).await;
     assert!(matches!(r, Response::Error { error: Some(e), .. } if e.code == ictl_protocol::ErrorCode::ContextChanged));
     assert_eq!(w.count("POST", "/wda/keys"), 1);
@@ -578,7 +564,7 @@ async fn observing_after_a_swipe_reuses_its_read_of_the_stopped_list() {
     assert!(text(&r).contains("Row 5"), "{r:?}");
     assert_eq!(w.count("GET", "/source"), reads, "the swipe's read was used");
     // later than that, the observation reads again
-    e.swiped.as_mut().unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
+    e.core.stopped.as_mut().unwrap().0 = Instant::now() - std::time::Duration::from_secs(2);
     run(&mut e, Request::Observe { limit: 50, snapshot_timeout_ms: 5000 }).await;
     assert!(w.count("GET", "/source") > reads);
 }
@@ -639,54 +625,9 @@ async fn cancelled_scroll_search_sends_no_more_swipes_or_target_tap() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn m3_scripted_wait_and_initial_scroll_matches_preserve_legacy_results() {
-    let scenes: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/m3-scenes.json")).unwrap();
-    for scene in &scenes[..4] {
-        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
-        let mut results = Vec::new();
-        for enabled in [false, true] {
-            let w = wda();
-            let mut e = ready(&w).await;
-            e.set_execution_core_enabled(enabled);
-            let r = run(&mut e, req.clone()).await;
-            results.push((serde_json::to_value(r).unwrap(), w.count("POST", "/actions")));
-        }
-        assert_eq!(results[0], results[1], "{req:?}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn m3_scripted_scroll_search_and_collect_preserve_legacy_results() {
-    let scenes: Vec<Value> = serde_json::from_str(include_str!("../../tests/fixtures/m3-scenes.json")).unwrap();
-    for scene in &scenes[4..] {
-        let req: Request = serde_json::from_value(scene["request"].clone()).unwrap();
-        let mut results = Vec::new();
-        for enabled in [false, true] {
-            let transport =
-                CancelAfterInputs { wda: wda(), abort: crate::Abort::new(), inputs: Arc::default(), after: usize::MAX };
-            let mut e = WdaExecutor::with_transport(
-                transport.clone(),
-                info(),
-                None,
-                Box::new(NativeCodec),
-                WdaOptions::default(),
-            );
-            assert!(e.prepare().await);
-            e.set_execution_core_enabled(enabled);
-            results.push((
-                serde_json::to_value(run(&mut e, req.clone()).await).unwrap(),
-                transport.wda.count("POST", "/actions"),
-            ));
-        }
-        assert_eq!(results[0], results[1], "{req:?}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn m3_pixel_settle_does_not_read_source_and_reuses_its_last_screenshot() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     w.on("GET", "/source", Reply::Hang);
     let start = ictl_rt::time::Instant::now();
     let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
@@ -704,7 +645,6 @@ async fn m3_pixel_settle_does_not_read_source_and_reuses_its_last_screenshot() {
 async fn m3_slow_screenshots_fall_back_to_stopped_tree_and_observe_reuses_it() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     w.on("GET", "/screenshot", Reply::Hang);
     let start = ictl_rt::time::Instant::now();
     let r = run(&mut e, Request::Swipe { from: (65., 200.), to: (65., 60.), seconds: 0.3, hold: 0. }).await;
@@ -726,7 +666,6 @@ async fn m3_unverified_is_structured_and_localized_when_both_evidence_paths_time
     for lang in ["en", "zh"] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         w.on("GET", "/screenshot", Reply::Hang);
         w.on("GET", "/source", Reply::Hang);
         let start = ictl_rt::time::Instant::now();
@@ -749,7 +688,6 @@ async fn m3_unverified_is_structured_and_localized_when_both_evidence_paths_time
 async fn m3_stopped_tree_is_reused_by_explicit_settle_without_extra_io() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     run(&mut e, Request::Swipe { from: (65., 200.), to: (65., 60.), seconds: 0.3, hold: 0. }).await;
     let sources = w.count("GET", "/source");
     let captures = w.count("GET", "/screenshot");
@@ -764,7 +702,6 @@ async fn m3_default_then_budget_is_400ms_while_explicit_settle_keeps_its_maximum
     for automatic in [false, true] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         w.on("GET", "/screenshot", Reply::Hang);
         let start = ictl_rt::time::Instant::now();
         let r = run(&mut e, Request::Settle { max_ms: 5000, automatic }).await;
@@ -782,7 +719,6 @@ async fn m3_wait_source_timeout_is_inside_budget_and_cancellation_wakes_hanging_
     for cancel in [false, true] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         w.on("GET", "/source", Reply::Hang);
         e.state = State::Error(WdaProblem::Stuck, "source unavailable".into());
         let statuses = w.count("GET", "/status");
@@ -815,7 +751,6 @@ async fn m3_cancelled_atomic_wda_scroll_awaits_up_and_never_sends_next_input() {
     let mut e =
         WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
     assert!(e.prepare().await);
-    e.set_execution_core_enabled(true);
     let req = Request::TapElement {
         text: "Absent".into(),
         index: 0,
@@ -834,7 +769,6 @@ async fn m3_cancelled_atomic_wda_scroll_awaits_up_and_never_sends_next_input() {
 async fn m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     w.on("POST", "/actions", Reply::interrupted());
     let req = Request::TapElement {
         text: "Absent".into(),
@@ -847,7 +781,6 @@ async fn m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input() {
     assert!(matches!(r, Response::Error { .. }));
     assert_eq!(r.delivery(&req), Delivery::Unknown);
     assert_eq!(w.count("POST", "/actions"), 1);
-    e.set_execution_core_enabled(false);
     let req = Request::Tap { x: 1., y: 1., count: 1 };
     let r = run(&mut e, req.clone()).await;
     assert_eq!(r.delivery(&req), Delivery::Unknown);
@@ -865,7 +798,6 @@ async fn x1_shared_wda_cancellation_fixture() {
         let mut e =
             WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
         assert!(e.prepare().await);
-        e.set_execution_core_enabled(true);
         if fault == "before" {
             abort.cancel();
         }
@@ -887,9 +819,8 @@ async fn x1_shared_wda_cancellation_fixture() {
         assert_eq!(transport.wda.count("POST", "/actions") as u64, case["writes"].as_u64().unwrap());
         assert_eq!(e.core.release_unknown, case["blocked"] == true, "{case}");
         if case["blocked"] == true {
-            // A late success on the retired request and feature rollback cannot authorize another Down.
+            // A late success on the retired request cannot authorize another Down.
             transport.wda.on("POST", "/actions", Reply::value(json!({})));
-            e.set_execution_core_enabled(false);
             let next = run(&mut e, Request::Tap { x: 1., y: 1., count: 1 }).await;
             assert!(matches!(next, Response::Error { .. }));
             assert_eq!(transport.wda.count("POST", "/actions"), 1);
@@ -1149,7 +1080,6 @@ async fn p1a_wda_readable_mask_symbol_is_verified() {
     let w = wda();
     text_field(&w, "TextField", json!("*"));
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let r = run(&mut e, Request::TypeText { text: "*".into(), submit: true }).await;
     assert!(matches!(r, Response::Text { .. }), "{r:?}");
     assert_eq!(w.count("POST", "/wda/keys"), 2);
@@ -1159,7 +1089,6 @@ async fn p1a_wda_readable_mask_symbol_is_verified() {
 async fn p1a_wda_scroll_target_ignores_unrelated_duplicates_with_one_refresh() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let source = |label: &str| {
         format!(
             r#"<App><XCUIElementTypeButton type="XCUIElementTypeButton" name="target" label="{label}" x="10" y="100" width="80" height="30"/><XCUIElementTypeButton type="XCUIElementTypeButton" label="Close" x="10" y="150" width="80" height="30"/><XCUIElementTypeButton type="XCUIElementTypeButton" label="Close" x="10" y="200" width="80" height="30"/></App>"#
@@ -1188,7 +1117,6 @@ async fn p1a_wda_scroll_target_ignores_unrelated_duplicates_with_one_refresh() {
 async fn p1a_wda_refresh_drift_waits_within_remaining_budget() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let source = |label: &str, y| {
         format!(
             r#"<App><XCUIElementTypeButton type="XCUIElementTypeButton" name="target" label="{label}" x="10" y="{y}" width="80" height="30"/></App>"#
@@ -1225,7 +1153,6 @@ async fn p1b_text_errors_have_no_contact_quarantine_and_connect_is_not_sent() {
         let connect = matches!(reply, Reply::Fail(std::io::ErrorKind::NotConnected));
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         text_field(&w, "TextField", json!("hello"));
         w.on("POST", "/wda/keys", reply);
         let r =
@@ -1246,7 +1173,6 @@ async fn p1b_automatic_settle_uses_mjpeg_or_immediately_reports_no_cheap_evidenc
     for cheap in [false, true] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         e.client.capture_policy(cheap, false);
         if cheap {
             let img = image::RgbImage::from_pixel(130, 280, image::Rgb([12, 34, 56]));
@@ -1267,7 +1193,6 @@ async fn p1b_automatic_settle_uses_mjpeg_or_immediately_reports_no_cheap_evidenc
 async fn p1b_append_caches_geometry_and_rotation_unsupported_is_optional() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     text_field(&w, "TextField", json!("hello"));
     w.on("GET", "/rotation", Reply::Json(404, json!({"value":{"error":"unknown command"}})));
     let screens = w.count("GET", "/wda/screen");
@@ -1281,7 +1206,6 @@ async fn p1b_append_caches_geometry_and_rotation_unsupported_is_optional() {
 async fn p1b_keyboard_focus_can_arrive_after_the_tap() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     text_field(&w, "TextField", json!("hello"));
     w.once("GET", "/element/active", Reply::value(Value::Null));
     let r = run(&mut e, Request::TypeText { text: "hello".into(), submit: false }).await;
@@ -1291,27 +1215,24 @@ async fn p1b_keyboard_focus_can_arrive_after_the_tap() {
 
 #[tokio::test(start_paused = true)]
 async fn p1b_unknown_home_and_lock_never_try_another_mechanism() {
-    for enabled in [false, true] {
-        for button in ["home", "lock"] {
-            let w = wda();
-            let mut e = ready(&w).await;
-            e.set_execution_core_enabled(enabled);
-            w.on("GET", "/alert/text", Reply::value(Value::Null));
-            w.on("POST", "/wda/pressButton", Reply::timeout());
-            w.on("POST", "/wda/performIoHidEvent", Reply::timeout());
-            w.on("POST", "/wda/lock", Reply::timeout());
-            let r = run(&mut e, Request::PressButton { button: button.into() }).await;
-            let v = serde_json::to_value(r).unwrap();
-            assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
-            let writes = w
-                .requests()
-                .iter()
-                .filter(|(m, p)| {
-                    m == "POST" && (p.contains("pressButton") || p.contains("performIoHidEvent") || p == "/wda/lock")
-                })
-                .count();
-            assert_eq!(writes, 1, "{button}: {v}");
-        }
+    for button in ["home", "lock"] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        w.on("GET", "/alert/text", Reply::value(Value::Null));
+        w.on("POST", "/wda/pressButton", Reply::timeout());
+        w.on("POST", "/wda/performIoHidEvent", Reply::timeout());
+        w.on("POST", "/wda/lock", Reply::timeout());
+        let r = run(&mut e, Request::PressButton { button: button.into() }).await;
+        let v = serde_json::to_value(r).unwrap();
+        assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
+        let writes = w
+            .requests()
+            .iter()
+            .filter(|(m, p)| {
+                m == "POST" && (p.contains("pressButton") || p.contains("performIoHidEvent") || p == "/wda/lock")
+            })
+            .count();
+        assert_eq!(writes, 1, "{button}: {v}");
     }
 }
 
@@ -1319,7 +1240,6 @@ async fn p1b_unknown_home_and_lock_never_try_another_mechanism() {
 async fn p1b_replace_uses_shared_verification_and_redacts_mismatch() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     text_field(&w, "TextField", json!("private-readback"));
     w.on("GET", "/element/F/attribute/value", Reply::value(json!("private-old")));
     w.on("POST", "/element/F/clear", Reply::value(Value::Null));
@@ -1337,7 +1257,6 @@ async fn p1b_kind_only_taps_unlabelled_text_field_with_or_without_scroll() {
     for scroll in [None, Some(ictl_protocol::ScrollSearch { down: true, max: 1 })] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         w.on("GET", "/source", Reply::value(json!(xml(&[("TextField", "", 50)]).replace("name=\"fixture-id:\"", ""))));
         let r = run(
             &mut e,
@@ -1359,7 +1278,6 @@ async fn p1b_missing_mjpeg_source_stops_without_png_or_polling() {
     let w = wda();
     w.set_jpeg(Some(Err(std::io::ErrorKind::NotConnected)));
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let at = ictl_rt::time::Instant::now();
     let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await).unwrap();
     assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence", "{r}");
@@ -1371,7 +1289,6 @@ async fn p1b_missing_mjpeg_source_stops_without_png_or_polling() {
 async fn p1b_wda_gesture_connect_failure_has_no_unknown_contact() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     w.on("POST", "/actions", Reply::unavailable());
     let r = run(
         &mut e,
@@ -1392,7 +1309,6 @@ async fn p1b_wda_gesture_connect_failure_has_no_unknown_contact() {
 async fn p1b_wda_reconcile_resets_both_contact_and_local_fence() {
     let w = wda();
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     e.core.release_unknown = true;
     let lease = e.fence.lease(Owner::Actor).unwrap();
     e.fence
@@ -1407,32 +1323,29 @@ async fn p1b_wda_reconcile_resets_both_contact_and_local_fence() {
 
 #[tokio::test(start_paused = true)]
 async fn p1b_wda_lock_500_rechecks_state_without_second_power_press() {
-    for enabled in [false, true] {
-        for locked in [false, true] {
-            let w = wda();
-            let mut e = ready(&w).await;
-            e.set_execution_core_enabled(enabled);
-            e.lock_via_wda = true;
-            w.on("GET", "/alert/text", Reply::value(Value::Null));
-            w.on("GET", "/wda/locked", Reply::value(json!(locked)));
-            w.once("GET", "/wda/locked", Reply::value(json!(false)));
-            w.on(
-                "POST",
-                "/wda/lock",
-                Reply::Json(500, json!({"value": {"error": "unknown error", "message": "lock timed out"}})),
-            );
-            let before = w.count("GET", "/wda/locked");
-            let r = run(&mut e, Request::PressButton { button: "lock".into() }).await;
-            let v = serde_json::to_value(&r).unwrap();
-            assert_eq!(w.count("POST", "/wda/lock"), 1, "{v}");
-            assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 0, "{v}");
-            assert_eq!(w.count("POST", "/wda/pressButton"), 0, "{v}");
-            assert_eq!(w.count("GET", "/wda/locked") - before, 2, "must verify after HTTP 500: {v}");
-            if locked {
-                assert!(matches!(r, Response::Text { .. }), "{v}");
-            } else {
-                assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
-            }
+    for locked in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.lock_via_wda = true;
+        w.on("GET", "/alert/text", Reply::value(Value::Null));
+        w.on("GET", "/wda/locked", Reply::value(json!(locked)));
+        w.once("GET", "/wda/locked", Reply::value(json!(false)));
+        w.on(
+            "POST",
+            "/wda/lock",
+            Reply::Json(500, json!({"value": {"error": "unknown error", "message": "lock timed out"}})),
+        );
+        let before = w.count("GET", "/wda/locked");
+        let r = run(&mut e, Request::PressButton { button: "lock".into() }).await;
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(w.count("POST", "/wda/lock"), 1, "{v}");
+        assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 0, "{v}");
+        assert_eq!(w.count("POST", "/wda/pressButton"), 0, "{v}");
+        assert_eq!(w.count("GET", "/wda/locked") - before, 2, "must verify after HTTP 500: {v}");
+        if locked {
+            assert!(matches!(r, Response::Text { .. }), "{v}");
+        } else {
+            assert_eq!(v["failure"]["delivery"], "unknown", "{v}");
         }
     }
 }
@@ -1447,7 +1360,6 @@ async fn settle_cached_text_matches_evidence_scope() {
     ] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         let tree = e.client.tree().await.unwrap();
         e.core.stopped = Some((
             ictl_rt::Instant::now(),
@@ -1467,50 +1379,10 @@ async fn settle_cached_text_matches_evidence_scope() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wait_http_sequences_do_not_repeat_foreground_or_cover_reads() {
-    for disappeared in [false, true] {
-        let mut sequences = Vec::new();
-        for enabled in [false, true] {
-            let w = wda();
-            let mut e = ready(&w).await;
-            e.set_execution_core_enabled(enabled);
-            // Real /source uses AppiumAUT around its Application, not a bare app root.
-            w.on(
-                "GET",
-                "/source",
-                Reply::value(json!(format!(
-                    "<AppiumAUT>{}</AppiumAUT>",
-                    xml(&[("Button", "Wi-Fi", 50), ("Button", "Bluetooth", 100)])
-                        .replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "")
-                ))),
-            );
-            // Warm geometry, detection point and lock trust, as in the hot-device baseline.
-            run(&mut e, Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false })
-                .await;
-            e.client.begin_polling().await.unwrap();
-            e.client.end_polling().await;
-            let before = w.requests().len();
-            let req = if disappeared {
-                Request::WaitForDisappearance { text: "absent".into(), timeout_ms: 1000, selector: Default::default() }
-            } else {
-                Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: Default::default() }
-            };
-            let r = run(&mut e, req).await;
-            assert!(matches!(r, Response::Text { .. }), "{r:?}");
-            sequences.push(w.requests()[before..].to_vec());
-        }
-        eprintln!("disappeared={disappeared}: legacy={:?}, core={:?}", sequences[0], sequences[1]);
-        // Disappearance may add at most one lightweight lock request; Complete/nonempty/cover checks remain.
-        assert!(sequences[1].len() <= sequences[0].len() + usize::from(disappeared));
-    }
-}
-
-#[tokio::test(start_paused = true)]
 async fn explicit_settle_prefers_one_mjpeg_connection_over_png() {
     let w = wda();
     w.set_jpeg(Some(Ok(base64::engine::general_purpose::STANDARD.decode(png(2, 2)).unwrap())));
     let mut e = ready(&w).await;
-    e.set_execution_core_enabled(true);
     let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
     assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["scope"], "pixels");
     assert_eq!(w.count("GET", "/screenshot"), 0);
@@ -1626,7 +1498,6 @@ async fn mjpeg_settle_uses_one_stream_and_real_arrival_window() {
         let mut e =
             WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
         assert!(e.prepare().await);
-        e.set_execution_core_enabled(true);
         let start = ictl_rt::Instant::now();
         let r = run(&mut e, Request::Settle { max_ms, automatic }).await;
         let v = serde_json::to_value(&r).unwrap();
@@ -1654,7 +1525,6 @@ async fn mjpeg_settle_cancellation_closes_stream_without_reconnect() {
     let mut e =
         WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
     assert!(e.prepare().await);
-    e.set_execution_core_enabled(true);
     let abort = crate::Abort::new();
     let signal = abort.clone();
     let (r, ()) = tokio::join!(
@@ -1680,7 +1550,6 @@ async fn wait_absence_keeps_complete_nonempty_and_cover_evidence() {
     ] {
         let w = wda();
         let mut e = ready(&w).await;
-        e.set_execution_core_enabled(true);
         w.on("GET", "/source", Reply::value(json!(source)));
         let r = run(
             &mut e,
@@ -1705,7 +1574,6 @@ async fn mjpeg_settle_rejects_pre_action_frames_and_repeated_collection_sequence
         let mut e =
             WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
         assert!(e.prepare().await);
-        e.set_execution_core_enabled(true);
         let r = run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await;
         let v = serde_json::to_value(r).unwrap();
         assert_eq!(v["outcome"]["settle"]["status"], "unverified", "{v}");
@@ -1716,3 +1584,5 @@ async fn mjpeg_settle_rejects_pre_action_frames_and_repeated_collection_sequence
         assert_eq!(transport.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
+
+include!("regression_tests.rs");

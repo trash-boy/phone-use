@@ -78,13 +78,11 @@ impl ServerHandler for McpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let trace = fresh_trace();
-        if !contract::legacy_parser_enabled()
-            && let Err(error) = contract::convert_tool_call(
-                &request.name,
-                &request.arguments.clone().unwrap_or_default(),
-                &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
-            )
-        {
+        if let Err(error) = contract::convert_tool_call(
+            &request.name,
+            &request.arguments.clone().unwrap_or_default(),
+            &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+        ) {
             return Ok(contract_error_result(&error, &trace).into());
         }
         let result = protocol::with_trace(trace.clone(), self.call_tool_scoped(request, context)).await?;
@@ -180,13 +178,11 @@ impl McpServer {
 
     pub(crate) async fn call_tool_inner(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
         let trace = protocol::current_trace().unwrap_or_else(fresh_trace);
-        if !contract::legacy_parser_enabled()
-            && let Err(error) = contract::convert_tool_call(
-                &request.name,
-                &request.arguments.clone().unwrap_or_default(),
-                &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
-            )
-        {
+        if let Err(error) = contract::convert_tool_call(
+            &request.name,
+            &request.arguments.clone().unwrap_or_default(),
+            &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
+        ) {
             return Ok(contract_error_result(&error, &trace).into());
         }
         let result = protocol::with_trace(trace.clone(), self.execute_tool_inner(request)).await?;

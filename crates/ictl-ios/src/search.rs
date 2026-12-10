@@ -3,14 +3,6 @@
 use ictl_device::ScreenSize;
 use ictl_ui::{self as elements, TapPoint, Tree};
 
-/// How long each search swipe takes: a slow one stops with hardly any fling
-pub const SEARCH_SWIPE_SECONDS: f64 = 1.0;
-
-/// Where the match tapped is: its centre and size
-pub fn target_place(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> Option<((i64, i64), (i64, i64))> {
-    elements::find_matching(&tree.elements, sel).get(index).map(|e| (e.center, e.size))
-}
-
 /// Found while scrolling: there is a match, and the one to tap isn't wholly covered. An index past the matches
 /// counts as found too (scrolling on won't make it mean more)
 fn reachable_in(tree: &Tree, matches: &[&elements::Element], index: usize) -> bool {
@@ -18,10 +10,6 @@ fn reachable_in(tree: &Tree, matches: &[&elements::Element], index: usize) -> bo
         Some(e) => !matches!(tree.tap_point(e), TapPoint::Covered { .. }),
         None => !matches.is_empty(),
     }
-}
-
-pub fn reachable(tree: &Tree, sel: elements::Selector<'_>, index: usize) -> bool {
-    reachable_in(tree, &elements::find_matching(&tree.elements, sel), index)
 }
 
 /// A search scrolls on past rows that only contain the text, unless `contains` was asked for
@@ -105,35 +93,6 @@ pub fn target_drift(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn rows(rows: &[(&str, u32)]) -> Tree {
-        let rows: String = rows
-            .iter()
-            .map(|(label, y)| {
-                format!(
-                    r#"<XCUIElementTypeButton type="XCUIElementTypeButton" label="{label}" name="{label}" x="20" y="{y}" width="390" height="52"/>"#
-                )
-            })
-            .collect();
-        let xml = format!(
-            r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932"><XCUIElementTypeWindow type="XCUIElementTypeWindow" x="0" y="0" width="430" height="932">{rows}</XCUIElementTypeWindow></XCUIElementTypeApplication>"#
-        );
-        elements::parse_tree(&xml, ScreenSize { width: 430.0, height: 932.0 })
-    }
-
-    /// A search stops only on an exact match: looking for «App», «Apple账户» contains it but isn't it
-    #[test]
-    fn a_scroll_search_stops_only_on_an_exact_match() {
-        let top = rows(&[("Apple账户、iCloud+等", 200)]);
-        let sel = elements::Selector::text("App");
-        assert!(reachable(&top, sel, 0));
-        assert!(!reachable_exact(&top, sel, 0));
-        let contains = elements::Selector { mode: elements::MatchMode::Contains, ..sel };
-        assert!(reachable_exact(&top, contains, 0), "contains asked for: any match stops");
-        let bottom = rows(&[("钱包与 Apple Pay", 300), ("App", 600)]);
-        assert!(reachable_exact(&bottom, sel, 0));
-        assert_eq!(target_place(&bottom, sel, 0), Some(((215, 626), (390, 52))));
-    }
 
     #[test]
     fn a_search_scroll_is_a_short_vertical_stroke_in_the_middle() {

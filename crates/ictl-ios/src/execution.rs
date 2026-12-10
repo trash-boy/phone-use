@@ -173,7 +173,7 @@ async fn wda_page<T: ictl_wda::http::Transport>(
     Ok(page)
 }
 
-/// These requests own their preparation/readiness budget; the legacy global prepare must not run first.
+/// These requests own their preparation/readiness budget; global prepare must not run first.
 pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
     matches!(
         req,
@@ -188,7 +188,6 @@ pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
 }
 
 pub struct CoreState {
-    pub enabled: bool,
     pub release_unknown: bool,
     stamp: ObservationStamp,
     geometry: Option<(u64, u64)>,
@@ -202,8 +201,6 @@ impl Default for CoreState {
     fn default() -> Self {
         static EPOCH: AtomicU64 = AtomicU64::new(1);
         Self {
-            enabled: cfg!(not(target_arch = "wasm32"))
-                && std::env::var(ictl_protocol::env::IOS_EXECUTION_CORE).as_deref() == Ok("1"),
             release_unknown: false,
             stamp: ObservationStamp { device_epoch: EPOCH.fetch_add(1, Ordering::Relaxed), ..Default::default() },
             geometry: None,
@@ -318,6 +315,11 @@ impl ScrollPage for Page {
             at.checked_sub(1).map(|i| key(&self.tree.elements[i])),
             self.tree.elements.get(at + 1).map(key)
         ))
+    }
+    fn target_geometry(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<[i64; 4]> {
+        let candidates = ranked_elements(&self.tree, text, selector).ok()?;
+        let e = candidates.get(index)?;
+        Some([e.center.0, e.center.1, e.size.0, e.size.1])
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Element> {
         let before = before.map(|p| crate::scroll::visible_page(&p.tree, scan.down)).unwrap_or_default();
@@ -759,12 +761,12 @@ async fn settle_policy<H: Host>(
 
 /// Automatic pixels have a 400ms incremental budget. Preserve the old stopped-list guarantee/cache,
 /// using one fresh tree after visual confirmation or bounded target-at-rest checks otherwise.
-pub(crate) async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String> {
+pub async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String> {
     let status = settle_policy(host, Duration::from_millis(400), SettlePolicy::automatic(), true).await?;
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, host.input().core_cancel(), Duration::from_millis(2500));
     if status.status == ictl_protocol::SettleStatus::Stable {
-        // This is the same necessary list read the legacy swipe performed, available to then/observe.
+        // Keep the confirmed list read available to then/observe.
         if let Ok(page) = host.read_page(false, &cx).await {
             let proof = host.state().settle.expect("settle recorded its evidence");
             host.keep_stopped(page.tree, proof);
@@ -787,7 +789,7 @@ pub(crate) async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String>
         Err(_) => Ok(unconfirmed_scroll_note()),
     }
 }
-pub(crate) fn unconfirmed_scroll_note() -> String {
+pub fn unconfirmed_scroll_note() -> String {
     ictl_l10n::tr!(
         "\n尚未确认列表停止，请观察画面后再操作",
         "\nThe list has not been confirmed at rest; inspect the picture before acting again"
@@ -967,7 +969,7 @@ mod tests {
         }
     }
     #[test]
-    fn scripted_native_ax_matches_legacy_text_and_keeps_snapshot_local_identity() {
+    fn scripted_native_ax_keeps_snapshot_local_identity() {
         let sample = ax_sample(&["Wi-Fi", "Wi-Fi"]);
         let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
         let p = native_page(
@@ -979,10 +981,8 @@ mod tests {
         );
         let snapshot = snapshot(&p, Duration::ZERO);
         let selector = ElementSelector::default();
-        let legacy = ictl_ui::find_shown_matching(&p.tree.elements, observe::ui_selector("Wi-Fi", &selector));
         let ranked = rank_matches(&snapshot, "Wi-Fi", &selector, MatchPurpose::Wait).unwrap();
-        assert_eq!(ranked.indices.len(), legacy.len());
-        assert_eq!(legacy.len(), 2);
+        assert_eq!(ranked.indices.len(), 2);
         assert_ne!(snapshot.nodes[ranked.indices[0]].key, snapshot.nodes[ranked.indices[1]].key);
         assert_eq!(snapshot.nodes[ranked.indices[0]].raw_type, "XCUIElementTypeButton");
         assert_eq!(

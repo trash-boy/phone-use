@@ -16,7 +16,6 @@ mod backend;
 mod screen;
 #[cfg(test)]
 mod tests;
-mod text;
 pub mod text_core;
 
 use ictl_execution_core::{
@@ -84,13 +83,6 @@ const HEALTH_EVERY: Duration = Duration::from_secs(2);
 /// While not ready, WDA is looked for this often (the passcode entered, the runner launched)
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 
-/// The last swipe's read of the list as it stopped: the next look at the screen starts from it
-struct Swiped {
-    at: Instant,
-    tree: Tree,
-    still: bool,
-}
-
 pub type RestartWda = Box<dyn Fn() -> crate::LocalFuture<'static, std::result::Result<(), String>>>;
 
 pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
@@ -116,8 +108,6 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     screen: Option<ScreenSize>,
     cache: Option<(Instant, Tree)>,
     look: crate::look::Look,
-    acted_at: Option<Instant>,
-    swiped: Option<Swiped>,
     apps: HashMap<bool, Vec<AppInfo>>,
     /// The phone was last known unlocked: checked, or touched since (a touch keeps it from locking by itself)
     unlocked_at: Option<Instant>,
@@ -200,10 +190,6 @@ impl WdaExecutor<DeviceTransport> {
 }
 
 impl<T: Transport + Clone + 'static> WdaExecutor<T> {
-    /// Switch only while idle; the browser snapshots its localStorage flag when connecting.
-    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
-        self.core.enabled = enabled;
-    }
     /// An executor on any transport to WDA (a test's fake, another host's). `device`: for the app list and the
     /// passcode prompt; without it those say they can't. Starts `preparing`: call [`Self::prepare`] or
     /// [`Self::wait_ready`]
@@ -237,8 +223,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             screen: None,
             cache: None,
             look: crate::look::Look::default(),
-            acted_at: None,
-            swiped: None,
             apps: HashMap::new(),
             unlocked_at: None,
             lock_checked_at: None,
@@ -273,7 +257,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         }
         self.core.reconcile_input();
         self.cache = None;
-        self.swiped = None;
         self.look = Default::default();
         true
     }
@@ -291,7 +274,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             self.core.invalidate();
             self.client.invalidate_session();
             self.cache = None;
-            self.swiped = None;
             self.look = crate::look::Look::default();
             self.screen = None;
             self.unlocked_at = None;
@@ -678,7 +660,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             ))
             .with_failure(Delivery::NotSent, FailureStage::Connect);
         }
-        let budgeted = self.core.enabled && crate::execution::owns_budget(&req);
+        let budgeted = crate::execution::owns_budget(&req);
         if !matches!(req, Request::Status) && self.state != State::Ready && !budgeted && !self.prepare().await {
             let State::Error(_, e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("WDA 还没准备好:{e}", "WDA isn't ready: {e}");
@@ -704,9 +686,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
             self.core.stopped = None;
-            self.look.start_action(&req);
-            self.acted_at = Some(Instant::now());
-            self.swiped = None;
+            self.look.settled_frame = None;
         }
         // another app in front can be turned otherwise (a landscape game): an iPhone's MJPEG frame stays portrait
         // whatever the interface does, so only WDA's answer tells, and the next look at the screen asks it. Gestures
@@ -731,7 +711,6 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
             self.core.invalidate();
             self.cache = None;
-            self.swiped = None;
             self.look = crate::look::Look::default();
         }
         // a gesture the phone took resets its auto-lock: it is still unlocked (a button may have locked it)
@@ -741,11 +720,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         if switches_app {
             self.client.forget_orientation();
         }
-        if acted {
-            self.look.end_action();
-            if !keeps_cache {
-                self.cache = None;
-            }
+        if acted && !keeps_cache {
+            self.cache = None;
         }
         if let Some(why) = self.client.stall_reason() {
             self.lost(
@@ -860,39 +836,21 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }),
             Request::Tap { x, y, count } => self.tap(x, y, count).await,
             Request::TapSequence { points } => self.tap_sequence(&points).await,
-            Request::TapElement { ref text, index, max_age_ms, scroll, ref selector } => {
-                let target = crate::actions::TapTarget {
-                    text,
-                    index,
-                    max_age: Duration::from_millis(max_age_ms),
-                    scroll,
-                    selector,
-                };
+            Request::TapElement { ref text, index, scroll, ref selector, .. } => {
+                let target = crate::actions::TapTarget { text, index, scroll, selector };
                 self.tap_element(target).await.map(|(t, missed)| {
                     outcome.tapped_nothing = missed;
-                    if missed {
-                        self.look.before_action = None;
-                    }
                     t
                 })
             }
             Request::LongPress { x, y, seconds } => self.long_press(x, y, seconds).await,
             Request::Swipe { from, to, seconds, hold } => self.swipe(from, to, seconds, hold, meta.watched).await,
             Request::TypeText { text, submit } => {
-                if self.core.enabled {
-                    return text_core::execute(self, &text, submit).await;
-                }
-                outcome.field_verified = (!text.is_empty()).then_some(false);
-                self.type_text(&text, submit, &mut outcome.field_verified).await
+                return text_core::execute(self, &text, submit).await;
             }
-            Request::ReplaceText { text, submit } if self.core.enabled => {
+            Request::ReplaceText { text, submit } => {
                 return text_core::replace(self, &text, submit).await;
             }
-            Request::ReplaceText { text, submit } => self.replace_text(&text, submit).await.map(|(t, delivery)| {
-                outcome.delivery = Some(delivery);
-                outcome.field_verified = Some(true);
-                t
-            }),
             Request::PressButton { button } => self.press_button(&button, meta.watched).await.map(|(t, alert)| {
                 outcome.alert_reported = alert;
                 t
@@ -915,7 +873,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 t
             }),
             Request::Settle { max_ms, automatic } => {
-                if self.core.enabled && automatic {
+                if automatic {
                     crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
                 } else {
                     self.settle(Duration::from_millis(max_ms)).await

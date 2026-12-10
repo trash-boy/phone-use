@@ -8,7 +8,7 @@ pub enum Step {
 }
 
 /// 检查并转换批量步骤（一步都不执行就先把参数错误全挡掉）
-pub(crate) fn legacy_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
+pub(crate) fn contract_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
     let steps = args
         .get("steps")
         .and_then(Value::as_array)
@@ -54,7 +54,7 @@ pub(crate) fn legacy_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>,
                 .and_then(|()| {
                     let mut args = obj.clone();
                     args.remove("tool");
-                    legacy_to_request(tool, &args)
+                    to_request(tool, &args)
                 })
                 .map_err(|e| ictl_l10n::trf!("第 {n} 步({tool}):{e}", "step {n} ({tool}): {e}"))?
             {
@@ -96,13 +96,8 @@ pub(crate) fn legacy_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>,
     Ok(vec![Step::Request { tool: "iphone_tap".into(), req: Request::TapSequence { points } }])
 }
 
-/// All callers use the same catalog and bounds; the legacy parser is retained for rollback.
+/// All callers use the shared contract catalog and bounds.
 pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
-    if contract::legacy_parser_enabled() {
-        check_args("iphone_batch", args, &[], true)?;
-        parse_then(args)?;
-        return legacy_batch_steps(args);
-    }
     match contract::convert_tool_call(
         "iphone_batch",
         args,

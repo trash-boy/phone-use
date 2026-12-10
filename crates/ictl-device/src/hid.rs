@@ -362,6 +362,45 @@ impl HidSession {
         limit(ictl_l10n::text!("HID 输入", "HID typing"), d, self.send_keys(keys)).await
     }
 
+    /// ASCII fallback with cancellation checks and independently bounded releases for every possible Down.
+    pub async fn type_ascii_checked(&mut self, text: &str, mut check: impl FnMut() -> Result<()>) -> Result<()> {
+        let keys = text
+            .chars()
+            .map(|c| ascii_to_usage(c).ok_or_else(|| DeviceError::InvalidInput("Unsupported ASCII key".into())))
+            .collect::<Result<Vec<_>>>()?;
+        for (key, shift) in keys {
+            check()?;
+            ictl_execution_core::control::input_boundary()?;
+            let down = limit("ASCII key Down", Duration::from_secs(2), async {
+                if shift {
+                    check()?;
+                    ictl_execution_core::control::input_boundary()?;
+                    self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Down).await?;
+                }
+                check()?;
+                ictl_execution_core::control::input_boundary()?;
+                self.indigo.send_keyboard(key, ButtonState::Down).await?;
+                Ok(())
+            })
+            .await;
+            let up = limit("Release ASCII key", Duration::from_millis(500), async {
+                Ok(self.indigo.send_keyboard(key, ButtonState::Up).await?)
+            })
+            .await;
+            let shift_up = if shift {
+                limit("Release ASCII Shift", Duration::from_millis(500), async {
+                    Ok(self.indigo.send_keyboard(KEY_LEFT_SHIFT, ButtonState::Up).await?)
+                })
+                .await
+            } else {
+                Ok(())
+            };
+            down.and(up).and(shift_up)?;
+            ictl_rt::time::sleep(Duration::from_millis(12)).await;
+        }
+        Ok(())
+    }
+
     /// 按 Cmd-V（硬件键盘的粘贴）：按住 Cmd，按一下 V，松开 Cmd。手机不确认收到，粘没粘上只能看屏幕
     /// （iPhone16,2 / iOS 27.2.1 实测会触发粘贴，见 [`crate::Tunnel::paste_text`]）
     pub async fn paste_shortcut(&mut self) -> Result<()> {
@@ -663,6 +702,74 @@ mod p1a_contact_tests {
             assert_eq!(report.release, ContactRelease::NotNeeded);
             assert!(backend.hid.contact.is_none());
             assert_eq!(backend.releases, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ascii_release_tests {
+    use super::*;
+    use idevice::xpc::{XPCMessage, XPCObject};
+    use tokio::io::AsyncReadExt;
+    #[tokio::test]
+    async fn core_ascii_cancelled_after_shift_down_releases_both_keys_without_sending_the_next_character() {
+        for stop in [0, 1, 3, usize::MAX] {
+            let (wire, _peer) = tokio::io::duplex(65536);
+            let (keys, mut peer) = tokio::io::duplex(65536);
+            let mut hid = HidSession {
+                screen: ScreenSize { width: 430., height: 932. },
+                rotation: Rotation::Portrait,
+                contact: None,
+                stream: None,
+                max_bitrate: 0,
+                touch: UniversalHidServiceClient::new(
+                    idevice::xpc::RemoteXpcClient::new(Box::new(wire) as Box<dyn ReadWrite>).await.unwrap(),
+                ),
+                indigo: IndigoHidClient::new(
+                    idevice::xpc::RemoteXpcClient::new(Box::new(keys) as Box<dyn ReadWrite>).await.unwrap(),
+                ),
+            };
+            let mut calls = 0;
+            let typing = hid.type_ascii_checked("Ab", || {
+                calls += 1;
+                if calls == stop { Err(DeviceError::InvalidInput("cancelled".into())) } else { Ok(()) }
+            });
+            let r = if stop == 0 {
+                ictl_execution_core::control::InputScope::read_only().run(typing).await
+            } else {
+                typing.await
+            };
+            assert_eq!(r.is_ok(), stop == usize::MAX);
+            drop(hid);
+            let mut bytes = vec![];
+            peer.read_to_end(&mut bytes).await.unwrap();
+            let mut rest = &bytes[b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".len()..];
+            let mut events = vec![];
+            while !rest.is_empty() {
+                assert!(rest.len() >= 9);
+                let length = u32::from_be_bytes([0, rest[0], rest[1], rest[2]]) as usize;
+                let used = length + 9;
+                assert!(rest.len() >= used);
+                assert_eq!(rest[3], 0, "HID sends HTTP/2 DATA frames");
+                {
+                    let msg = XPCMessage::decode(&rest[9..used]).unwrap();
+                    let Some(XPCObject::Dictionary(msg)) = msg.message else { panic!() };
+                    let XPCObject::Dictionary(payload) = &msg["payload"] else { panic!() };
+                    let (XPCObject::UInt64(key), XPCObject::UInt64(state)) = (&payload["usageCode"], &payload["state"])
+                    else {
+                        panic!()
+                    };
+                    events.push((*key, *state));
+                }
+                rest = &rest[used..];
+            }
+            let expected = match stop {
+                0 => vec![],
+                1 => vec![],
+                3 => vec![(KEY_LEFT_SHIFT, 1), (4, 2), (KEY_LEFT_SHIFT, 2)],
+                _ => vec![(KEY_LEFT_SHIFT, 1), (4, 1), (4, 2), (KEY_LEFT_SHIFT, 2), (5, 1), (5, 2)],
+            };
+            assert_eq!(events, expected, "every possible Down must have completed cleanup before returning");
         }
     }
 }

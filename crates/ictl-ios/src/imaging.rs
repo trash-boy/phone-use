@@ -1,11 +1,9 @@
-//! Screenshot plans and picture fingerprints on the host's [`crate::ImageCodec`] bitmaps. The geometry, captions and
-//! fingerprint comparisons are [`ictl_look::imaging`] (shared with the daemon); what is the browser's own is the
-//! JPEG quality and the [`Bitmap`] type.
+//! Screenshot plans and JPEG quality on the host codec bitmaps; shared geometry and captions use `ictl_look::imaging`.
 
 use ictl_device::ScreenSize;
 use ictl_protocol::ImageGeometry;
 
-use crate::codec::{Bitmap, Crop};
+use crate::codec::Crop;
 
 pub use ictl_look::imaging::{fits_screen, fmt_g};
 
@@ -48,15 +46,9 @@ pub fn plan_region(
     Ok(ShotPlan::of(ictl_look::imaging::plan_region(img_w, img_h, screen, rect, via)?, REGION_QUALITY))
 }
 
-/// The fingerprint of a decoded picture
-pub fn thumbnail(b: &Bitmap) -> Vec<u8> {
-    ictl_look::imaging::thumbnail_rgba(b.width, b.height, &b.rgba)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ictl_look::imaging::{THUMB_H, THUMB_W};
 
     const SCREEN: ScreenSize = ScreenSize { width: 430.0, height: 932.0 };
 
@@ -67,14 +59,5 @@ mod tests {
         let small = plan_region(1290, 2796, SCREEN, (10.0, 20.0, 50.0, 40.0), "x").unwrap();
         assert_eq!((small.crop, small.quality), (Crop { x: 30, y: 60, width: 150, height: 120 }, 85));
         assert!(plan_region(1290, 2796, SCREEN, (500.0, 0.0, 10.0, 10.0), "x").is_err());
-    }
-
-    #[test]
-    fn bitmaps_are_fingerprinted() {
-        let white = Bitmap { width: 96, height: 208, rgba: vec![255; 96 * 208 * 4] };
-        let t = thumbnail(&white);
-        assert_eq!(t.len(), (THUMB_W * THUMB_H) as usize);
-        assert!(t.iter().all(|&p| p == 255));
-        assert!(thumbnail(&Bitmap { width: 0, height: 0, rgba: vec![] }).is_empty());
     }
 }

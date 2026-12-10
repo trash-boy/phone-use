@@ -291,18 +291,11 @@ fn cross_field_and_legacy_unknown_parameter_diagnostics_remain_safe() {
 // Frozen rows from legacy protocol::tool_to_request and gateway's device-scope/blocked-tool guards.
 // Both actual gateway entry parsers consume the same fixture in their socket-free unit tests.
 #[test]
-#[allow(deprecated)]
-fn remote_must_reject_legacy_boundary_table() {
+fn remote_must_reject_denied_boundary_table() {
     let rows: Vec<Value> = serde_json::from_str(include_str!("fixtures/remote-denied.json")).unwrap();
     for row in rows {
         let tool = row["tool"].as_str().unwrap();
         let args = row["args"].as_object().unwrap();
-        let legacy = ictl_protocol::tool_to_request(tool, args, ArgPolicy::Strict);
-        if row["legacy"] == "gateway_device_scope" {
-            assert!(legacy.is_ok(), "old parser delegates selection scope to gateway");
-        } else {
-            assert!(legacy.is_err(), "{}: legacy parser unexpectedly accepts", row["label"]);
-        }
         for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
             let cx = ParseContext::new(mode, TrustPolicy::Remote);
             let error = convert_tool_call(tool, args, &cx).expect_err(row["label"].as_str().unwrap());
@@ -325,13 +318,11 @@ fn remote_must_reject_legacy_boundary_table() {
 }
 
 #[test]
-#[allow(deprecated)]
-fn strict_optional_nulls_keep_legacy_defaults_but_required_nulls_name_the_field() {
+fn strict_optional_nulls_keep_contract_defaults_but_required_nulls_name_the_field() {
     let swipe = json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null,"hold":null});
-    let old = ictl_protocol::tool_to_request("iphone_swipe", swipe.as_object().unwrap(), ArgPolicy::Strict).unwrap();
     assert_eq!(
         parse("iphone_swipe", swipe, ArgPolicy::Strict, TrustPolicy::Remote).unwrap().into_plain_request().unwrap(),
-        old
+        ictl_protocol::Request::Swipe { from: (1., 2.), to: (3., 4.), seconds: 0.3, hold: 0. }
     );
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
         assert_eq!(

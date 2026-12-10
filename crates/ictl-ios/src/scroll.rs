@@ -1,29 +1,6 @@
-//! Collecting a list's rows as it scrolls (`iphone_scroll_collect`), the pure parts: as the daemon's
-//! `tools/scroll.rs`.
+//! Row geometry and identity adaptation for shared scroll collection.
 
-use ictl_protocol::ScrollStop;
 use ictl_ui::{Element, TapPoint, Tree};
-
-use ictl_look::settle::STILL_TOLERANCE;
-
-/// A truncated read can omit the rows that moved. Only two complete, populated reads can show the end.
-pub fn unchanged_viewport(before: &Tree, after: &Tree) -> bool {
-    !before.incomplete && !after.incomplete && !after.elements.is_empty() && after.close_to(before, STILL_TOLERANCE)
-}
-
-pub fn stop_reason(found: bool, row_limit: bool, end: bool, scroll_limit: bool) -> Option<ScrollStop> {
-    if found {
-        Some(ScrollStop::Found)
-    } else if row_limit {
-        Some(ScrollStop::Limit)
-    } else if end {
-        Some(ScrollStop::End)
-    } else if scroll_limit {
-        Some(ScrollStop::MaxScrolls)
-    } else {
-        None
-    }
-}
 
 /// The visible elements in travel order: row by row, each row left to right
 pub fn visible_page(tree: &Tree, down: bool) -> Vec<&Element> {
@@ -69,36 +46,32 @@ fn key(e: &Element) -> (&str, &str, &str, &str) {
     (&e.kind, &e.name, &e.label, &e.value)
 }
 
-/// How many elements may lie between the overlap of two viewports and the ends it is looked for at ([`new_rows`])
-const SKIP: usize = 3;
-
-/// Only a scroll area's content moves with a swipe. Bars and the rest (a navigation bar and the search field in it, the
-/// list's own container, a dimming overlay) stay or change on their own anywhere in travel order: an iPad sidebar's
-/// rows pass under its search field, so the viewports' rows didn't line up. The rows are matched without them, and
-/// they're new only when the previous viewport had nothing like them. A tree read natively has no scroll areas: it's
-/// matched whole
-pub fn new_rows<'a>(before: &[&Element], page: &[&'a Element]) -> Vec<&'a Element> {
-    if !page.iter().any(|e| e.in_scroll()) {
-        return overlap_rows(before, page);
+/// Shared identity policy for scroll collection.
+pub fn new_rows_core<'a>(
+    before: &[&Element],
+    page: &[&'a Element],
+) -> Result<Vec<&'a Element>, ictl_execution_core::context::ExecutionError> {
+    if page.iter().any(|e| e.in_scroll()) {
+        let rows = overlap_rows_core(
+            &before.iter().copied().filter(|e| e.in_scroll()).collect::<Vec<_>>(),
+            &page.iter().copied().filter(|e| e.in_scroll()).collect::<Vec<_>>(),
+        )?;
+        return Ok(page
+            .iter()
+            .copied()
+            .filter(|e| {
+                if e.in_scroll() {
+                    rows.iter().any(|row| std::ptr::eq(*row, *e))
+                } else {
+                    !before.iter().any(|old| key(old) == key(e))
+                }
+            })
+            .collect());
     }
-    let rows = overlap_rows(
-        &before.iter().copied().filter(|e| e.in_scroll()).collect::<Vec<_>>(),
-        &page.iter().copied().filter(|e| e.in_scroll()).collect::<Vec<_>>(),
-    );
-    page.iter()
-        .copied()
-        .filter(|e| {
-            if e.in_scroll() {
-                rows.iter().any(|r| std::ptr::eq(*r, *e))
-            } else {
-                !before.iter().any(|b| key(b) == key(e))
-            }
-        })
-        .collect()
+    overlap_rows_core(before, page)
 }
 
-/// Opt-in identity policy; legacy collection keeps its historical overlap behavior.
-pub fn new_rows_core<'a>(
+fn overlap_rows_core<'a>(
     before: &[&Element],
     page: &[&'a Element],
 ) -> Result<Vec<&'a Element>, ictl_execution_core::context::ExecutionError> {
@@ -122,52 +95,36 @@ pub fn new_rows_core<'a>(
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|pair| fixed(*pair)).count();
     let old = &old[head..old.len() - tail];
     let new = &new[head..new.len() - tail];
-    let shared = overlap(&nodes(old), &nodes(new))?;
-    Ok(new[shared..].to_vec())
-}
-
-/// Fixed headers and footers recur at the same location. After removing those, consecutive viewports
-/// share a suffix/prefix in travel order. Comparing sequences preserves identical labels in distinct rows.
-fn overlap_rows<'a>(before: &[&Element], page: &[&'a Element]) -> Vec<&'a Element> {
-    let (before, page) = without_still_column(before, page);
-    let fixed = |(a, b): (&&Element, &&Element)| key(a) == key(b) && a.center == b.center;
-    let head = before.iter().zip(&page).take_while(|pair| fixed(*pair)).count();
-    let (before, page) = (&before[head..], &page[head..]);
-    let tail = before.iter().rev().zip(page.iter().rev()).take_while(|pair| fixed(*pair)).count();
-    let (before, page) = (&before[..before.len() - tail], &page[..page.len() - tail]);
-    // The longest run of the previous viewport's end at the start of this one. A few elements may lie outside it: a
-    // large title collapses into the navigation bar as a list moves (Settings, iOS 27), so the next viewport starts
-    // with the title; scrolling back up to the top, the previous viewport ends with it
-    let mut best = (0, 0, 0); // the overlap, skipped at the end of `before`, skipped at the start of `page`
-    for j in 0..=SKIP.min(before.len()) {
-        let b = &before[..before.len() - j];
-        for k in 0..=SKIP.min(page.len()) {
-            let p = &page[k..];
-            let n = (1..=b.len().min(p.len()))
-                .rev()
-                .find(|&n| b[b.len() - n..].iter().zip(&p[..n]).all(|(x, y)| key(x) == key(y)))
-                .unwrap_or(0);
-            if n > best.0 {
-                best = (n, j, k);
+    // Collapsing titles can sit immediately outside the overlap. Only unique edges may be skipped;
+    // truncating repeated rows must never manufacture the identity evidence that overlap requires.
+    let unique = |e: &Element, rows: &[&Element]| rows.iter().filter(|row| key(row) == key(e)).count() == 1;
+    let mut best = (0, 0, 0);
+    let mut ambiguous = None;
+    for j in 0..=3.min(old.len()) {
+        if old[old.len() - j..].iter().any(|e| !unique(e, old)) {
+            continue;
+        }
+        for k in 0..=3.min(new.len()) {
+            if new[..k].iter().any(|e| !unique(e, new)) {
+                continue;
+            }
+            match overlap(&nodes(&old[..old.len() - j]), &nodes(&new[k..])) {
+                Ok(n) if n > best.0 => best = (n, j, k),
+                Err(e) => ambiguous = Some(e),
+                _ => {}
             }
         }
     }
-    let (n, j, k) = best;
-    if n == 0 {
-        return page.to_vec();
-    }
-    // skipped at the start of this viewport, above the overlap: new only if the previous one had nothing like it
-    let lead = page[..k].iter().copied().filter(|e| !before.iter().any(|b| key(b) == key(e)));
-    // skipped at the end of the previous viewport: the same element moved (the title), not a new one, when it turns up
-    let mut moved: Vec<_> = before[before.len() - j..].iter().map(|e| key(e)).collect();
-    let rest = page[k + n..].iter().copied().filter(|e| match moved.iter().position(|m| *m == key(e)) {
-        Some(i) => {
-            moved.swap_remove(i);
-            false
+    let (shared, j, k) = best;
+    if shared == 0 {
+        if let Some(e) = ambiguous {
+            return Err(e);
         }
-        None => true,
-    });
-    lead.chain(rest).collect()
+        return Ok(new.to_vec());
+    }
+    let moved = |e: &Element| unique(e, old) && unique(e, new) && old[old.len() - j..].iter().any(|b| key(b) == key(e));
+    let lead = new[..k].iter().copied().filter(|e| !(unique(e, old) && unique(e, new)));
+    Ok(lead.chain(new[k + shared..].iter().copied().filter(|e| !moved(e))).collect())
 }
 
 /// An iPad split view scrolls one column; the other keeps its rows where they were, interleaved with the scrolled
@@ -202,6 +159,9 @@ fn without_still_column<'b, 'a>(before: &[&'b Element], page: &[&'a Element]) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn labels<'a>(rows: &[&'a Element]) -> Vec<&'a str> {
+        rows.iter().map(|e| e.label.as_str()).collect()
+    }
     use ictl_device::ScreenSize;
     use ictl_ui as elements;
 
@@ -214,17 +174,6 @@ mod tests {
         }
         xml += "</App>";
         elements::parse_tree(&xml, ScreenSize { width: 430.0, height: 932.0 })
-    }
-
-    #[test]
-    fn overlap_preserves_separate_rows_in_both_directions_and_skips_fixed_content() {
-        let a = tree(&[("Header", 0), ("A", 100), ("Repeat", 180), ("B", 260), ("Footer", 800)]);
-        let b = tree(&[("Header", 0), ("Repeat", 100), ("B", 180), ("Repeat", 260), ("C", 340), ("Footer", 800)]);
-        let down = new_rows(&visible_page(&a, true), &visible_page(&b, true));
-        assert_eq!(down.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Repeat", "C"]);
-        let up = new_rows(&visible_page(&b, false), &visible_page(&a, false));
-        assert_eq!(up.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["A"]);
-        assert!(new_rows(&visible_page(&a, true), &visible_page(&a, true)).is_empty());
     }
 
     #[test]
@@ -242,7 +191,9 @@ mod tests {
         assert_eq!(labels(&new_rows_core(&visible_page(&a, true), &visible_page(&b, true)).unwrap()), ["Same", "C"]);
     }
 
-    /// Elements as `(type, label, x, y, width)`, 30 high, on a screen of `size`
+    fn collected<'a>(before: &[&Element], page: &[&'a Element]) -> Vec<&'a Element> {
+        new_rows_core(before, page).unwrap()
+    }
     fn screen(size: (f64, f64), items: &[(&str, &str, i64, i64, i64)]) -> Tree {
         let mut xml = String::from("<App>");
         for (kind, label, x, y, w) in items {
@@ -253,16 +204,41 @@ mod tests {
         xml += "</App>";
         elements::parse_tree(&xml, ScreenSize { width: size.0, height: size.1 })
     }
-
-    fn labels<'a>(rows: &[&'a Element]) -> Vec<&'a str> {
-        rows.iter().map(|e| e.label.as_str()).collect()
+    fn split_view(side: &[(String, f64)], pane: &[(String, f64)]) -> Tree {
+        fn el(kind: &str, label: &str, (x, y, w, h): (f64, f64, f64, f64), inner: &str) -> String {
+            format!(
+                r#"<XCUIElementType{kind} type="XCUIElementType{kind}" name="{label}" label="{label}" x="{x}" y="{y}" width="{w}" height="{h}">{inner}</XCUIElementType{kind}>"#
+            )
+        }
+        let side: String = side.iter().map(|(label, y)| el("Button", label, (26.0, *y, 288.0, 50.0), "")).collect();
+        let pane: String = pane
+            .iter()
+            .map(|(label, y)| {
+                let inner = el("Button", label, (362.0, y + 12.0, 97.0, 28.0), "")
+                    + &el("Button", "chevron", (979.0, y + 19.0, 9.0, 13.0), "");
+                el("Cell", label, (346.0, *y, 662.0, 51.0), &inner)
+            })
+            .collect();
+        let search = el("SearchField", "搜索", (26.0, 87.0, 288.0, 38.0), "");
+        let screen = [
+            el("NavigationBar", "设置", (10.0, 32.0, 320.0, 108.0), &search),
+            el("CollectionView", "边栏", (10.0, 32.0, 320.0, 726.0), &side),
+            el("NavigationBar", "通用", (0.0, 32.0, 1024.0, 54.0), ""),
+            el("Table", "", (346.0, 0.0, 678.0, 768.0), &pane),
+        ]
+        .concat();
+        let xml = el("Application", "设置", (0.0, 0.0, 1024.0, 768.0), &screen);
+        elements::parse_tree(&xml, ScreenSize { width: 1024.0, height: 768.0 })
     }
-
-    /// Settings' large title collapses into the navigation bar as the list moves (iPhone 15 Pro Max, iOS 27.2.1): the
-    /// next viewport starts with the title somewhere else, then the rows the previous one ended with. Those were
-    /// collected again (个人热点, 电池, VPN, 通用 and 无障碍 twice); scrolling back up, the title opens out again
+    fn numbered(prefix: &str, ns: std::ops::RangeInclusive<usize>, top: f64, pitch: f64) -> Vec<(String, f64)> {
+        let first = *ns.start();
+        ns.map(|n| (format!("{prefix}{n}"), top + pitch * (n - first) as f64)).collect()
+    }
+    fn described(rows: &[&Element]) -> Vec<String> {
+        rows.iter().map(|e| format!("{} {}", e.kind, e.label)).collect()
+    }
     #[test]
-    fn a_title_collapsing_into_the_navigation_bar_does_not_repeat_the_overlap() {
+    fn core_a_title_collapsing_into_the_navigation_bar_does_not_repeat_the_overlap() {
         let phone = (430.0, 932.0);
         let row = |label, y| ("Button", label, 10, y, 410);
         let top = screen(
@@ -290,14 +266,11 @@ mod tests {
                 ("SearchField", "搜索", 10, 850, 410),
             ],
         );
-        assert_eq!(labels(&new_rows(&visible_page(&top, true), &visible_page(&next, true))), ["G", "H"]);
-        assert_eq!(labels(&new_rows(&visible_page(&next, false), &visible_page(&top, false))), ["C", "B", "A"]);
+        assert_eq!(labels(&collected(&visible_page(&top, true), &visible_page(&next, true))), ["G", "H"]);
+        assert_eq!(labels(&collected(&visible_page(&next, false), &visible_page(&top, false))), ["C", "B", "A"]);
     }
-
-    /// An iPad split view scrolls the column swiped in; the sidebar's rows stay put, interleaved with the moving ones
-    /// in travel order (Settings, iPad mini 5 in landscape: the 150-row limit after two scrolls, everything twice)
     #[test]
-    fn a_column_that_did_not_scroll_is_not_collected_again() {
+    fn core_a_column_that_did_not_scroll_is_not_collected_again() {
         let ipad = (1024.0, 768.0);
         let side =
             |i: i64| ("Button", ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8"][i as usize], 20, 100 + 50 * i, 290);
@@ -315,13 +288,30 @@ mod tests {
         let mut second: Vec<_> = (0..8).map(side).collect();
         second.extend((4..=11).map(|n| pane(n, 50 * (n - 2))));
         let (first, second) = (screen(ipad, &first), screen(ipad, &second));
-        assert_eq!(labels(&new_rows(&visible_page(&first, true), &visible_page(&second, true))), ["R9", "R10", "R11"]);
+        assert_eq!(labels(&collected(&visible_page(&first, true), &visible_page(&second, true))), ["R9", "R10", "R11"]);
         // the sidebar scrolled instead (`x` inside it), the pane stayed
         let mut first: Vec<_> = (1..=8).map(|n| pane(n, 50 + 50 * n)).collect();
         first.extend((0..5).map(|i| ("Button", ["S1", "S2", "S3", "S4", "S5"][i as usize], 20, 100 + 50 * i, 290)));
         let mut second: Vec<_> = (1..=8).map(|n| pane(n, 50 + 50 * n)).collect();
         second.extend((0..5).map(|i| ("Button", ["S3", "S4", "S5", "S6", "S7"][i as usize], 20, 100 + 50 * i, 290)));
         let (first, second) = (screen(ipad, &first), screen(ipad, &second));
-        assert_eq!(labels(&new_rows(&visible_page(&first, true), &visible_page(&second, true))), ["S6", "S7"]);
+        assert_eq!(labels(&collected(&visible_page(&first, true), &visible_page(&second, true))), ["S6", "S7"]);
+    }
+    #[test]
+    fn core_rows_are_matched_in_the_scroll_area_one_row_at_a_time() {
+        // swiped in the middle: the detail pane moves 251 points, the sidebar stays
+        let side = numbered("S", 1..=12, 140.0, 50.0);
+        let first = split_view(&side, &numbered("R", 1..=9, 297.0, 51.0));
+        let second = split_view(&side, &numbered("R", 1..=14, 46.0, 51.0));
+        let want: Vec<_> =
+            (10..=14).flat_map(|n| [format!("Button R{n}"), format!("Cell R{n}"), "Button chevron".into()]).collect();
+        assert_eq!(described(&collected(&visible_page(&first, true), &visible_page(&second, true))), want);
+        assert!(collected(&visible_page(&second, false), &visible_page(&first, false)).is_empty());
+        // swiped in the sidebar (`x` inside it): its rows move 253 points, two of them above its search field
+        let pane = numbered("R", 1..=9, 297.0, 51.0);
+        let first = split_view(&numbered("S", 1..=12, 140.0, 50.0), &pane);
+        let second = split_view(&numbered("S", 1..=17, -113.0, 50.0), &pane);
+        let want: Vec<_> = (13..=17).map(|n| format!("Button S{n}")).collect();
+        assert_eq!(described(&collected(&visible_page(&first, true), &visible_page(&second, true))), want);
     }
 }

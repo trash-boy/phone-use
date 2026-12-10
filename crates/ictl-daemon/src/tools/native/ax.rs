@@ -6,10 +6,6 @@ use super::super::*;
 pub(crate) const AX_WAIT: Duration = Duration::from_secs(5);
 /// 无障碍服务不应答时，同一台设备这么久内最多重启一次 axauditd：重启了还不行就照常报错，不反复结束它
 pub(crate) const AX_RESTART_EVERY: Duration = Duration::from_secs(60);
-use ictl_look::settle::REACT;
-
-/// How often a wait for text to disappear asks lockdown whether the phone is locked (a new connection each time)
-const LOCK_ASK_EVERY: Duration = Duration::from_secs(1);
 
 impl Daemon {
     /// One read of the screen through remoteAXService, as an element tree like WDA's `/source`: the frontmost app's
@@ -273,57 +269,6 @@ impl Daemon {
         Box::pin(g.device.as_ref()?.interface_rotation()).await.ok().flatten()
     }
 
-    /// Waits for the screen to settle after an action, as through WDA: the tree read again until two reads in a
-    /// row are alike and nothing is loading, at most `max`. The first read waits a moment after the action (the
-    /// app's reaction, a page's slide in), or two reads of the old screen would count as settled. The reads meanwhile
-    /// are of the app alone; what SpringBoard shows over it is read once, for the tree returned
-    /// `seed`: the read that just saw a swiped list stop, taken as the first one (it still has to be read the same
-    /// again to count as settled)
-    pub(crate) async fn native_settle(
-        &self,
-        g: &mut Inner,
-        max: Duration,
-        seed: Option<ictl_device::ax::AxScreen>,
-    ) -> crate::error::Result<(String, Tree)> {
-        let t0 = Instant::now();
-        if let Some(left) = g.dev.acted_at.and_then(|t| REACT.checked_sub(t.elapsed())) {
-            tokio::time::sleep(left).await;
-        }
-        let mut snap = match seed {
-            Some(s) => s,
-            None => self.ax_snapshot(g, AX_WAIT, false).await?,
-        };
-        let mut prev = self.snapshot_tree(g, &snap).await?;
-        if settle::few_elements(&prev) {
-            // between two pages (a slide in or back) the tree can be nearly empty for a moment: once more. Few
-            // elements twice, and the same: a screen whose changes the tree doesn't show (a game, a map), the caller
-            // looks at the picture. Otherwise the tree goes on telling (Settings → General has 12 or 13 elements,
-            // fewer while it slides in)
-            tokio::time::sleep(settle::SPARSE_AGAIN).await;
-            let again = self.ax_snapshot(g, AX_WAIT, false).await?;
-            let cur = self.snapshot_tree(g, &again).await?;
-            let sparse = settle::sparse(&prev, &cur);
-            (snap, prev) = (again, cur);
-            if sparse {
-                return Ok((String::new(), self.with_overlays(g, snap).await?));
-            }
-        }
-        loop {
-            if t0.elapsed() >= max {
-                let msg = settle::tree_kept_changing(&prev, max);
-                return Ok((msg, self.with_overlays(g, snap).await?));
-            }
-            snap = self.ax_snapshot(g, AX_WAIT, false).await?;
-            let cur = self.snapshot_tree(g, &snap).await?;
-            let still = settle::tree_still(&prev, &cur);
-            prev = cur;
-            if still {
-                let tree = self.with_overlays(g, snap).await?;
-                return Ok((settle::tree_settled(t0), tree));
-            }
-        }
-    }
-
     pub(super) async fn snapshot_tree(
         &self,
         g: &mut Inner,
@@ -333,125 +278,6 @@ impl Daemon {
         let mut tree = Tree::of(&src, size);
         apply_ax_completeness(&mut tree, s);
         Ok(tree)
-    }
-
-    /// `s`, a read of the app alone, with what SpringBoard shows over it, as a tree
-    pub(in crate::tools) async fn with_overlays(
-        &self,
-        g: &mut Inner,
-        mut s: ictl_device::ax::AxScreen,
-    ) -> crate::error::Result<Tree> {
-        if let Some(t) = g.tunnel.as_mut() {
-            let (overlays, overlays_cutoff) = t.ax_overlays_report(s.app_pid).await;
-            s.overlays = overlays;
-            s.overlays_complete = overlays_cutoff.is_none();
-            s.overlays_cutoff = overlays_cutoff;
-        }
-        self.snapshot_tree(g, &s).await
-    }
-
-    /// The frontmost app's elements alone, as a read and as a tree
-    async fn ax_app_read(&self, g: &mut Inner) -> crate::error::Result<(ictl_device::ax::AxScreen, Tree)> {
-        let s = self.ax_snapshot(g, AX_WAIT, false).await?;
-        let (src, size, _) = self.ax_render(g, &s).await?;
-        Ok((s, Tree::of(&src, size)))
-    }
-
-    /// After a swipe, waits for the list to stop (at most [`SCROLL_SETTLE`]): two reads in a row with the elements
-    /// in the same place along the swipe. Says when it was still moving; a screen with few elements isn't waited for
-    /// Also returns the read that saw it stop, confirmed by two reads, or the one read of a screen with few elements
-    /// (not confirmed), for the next look at the screen ([`crate::core::Inner::swiped_snap`]); none when it was still
-    /// moving
-    pub(crate) async fn native_scrolled(
-        &self,
-        g: &mut Inner,
-        vertical: bool,
-    ) -> (String, Option<(ictl_device::ax::AxScreen, bool)>) {
-        let t0 = Instant::now();
-
-        let Ok((snap, mut prev)) = self.ax_app_read(g).await else { return (String::new(), None) };
-        if settle::few_elements(&prev) {
-            return (String::new(), Some((snap, false)));
-        }
-        while t0.elapsed() < SCROLL_SETTLE {
-            let Ok((snap, cur)) = self.ax_app_read(g).await else { return (String::new(), None) };
-            let still = cur.still_along_common(&prev, vertical, STILL_TOLERANCE);
-            tracing::debug!(
-                "scroll wait at {:.2} s: {} then {} elements, still: {still}",
-                t0.elapsed().as_secs_f64(),
-                prev.elements.len(),
-                cur.elements.len()
-            );
-            if still {
-                return (String::new(), Some((snap, true)));
-            }
-            prev = cur;
-        }
-        (settle::still_scrolling(), None)
-    }
-
-    /// Text (or selector match) appearing on screen, natively: the tree read again every 0.3 s
-    pub(crate) async fn native_wait_for(
-        &self,
-        g: &mut Inner,
-        text: &str,
-        selector: &crate::protocol::ElementSelector,
-        timeout: Duration,
-        disappeared: bool,
-        may_continue: &mut dyn FnMut() -> bool,
-    ) -> crate::error::Result<String> {
-        let t0 = Instant::now();
-        let sel = ui_selector(text, selector);
-        let desc = describe_selector(text, selector);
-        // lockdown's last answer, and when (None: it failed)
-        let mut lock: Option<(Instant, Option<bool>)> = None;
-        loop {
-            let screen = self.ax_snapshot(g, AX_WAIT, true).await?;
-            let (src, size, _) = self.ax_render(g, &screen).await?;
-            let mut tree = Tree::of(&src, size);
-            apply_ax_completeness(&mut tree, &screen);
-            let why = match wait_match(&tree, sel, &desc, disappeared, t0.elapsed()) {
-                Some(result) if !disappeared => return Ok(result),
-                Some(result) => {
-                    // the read first (costs nothing more), then lockdown: it says locked before the read shows the
-                    // lock screen, but only on a phone with a passcode, so it can't be the only check. Asked at most
-                    // every LOCK_ASK_EVERY (a new connection each time); a failure leaves it unknown, not the wait
-                    let cover = cover(&src, screen.springboard_front, &tree);
-                    if cover == Cover::Locked {
-                        return Err(wait_locked().into());
-                    }
-                    let locked = match lock {
-                        Some((at, answer)) if at.elapsed() < LOCK_ASK_EVERY => answer,
-                        _ => {
-                            let answer = self.native_locked(g).await.inspect_err(|e| {
-                                tracing::debug!("lock state while waiting for {desc:?} to disappear: {e}")
-                            });
-                            let answer = answer.ok();
-                            lock = Some((Instant::now(), answer));
-                            answer
-                        }
-                    };
-                    match (cover, locked) {
-                        (_, Some(true)) => return Err(wait_locked().into()),
-                        (Cover::None, Some(false)) => return Ok(result),
-                        _ => Waited::Covered,
-                    }
-                }
-                None => Waited::after(&tree, sel, disappeared),
-            };
-            if t0.elapsed() >= timeout {
-                let message = wait_timeout(&desc, !selector.is_empty(), timeout, why);
-                return Err(if g.dev.unlocked.is_some() {
-                    Error::readback(message)
-                } else {
-                    Error::preflight(message)
-                });
-            }
-            if !may_continue() {
-                return Err(super::observe::wait_interrupted(&desc, t0.elapsed()));
-            }
-            tokio::time::sleep(Duration::from_millis(300).min(timeout.saturating_sub(t0.elapsed()))).await;
-        }
     }
 
     /// A system alert over the screen, natively: SpringBoard's elements are part of every read

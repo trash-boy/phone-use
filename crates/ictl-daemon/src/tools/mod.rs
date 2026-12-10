@@ -5,16 +5,13 @@ mod keys;
 mod launch;
 mod native;
 mod observe;
-mod scroll;
 
 pub(crate) use input::{Stroke, TapResolution, TapTarget};
 
 use std::time::{Duration, Instant};
 
 use base64::Engine;
-use ictl_device::{
-    AppInfo, Button, ClipboardRestore, DeviceError, HidSession, Rotation, ScreenSize, apps, hid::ascii_to_usage,
-};
+use ictl_device::{AppInfo, Button, DeviceError, HidSession, Rotation, ScreenSize, apps};
 use ictl_ui::{self as elements, TapPoint, Tree};
 use ictl_unlock::UnlockError;
 use ictl_wda::client::SPRINGBOARD;
@@ -25,18 +22,12 @@ use crate::core::{Daemon, Inner, Route, drop_tunnel, hid_supported, wda_down, wd
 use crate::error::Error;
 use crate::imaging::{self, fmt_g};
 use crate::notify::Event;
+use crate::protocol::StatusData;
 use crate::protocol::{Delivery, FailureStage};
-use crate::protocol::{ElementData, StatusData};
 use crate::protocol::{Response, TouchPhase};
-pub(crate) use ictl_look::change::{Repeats, Seen};
-use ictl_look::change::{change_text, compare, repeat_text};
-use ictl_look::observe::{
-    Cover, TAP_ALERT, TAP_ALERT_EN, Waited, alert_msg, alert_note, blocking, cover, describe_selector, element_data,
-    snapshot_note, ui_selector, wait_locked, wait_match, wait_timeout,
-};
-use ictl_look::settle::{
-    self, HOME_SETTLE, LOCAL_MOTION, SCROLL_SETTLE, STILL_TOLERANCE, SWIPED_TREE_FRESH, VISUAL_STILL,
-};
+
+use ictl_look::observe::{TAP_ALERT, TAP_ALERT_EN, alert_msg, blocking, describe_selector, snapshot_note, ui_selector};
+use ictl_look::settle::HOME_SETTLE;
 pub(crate) use native::AX_WAIT;
 
 /// 锁屏后至少等这么久再自动解锁：锁屏过渡没走完就唤醒，WDA 第一下上滑卡约 16 秒后报 `point.x != INFINITY`
@@ -45,8 +36,6 @@ pub(crate) const LOCK_SETTLE: Duration = Duration::from_secs(3);
 const NEEDS_WDA: &str =
     "读界面元素、按名字点击、启动 App 要等 WDA 恢复；输入中文改经剪贴板粘贴，要点手机弹出的「允许粘贴」";
 const NEEDS_WDA_EN: &str = "reading elements, tapping by text and launching apps wait until WDA is back; non-ASCII text is pasted through the pasteboard instead, which needs a tap on the phone's “Allow Paste” prompt";
-/// HID 粘贴后过这么久还原剪贴板：留时间给调用方截图、点「允许粘贴」（Poki 等 45 秒）
-pub(crate) const PASTE_RESTORE_AFTER: Duration = Duration::from_secs(45);
 /// 按电源键后最多等这么久，等 WDA 报锁屏（iPhone 12 mini 实测约 1 秒）
 const LOCK_WAIT: Duration = Duration::from_secs(3);
 
@@ -137,25 +126,6 @@ impl Daemon {
             .ok_or(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent"))?;
         let known = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
         Ok(hid_rotation(w, h, known)?)
-    }
-
-    /// A screenshot as PNG for comparing pictures: through WDA, or natively through the tunnel; otherwise WDA's
-    /// "unavailable"
-    async fn raw_png(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
-        match self.route(g) {
-            Route::Wda(w) => Ok(w.screenshot_png().await?),
-            Route::Native => self.hid_screenshot(g).await,
-            Route::Hid | Route::Unavailable => Err(wda_unavailable(g)),
-        }
-    }
-
-    /// A tap at a point: through WDA, or natively through HID
-    async fn tap_at(&self, g: &mut Inner, x: f64, y: f64) -> crate::error::Result<()> {
-        match self.route(g) {
-            Route::Wda(w) => w.tap(x, y).await.map_err(Error::wda_input),
-            Route::Native => Box::pin(self.native_tap(g, x, y)).await,
-            Route::Hid | Route::Unavailable => Err(Error::preflight(wda_down(&g.state, g.info.as_ref()))),
-        }
     }
 
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
@@ -440,7 +410,7 @@ impl Daemon {
         let lang = ictl_l10n::lang();
         let (png_len, processed) = (png.len(), Instant::now());
         let fetch_ms = processed.duration_since(fetched).as_millis();
-        let (jpeg, caption, geometry, thumb) = tokio::task::spawn_blocking(move || {
+        let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
             ictl_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
         })
         .await
@@ -449,8 +419,6 @@ impl Daemon {
             "screenshot via {via}: {png_len} bytes of PNG in {fetch_ms} ms, processed in {} ms",
             processed.elapsed().as_millis()
         );
-        // 区域放大也记整屏：下一个操作做完后比的是整个画面
-        g.dev.seen.saw_thumb(thumb);
         Ok(Response::Image {
             jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
             caption,
@@ -479,16 +447,6 @@ pub(crate) fn hid_rotation(w: u32, h: u32, known: Option<(Duration, Rotation)>) 
         });
     }
     Ok(if recent == Some(Rotation::UpsideDown) { Rotation::UpsideDown } else { Rotation::Portrait })
-}
-
-/// 判断画面动没动用的缩略图。解码是 CPU 活，放到阻塞线程
-async fn thumbnail(png: Vec<u8>) -> crate::error::Result<Vec<u8>> {
-    // 阻塞线程上没有请求的语言，带过去（解码失败的报错会返回给调用方）
-    let lang = ictl_l10n::lang();
-    tokio::task::spawn_blocking(move || ictl_l10n::with_lang(lang, || imaging::thumbnail(&png)))
-        .await
-        .map_err(|e| ictl_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))?
-        .map_err(Into::into)
 }
 
 /// The status's lock line
@@ -529,40 +487,8 @@ pub(crate) fn capture_bounded(policy: crate::config::CapturePolicy, native: bool
 
 #[cfg(test)]
 mod tests {
-    use super::input::*;
     use super::keys::*;
     use super::*;
-
-    /// 边滑边找只在文字完全相同时停下：找「App」时屏幕上只有「Apple账户」，包含它但不算找到，要接着滑
-    #[test]
-    fn a_scroll_search_stops_only_on_an_exact_match() {
-        let row = |label: &str, y: u32| {
-            format!(
-                r#"<XCUIElementTypeButton type="XCUIElementTypeButton" label="{label}" name="{label}" x="20" y="{y}" width="390" height="52"/>"#
-            )
-        };
-        let xml = |rows: &str| {
-            format!(
-                r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" x="0" y="0" width="430" height="932"><XCUIElementTypeWindow type="XCUIElementTypeWindow" x="0" y="0" width="430" height="932">{rows}</XCUIElementTypeWindow></XCUIElementTypeApplication>"#
-            )
-        };
-        let screen = ictl_device::ScreenSize { width: 430.0, height: 932.0 };
-        let top = elements::parse_tree(&xml(&row("Apple账户、iCloud+等", 200)), screen);
-        assert!(input::reachable(&top, "App", 0), "a row that contains it");
-        assert!(!input::reachable_exact(&top, "App", 0), "but not the one asked for");
-        let bottom = elements::parse_tree(&xml(&(row("钱包与 Apple Pay", 300) + &row("App", 600))), screen);
-        assert!(input::reachable_exact(&bottom, "App", 0));
-    }
-
-    /// 边滑边找的一次滑动在屏幕正中竖着滑，往下找时手指往上；滑的距离不到半屏，前后两屏有重叠
-    #[test]
-    fn a_search_scroll_is_a_short_vertical_stroke_in_the_middle() {
-        let (from, to) = input::search_stroke(375.0, 812.0, true);
-        assert_eq!(from, (188.0, 552.0));
-        assert_eq!(to, (188.0, 268.0));
-        assert!(from.1 - to.1 < 812.0 / 2.0);
-        assert_eq!(input::search_stroke(375.0, 812.0, false), (to, from));
-    }
 
     /// 默认先短按电源键；记过这台设备上它不灵，就先用 WDA 的。两种都会试
     #[test]
@@ -623,7 +549,7 @@ mod tests {
         let tap = d.tap(&mut g, 20., 50., 1, None).await.unwrap_err().to_string();
         assert!(down(&tap), "{tap}");
         let swipe = d
-            .swipe(&mut g, Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 }, None, false)
+            .swipe(&mut g, Stroke { from: (20., 50.), to: (20., 300.), seconds: 0.3, hold: 0.0 }, None)
             .await
             .unwrap_err()
             .to_string();
@@ -651,32 +577,5 @@ mod tests {
         assert_eq!(hid_rotation(1290, 2796, None), Ok(Portrait));
         assert!(hid_rotation(0, 2796, fresh(Portrait)).is_err());
         assert!(hid_rotation(100, 100, fresh(Portrait)).is_err());
-    }
-
-    #[test]
-    fn input_readback_requires_new_evidence_in_the_same_field() {
-        assert!(newly_typed("", "130 1234 5678", "13012345678"));
-        assert!(!newly_typed("", "helloworld", "hello world"));
-        assert!(!newly_typed("", "hello", "hello "));
-        assert!(newly_typed("", "hello world", "hello world"));
-        assert!(!newly_typed("1", "11", "11"));
-        assert!(newly_typed("ab", "a测b", "测"));
-        assert!(newly_typed("abc", "abcabc", "abc"));
-        assert!(!newly_typed("abc", "abc", "abc"));
-        assert!(!newly_typed("", "故宫博", "故宫博物院"));
-    }
-
-    #[test]
-    fn input_repair_requires_a_stable_new_prefix() {
-        assert_eq!(missing_suffix("abc", "abc故宫", "abc故宫", "故宫博物院"), Some("博物院"));
-        assert_eq!(missing_suffix("abc故宫", "abc故宫", "abc故宫", "故宫博物院"), None);
-        assert_eq!(missing_suffix("", "故", "故宫", "故宫博物院"), None);
-        assert_eq!(missing_suffix("abc", "def故宫", "def故宫", "故宫博物院"), None);
-        for text in ["hi\n", "hi\t", "hi ", "hi\nmore"] {
-            assert_eq!(missing_suffix("", "hi", "hi", text), None);
-        }
-        assert_eq!(missing_suffix("", "138 0013 8", "13800138", "13800138000"), Some("000"));
-        assert_eq!(missing_suffix("138 00", "138 0013 8", "13800138", "138000"), Some("000"));
-        assert_eq!(missing_suffix("", "138 00", "138001", "13800138"), None);
     }
 }

@@ -1326,18 +1326,7 @@ fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
 #[test]
 fn m5_fixed_system_hold_restores_default_long_press_and_drag() {
     local(async {
-        use ictl_protocol::{ArgPolicy, Request, tools};
         let (dev, seen) = connected().await;
-        // Check the retained rollback parser too; MCP contract defaults are tested in ictl-mcp.
-        #[allow(deprecated)]
-        let implicit = tools::tool_to_request(
-            "iphone_long_press",
-            json!({"x":100,"y":100}).as_object().unwrap(),
-            ArgPolicy::Strict,
-        );
-        // Tool parsing must preserve the real MCP default, rather than inventing an absent-seconds wire DTO.
-        let implicit = implicit.unwrap();
-        assert_eq!(implicit, Request::LongPress { x: 100., y: 100., seconds: 1. });
         for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
             for seconds in [1., 1.25, 1.5, 1.75] {
                 let r = ictl_l10n::scope(

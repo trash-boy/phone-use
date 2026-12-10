@@ -5,7 +5,7 @@ use crate::text_execution::unreadable;
 use ictl_execution_core::{
     context::{ExecutionContext, ExecutionError, LocalFuture},
     model::SensitiveValue,
-    text::{ClearKey, TextBackend, TextField, Unavailable},
+    text::{self, ClearKey, TextBackend, TextField, Unavailable, Verification},
 };
 use ictl_protocol::{Delivery, Response};
 use ictl_wda::{WdaClient, http::Transport};
@@ -15,34 +15,39 @@ pub trait WdaHost: Host {
     fn text_client(&mut self) -> Result<&mut WdaClient<Self::Transport>, ExecutionError>;
     fn text_unlock<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>>;
 }
+/// A fallback is authorized only by a connection failure before any clear/key primitive was sent.
+pub struct TextAttempt {
+    pub response: Response,
+    pub untouched_unavailable: bool,
+}
 pub async fn execute<H: WdaHost>(host: &mut H, text: &str, submit: bool) -> Response {
-    let input = host.input().clone();
-    crate::text_execution::execute(
-        &mut WdaText { host, generation: 0, cached: None, thorough: submit },
-        input,
-        text,
-        submit,
-    )
-    .await
+    attempt(host, text, submit, false).await.response
 }
 pub async fn replace<H: WdaHost>(host: &mut H, text: &str, submit: bool) -> Response {
+    attempt(host, text, submit, true).await.response
+}
+pub async fn attempt<H: WdaHost>(host: &mut H, text: &str, submit: bool, replace: bool) -> TextAttempt {
     let input = host.input().clone();
-    crate::text_execution::execute_policy(
-        &mut WdaText { host, generation: 0, cached: None, thorough: true },
-        input,
-        text,
-        submit,
-        true,
-    )
-    .await
+    let mut backend =
+        WdaText { host, generation: 0, cached: None, thorough: submit || replace, unavailable: false, touched: false };
+    let response = crate::text_execution::execute_policy(&mut backend, input, text, submit, replace).await;
+    TextAttempt { response, untouched_unavailable: backend.unavailable && !backend.touched }
 }
 struct WdaText<'a, H: WdaHost> {
     host: &'a mut H,
     generation: u64,
     cached: Option<(ictl_wda::client::FocusedField, String)>,
     thorough: bool,
+    unavailable: bool,
+    touched: bool,
 }
 impl<H: WdaHost> WdaText<'_, H> {
+    fn read_error(&mut self, error: ictl_wda::WdaError) -> ExecutionError {
+        if matches!(error, ictl_wda::WdaError::Unavailable(_)) {
+            self.unavailable = true;
+        }
+        unreadable(error)
+    }
     async fn keys(&mut self, text: &str, cx: &ExecutionContext<'_>) -> Result<Delivery, ExecutionError> {
         cx.checkpoint()?;
         self.host.recheck(cx).await?;
@@ -51,6 +56,9 @@ impl<H: WdaHost> WdaText<'_, H> {
         let result = self.host.text_client()?.text_keys_once(text, self.generation, cx.remaining()).await;
         self.host.input().unbound();
         if let Err(error) = result {
+            if matches!(error, ictl_wda::WdaError::Unavailable(_)) {
+                self.unavailable = true;
+            }
             // No retry even for session errors; the operation must be observed again.
             if matches!(error, ictl_wda::WdaError::BeforeInput(_) | ictl_wda::WdaError::Unavailable(_)) {
                 self.host.input().not_sent();
@@ -58,14 +66,73 @@ impl<H: WdaHost> WdaText<'_, H> {
                     "WDA text connection unavailable".into(),
                 ))));
             }
+            self.touched = true;
             self.host.input().unknown();
             return Err(unreadable("WDA text input failed"));
         }
+        self.touched = true;
         self.host.input().sent();
         Ok(Delivery::Sent)
     }
 }
 impl<H: WdaHost> TextBackend for WdaText<'_, H> {
+    fn literal_controls(&self) -> bool {
+        true
+    }
+    fn verification(&self, before: &TextField, after: Option<&TextField>, input: &str, replace: bool) -> Verification {
+        let result = text::verify_input(before, after, input, replace);
+        if !replace
+            && input.bytes().all(|c| c.is_ascii_digit())
+            && !input.is_empty()
+            && let Some(after) = after
+        {
+            let normalize = |field: &TextField| TextField {
+                value: field.value.as_ref().map(|v| SensitiveValue::new(v.expose().split_whitespace().collect())),
+                ..field.clone()
+            };
+            return text::verify_input(&normalize(before), Some(&normalize(after)), input, false);
+        }
+        if result == Verification::Mismatch
+            && !replace
+            && let Some(after) = after
+            && before.identity == after.identity
+            && before.context == after.context
+            && before.secure == ictl_execution_core::model::Knowledge::Known(false)
+            && after.secure == ictl_execution_core::model::Knowledge::Known(false)
+            && let (Some(old), Some(now)) = (&before.value, &after.value)
+        {
+            let bare = |value: &str| value.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+            let wanted = bare(input);
+            if wanted.is_empty() && !input.is_empty() && input.chars().any(char::is_control) {
+                return Verification::Unavailable(Unavailable::Unreadable);
+            }
+            let formatted = text::verify_input(
+                &TextField { value: Some(SensitiveValue::new(bare(old.expose()))), ..before.clone() },
+                Some(&TextField { value: Some(SensitiveValue::new(bare(now.expose()))), ..after.clone() }),
+                &wanted,
+                false,
+            );
+            if !wanted.is_empty() {
+                if formatted == Verification::Verified {
+                    return Verification::Unavailable(Unavailable::Unreadable);
+                }
+                if formatted == Verification::Unavailable(Unavailable::Ambiguous) {
+                    return formatted;
+                }
+            }
+        }
+        result
+    }
+    fn repair_suffix<'t>(&self, before: &TextField, after: &TextField, input: &'t str) -> Option<&'t str> {
+        if before.identity != after.identity
+            || before.context != after.context
+            || before.secure != ictl_execution_core::model::Knowledge::Known(false)
+            || after.secure != ictl_execution_core::model::Knowledge::Known(false)
+        {
+            return None;
+        }
+        missing_suffix(before.value.as_ref()?.expose(), after.value.as_ref()?.expose(), input)
+    }
     fn begin_input(&mut self) {
         self.host.input().not_sent();
     }
@@ -87,14 +154,17 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
             self.host.input().unbound();
             match result {
                 Ok(()) => {
+                    self.touched = true;
                     self.host.input().sent();
                     Ok(Delivery::Sent)
                 }
-                Err(ictl_wda::WdaError::BeforeInput(_) | ictl_wda::WdaError::Unavailable(_)) => {
+                Err(e @ (ictl_wda::WdaError::BeforeInput(_) | ictl_wda::WdaError::Unavailable(_))) => {
+                    self.unavailable |= matches!(e, ictl_wda::WdaError::Unavailable(_));
                     self.host.input().not_sent();
                     Err(ExecutionError::ContextChanged)
                 }
                 Err(_) => {
+                    self.touched = true;
                     self.host.input().unknown();
                     Err(unreadable("Clear failed"))
                 }
@@ -116,21 +186,27 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
             let result = cx
                 .run(async {
                     if !self.thorough
-                        && let Some((field, context)) = &self.cached
+                        && let Some((field, context)) = self.cached.clone()
                     {
-                        let active = self.host.text_client()?.active_element().await.map_err(unreadable)?;
+                        let active = self.host.text_client()?.active_element().await.map_err(|e| self.read_error(e))?;
                         if active.as_deref() != Some(field.id.as_str())
                             || self.host.text_client()?.session_generation() != self.generation
                         {
                             return Err(ExecutionError::ContextChanged);
                         }
-                        let app = self.host.text_client()?.active_app().await.map_err(unreadable)?;
+                        let app = self.host.text_client()?.active_app().await.map_err(|e| self.read_error(e))?;
                         if !context.starts_with(&format!("{app}:")) {
                             return Err(ExecutionError::ContextChanged);
                         }
                         let readable = field.kind != "SecureTextField";
                         let value = if readable {
-                            self.host.text_client()?.text_value(field).await.ok().flatten()
+                            self.host
+                                .text_client()?
+                                .text_value(&field)
+                                .await
+                                .map_err(|e| self.read_error(e))
+                                .ok()
+                                .flatten()
                         } else {
                             None
                         };
@@ -143,10 +219,31 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
                         }));
                     }
                     // A hardware keyboard may hide the on-screen one; actual phone field focus is required.
+                    let keyboard_ready = if self.cached.is_none() {
+                        let started = cx.now();
+                        loop {
+                            if self.host.text_client()?.keyboard_shown().await.map_err(|e| self.read_error(e))? {
+                                break true;
+                            }
+                            let elapsed = cx.now().saturating_sub(started);
+                            if elapsed >= std::time::Duration::from_millis(1500) {
+                                break false;
+                            }
+                            cx.sleep(
+                                (std::time::Duration::from_millis(1500) - elapsed)
+                                    .min(std::time::Duration::from_millis(300)),
+                            )
+                            .await?;
+                        }
+                    } else {
+                        true
+                    };
                     let started = cx.now();
                     let field = loop {
-                        let field = self.host.text_client()?.focused_field().await.map_err(unreadable)?;
-                        if field.is_some() || cx.now().saturating_sub(started) >= std::time::Duration::from_millis(1500)
+                        let field = self.host.text_client()?.focused_field().await.map_err(|e| self.read_error(e))?;
+                        if field.is_some()
+                            || !keyboard_ready
+                            || cx.now().saturating_sub(started) >= std::time::Duration::from_millis(1500)
                         {
                             break field;
                         }
@@ -160,18 +257,21 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
                     if !readable && field.kind != "SecureTextField" {
                         return Ok(None);
                     }
-                    let app = self.host.text_client()?.active_app().await.map_err(unreadable)?;
-                    let orientation = self.host.text_client()?.rotation().await.ok();
-                    let screen = self.host.text_client()?.base_screen_size().await.map_err(unreadable)?;
-                    let value =
-                        if readable { self.host.text_client()?.text_value(&field).await.ok().flatten() } else { None };
+                    let app = self.host.text_client()?.active_app().await.map_err(|e| self.read_error(e))?;
+                    let orientation = self.host.text_client()?.rotation().await.map_err(|e| self.read_error(e)).ok();
+                    let screen = self.host.text_client()?.base_screen_size().await.map_err(|e| self.read_error(e))?;
+                    let value = if readable {
+                        self.host.text_client()?.text_value(&field).await.map_err(|e| self.read_error(e)).ok().flatten()
+                    } else {
+                        None
+                    };
                     let active = if self.thorough {
-                        self.host.text_client()?.active_element().await.map_err(unreadable)?
+                        self.host.text_client()?.active_element().await.map_err(|e| self.read_error(e))?
                     } else {
                         Some(field.id.clone())
                     };
                     let foreground = if self.thorough {
-                        self.host.text_client()?.active_app().await.map_err(unreadable)?
+                        self.host.text_client()?.active_app().await.map_err(|e| self.read_error(e))?
                     } else {
                         app.clone()
                     };
@@ -216,6 +316,21 @@ impl<H: WdaHost> TextBackend for WdaText<'_, H> {
     fn submit<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
         Box::pin(self.keys("\n", cx))
     }
+}
+
+/// Only the observed exact prefix may be completed; never resend control characters or uncertain whitespace.
+fn missing_suffix<'a>(before: &str, after: &str, input: &'a str) -> Option<&'a str> {
+    if input.is_empty() || input.chars().any(char::is_control) {
+        return None;
+    }
+    let digits = input.bytes().all(|c| c.is_ascii_digit());
+    let normalize = |s: &str| if digits { s.split_whitespace().collect::<String>() } else { s.to_owned() };
+    let (before, after) = (normalize(before), normalize(after));
+    let prefix = after.strip_prefix(&before)?;
+    if prefix.is_empty() {
+        return None;
+    }
+    input.strip_prefix(prefix).filter(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace))
 }
 
 impl<T: Transport + Clone + 'static> WdaHost for WdaExecutor<T> {

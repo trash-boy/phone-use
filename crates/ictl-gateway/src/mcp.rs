@@ -58,10 +58,6 @@ use ictl_mcp::contract::REMOTE_BLOCKED_TOOLS as BLOCKED_TOOLS;
 
 /// Human-in-the-loop takeover tool for external MCP agents.
 pub const TAKEOVER_TOOL: &str = "phone_request_human_takeover";
-const DEFAULT_TAKEOVER_TIMEOUT_SECS: f64 = 300.0;
-const MIN_TAKEOVER_TIMEOUT_SECS: f64 = 1.0;
-const MAX_TAKEOVER_TIMEOUT_SECS: f64 = 600.0;
-const MAX_TAKEOVER_REASON_CHARS: usize = 500;
 
 pub type HttpMcpService = StreamableHttpService<GatewayMcp, LocalSessionManager>;
 
@@ -478,9 +474,7 @@ impl GatewayMcp {
     ) -> CallToolResult {
         let name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
-        if !ictl_mcp::contract::legacy_parser_enabled()
-            && let Err(error) = remote_invocation(name, &args, matches!(self.target, Target::Pool { .. }))
-        {
+        if let Err(error) = remote_invocation(name, &args, matches!(self.target, Target::Pool { .. })) {
             return ictl_mcp::contract_error_result(&error, &CallTrace::capture().context);
         }
 
@@ -568,58 +562,21 @@ impl GatewayMcp {
         args: &Map<String, Value>,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        let (reason, timeout_secs, then_mode) = if ictl_mcp::contract::legacy_parser_enabled() {
-            if let Some(_unknown) = args.keys().find(|k| !matches!(k.as_str(), "reason" | "timeout_seconds" | "then")) {
-                return to_result(Response::error("Unknown takeover parameter"));
-            }
-            let reason = args.get("reason").and_then(Value::as_str).unwrap_or("").trim();
-            if reason.is_empty() || reason.chars().count() > MAX_TAKEOVER_REASON_CHARS || reason.contains('\0') {
-                return to_result(Response::error(format!(
-                    "Parameter 'reason' must be a non-empty string (at most {MAX_TAKEOVER_REASON_CHARS} characters)"
-                )));
-            }
-            let timeout_secs = match args.get("timeout_seconds") {
-                None | Some(Value::Null) => DEFAULT_TAKEOVER_TIMEOUT_SECS,
-                Some(_) => match num_arg(args, "timeout_seconds") {
-                    Some(v) if (MIN_TAKEOVER_TIMEOUT_SECS..=MAX_TAKEOVER_TIMEOUT_SECS).contains(&v) => v,
-                    _ => {
-                        return to_result(Response::error(format!(
-                            "Parameter 'timeout_seconds' must be a number between {MIN_TAKEOVER_TIMEOUT_SECS} and {MAX_TAKEOVER_TIMEOUT_SECS}"
-                        )));
-                    }
-                },
-            };
-            let then_mode = match args.get("then") {
-                None | Some(Value::Null) => Then::Screenshot(None),
-                Some(Value::String(s)) => match s.as_str() {
-                    "none" | "" => Then::None,
-                    "screenshot" => Then::Screenshot(None),
-                    "elements" => Then::Elements(String::new()),
-                    _ => {
-                        return to_result(Response::error("Parameter 'then' must be none, screenshot, or elements"));
-                    }
-                },
-                Some(_) => return to_result(Response::error("Parameter 'then' must be a string")),
-            };
-
-            (reason.to_owned(), timeout_secs, then_mode)
-        } else {
-            match ictl_mcp::contract::convert_tool_call(
-                TAKEOVER_TOOL,
-                args,
-                &ictl_mcp::contract::ParseContext::new(
-                    ictl_protocol::ArgPolicy::Compatible,
-                    ictl_mcp::contract::TrustPolicy::Remote,
-                ),
-            ) {
-                Ok(ictl_mcp::contract::ParsedInvocation::Host(ictl_mcp::contract::HostCommand::HumanTakeover {
-                    reason,
-                    timeout_seconds,
-                    then,
-                })) => (reason, timeout_seconds, then),
-                Err(error) => return ictl_mcp::contract_error_result(&error, &CallTrace::capture().context),
-                _ => unreachable!("takeover catalog entry"),
-            }
+        let (reason, timeout_secs, then_mode) = match ictl_mcp::contract::convert_tool_call(
+            TAKEOVER_TOOL,
+            args,
+            &ictl_mcp::contract::ParseContext::new(
+                ictl_protocol::ArgPolicy::Compatible,
+                ictl_mcp::contract::TrustPolicy::Remote,
+            ),
+        ) {
+            Ok(ictl_mcp::contract::ParsedInvocation::Host(ictl_mcp::contract::HostCommand::HumanTakeover {
+                reason,
+                timeout_seconds,
+                then,
+            })) => (reason, timeout_seconds, then),
+            Err(error) => return ictl_mcp::contract_error_result(&error, &CallTrace::capture().context),
+            _ => unreachable!("takeover catalog entry"),
         };
 
         let started = Instant::now();
@@ -1938,31 +1895,6 @@ mod p0a_selection_tests {
 #[cfg(test)]
 mod p2_selection_tests {
     use super::*;
-    #[tokio::test]
-    async fn p2_legacy_takeover_errors_hide_unknown_values() {
-        if !ictl_mcp::contract::legacy_parser_enabled() {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mcp::p2_selection_tests::p2_legacy_takeover_errors_hide_unknown_values"])
-                .env(ictl_mcp::contract::LEGACY_PARSER_ENV, "1")
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
-            return;
-        }
-        let (g, s, _sent, _dir) = crate::gateway::boundary_tests::fixture().await;
-        let handler = GatewayMcp { target: Target::Pinned(Arc::downgrade(&s)) };
-        let result = handler
-            .handle_human_takeover(
-                &s,
-                json!({"reason":"verify","then":"SYNTHETIC_SECRET"}).as_object().unwrap(),
-                CancellationToken::new(),
-            )
-            .await;
-        assert_eq!(result.is_error, Some(true));
-        assert!(!format!("{result:?}").contains("SYNTHETIC_SECRET"));
-        g.close().await;
-    }
-
     #[tokio::test]
     async fn p2_fallback_select_rejects_non_string_without_clearing_selection() {
         let (g, s, _sent, _dir) = crate::gateway::boundary_tests::fixture().await;

@@ -73,7 +73,6 @@ fn offline_executor() -> IosExecutor {
         ScreenSize { width: 430., height: 932. },
     );
     let mut core = execution::CoreState::default();
-    core.enabled = true;
     core.text_readback = Some((std::time::Instant::now(), tree));
     IosExecutor {
         core,
@@ -92,8 +91,6 @@ fn offline_executor() -> IosExecutor {
         screen: None,
         cache: None,
         look: Default::default(),
-        acted_at: None,
-        swiped: None,
         apps: Default::default(),
         bundles: Default::default(),
         web_pids: Default::default(),

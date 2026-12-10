@@ -490,18 +490,14 @@ fn parse_request(line: &[u8]) -> serde_json::Result<(protocol::Request, bool, co
         None => (false, None, None, None, None, None, false, false, false),
     };
     Ok((
-        if ictl_mcp::contract::legacy_parser_enabled() {
-            serde_json::from_value(v)?
-        } else {
-            ictl_mcp::contract::read_payload(
-                v,
-                &ictl_mcp::contract::ParseContext::new(
-                    protocol::ArgPolicy::Compatible,
-                    ictl_mcp::contract::TrustPolicy::Local,
-                ),
-            )
-            .map_err(serde::de::Error::custom)?
-        },
+        ictl_mcp::contract::read_payload(
+            v,
+            &ictl_mcp::contract::ParseContext::new(
+                protocol::ArgPolicy::Compatible,
+                ictl_mcp::contract::TrustPolicy::Local,
+            ),
+        )
+        .map_err(serde::de::Error::custom)?,
         cancel,
         core::CallCtx {
             diagnostic_id,

@@ -112,7 +112,7 @@ pub(crate) fn element_selector(a: &Args) -> Result<protocol::ElementSelector, St
     Ok(protocol::ElementSelector { kind: (!kind.is_empty()).then_some(kind), id: (!id.is_empty()).then_some(id), mode })
 }
 
-pub(crate) fn parse_legacy_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
+pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
     let a = Args(args);
     check_args(name, args, &[], true)?;
     let request = match name {
@@ -243,22 +243,8 @@ pub(crate) fn parse_legacy_request(name: &str, args: &Map<String, Value>) -> Res
     Ok(request)
 }
 
-pub(crate) fn legacy_to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
-    let request = parse_legacy_request(name, args)?;
-    contract::validate_request(
-        &request,
-        &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(request)
-}
-
-/// Compatibility API; the default path is the shared contract.
+/// Compatibility API backed by the shared contract.
 pub fn to_request(name: &str, args: &Map<String, Value>) -> Result<Request, String> {
-    if contract::legacy_parser_enabled() {
-        parse_then(args)?;
-        return legacy_to_request(name, args);
-    }
     contract::convert_tool_call(
         name,
         args,

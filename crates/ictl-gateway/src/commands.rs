@@ -1,27 +1,18 @@
-#![allow(deprecated)] // the old parser is used only by the explicit rollback switch
 use crate::error::{ApiError, Result};
-use ictl_protocol::{ArgPolicy, tool_to_request};
+use ictl_protocol::ArgPolicy;
 use serde_json::Value;
 
-/// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查使用 `ictl_protocol::tool_to_request`，
+/// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查使用 M1 契约，
 /// 按严格口径：只收 JSON 原生类型、不认识的参数报错、网址只许 http/https/tel/sms/mailto
 pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
     let values = args.as_object().ok_or_else(|| ApiError::new(400, "Invalid command args"))?;
-    let request = if ictl_mcp::contract::legacy_parser_enabled() {
-        // Legacy protocol accepts SelectDevice; this device endpoint never did (pool MCP handles selection).
-        if tool == "iphone_select_device" {
-            return Err(ApiError::new(400, "Unknown or unsupported tool"));
-        }
-        tool_to_request(tool, values, ArgPolicy::Strict).map_err(|error| ApiError::new(400, error.code_message()))?
-    } else {
-        ictl_mcp::contract::convert_tool_call(
-            tool,
-            values,
-            &ictl_mcp::contract::ParseContext::new(ArgPolicy::Strict, ictl_mcp::contract::TrustPolicy::Remote),
-        )
-        .and_then(ictl_mcp::contract::ParsedInvocation::into_plain_request)
-        .map_err(|e| ApiError::contract(&e))?
-    };
+    let request = ictl_mcp::contract::convert_tool_call(
+        tool,
+        values,
+        &ictl_mcp::contract::ParseContext::new(ArgPolicy::Strict, ictl_mcp::contract::TrustPolicy::Remote),
+    )
+    .and_then(ictl_mcp::contract::ParsedInvocation::into_plain_request)
+    .map_err(|e| ApiError::contract(&e))?;
     serde_json::to_value(request).map_err(|_| ApiError::new(400, "Invalid command args"))
 }
 

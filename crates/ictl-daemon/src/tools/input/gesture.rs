@@ -13,6 +13,19 @@ pub(crate) struct Stroke {
 }
 
 impl Daemon {
+    /// Reject stale display tokens without unlocking or touching device services.
+    pub(crate) fn check_coordinate_view(g: &Inner, view: Option<&str>) -> crate::error::Result<()> {
+        if let Some(id) = view
+            && g.dev.display.as_ref().is_none_or(|v| v.id != id)
+        {
+            return Err(Error::preflight(ictl_l10n::tr!(
+                "画面已变化或尺寸尚未确认，请在新画面上重试",
+                "The display changed or its geometry is unavailable. Retry on the new picture."
+            )));
+        }
+        Ok(())
+    }
+
     /// A stale pointer must neither unlock nor act on a new display. Unlock can itself
     /// rotate the foreground app, so take the final measurement after it completes.
     pub(in crate::tools) async fn prepare_coordinates(
@@ -21,18 +34,7 @@ impl Daemon {
         view: Option<&str>,
         start: bool,
     ) -> crate::error::Result<Option<Rotation>> {
-        let changed = || {
-            ictl_l10n::tr!(
-                "画面已变化或尺寸尚未确认，请在新画面上重试",
-                "The display changed or its geometry is unavailable. Retry on the new picture."
-            )
-            .to_owned()
-        };
-        if let Some(id) = view
-            && g.dev.display.as_ref().is_none_or(|v| v.id != id)
-        {
-            return Err(changed().into());
-        }
+        Self::check_coordinate_view(g, view)?;
         // Move and Up use the finger's orientation from Down. A known display change
         // has already invalidated the token and released that finger in update_display.
         if !start {
@@ -41,9 +43,7 @@ impl Daemon {
         self.ensure_unlocked(g).await?;
         let Some(id) = view else { return Ok(None) };
         let (rotation, _) = self.sample_display(g, true).await;
-        if g.dev.display.as_ref().is_none_or(|v| v.id != id) {
-            return Err(changed().into());
-        }
+        Self::check_coordinate_view(g, Some(id))?;
         Ok(rotation)
     }
 
@@ -332,7 +332,6 @@ impl Daemon {
         g: &mut Inner,
         stroke: Stroke,
         view: Option<&str>,
-        watched: bool,
     ) -> crate::error::Result<String> {
         let Stroke { from, to, seconds, hold } = stroke;
         self.prepare_coordinates(g, view, true).await.map_err(Error::preflight)?;
@@ -342,21 +341,9 @@ impl Daemon {
         }
         if let Some(w) = self.wda(g) {
             match w.swipe_into_polling(from, to, (hold * 1000.0) as u64, (seconds * 1000.0) as u64).await {
-                // 滑动请求不等惯性滚动（等的话设置不对能卡十几秒），这里等列表停下再返回：
-                // 列表还在滚时下一次点击只会让它停住，点不到东西
-                // someone watches the screen ([`crate::protocol::WATCHED`]): they see when it stops
-                Ok(()) if watched => {
-                    w.end_polling().await;
-                    g.swiped_tree = None;
-                    g.swiped_snap = None;
-                    return Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"));
-                }
                 Ok(()) => {
-                    let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
-                    let (note, tree) = wait_scrolled(w, vertical).await;
-                    g.swiped_tree = tree.map(|(t, still)| crate::core::Swiped::now(t, still));
-                    g.swiped_snap = None;
-                    return Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"));
+                    w.end_polling().await;
+                    return Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"));
                 }
                 Err(WdaError::Unavailable(_)) if view.is_none() => {
                     self.note_wda_unavailable(g);
@@ -379,51 +366,7 @@ impl Daemon {
         if !native {
             return Ok(ictl_l10n::trf!("已滑动 {desc}(经 HID)", "Swiped {desc} (via HID)"));
         }
-        // as through WDA: a list still scrolling only stops at the next tap; someone watching sees when it stops
-        g.swiped_tree = None;
-        g.swiped_snap = None;
-        let note = if watched {
-            String::new()
-        } else {
-            let vertical = (to.1 - from.1).abs() >= (to.0 - from.0).abs();
-            let (note, snap) = Box::pin(self.native_scrolled(g, vertical)).await;
-            g.swiped_snap = snap.map(|(s, still)| crate::core::Swiped::now(s, still));
-            note
-        };
-        Ok(ictl_l10n::trf!("已滑动 {desc}{note}", "Swiped {desc}{note}"))
-    }
-}
-
-/// 滑动后等列表停下（最多 [`SCROLL_SETTLE`]）：沿滑动方向的位置连续两次差不超过 [`STILL_TOLERANCE`]。
-/// 没停下返回提醒；元素很少（游戏、地图）看不出来，不等。
-/// 同时返回停下时读到的树，紧接着的 settle（then=…）从它开始比较，少读一次（[`Daemon::settle`]）。
-/// 调用前已在轮询模式（[`WdaClient::swipe_into_polling`]）
-/// Also returns the last read, with whether two reads agreed it stood still (a screen with few elements isn't waited
-/// for: its one read comes back unconfirmed)
-async fn wait_scrolled(w: &mut WdaClient<DeviceTransport>, vertical: bool) -> (String, Option<(Tree, bool)>) {
-    let t0 = Instant::now();
-    // (stopped, confirmed by two reads, the last read)
-    let r: Result<(bool, bool, Tree), WdaError> = async {
-        let mut prev = w.tree().await?;
-        if settle::few_elements(&prev) {
-            return Ok((true, false, prev));
-        }
-        while t0.elapsed() < SCROLL_SETTLE {
-            tokio::time::sleep(settle::POLL_GAP).await;
-            let cur = w.tree().await?;
-            if cur.still_along(&prev, vertical, STILL_TOLERANCE) {
-                return Ok((true, true, cur));
-            }
-            prev = cur;
-        }
-        Ok((false, false, prev))
-    }
-    .await;
-    w.end_polling().await;
-    match r {
-        Ok((true, still, tree)) => (String::new(), Some((tree, still))),
-        Ok((false, _, _)) => (settle::still_scrolling(), None),
-        Err(_) => (String::new(), None),
+        Ok(ictl_l10n::trf!("已滑动 {desc}", "Swiped {desc}"))
     }
 }
 
