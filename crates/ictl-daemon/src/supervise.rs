@@ -554,8 +554,14 @@ async fn ensure_ddi(
         if device.legacy_ddi_mounted().await.map_err(|e| (e, false))? {
             return Ok(None);
         }
-    } else if t.ddi_mounted().await.map_err(|e| (e, false))?.is_some() {
-        return Ok(None);
+    } else {
+        #[cfg(target_os = "macos")]
+        let coredevice_usable = coredevice_ddi_mounted(&device.udid).await;
+        #[cfg(not(target_os = "macos"))]
+        let coredevice_usable = false;
+        if modern_ddi_mounted(coredevice_usable, t.ddi_mounted()).await.map_err(|e| (e, false))? {
+            return Ok(None);
+        }
     }
     let files = ictl_device::ddi::files_for(legacy);
     let dir = match user_dir {
@@ -569,6 +575,90 @@ async fn ensure_ddi(
         return Ok(Some("personalized".to_owned()));
     }
     Ok(Some(t.mount_ddi(&dir).await.map_err(|e| (e, true))?))
+}
+
+/// iOS 26 can have a usable CoreDevice DDI even when the cryptexd query fails.
+async fn modern_ddi_mounted(
+    coredevice_usable: bool,
+    cryptex_query: impl std::future::Future<Output = Result<Option<String>, DeviceError>>,
+) -> Result<bool, DeviceError> {
+    Ok(coredevice_usable || cryptex_query.await?.is_some())
+}
+
+#[cfg(target_os = "macos")]
+async fn coredevice_ddi_mounted(udid: &str) -> bool {
+    let run = tokio::process::Command::new("xcrun")
+        .args([
+            "devicectl",
+            "--quiet",
+            "--timeout",
+            "8",
+            "--json-output",
+            "-",
+            "device",
+            "info",
+            "ddiServices",
+            "--device",
+            udid,
+        ])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(10), run).await {
+        Ok(Ok(output)) if output.status.success() => coredevice_ddi_usable(&output.stdout),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn coredevice_ddi_usable(bytes: &[u8]) -> bool {
+    let Ok(reply) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
+    reply.pointer("/info/outcome").and_then(|v| v.as_str()) == Some("success")
+        && reply.pointer("/result/ddiMetadata/isUsable").and_then(|v| v.as_bool()) == Some(true)
+        && reply.pointer("/result/ddiMetadata/contentIsCompatible").and_then(|v| v.as_bool()) == Some(true)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod ddi_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ios26_coredevice_mounted_ddi_does_not_require_cryptex_query() {
+        let reply =
+            br#"{"info":{"outcome":"success"},"result":{"ddiMetadata":{"isUsable":true,"contentIsCompatible":true}}}"#;
+        assert!(
+            modern_ddi_mounted(coredevice_ddi_usable(reply), async {
+                panic!("a usable CoreDevice DDI must skip cryptexd");
+            })
+            .await
+            .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn coredevice_unusable_or_incomplete_reply_cannot_skip_mount() {
+        for reply in [
+            "{}",
+            r#"{"info":{"outcome":"failure"},"result":{"ddiMetadata":{"isUsable":true,"contentIsCompatible":true}}}"#,
+            r#"{"info":{"outcome":"success"},"result":{"ddiMetadata":{"isUsable":false,"contentIsCompatible":true}}}"#,
+            r#"{"info":{"outcome":"success"},"result":{"ddiMetadata":{"isUsable":true,"contentIsCompatible":false}}}"#,
+            r#"{"info":{"outcome":"success"},"result":{"ddiMetadata":{"isUsable":true}}}"#,
+            r#"{"result":{"ddiMetadata":{"isUsable":true,"contentIsCompatible":true}}}"#,
+            "invalid JSON",
+        ] {
+            assert!(!coredevice_ddi_usable(reply.as_bytes()), "{reply}");
+            let mut queried = false;
+            assert!(
+                !modern_ddi_mounted(coredevice_ddi_usable(reply.as_bytes()), async {
+                    queried = true;
+                    Ok(None)
+                })
+                .await
+                .unwrap()
+            );
+            assert!(queried, "must fall back to the original query: {reply}");
+        }
+    }
 }
 
 fn health_failure(result: &ictl_wda::Result<bool>) -> (&'static str, bool) {

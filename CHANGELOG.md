@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Recognize usable, compatible CoreDevice DDIs on macOS/iOS 26 before querying cryptexd. Retry DDI preparation failures with 5–60 second backoff without spending WDA crash restarts or disturbing a Ready runner; retain cache invalidation after three mount failures and the three-restart limit for runner crashes.
+
 - Fix P2 log/error/URL redaction: log only stable Apple/service error codes, hide upstream secrets from frontend errors and node session parsing, and strip relay query tokens before dialing. Revoke timed-out Apple login commits and fence WDA publication against disk credential generations.
 - Tighten native/tool/legacy contracts for coordinates, screenshot/readback regions, text/NUL bounds, redacted diagnostics, remote batch button schemas and runtime device/WDA/readback capabilities; reject non-string device selection.
 - Align Fleet/workbench tokens with memory-only defaults and explicit, expiring (at most 30 days) browser persistence; clear invalid tokens, recovery/input/toast state on principal changes, and avoid recovery banners on first connection. Preserve Fleet selection/thumbnails across session changes, guard IME shortcuts/drafts, and support LAN HTTP reading continuity with cryptographic salts and a JavaScript SHA-256 fallback.

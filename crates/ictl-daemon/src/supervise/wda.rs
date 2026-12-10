@@ -434,13 +434,17 @@ impl Daemon {
             StartOutcome::Ddi { error: e, mount_failed } => {
                 // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
                 self.ddi_failed(g, mount_failed);
-                self.wda_lost(g, &e);
-                self.set_state(
-                    g,
-                    DeviceState::WdaStarting {
-                        last_error: Some(ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}")),
-                    },
-                );
+                let reason = ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
+                if g.wda_supervisor.prerequisite_failed(tokio::time::Instant::now(), reason.clone()) {
+                    self.set_state(g, DeviceState::WdaStarting { last_error: Some(reason) });
+                    if let Some(due) = g.wda_supervisor.due() {
+                        let wake = self.wake.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep_until(due).await;
+                            wake.notify_one();
+                        });
+                    }
+                }
             }
             StartOutcome::Wda(WdaError::NeedsAutomationPin) => {
                 g.wda_supervisor.prompt(
@@ -545,6 +549,97 @@ mod supervisor_tests {
     use super::*;
     use crate::protocol::{Request, Response};
     use std::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn ten_ddi_failures_retry_without_crash_budget_and_keep_cache_invalidation() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = crate::core::tests::test_daemon("ddi-retry");
+                let mut g = d.inner.lock().await;
+                let device = Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
+                g.device = Some(device.clone());
+                let cache = d.cfg.ddi_cache_for(false);
+                std::fs::create_dir_all(&cache).unwrap();
+                let cached_file = cache.join("Image.dmg");
+                std::fs::write(&cached_file, b"broken image").unwrap();
+                let grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+                let epoch = g.dev.ios_core.text_epoch();
+                for (index, seconds) in [5, 10, 20, 40, 60, 60, 60, 60, 60, 60].into_iter().enumerate() {
+                    assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                    g.starting = Some(tokio::task::spawn_local(async {
+                        StartOutcome::Ddi { error: "device socket io failed".into(), mount_failed: true }
+                    }));
+                    tokio::task::yield_now().await;
+                    d.poll_start(&mut g).await;
+                    assert_eq!(g.wda_supervisor.attempts(), 0);
+                    assert_eq!(g.wda_supervisor.phase(), Phase::NeedsHuman);
+                    assert!(matches!(g.state, DeviceState::WdaStarting { last_error: Some(_) }));
+                    assert!(grant.check().is_ok(), "preparation must not revoke control grants");
+                    assert_eq!(g.dev.ios_core.text_epoch(), epoch);
+                    assert_eq!(g.dev.ddi_failures, (index as u32 + 1) % 3);
+                    assert_eq!(cached_file.exists(), index < 2, "cache is cleared on the third mount failure");
+                    let status = d.wda_supervisor_status(&g);
+                    assert_eq!(status["retryInMs"], seconds * 1000);
+                    let reason = status["reason"].as_str().unwrap();
+                    assert!(reason.contains("开发者镜像") || reason.contains("Developer disk image"));
+                    tokio::time::advance(Duration::from_secs(seconds)).await;
+                }
+                assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                g.starting = Some(tokio::task::spawn_local(async move {
+                    StartOutcome::Ready {
+                        runner: WdaRunner::fake_alive(),
+                        client: Box::new(WdaClient::new(DeviceTransport::new(device.provider(), 8100))),
+                        mounted: None,
+                        detached: Detached::Launched(42),
+                        proof: Box::default(),
+                    }
+                }));
+                tokio::task::yield_now().await;
+                d.poll_start(&mut g).await;
+                assert!(g.runner.as_ref().unwrap().alive());
+                assert!(g.wda.is_some());
+                assert_eq!(g.dev.ddi_failures, 0);
+                // online() publishes Ready only after the separate status/XCTest health checks.
+                g.wda_supervisor.ready(tokio::time::Instant::now());
+                assert_eq!(g.wda_supervisor.phase(), Phase::Ready);
+                assert_eq!(g.wda_supervisor.attempts(), 0);
+                assert!(g.wda_supervisor.due().is_none());
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn late_ddi_failure_preserves_an_existing_ready_runner() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = crate::core::tests::test_daemon("ddi-late");
+                let mut g = d.inner.lock().await;
+                let device = Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
+                g.runner = Some(WdaRunner::fake_alive());
+                g.wda = Some(WdaClient::new(DeviceTransport::new(device.provider(), 8100)));
+                g.wda_supervisor.ready(tokio::time::Instant::now());
+                g.state = DeviceState::Ready;
+                let revision = g.wda_supervisor.revision();
+                let runner_id = g.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id;
+                let grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+                g.starting = Some(tokio::task::spawn_local(async {
+                    StartOutcome::Ddi { error: "late query failure".into(), mount_failed: false }
+                }));
+                tokio::task::yield_now().await;
+                d.poll_start(&mut g).await;
+                assert_eq!(g.state, DeviceState::Ready);
+                assert_eq!(g.wda_supervisor.phase(), Phase::Ready);
+                assert_eq!(g.wda_supervisor.revision(), revision);
+                assert_eq!(g.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id, runner_id);
+                assert!(g.runner.as_ref().unwrap().alive());
+                assert!(g.wda.is_some());
+                assert!(grant.check().is_ok());
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
+    }
+
     #[tokio::test(start_paused = true)]
     async fn failures_are_bounded_and_only_human_retry_resets_the_host() {
         tokio::task::LocalSet::new()
