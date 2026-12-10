@@ -252,6 +252,12 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         }
         let transfers = encode_usb_message(self.0.session_id, channel_id, command, payload, self.0.max_packet_size);
         let _guard = self.0.send_lock.lock().await;
+        if command == CMD_UNITY_EXECUTE {
+            let text = String::from_utf8_lossy(payload);
+            if ictl_execution_core::control::shell_changes_device(&text) {
+                ictl_execution_core::control::input_boundary()?;
+            }
+        }
         for chunk in transfers {
             self.0.transport.write(chunk).await?;
         }

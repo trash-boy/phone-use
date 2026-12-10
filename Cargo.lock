@@ -2440,6 +2440,7 @@ name = "ictl-device"
 version = "0.3.3"
 dependencies = [
  "ictl-ax",
+ "ictl-execution-core",
  "ictl-l10n",
  "ictl-rt",
  "ictl-ui",
@@ -2480,6 +2481,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ictl-execution-core",
  "ictl-l10n",
  "ictl-mcp",
  "ictl-protocol",
@@ -2657,6 +2659,7 @@ version = "0.3.3"
 dependencies = [
  "base64 0.23.1",
  "ictl-device",
+ "ictl-execution-core",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-rt",
@@ -2706,6 +2709,7 @@ dependencies = [
 name = "ictl-webinspector"
 version = "0.3.3"
 dependencies = [
+ "ictl-execution-core",
  "idevice",
  "plist",
  "serde_json",

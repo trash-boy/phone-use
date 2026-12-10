@@ -56,13 +56,10 @@ struct State {
     next_id: u64,
     events: VecDeque<McpEvent>,
     takeover: Option<PendingTakeover>,
-    closed: bool,
-    needs_reobserve: bool,
-    control_generation: u64,
 }
 
 #[derive(Default)]
-pub struct McpActivity(Mutex<State>);
+pub struct McpActivity(Mutex<State>, crate::control::Control);
 
 fn truncate(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars).collect();
@@ -73,37 +70,24 @@ fn truncate(s: &str, max_chars: usize) -> String {
 }
 
 impl McpActivity {
-    /// A generation binds a successful AI observation to the current human handoff.
+    pub(crate) fn new(control: crate::control::Control) -> Self {
+        Self(Mutex::default(), control)
+    }
     pub async fn needs_reobserve(&self) -> bool {
-        self.0.lock().await.needs_reobserve
+        use ictl_execution_core::control::ControlPhase;
+        matches!(self.1.fence().snapshot().phase, ControlPhase::Reobserving | ControlPhase::NeedsReconciliation)
     }
-
     pub async fn observation_generation(&self) -> u64 {
-        self.0.lock().await.control_generation
+        self.1.fence().snapshot().generation
     }
-
     pub async fn observed(&self, generation: u64) {
-        let mut s = self.0.lock().await;
-        if s.takeover.is_none() && s.control_generation == generation {
-            s.needs_reobserve = false;
-        }
+        self.1.fence().observed(generation);
     }
-
     pub async fn action_blocked(&self) -> Option<&'static str> {
-        let s = self.0.lock().await;
-        if s.takeover.is_some() {
-            Some(ictl_l10n::tr!(
-                "正在等待人工接管；等人交还后，请先重新截图或读取元素再操作",
-                "Waiting for human takeover. After control is returned, take a fresh screenshot or read elements before acting"
-            ))
-        } else if s.needs_reobserve {
-            Some(ictl_l10n::tr!(
-                "人工接管已结束；请先重新截图或读取元素再操作",
-                "Human takeover ended. Take a fresh screenshot or read elements before acting"
-            ))
-        } else {
-            None
-        }
+        use ictl_execution_core::control::ControlPhase;
+        (self.1.fence().snapshot().phase != ControlPhase::ActorOwned).then_some(
+            "Control unavailable; wait for stopped/contact release confirmation, reconcile unknown input and take a fresh observation"
+        )
     }
 
     pub async fn begin(&self, tool: &str, summary: String, point: Option<TouchOverlay>) -> u64 {
@@ -140,7 +124,7 @@ impl McpActivity {
 
     pub async fn request_takeover(&self, reason: String) -> Result<(String, oneshot::Receiver<TakeoverResolution>)> {
         let mut s = self.0.lock().await;
-        if s.closed {
+        if self.1.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::Closed {
             return Err(ApiError::new(410, "Session closed"));
         }
         if s.takeover.is_some() {
@@ -149,7 +133,7 @@ impl McpActivity {
         let id = Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         s.revision += 1;
-        s.control_generation += 1;
+        self.1.fence().request_takeover().map_err(|_| ApiError::new(409, "Control is not available for takeover"))?;
         s.takeover = Some(PendingTakeover {
             id: id.clone(),
             reason,
@@ -165,16 +149,17 @@ impl McpActivity {
             return Err(ApiError::new(400, "Invalid takeover note"));
         }
         let mut s = self.0.lock().await;
-        if s.closed {
+        if self.1.fence().snapshot().phase == ictl_execution_core::control::ControlPhase::Closed {
             return Err(ApiError::new(410, "Session closed"));
         }
         let matches = s.takeover.as_ref().is_some_and(|t| t.id == id);
         if !matches {
             return Err(ApiError::new(404, "Takeover request not found or already resolved"));
         }
+        self.1.fence().return_control().map_err(|_| {
+            ApiError::new(409, "Executor not stopped or contact release unknown; reconcile before returning control")
+        })?;
         let mut pending = s.takeover.take().unwrap();
-        s.control_generation += 1;
-        s.needs_reobserve = true;
         s.revision += 1;
         if let Some(tx) = pending.responder.take() {
             let _ = tx.send(TakeoverResolution { approved, note: clean_note.to_owned() });
@@ -187,19 +172,40 @@ impl McpActivity {
         }))
     }
 
+    pub async fn reconcile(&self, id: &str, generation: u64) -> Result<Value> {
+        let mut s = self.0.lock().await;
+        if id != "current" && !id.is_empty() && !s.takeover.as_ref().is_some_and(|t| t.id == id) {
+            return Err(ApiError::new(404, "Takeover request not found"));
+        }
+        self.1
+            .fence()
+            .reconcile(generation)
+            .map_err(|_| ApiError::new(409, "Stale reconciliation or executor still in flight"))?;
+        if let Some(mut pending) = s.takeover.take()
+            && let Some(tx) = pending.responder.take()
+        {
+            let _ =
+                tx.send(TakeoverResolution { approved: false, note: "Reconciled; take a fresh observation".into() });
+        }
+        s.revision += 1;
+        Ok(json!({ "state": "reobserving", "generation": self.1.fence().snapshot().generation }))
+    }
+
     pub async fn cancel_takeover(&self, id: &str) {
         let mut s = self.0.lock().await;
         if s.takeover.as_ref().is_some_and(|t| t.id == id) {
+            // A disappearing waiter cannot release an in-flight/unknown barrier.
+            if self.1.fence().return_control().is_err() {
+                return;
+            }
             s.takeover = None;
-            s.control_generation += 1;
-            s.needs_reobserve = true;
             s.revision += 1;
         }
     }
 
     pub async fn close(&self) {
         let mut s = self.0.lock().await;
-        s.closed = true;
+        self.1.fence().close();
         if let Some(mut pending) = s.takeover.take() {
             s.revision += 1;
             if let Some(tx) = pending.responder.take() {
@@ -217,8 +223,10 @@ impl McpActivity {
                 "requestedAt": t.requested_at,
             })
         });
+        let control = self.1.fence().snapshot();
         let events: Vec<&McpEvent> = s.events.iter().collect();
         json!({
+            "control": { "phase": format!("{:?}", control.phase), "generation": control.generation, "inFlight": control.in_flight },
             "revision": s.revision,
             "events": events,
             "takeover": takeover,

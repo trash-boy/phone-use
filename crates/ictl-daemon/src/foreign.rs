@@ -91,6 +91,7 @@ enum Operation {
 }
 
 struct Call {
+    input_scope: Option<ictl_execution_core::control::InputScope>,
     operation: Operation,
     _pass: Option<crate::admission::Pass>,
     lang: ictl_l10n::Lang,
@@ -112,6 +113,7 @@ impl Actor {
                         continue;
                     }
                     let response = {
+                        let input = matches!(&call.operation, Operation::Handle(req) if req.requires_control());
                         let cancel = executor.prepare_cancellation();
                         let work = ictl_l10n::scope(call.lang, async {
                             match call.operation {
@@ -119,11 +121,15 @@ impl Actor {
                                 Operation::Foreground => executor.foreground().await,
                             }
                         });
+                        let work = async {
+                            if let Some(scope) = call.input_scope { scope.run(work).await } else { work.await }
+                        };
                         tokio::pin!(work);
                         tokio::select! {
                             biased;
                             ()=call.reply.closed()=>{
-                                if let Some(cancel)=cancel {cancel.cancel();let _=work.await;}
+                                if let Some(cancel)=cancel { cancel.cancel(); let _=work.await; }
+                                else if input { let _=work.await; }
                                 continue;
                             },
                             response=&mut work=>response,
@@ -146,7 +152,13 @@ impl Actor {
 
     async fn call(&self, operation: Operation, pass: Option<crate::admission::Pass>) -> Response {
         let (reply, rx) = oneshot::channel();
-        let call = Call { operation, _pass: pass, lang: ictl_l10n::lang(), reply };
+        let call = Call {
+            input_scope: ictl_execution_core::control::InputScope::current(),
+            operation,
+            _pass: pass,
+            lang: ictl_l10n::lang(),
+            reply,
+        };
         if self.0.send(call).await.is_err() {
             return Response::error(ictl_l10n::tr!("设备执行线程已停止", "Device actor stopped"))
                 .with_failure(Delivery::NotSent, FailureStage::Preflight);

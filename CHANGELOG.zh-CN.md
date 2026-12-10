@@ -6,6 +6,14 @@
 
 ## [Unreleased]
 
+- 修复 M6a 浏览器 Android 任务首次只读 observe 被 JPEG 编码路径误判为无输入授权：分离图片读取的取消检查与原始输入的 fence 检查，保留只读禁写及取消语义。新增真实 relay/WASM 无 socket 回归，覆盖两个执行策略开关和有/无元素观察。
+
+- 修复 WDA 恢复的新观察核对：同一任务持有者不换控制代次，已返回的 Unknown 可由新观察解除写屏障，旧步骤仍 uncertain、旧输入授权永不复活；status/daemon 只读请求不借输入授权。任务 stop 后若仍 Unknown，直接输入改为 409 并提示先观察，成功截图后才允许新输入；未确认静止或 contact 释放仍须明确核对。Android AI 测试 fixture 区分既有的无 body 模型目录 GET 与 completion POST，保留 Unicode 提交前确认。
+
+- 修复任务在同代次 WDA/readiness/焦点恢复中被误判为租约失效：持有者身份与写权限分离，任务观察走只读准入，明确未输入的旧版无键盘错误保留 NotSent，显式 Unknown 不降级。新增无需 socket 的 task/control 回归测试及 Node 用例对应表；未涉及 WDA supervisor。
+
+- 新增 M6a 控制 fence：MCP、command、fleet/任务、浏览器 relay 与 daemon 共用代次/持有者校验，接管等待执行器静止与 contact 释放；未知结果须新观察核对，静止/contact 未确认时须人工核对，禁止重放。授权传到 native/WASM 原始输入边界，relay/node 取消等待真实收尾。保留 Session 断线关闭和现有 TaskPhase；WDA supervisor 延后。验证及真机/环境边界见 [M6a](docs/design/m6a-validation.md)。
+
 - 恢复 HarmonyOS 开关开启时的默认长按和兼容拖动，通过系统固定 longClick/drag 执行，附本地化说明与 system_fixed_hold 结果；不兼容自定义时长才拒绝并给出替代。
 
 - 新增默认关闭的 HarmonyOS 共享内核适配（`PHONE_USE_HDC_EXECUTION_CORE`）：native/WASM 复用 selector/wait、证据 settle、文本门控和有限点击，取消等待原子回执，未知投递跨回切仍禁写。补齐可表达的 M5 成功路径：速度换算有限慢滑、共享滚动查找/收集、视口落定指纹、终点探测与有界回滚；不可表达时长/可变 hold 在输入前拒绝。上游 dump 缺经验证的密码来源，自动提交继续门控；真机基线、实时流与原生元素 API 仍未验证。

@@ -82,6 +82,27 @@ pub(crate) fn recoverable_observation_error(message: &str) -> bool {
     recoverable_wda_error(message) || matches!(message, "Observation unavailable" | "Screenshot unavailable")
 }
 
+/// These exact legacy preflight replies already define the task focus-recovery contract.
+/// Explicit delivery facts always win; arbitrary transport/error text is never downgraded from Unknown.
+pub(crate) fn typing_preflight_not_sent(result: &serde_json::Value) -> bool {
+    result["kind"] == "error"
+        && matches!(
+            result["message"].as_str(),
+            Some(
+                "No keyboard on screen (no text field has focus), nothing typed; tap a text field first and check with a screenshot that the keyboard is up"
+                    | "屏幕上没有键盘(没有输入框获得焦点),什么都没输;先点一下输入框,截图确认键盘出来了再输入"
+            )
+        )
+        && (result["failure"]["delivery"] == "not_sent"
+            || (result.get("failure").is_none_or(serde_json::Value::is_null)
+                && result.get("error").is_none_or(serde_json::Value::is_null)))
+}
+pub(crate) fn normalize_legacy_typing_failure(result: &mut serde_json::Value) {
+    if typing_preflight_not_sent(result) && result.get("failure").is_none_or(serde_json::Value::is_null) {
+        result["failure"] = json!({"delivery":"not_sent", "stage":"preflight"});
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

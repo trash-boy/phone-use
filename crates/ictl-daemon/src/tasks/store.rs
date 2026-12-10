@@ -159,6 +159,7 @@ pub(super) fn restore(file: &Path) -> Option<Task> {
         _ => End::Interrupted,
     };
     let task = Task {
+        fence: Default::default(),
         id: s("id"),
         // nobody holds a token for a task from before this daemon started
         token: String::new(),
@@ -184,7 +185,6 @@ pub(super) fn restore(file: &Path) -> Option<Task> {
             last: None,
             in_flight: Vec::new(),
             taps_by_text: Vec::new(),
-            recheck: false,
             confirm: None,
             rejected: false,
             ended: None,

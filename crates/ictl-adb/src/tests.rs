@@ -557,6 +557,33 @@ fn observe_has_the_shape_the_gateway_reads() {
 }
 
 #[test]
+fn task_read_only_observation_does_not_require_or_grant_input_on_either_policy_path() {
+    use ictl_execution_core::control::{InputScope, input_boundary};
+    for enabled in [false, true] {
+        run(async {
+            let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
+            ex.set_execution_core_enabled(enabled);
+            InputScope::read_only()
+                .run(async {
+                    for limit in [0, 5] {
+                        let response =
+                            ex.handle_json(json!({"op":"observe","limit":limit,"snapshot_timeout_ms":0})).await;
+                        let observed: Value = serde_json::from_str(text_of(&response)).unwrap();
+                        assert_eq!(observed["deviceId"], "android:R5CT1");
+                        assert!(observed["imageBase64"].as_str().is_some_and(|image| !image.is_empty()));
+                        assert_eq!(observed["elementsText"] == "", limit == 0);
+                    }
+                    assert!(input_boundary().is_err(), "observing does not confer input authority");
+                    let tap = ex.handle_json(json!({"op":"tap","x":10,"y":10,"count":1})).await;
+                    assert!(matches!(tap, Response::Error { .. }));
+                    assert!(ex.shell().ran.borrow().iter().all(|command| !command.starts_with("input ")));
+                })
+                .await;
+        });
+    }
+}
+
+#[test]
 fn a_turned_phone_stops_coordinate_actions_until_a_new_screenshot() {
     run(async {
         let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());

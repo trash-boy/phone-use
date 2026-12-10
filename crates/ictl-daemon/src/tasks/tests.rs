@@ -860,3 +860,49 @@ async fn legacy_log_without_seq_fields_replays_and_restores() {
     assert_eq!(sub.snap_seq, 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn m6a_daemon_takeover_waits_for_executor_and_release_before_manual_admission() {
+    use ictl_execution_core::control::{ContactRelease, Owner};
+    let ts = tasks();
+    let task = open(&ts);
+    let old_generation = ts.fence.snapshot().generation;
+    let flight = ts.fence.start(&ts.fence.lease(Owner::Actor).unwrap()).unwrap();
+    task.control("takeover", None, false, None).unwrap();
+    assert!(admit(&ts, &tap(), None).await.is_err());
+    assert!(task.control("handback", None, false, None).is_err());
+    flight.finish(ictl_protocol::Delivery::Sent, ContactRelease::Released);
+    assert!(admit(&ts, &tap(), None).await.is_ok());
+    task.control("handback", None, false, None).unwrap();
+    task.observed_generation(old_generation);
+    assert!(admit(&ts, &tap(), Some(&task.token)).await.is_err());
+    task.observed_generation(ts.fence.snapshot().generation);
+    assert!(admit(&ts, &tap(), Some(&task.token)).await.is_ok());
+}
+
+#[tokio::test]
+async fn m6a_daemon_unknown_cannot_be_cleared_by_read_or_agent_reconciliation() {
+    use ictl_execution_core::control::{ContactRelease, Owner};
+    let ts = tasks();
+    let task = open(&ts);
+    ts.fence
+        .start(&ts.fence.lease(Owner::Actor).unwrap())
+        .unwrap()
+        .finish(ictl_protocol::Delivery::Unknown, ContactRelease::Unknown);
+    task.observed();
+    assert!(admit(&ts, &tap(), Some(&task.token)).await.is_err());
+    let generation = ts.fence.snapshot().generation;
+    let proof = Request::TaskControl {
+        id: "current".into(),
+        action: "reconcile".into(),
+        step: Some(generation),
+        approve: true,
+        by: None,
+        for_pid: None,
+    };
+    assert!(matches!(ts.handle(&proof, Some(&task.token), None, &mut None).await, Some(Response::Error { .. })));
+    assert!(matches!(ts.handle(&proof, None, None, &mut None).await, Some(Response::Text { .. })));
+    assert!(admit(&ts, &tap(), Some(&task.token)).await.is_err());
+    task.observed();
+    assert!(admit(&ts, &tap(), Some(&task.token)).await.is_ok());
+}

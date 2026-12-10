@@ -6,6 +6,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix initial read-only observations in browser Android tasks: JPEG rendering checked input authority and rejected the task's read-only scope. Separate image-read cancellation checks from raw-input fence checks, preserving cancellation and write protection. Add socket-free relay/WASM regressions for both execution-policy settings and observations with or without elements.
+
+- Reconcile returned Unknown actions with fresh observations during WDA recovery without changing the task holder's control generation; keep uncertain steps and permanently retire old input grants. Status/daemon reads do not borrow input authority. After stopping a task with Unknown input, new input returns 409 until a fresh observation succeeds; unconfirmed executor stop or contact release still requires explicit reconciliation. The Android AI fixture distinguishes existing bodyless model-catalog GETs from completion POSTs and preserves confirmation before Unicode submission.
+
+- Keep a task’s holder identity through same-generation WDA/readiness/focus recovery while preserving the Unknown write barrier. Task observations use read-only admission, and exact legacy no-keyboard preflight replies retain NotSent without overriding explicit delivery facts. Add socket-free task/control regressions and the Node case mapping in the M6a validation record; no WDA supervisor changes.
+
+- Add the M6a control fence: MCP, commands, fleet/tasks, browser relay and daemon share generation/holder checks, await executor/contact release before handoff, quarantine unknown outcomes until fresh observation and reconciliation (explicit stop/contact confirmation when needed), and never replay input. Carry grants to native/WASM input boundaries and await relay/node cancellation cleanup. Session disconnect-close and TaskPhase remain in place; WDA supervisor is deferred. Validation and device/environment limits: [M6a](docs/design/m6a-validation.md).
+
 - Restore opt-in HarmonyOS default long-press and compatible drag through system-fixed longClick/drag, with localized disclosure and system_fixed_hold outcome; reject only incompatible custom holds with alternatives.
 
 - Add a disabled-by-default HarmonyOS execution-core adapter (`PHONE_USE_HDC_EXECUTION_CORE`): share selector/wait, evidence settle, text gates and finite clicks across native/WASM; retain atomic receipts on cancellation and quarantine unknown input across rollback. Complete the supported M5 paths with speed-derived bounded slow swipes, shared scroll search/collection, landed viewport fingerprints, endpoint probes and bounded rollback. Reject unrepresentable duration/variable hold before input; upstream dump lacks verified password provenance, so automatic submit remains gated. Device baselines, live touch and native element APIs remain unverified.

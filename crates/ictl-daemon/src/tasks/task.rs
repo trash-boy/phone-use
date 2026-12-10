@@ -155,6 +155,7 @@ impl Task {
         for id in std::mem::take(&mut st.in_flight) {
             self.emit(&mut st, "step", json!({"id": id, "status": "stopped"}));
         }
+        self.fence.revoke();
         st.status = Status::Ended(end);
         st.ended = Some(now_ms());
         if let Some((_, tx)) = st.confirm.take() {
@@ -178,9 +179,18 @@ impl Task {
         );
     }
 
-    /// The agent saw the screen (an observation that succeeded): it may act again (`TaskState::recheck`)
+    /// The agent saw the screen (an observation that succeeded): it may act again (the control fence)
+    #[cfg(test)]
     pub fn observed(&self) {
-        self.lock().recheck = false;
+        self.observed_generation(self.fence.snapshot().generation);
+    }
+
+    pub(super) fn needs_reobserve(&self) -> bool {
+        use ictl_execution_core::control::ControlPhase;
+        matches!(self.fence.snapshot().phase, ControlPhase::Reobserving | ControlPhase::NeedsReconciliation)
+    }
+    pub(crate) fn observed_generation(&self, generation: u64) {
+        self.fence.observed(generation);
     }
 
     /// Holds until the task runs; `Err` when it ended or the caller went away
@@ -428,12 +438,21 @@ impl Task {
             // also while a step waits for the user: they may want to look or change something before answering; the
             // question stays, to be answered under takeover or after handing back
             ("takeover", Status::Running | Status::Paused | Status::Waiting) => {
+                self.fence.request_takeover().map_err(|_| "Executor must be reconciled before takeover".to_owned())?;
                 self.set_status(&mut st, Status::Takeover)
             }
             ("handback", Status::Takeover) => {
-                st.recheck = true;
+                self.fence
+                    .return_control()
+                    .map_err(|_| "Executor not stopped or contact release unknown".to_owned())?;
                 let back = if st.confirm.is_some() { Status::Waiting } else { Status::Running };
                 self.set_status(&mut st, back);
+            }
+            ("reconcile", _) if approve && step == Some(self.fence.snapshot().generation) => {
+                self.fence
+                    .reconcile(self.fence.snapshot().generation)
+                    .map_err(|_| "Executor still in flight or no reconciliation pending".to_owned())?;
+                self.set_status(&mut st, Status::Running);
             }
             ("confirm", Status::Waiting | Status::Takeover) => match st.confirm.take() {
                 Some((waiting, tx)) if step.is_none_or(|s| s == waiting) => {

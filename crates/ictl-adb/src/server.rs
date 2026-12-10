@@ -143,6 +143,9 @@ impl crate::Shell for AdbShell {
     async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let run = async {
             let mut stream = self.server.open(&format!("host:transport:{}", self.serial)).await?;
+            if ictl_execution_core::control::shell_changes_device(command) {
+                ictl_execution_core::control::input_boundary()?;
+            }
             request(&mut stream, &format!("exec:{command}")).await?;
             let mut out = Vec::new();
             (&mut stream).take(MAX_OUTPUT as u64 + 1).read_to_end(&mut out).await?;

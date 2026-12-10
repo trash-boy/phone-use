@@ -268,6 +268,7 @@ impl WebInspector {
         a.insert("WIRSessionIdentifierKey".into(), s.sender.clone().into());
         a.insert("WIRSenderKey".into(), s.sender.clone().into());
         a.insert("WIRSocketDataKey".into(), Value::Data(msg.to_string().into_bytes()));
+        ictl_execution_core::control::input_boundary()?;
         self.send("_rpc_forwardSocketData:", a).await?;
         let outer = s.target.as_ref().map(|_| id + 1_000_000);
         loop {

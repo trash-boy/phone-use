@@ -98,7 +98,8 @@ pub(crate) async fn relay(
     mut client_w: impl AsyncWrite + Unpin,
     upstream: Upstream,
     until: impl std::future::Future<Output = ()>,
-) {
+) -> bool {
+    let wrote = std::sync::atomic::AtomicBool::new(false);
     let (mut from_phone, mut to_phone) = tokio::io::split(phone);
     tokio::select! {
         () = until => {}
@@ -106,12 +107,16 @@ pub(crate) async fn relay(
         _ = async {
             let mut b = [0u8; 16 * 1024];
             while let Ok(n) = client_r.read(&mut b).await {
-                if n == 0 || (upstream == Upstream::Forward && to_phone.write_all(&b[..n]).await.is_err()) {
-                    break;
+                if n == 0 { break; }
+                if upstream == Upstream::Forward {
+                    if ictl_execution_core::control::input_boundary().is_err() { break; }
+                    wrote.store(true, Ordering::Relaxed);
+                    if to_phone.write_all(&b[..n]).await.is_err() { break; }
                 }
             }
         } => {}
     }
+    wrote.load(Ordering::Relaxed)
 }
 
 impl Daemon {
@@ -121,14 +126,25 @@ impl Daemon {
             answer(&mut w, crate::foreign::iphone_only()).await;
             return;
         }
+        use ictl_execution_core::control::{ContactRelease, InputScope, Owner};
+        let Ok(lease) = self.tasks.fence.lease(Owner::Actor) else {
+            answer(&mut w, Response::error("Control fence blocks the WDA bridge")).await;
+            return;
+        };
+        let Ok(flight) = self.tasks.fence.start_exclusive(&lease) else {
+            answer(&mut w, Response::error("Device input is busy; bridge not opened")).await;
+            return;
+        };
         let (phone, pass, open) = match self.open_forward(udid).await {
             Ok(o) => o,
             Err(e) => {
+                flight.finish(ictl_protocol::Delivery::NotSent, ContactRelease::Released);
                 answer(&mut w, Response::error(e)).await;
                 return;
             }
         };
         if !answer(&mut w, Response::text("streaming")).await {
+            flight.finish(ictl_protocol::Delivery::NotSent, ContactRelease::Released);
             return;
         }
         let forwards = self.forwards.clone();
@@ -138,7 +154,11 @@ impl Daemon {
                 () = forwards.ended(open.1) => {}
             }
         };
-        relay(phone, reader, w, Upstream::Forward, until).await;
+        let wrote = InputScope::local(lease).run(relay(phone, reader, w, Upstream::Forward, until)).await;
+        flight.finish(
+            if wrote { ictl_protocol::Delivery::Unknown } else { ictl_protocol::Delivery::NotSent },
+            if wrote { ContactRelease::Unknown } else { ContactRelease::Released },
+        );
         drop(open);
     }
 
@@ -195,5 +215,18 @@ mod tests {
         drop(page);
         tokio::time::timeout(Duration::from_secs(2), relayed).await.expect("ends with the client").unwrap();
         assert_eq!(phone.read(&mut [0]).await.unwrap(), 0, "the phone's side is closed");
+    }
+    #[tokio::test]
+    async fn m6a_revoked_bridge_writes_no_upstream_bytes() {
+        use ictl_execution_core::control::{ControlFence, InputScope, Owner};
+        let fence = ControlFence::default();
+        let scope = InputScope::local(fence.lease(Owner::Actor).unwrap());
+        fence.request_takeover().unwrap();
+        let (mut phone, phone_end) = tokio::io::duplex(1024);
+        let (client, mut page) = tokio::io::duplex(1024);
+        let (client_r, client_w) = tokio::io::split(client);
+        page.write_all(b"POST /actions HTTP/1.1\r\n\r\n").await.unwrap();
+        assert!(!scope.run(relay(phone_end, client_r, client_w, Upstream::Forward, std::future::pending())).await);
+        assert_eq!(phone.read(&mut [0]).await.unwrap(), 0);
     }
 }

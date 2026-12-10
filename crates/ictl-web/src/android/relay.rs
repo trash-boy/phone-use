@@ -1,6 +1,6 @@
 use crate::js::*;
 use ictl_protocol::relay::{self, Frame};
-use js_sys::{Array, Promise, Uint8Array};
+use js_sys::{Promise, Uint8Array};
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
@@ -211,6 +211,8 @@ impl AndroidRelay {
             }
         }
         let abort = ctor("AbortController", &[])?;
+        let control = get(&value, "control");
+        set(&get(&abort, "signal"), "inputBlocked", &get(&control, "inputBlocked"));
         {
             let mut i = self.inner.borrow_mut();
             i.last_id = id;
@@ -306,60 +308,38 @@ impl AndroidRelay {
         trace: JsValue,
     ) {
         let signal = get(&abort, "signal");
-        let timed_out = Rc::new(RefCell::new(false));
-        let timer_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
-        let stop_slot = Rc::new(RefCell::new(JsValue::UNDEFINED));
         let started = js_sys::Date::now();
         let raw = serde_wasm_bindgen::from_value::<serde_json::Value>(request.clone()).unwrap_or_default();
         let redactor = crate::diagnostics::ErrorRedactor::for_request(&raw);
-        let mut result = abort_check(&signal).and_then(|_| prepare_request(request, &trace));
+        let mut result = if abort_check(&signal).is_err() {
+            Err(json(
+                serde_json::to_value(
+                    ictl_protocol::Response::error("Cancelled before dispatch; input not sent")
+                        .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight),
+                )
+                .unwrap(),
+            ))
+        } else {
+            prepare_request(request, &trace)
+        };
         if let Ok(request) = &result {
             let request = request.clone();
-            let timer_ref = timer_slot.clone();
-            let stop_ref = stop_slot.clone();
+            // A cancel revokes future inputs. It does not detach this executor or prove it stopped.
             let abort_clone = abort.clone();
-            let signal_clone = signal.clone();
-            let timeout_flag = timed_out.clone();
-            let cancelled = Promise::new(&mut |_, reject| {
-                let reject: JsValue = reject.into();
-                let timer_ref = timer_ref.clone();
-                let stop = callback(move |_| {
-                    clear_timer(&timer_ref.borrow());
-                    let _ = apply(
-                        &reject,
-                        &JsValue::UNDEFINED,
-                        &[error("Android operation cancelled; sent actions are not retried")],
-                    );
-                    JsValue::UNDEFINED
-                });
-                let _ = call(
-                    &signal_clone,
-                    "addEventListener",
-                    &["abort".into(), stop.clone(), json(serde_json::json!({"once":true}))],
-                );
-                *stop_ref.borrow_mut() = stop;
-                let abort = abort_clone.clone();
-                let timeout_flag = timeout_flag.clone();
-                let timeout_callback = callback(move |_| {
-                    *timeout_flag.borrow_mut() = true;
-                    let _ = call(&abort, "abort", &[]);
-                    JsValue::UNDEFINED
-                });
-                *timer_slot.borrow_mut() =
-                    global_call("setTimeout", &[timeout_callback, timeout_ms.into()]).unwrap_or_default();
+            let timeout_callback = callback(move |_| {
+                let _ = call(&abort_clone, "abort", &[]);
+                JsValue::UNDEFINED
             });
+            let timer = global_call("setTimeout", &[timeout_callback, timeout_ms.into()]).unwrap_or_default();
             let execute = self.inner.borrow().execute.clone();
             let operation = apply(&execute, &JsValue::UNDEFINED, &[request, signal.clone(), lang])
                 .unwrap_or_else(|e| Promise::reject(&e).into());
-            result = resolved(Promise::race(&Array::of2(&operation, &cancelled)).into()).await;
-            clear_timer(&timer_slot.borrow());
-            let _ = call(&signal, "removeEventListener", &["abort".into(), stop_slot.borrow().clone()]);
-            if result.is_ok() {
-                result = abort_check(&signal).map(|_| result.unwrap());
-            }
+            // Await the real executor through cleanup; the next ordinary request must not overtake it.
+            result = resolved(operation).await;
+            clear_timer(&timer);
         }
         self.inner.borrow_mut().pending.remove(&id);
-        if self.closed() || (truth(&get(&signal, "aborted")) && !*timed_out.borrow()) {
+        if self.closed() {
             return;
         }
         let result = result.unwrap_or_else(|e| {

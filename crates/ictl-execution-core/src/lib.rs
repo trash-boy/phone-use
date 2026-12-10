@@ -18,3 +18,5 @@ mod m3_tests;
 mod tests;
 #[cfg(test)]
 mod text_tests;
+
+pub mod control;

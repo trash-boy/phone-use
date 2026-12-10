@@ -17,6 +17,9 @@ impl Abort {
     pub fn cancel(&self) {
         self.0.cancel();
     }
+    pub fn core_cancel(&self) -> ictl_execution_core::context::CancelHandle {
+        self.0.clone()
+    }
     pub fn cancelled(&self) -> bool {
         self.0.is_cancelled()
     }
@@ -68,8 +71,12 @@ impl InputContext {
     }
     pub fn before_send(&self) -> Result<()> {
         self.check()?;
+        ictl_execution_core::control::input_boundary().map_err(|_| self.error())?;
         self.delivery.store(2, Ordering::SeqCst);
         Ok(())
+    }
+    pub(crate) fn before_cleanup(&self) {
+        self.delivery.store(2, Ordering::SeqCst);
     }
     pub fn sent(&self) {
         self.delivery.store(1, Ordering::SeqCst);

@@ -206,7 +206,24 @@ impl BrowserController {
         cancel: CancellationToken,
         deadline: Option<ictl_protocol::ActionDeadline>,
     ) -> Result<Value> {
+        self.request_with_fence(request, timeout, cancel, deadline, None, false).await
+    }
+    pub(crate) async fn request_with_fence(
+        &self,
+        request: Value,
+        timeout: Duration,
+        cancel: CancellationToken,
+        deadline: Option<ictl_protocol::ActionDeadline>,
+        lease: Option<ictl_execution_core::control::ControlLease>,
+        input_blocked: bool,
+    ) -> Result<Value> {
         let platform = label(self.0.platform);
+        // A status/daemon read does not borrow input authority, even when its caller
+        // carries a task's pre-recovery grant. The remote scope still forbids implicit input.
+        let read_only =
+            serde_json::from_value::<ictl_protocol::Request>(request.clone()).is_ok_and(|r| !r.requires_control());
+        let lease = lease.filter(|_| !read_only);
+        let input_blocked = input_blocked || read_only;
         if self.0.cancel.is_cancelled() || cancel.is_cancelled() {
             bail!("{platform} session closed");
         }
@@ -242,7 +259,7 @@ impl BrowserController {
         }
         // `timeoutMs` is the gateway's wait (the browser may abandon the call after it);
         // `lang` asks for English reply text, which the task loop and agents expect.
-        let payload = json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context});
+        let payload = json!({"deviceId":self.0.device_id,"request":request,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context,"control":{"generation":lease.as_ref().map(|l|l.generation()),"owner":lease.as_ref().map(|l|format!("{:?}",l.owner())),"inputBlocked":input_blocked}});
         let started = std::time::Instant::now();
         // Count dispatch attempts before waiting: a cancelled caller may finish while its queued worker unwinds.
         let _ = crate::mcp::CALL_TRACE.try_with(|trace| trace.requests.fetch_add(1, Ordering::Relaxed));
@@ -252,11 +269,21 @@ impl BrowserController {
             .and_then(|v| v["op"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "unknown".into());
         let operation = async {
-            self.0
-                .outbound
-                .send(Frame::json(relay::REQUEST, id, &payload))
-                .await
-                .map_err(|_| anyhow!("{platform} relay closed"))?;
+            let slot = self.0.outbound.reserve().await.map_err(|_| anyhow!("{platform} relay closed"))?;
+            if let Some(lease) = &lease {
+                lease.check().map_err(|_| anyhow!("Control revoked before relay send"))?;
+            }
+            slot.send(Frame::json(relay::REQUEST, id, &payload));
+            let mut receiver = receiver;
+            if let Some(lease) = &lease {
+                let revoked = lease.cancellation();
+                tokio::select! {
+                    result = &mut receiver => return result.map_err(|_| anyhow!("Device response interrupted; sent action is not retried")),
+                    () = revoked.cancelled() => {
+                        let _ = self.0.outbound.send(Frame::json(relay::CANCEL, id, &Value::Null)).await;
+                    }
+                }
+            }
             receiver.await.map_err(|_| anyhow!("Device response interrupted; sent action is not retried"))
         };
         let result = tokio::select! {biased;
@@ -605,6 +632,42 @@ mod tests {
         let result = c.request(json!({"op":"daemon"}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(result["text"].as_str().unwrap()).unwrap()["state"]["state"], "ready");
         assert!(rx.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn readonly_status_ignores_a_revoked_input_grant() {
+        use ictl_execution_core::control::{ContactRelease, ControlFence, Owner};
+        let (c, mut rx) = controller(Platform::Android);
+        let fence = ControlFence::default();
+        let lease = fence.lease(Owner::Actor).unwrap();
+        fence.start(&lease).unwrap().finish(ictl_protocol::Delivery::Unknown, ContactRelease::Unknown);
+        let copy = c.clone();
+        let call = tokio::spawn(async move {
+            copy.request_with_fence(
+                json!({"op":"status"}),
+                Duration::from_secs(1),
+                CancellationToken::new(),
+                None,
+                Some(lease),
+                true,
+            )
+            .await
+        });
+        let frame = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("read-only request must reach relay")
+            .unwrap();
+        let envelope: Value = serde_json::from_slice(&frame.payload).unwrap();
+        assert_eq!(envelope["control"]["inputBlocked"], true);
+        assert!(envelope["control"]["generation"].is_null());
+        c.handle_result(Frame::json(
+            relay::RESULT,
+            frame.request_id,
+            &json!({"deviceId":"android:ABC","result":{"kind":"text","text":"recovering"}}),
+        ))
+        .await
+        .unwrap();
+        assert_eq!(call.await.unwrap().unwrap()["text"], "recovering");
+        assert_eq!(fence.snapshot().phase, ictl_execution_core::control::ControlPhase::NeedsReconciliation);
     }
     #[tokio::test]
     async fn events_drive_readiness_setup_and_busy_for_browser_stacks() {

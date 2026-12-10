@@ -145,6 +145,17 @@ export const contract = (name, fn) => {
   });
 };
 
+/** Keep local port scans and other external probes out of fixture scripts, assertions and counters. */
+export function fixtureApiHandler(routes, handle) {
+  const allowed = new Set(routes);
+  return (req, res) => {
+    if (!allowed.has(`${req.method} ${req.url}`)) {
+      res.writeHead(404); res.end(); return;
+    }
+    return handle(req, res);
+  };
+}
+
 /** Route catalog probes separately: only completion requests may consume the reply script. */
 export function modelReplyHandler(requests, respond) {
   return async (req, res) => {
@@ -154,6 +165,7 @@ export function modelReplyHandler(requests, respond) {
       return;
     }
     if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      // Local port scans and other external probes must not consume scripted API replies.
       res.writeHead(404); res.end(); return;
     }
     let body = '';

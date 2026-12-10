@@ -17,6 +17,8 @@ impl ContactGuard {
 pub enum ContactRelease {
     NotNeeded,
     Released,
+    /// A live streaming contact, awaiting its explicit cleanup.
+    Held,
     Unknown,
 }
 pub struct GestureReport {

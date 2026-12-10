@@ -308,6 +308,7 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
             self.ex.core_stopped = None;
             self.ex.core_text_snapshot = None;
             self.ex.core_settle_cache = None;
+            ictl_execution_core::control::input_boundary().map_err(|_| ExecutionError::ContextChanged)?;
             self.stage = FailureStage::Send;
             self.last_delivery = Delivery::Unknown;
             // Persist possible contact ownership before the send, even if an embedding host wrongly drops us.

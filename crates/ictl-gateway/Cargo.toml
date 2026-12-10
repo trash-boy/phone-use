@@ -24,6 +24,7 @@ reqwest = { workspace = true, features = ["json"] }
 regex.workspace = true
 rustls.workspace = true
 ictl-protocol.workspace = true
+ictl-execution-core.workspace = true
 ictl-sign.workspace = true
 ictl-mcp = { workspace = true, features = ["server"] }
 ictl-l10n.workspace = true

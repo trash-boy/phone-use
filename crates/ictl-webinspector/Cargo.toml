@@ -10,6 +10,7 @@ homepage.workspace = true
 description = "Client for the iOS Web Inspector service (com.apple.webinspector): list inspectable pages and WebViews, evaluate JavaScript"
 
 [dependencies]
+ictl-execution-core.workspace = true
 idevice.workspace = true
 tokio.workspace = true
 thiserror.workspace = true

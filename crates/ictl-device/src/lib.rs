@@ -874,8 +874,10 @@ impl Tunnel {
 
     /// Caller already owns the restore token, including on partial-write/readback failure.
     pub async fn stage_text_paste(&mut self, pending: &mut PendingRestore, budget: Duration) -> Result<()> {
+        ictl_execution_core::control::input_boundary()?;
         limit("Stage pasteboard", budget.min(Duration::from_secs(10)), async {
-            pasteboard::write(&mut self.adapter, &mut self.handshake, &pasteboard::text_items(&pending.text)).await?;
+            pasteboard::write_input(&mut self.adapter, &mut self.handshake, &pasteboard::text_items(&pending.text))
+                .await?;
             let written = pasteboard::read(&mut self.adapter, &mut self.handshake).await?;
             pending.change_count = written.change_count;
             if written.text.as_deref() != Some(pending.text.as_str()) {
@@ -932,8 +934,9 @@ impl Tunnel {
         .and_then(|c| c.items);
         let ours = pasteboard::text_items(text);
         before_input()?;
+        ictl_execution_core::control::input_boundary()?;
         let written = limit(ictl_l10n::text!("写剪贴板", "write the pasteboard"), Duration::from_secs(10), async {
-            pasteboard::write(adapter, handshake, &ours).await?;
+            pasteboard::write_input(adapter, handshake, &ours).await?;
             pasteboard::read(adapter, handshake).await
         })
         .await
@@ -1007,6 +1010,7 @@ impl Tunnel {
             opts.insert("StartSuspendedKey".into(), plist::Value::Boolean(false));
             opts.insert("ActivateSuspended".into(), plist::Value::Boolean(true));
             opts.insert("KillExisting".into(), plist::Value::Boolean(true));
+            ictl_execution_core::control::input_boundary()?;
             ch.call_method(
                 Some(plist::Value::String(
                     "launchSuspendedProcessWithDevicePath:bundleIdentifier:environment:arguments:options:".into(),
