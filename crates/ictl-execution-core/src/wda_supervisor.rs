@@ -6,6 +6,7 @@ use std::time::Duration;
 /// §8.3 specifies the delay, but no attempt count. Three automatic restarts is the conservative host default.
 pub const MAX_RESTARTS: u32 = 3;
 pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const MAX_PREREQUISITE_BACKOFF: Duration = Duration::from_secs(60);
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -39,6 +40,8 @@ pub struct Supervisor {
     due: Option<Instant>,
     reason: Option<String>,
     ready_since: Option<Instant>,
+    restart_pending: bool,
+    prerequisite_backoff: Duration,
 }
 impl Default for Supervisor {
     fn default() -> Self {
@@ -50,6 +53,8 @@ impl Default for Supervisor {
             due: None,
             reason: None,
             ready_since: None,
+            restart_pending: false,
+            prerequisite_backoff: Duration::ZERO,
         }
     }
 }
@@ -80,9 +85,12 @@ impl Supervisor {
     pub fn begin_launch(&mut self, now: Instant) -> bool {
         match self.phase {
             Phase::Missing => {}
-            Phase::Recovering if self.due.is_some_and(|due| now >= due) => self.attempts += 1,
+            Phase::Recovering if self.due.is_some_and(|due| now >= due) => {}
             Phase::NeedsHuman if self.due.is_some_and(|due| now >= due) => {}
             _ => return false,
+        }
+        if self.restart_pending {
+            self.attempts += 1;
         }
         self.due = None;
         self.generation += 1;
@@ -97,6 +105,8 @@ impl Supervisor {
         if self.phase == Phase::Ready {
             return;
         }
+        self.restart_pending = false;
+        self.prerequisite_backoff = Duration::ZERO;
         self.ready_since = Some(now);
         self.due = None;
         self.reason = None;
@@ -110,6 +120,8 @@ impl Supervisor {
         self.reset_healthy_budget(now);
         self.ready_since = None;
         self.reason = Some(reason.into());
+        self.restart_pending = true;
+        self.prerequisite_backoff = Duration::ZERO;
         if self.attempts >= MAX_RESTARTS {
             self.due = None;
             self.transition(Phase::Failed);
@@ -134,6 +146,8 @@ impl Supervisor {
             return;
         }
         self.attempts = 0;
+        self.restart_pending = false;
+        self.prerequisite_backoff = Duration::ZERO;
         self.ready_since = None;
         self.reason = None;
         self.due = None;
@@ -141,9 +155,31 @@ impl Supervisor {
     }
     /// Passcode/unlock gates keep probing with bounded delay and never consume crash attempts.
     pub fn prompt(&mut self, now: Instant, reason: impl Into<String>) {
+        self.refund_preparation();
         self.needs_human(reason);
         if self.phase == Phase::NeedsHuman {
             self.due = Some(now + Duration::from_secs(5));
+        }
+    }
+    /// Preparation failures retry indefinitely without spending the runner's crash budget.
+    /// A late preparation result cannot revoke a verified Ready runner.
+    pub fn prerequisite_failed(&mut self, now: Instant, reason: impl Into<String>) -> bool {
+        if self.phase != Phase::Launching {
+            return false;
+        }
+        self.refund_preparation();
+        self.prerequisite_backoff = if self.prerequisite_backoff.is_zero() {
+            Duration::from_secs(5)
+        } else {
+            (self.prerequisite_backoff * 2).min(MAX_PREREQUISITE_BACKOFF)
+        };
+        self.needs_human(reason);
+        self.due = Some(now + self.prerequisite_backoff);
+        true
+    }
+    fn refund_preparation(&mut self) {
+        if self.phase == Phase::Launching && self.restart_pending {
+            self.attempts -= 1;
         }
     }
     pub fn needs_human(&mut self, reason: impl Into<String>) {
@@ -162,6 +198,8 @@ impl Supervisor {
             return false;
         }
         self.attempts = 0;
+        self.restart_pending = false;
+        self.prerequisite_backoff = Duration::ZERO;
         self.due = None;
         self.reason = None;
         self.transition(Phase::Missing);

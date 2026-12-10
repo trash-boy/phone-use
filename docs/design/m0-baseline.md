@@ -112,10 +112,38 @@ iOS `io.host_requests` 可测，daemon 内部 AX/WDA 事务数、重连次数、
 | Android 浏览器 WebUSB/scrcpy | 未验证：video/screencap | 未验证 | 未验证 | 未验证 | 四项均未验证 | 未验证 | 无浏览器授权与设备流；接现有 wasm 导出执行同一 Request，记录 relay frame 14/15/16、shell、scrcpy 序号及 performance.now；浏览器 trace 不拿墙钟跨机器相减。 |
 | iOS native 本机 daemon | 未验证：CoreDevice PNG/HEVC | 未验证：AX；独立focus缺测量入口 | 未验证 | 未验证 | 四项均未验证 | 未验证 | ctl.sock被拒；ios.json，显式解锁许可后测；video_frames另开组，关联AX日志补底层计数。 |
 | iOS native 浏览器 | 未验证：PNG/native video | 未验证 | 未验证 | 未验证 | 四项均未验证 | 未验证 | 无设备和源时间戳；同 wasm 操作+USB trace+decode/draw打点，不能复用daemon数字。 |
-| iOS WDA 本机 daemon | 未验证：MJPEG/full PNG | 未验证：source；独立focus未测 | 未验证 | 未验证 | 四项均未验证 | 未验证 | ctl.sock被拒；route=wda、screenshot_png/video_frames/wda_source/wda_focus/wda_png另组；focus发现会话的开销与3次字段请求分开登记。 |
+| iOS WDA 本机 daemon | 已测，见下方 2026-12-10 实测 | 已测 | 已测：未得到 Stable 证据 | 已测 | 四项均未验证（未授权测试点击） | 未验证 | focus 需已有 XCTest 会话，后台 WDA 无会话，未验证；video_frames 未测。 |
 | iOS WDA 浏览器 | 未验证：MJPEG/PNG | 未验证 | 未验证 | 未验证 | 四项均未验证 | 未验证 | 无WDA会话；同版本runner按相同页面重复，额外对照元素click和坐标actions；不预设句柄更可靠。 |
 | HarmonyOS native HDC | 未验证：snapshot | 未验证：dumpLayout/focus | 未验证 | 未验证 | 四项均未验证 | 未验证 | 工具未接HDC；复用 ictl-hdc::native Shell/Images 仿照CountShell计时，登记SDK/uitest版本与duration能力，不能把ADB命令改名当鸿蒙实测。 |
 | HarmonyOS 浏览器 | 未验证：snapshot | 未验证 | 未验证 | 未验证 | 四项均未验证 | 未验证 | 无授权设备及有限手势API证据；wasm executor计hdc请求与真实屏幕，保持离散模式。 |
+
+### 2026-12-10 实测：iOS WDA 本机 daemon（热连接）
+
+iPhone 13（iPhone14,5）iOS 26.3.1，macOS USB，release 构建 `d9a696f` + `fix/ios26-ddi-supervisor`，
+SpringBoard 主屏第一页（读元素树 25 个节点），前台、无视频，未配置自动解锁密码，手机已解锁。
+每项 30 次，原始 WDA 读取每项 5 次。只读：未点击、未输入、未解锁。"旧路径"为默认开关，
+"新内核"为同一 daemon 设 `PHONE_USE_IOS_EXECUTION_CORE=1`。
+
+| 场景 | 旧路径 p50/p95 | 新内核 p50/p95 | 说明 |
+|---|---|---|---|
+| 读元素树（list_elements，max_age 0） | 428 / 442 ms | 428 / 460 ms | 0 错误 |
+| 焦点树（同一读取） | 427 / 439 ms | 428 / 440 ms | 0 错误 |
+| 截图 | 510 / 527 ms | 519 / 534 ms | 0 错误 |
+| settle（显式，400 ms） | 703 / 732 ms | 403 / 404 ms | 旧路径超出预算约 300 ms；新内核守住预算，但 30 次全部 `timed_out`、0 个样本 |
+| 自动 settle（400 ms，新内核单独 10 次） | — | 401–404 ms | 全部 `unverified/no_cheap_evidence`：MJPEG 单帧 5 次拿到 1 个样本，400 ms 内凑不齐两个 |
+| wait 出现（"微信"） | 317 / 333 ms | 424 / 441 ms | 新内核 +107 ms p50，超出 §13.2 纯重构门槛 max(100 ms, 10%) |
+| wait 消失 | 332 / 345 ms | 440 / 453 ms | 同上，+108 ms |
+| wait 超时（5 s） | 5038 / 5333 ms | 5013 / 5016 ms | 旧路径越界一次读树；新内核守住截止 |
+| 取消（读取中途，100 ms 后） | 741 / 766 ms | 739 / 773 ms | 取消→宿主空闲 p95 665 ms（旧路径） |
+| WDA 完整 PNG（原始读取） | 450–491 ms | — | 1170×2532 |
+| WDA `/source` 不限层级 | 4.7–5.4 s | — | 301 节点；daemon 自身读取限层级（上方 428 ms） |
+| WDA 焦点读取 | 未验证 | — | 后台 WDA 没有 XCTest 会话，工具不新建会话 |
+
+结论：新内核在 settle 和 wait 截止上更守预算，读树和截图无回退；wait 命中慢约 107 ms，略超门槛；
+settle 在这台设备上拿不到 Stable 证据（自动和显式都是）。iOS 开关暂不切换默认，先解决 wait 延迟与 MJPEG 证据两项。
+
+同次真机接入另暴露：新版 daemon 在 iOS 26 上 cryptexd 查询失败，开发者镜像挂载 25 秒内耗尽 WDA 崩溃额度（PR #51 修复）；
+`m0_baseline` 的 `list_elements` limit 10000 超出 M1 上限 1000，所有读树请求发出前即被拒（本 PR 修正为 `MAX_LIMIT`）。
 
 共同补测：提交核验目前先采普通/密码/WebView页面原始R，记录 focused/password/text 完整性，
 随后在 M2b 比较 replace 3R/普通2R；dumpsys 前台只登记cost，不作稳定真值。

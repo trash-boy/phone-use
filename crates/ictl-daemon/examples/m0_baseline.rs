@@ -176,7 +176,12 @@ impl Backend {
 }
 
 fn elements() -> Request {
-    Request::ListElements { filter: String::new(), limit: 10000, max_age_ms: 0, keep_locked: true }
+    Request::ListElements {
+        filter: String::new(),
+        limit: ictl_protocol::tools::MAX_LIMIT as usize,
+        max_age_ms: 0,
+        keep_locked: true,
+    }
 }
 
 fn request(c: &Config, name: &str) -> Result<Request> {
