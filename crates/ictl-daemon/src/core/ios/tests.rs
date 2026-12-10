@@ -547,7 +547,7 @@ async fn m4_native_shared_backend_uses_m3_ax_and_scroll_expectations() {
             host.reads,
             match i {
                 0..=2 => 1,
-                4 => 5,
+                4 => 4,
                 5 => 3,
                 _ => unreachable!(),
             },

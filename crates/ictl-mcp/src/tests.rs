@@ -48,14 +48,14 @@ async fn default_and_explicit_then_settle_intent_reaches_the_device_request() {
         let opts = parse_then(&args(if automatic {
             json!({"then":"screenshot"})
         } else {
-            json!({"then":"screenshot","then_settle":1.5})
+            json!({"then":"screenshot","then_settle":10})
         }))
         .unwrap();
         let req = Request::Tap { x: 1., y: 2., count: 1 };
         let result = finish_response(&req, Response::text("Tapped"), opts, false, None, |request| async move {
             match request {
                 Request::Settle { max_ms, automatic: sent } => {
-                    assert_eq!(max_ms, 1500);
+                    assert_eq!(max_ms, if automatic { 1500 } else { 10000 });
                     assert_eq!(sent, automatic);
                     Response::text("picture checked")
                 }

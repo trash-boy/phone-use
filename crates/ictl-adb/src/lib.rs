@@ -48,11 +48,14 @@ pub trait Shell {
         timeout: Duration,
     ) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
         async move {
+            if permit.point() != point {
+                return Err(execution_core::context::ExecutionError::ContextChanged.into());
+            }
             execution_core::control::cleanup_scope(
                 permit,
                 self.exec(&format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1), timeout),
             )
-            .await
+            .await?
         }
     }
 

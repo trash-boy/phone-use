@@ -2442,6 +2442,7 @@ dependencies = [
  "ictl-ax",
  "ictl-execution-core",
  "ictl-l10n",
+ "ictl-protocol",
  "ictl-rt",
  "ictl-ui",
  "ictl-webinspector",

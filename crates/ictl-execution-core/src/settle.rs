@@ -49,7 +49,7 @@ impl SettlePolicy {
         Self { budget: Duration::from_millis(400), explicit: false }
     }
     pub fn explicit(max: Duration) -> Self {
-        Self { budget: max.min(Duration::from_millis(1500)), explicit: true }
+        Self { budget: max.min(Duration::from_secs(30)), explicit: true }
     }
 }
 fn same_context(a: &StabilityEvidence, b: &StabilityEvidence, source: EvidenceSource) -> bool {
@@ -105,11 +105,17 @@ pub async fn settle<B: DeviceBackend>(
             if matches!(result, Err(ExecutionError::Cancelled)) {
                 return Err(ExecutionError::Cancelled);
             }
-            let Ok(Some(sample)) = result else { continue };
+            let Ok(Some(sample)) = result else {
+                anchor = None;
+                continue;
+            };
+            // Cached pre-action frames are not observations of this action. Try another source.
+            if sample.captured_at < started {
+                continue;
+            }
             samples += 1;
             last_source = Some(source);
             if !sample.reliable
-                || sample.captured_at < started
                 || sample.captured_at > cx.now()
                 || (sample.loading != Knowledge::Known(false)
                     && !(matches!(source, EvidenceSource::Screenshot | EvidenceSource::Frame)

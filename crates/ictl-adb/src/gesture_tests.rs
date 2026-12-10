@@ -397,3 +397,119 @@ fn x1_shared_android_collection_identity_fixture() {
         });
     }
 }
+
+#[test]
+fn p1a_explicit_android_settle_honors_five_seconds() {
+    run(async {
+        let mut ex = AndroidExecutor::new("budget", phone(), Pixels { mode: "hang", calls: Default::default() });
+        ex.set_execution_core_enabled(true);
+        let at = ictl_rt::time::Instant::now();
+        ex.handle(Request::Settle { max_ms: 5000, automatic: false }).await;
+        assert_eq!(at.elapsed(), Duration::from_millis(5000));
+    });
+}
+
+#[test]
+fn p1a_android_cleanup_allows_only_bound_up_after_revocation() {
+    use ictl_execution_core::{
+        context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock},
+        control::{ControlFence, InputScope, Owner, input_boundary, shell_input_boundary},
+        gesture::{CleanupPermit, ContactBackend, ContactRelease, search_drag},
+    };
+    struct ReleaseShell;
+    impl Shell for ReleaseShell {
+        async fn exec(&self, command: &str, _: Duration) -> Result<Vec<u8>> {
+            assert!(input_boundary().is_err(), "cleanup cannot grant ordinary input");
+            assert!(shell_input_boundary("input tap 10 10").is_err());
+            assert!(shell_input_boundary("input motionevent UP 99 99 2>&1").is_err());
+            shell_input_boundary(command)?;
+            assert_eq!(command, "input motionevent UP 10 10 2>&1");
+            Ok(vec![])
+        }
+    }
+    struct Contact {
+        fence: ControlFence,
+    }
+    impl ContactBackend for Contact {
+        fn contact<'a>(
+            &'a mut self,
+            _: bool,
+            _: (f64, f64),
+            _: &'a ExecutionContext<'_>,
+        ) -> LocalFuture<'a, std::result::Result<ictl_protocol::Delivery, ExecutionError>> {
+            Box::pin(async move {
+                self.fence.request_takeover().unwrap();
+                Ok(ictl_protocol::Delivery::Unknown)
+            })
+        }
+        fn release<'a>(
+            &'a mut self,
+            permit: CleanupPermit,
+            point: (f64, f64),
+        ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+            Box::pin(async move {
+                ReleaseShell
+                    .release_contact(permit, point, Duration::from_millis(500))
+                    .await
+                    .map_err(|_| ExecutionError::Backend("release failed".into()))?;
+                Ok(())
+            })
+        }
+    }
+    run(async {
+        let fence = ControlFence::default();
+        let scope = InputScope::local(fence.lease(Owner::Actor).unwrap());
+        let clock = RuntimeClock::default();
+        let cx = ExecutionContext::new(&clock, CancelHandle::default(), Duration::from_secs(2));
+        let r = scope.run(search_drag(&mut Contact { fence }, (10., 10.), (10., 100.), &cx)).await;
+        assert_eq!(r.release, ContactRelease::Released);
+    });
+}
+
+#[test]
+fn p1a_android_foreign_cleanup_permit_never_reaches_shell() {
+    use ictl_execution_core::{
+        context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock},
+        control::InputScope,
+        gesture::{CleanupPermit, ContactBackend, search_drag},
+    };
+    struct RecordingShell(std::rc::Rc<std::cell::Cell<u32>>);
+    impl Shell for RecordingShell {
+        async fn exec(&self, _: &str, _: Duration) -> Result<Vec<u8>> {
+            self.0.set(self.0.get() + 1);
+            anyhow::bail!("foreign scope")
+        }
+    }
+    struct ForeignContact(std::rc::Rc<std::cell::Cell<u32>>);
+    impl ContactBackend for ForeignContact {
+        fn contact<'a>(
+            &'a mut self,
+            _: bool,
+            _: (f64, f64),
+            _: &'a ExecutionContext<'_>,
+        ) -> LocalFuture<'a, std::result::Result<ictl_protocol::Delivery, ExecutionError>> {
+            Box::pin(async { Ok(ictl_protocol::Delivery::Unknown) })
+        }
+        fn release<'a>(
+            &'a mut self,
+            permit: CleanupPermit,
+            point: (f64, f64),
+        ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+            Box::pin(async move {
+                let shell = RecordingShell(self.0.clone());
+                InputScope::read_only()
+                    .run(shell.release_contact(permit, point, Duration::from_millis(500)))
+                    .await
+                    .map_err(|_| ExecutionError::ContextChanged)?;
+                Ok(())
+            })
+        }
+    }
+    run(async {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let clock = RuntimeClock::default();
+        let cx = ExecutionContext::new(&clock, CancelHandle::default(), Duration::from_secs(2));
+        search_drag(&mut ForeignContact(calls.clone()), (10., 10.), (10., 100.), &cx).await;
+        assert_eq!(calls.get(), 0);
+    });
+}

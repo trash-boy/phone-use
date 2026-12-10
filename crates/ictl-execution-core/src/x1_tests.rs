@@ -203,7 +203,7 @@ fn x1_track_identity_rejects_one_to_many_reuse_and_context_or_time_changes() {
         IdentityFrame { context: "new epoch".into(), ..b.clone() },
         IdentityFrame { at: Duration::from_secs(6), ..b.clone() },
         IdentityFrame { revision: 1, ..b.clone() },
-        IdentityFrame { revision: 5, ..b.clone() },
+        IdentityFrame { revision: 34, ..b.clone() },
     ] {
         assert!(associate(&a, &bad).is_err());
     }
@@ -236,4 +236,55 @@ async fn x1_release_timeout_is_unknown_and_preserves_possible_delivery() {
     assert_eq!(r.delivery, Delivery::Unknown);
     assert!(r.result.is_err(), "a release timeout cannot be a successful gesture");
     assert_eq!(clock.0.get(), Duration::from_millis(1500));
+}
+
+#[test]
+fn p1a_target_identity_ignores_unrelated_duplicates_and_allows_settle_samples() {
+    let a = frame(&[("target", "Wanted"), ("", "Close"), ("", "Close")], 1, 0);
+    let b = IdentityFrame { revision: 5, at: Duration::from_millis(750), ..a.clone() };
+    let tracks = associate(&a, &b).unwrap();
+    assert!(tracks.iter().any(|t| t.before == 0 && t.after == 0));
+}
+#[test]
+fn p1a_unique_anonymous_single_row_overlap() {
+    assert_eq!(
+        crate::identity::overlap(
+            &frame(&[("", "A"), ("", "B")], 1, 0).nodes,
+            &frame(&[("", "B"), ("", "C")], 2, 250).nodes
+        ),
+        Ok(1)
+    );
+}
+
+#[test]
+fn p1a_target_ambiguity_is_local_and_neighbours_must_be_unique() {
+    use crate::identity::associate_target;
+    let before = frame(&[("", "A"), ("", "Same"), ("", "B"), ("", "Same"), ("", "C")], 1, 0);
+    let after = IdentityFrame { revision: 4, at: Duration::from_millis(500), ..before.clone() };
+    assert!(associate_target(&before, &after, 1, 1).is_ok());
+    assert!(associate_target(&before, &after, 1, 3).is_err());
+    let ambiguous = frame(&[("", "Same"), ("", "Same")], 1, 0);
+    let new = IdentityFrame { revision: 2, ..ambiguous.clone() };
+    assert!(matches!(associate_target(&ambiguous, &new, 0, 0), Err(crate::context::ExecutionError::AmbiguousIdentity)));
+    let ids = frame(&[("one", "Same"), ("two", "Same")], 1, 0);
+    let new = IdentityFrame { revision: 3, ..ids.clone() };
+    assert!(associate_target(&ids, &new, 0, 0).is_ok());
+    assert!(associate_target(&ids, &new, 0, 1).is_err());
+}
+
+#[test]
+fn p1a_repeated_rows_with_ordered_unique_neighbours_have_a_cut() {
+    let a = frame(&[("", "Same"), ("", "A"), ("", "Same"), ("", "B")], 1, 0);
+    let b = frame(&[("", "Same"), ("", "B"), ("", "C")], 2, 250);
+    assert_eq!(crate::identity::overlap(&a.nodes, &b.nodes), Ok(2));
+}
+
+#[test]
+fn p1a_conflicting_unique_neighbours_do_not_grant_target_identity() {
+    let before = frame(&[("", "A"), ("", "Same"), ("", "X"), ("", "Y"), ("", "Same"), ("", "B")], 1, 0);
+    let after = frame(&[("", "A"), ("", "Same"), ("", "B")], 2, 250);
+    assert!(matches!(
+        crate::identity::associate_target(&before, &after, 1, 1),
+        Err(crate::context::ExecutionError::AmbiguousIdentity)
+    ));
 }

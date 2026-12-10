@@ -763,8 +763,8 @@ async fn m3_default_then_budget_is_400ms_while_explicit_settle_keeps_its_maximum
         e.set_execution_core_enabled(true);
         w.on("GET", "/screenshot", Reply::Hang);
         let start = ictl_rt::time::Instant::now();
-        let r = run(&mut e, Request::Settle { max_ms: 1500, automatic }).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 400 } else { 1500 }));
+        let r = run(&mut e, Request::Settle { max_ms: 5000, automatic }).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 400 } else { 5000 }));
         assert_eq!(
             serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"],
             if automatic { "unverified" } else { "timed_out" }
@@ -1138,4 +1138,75 @@ async fn p0b_initial_probe_wait_preserves_runner_and_restart_budget() {
     e.maintain().await;
     assert_eq!(e.status()["supervisor"]["phase"], "ready");
     assert_eq!(e.status()["supervisor"]["attempt"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1a_wda_readable_mask_symbol_is_verified() {
+    let w = wda();
+    text_field(&w, "TextField", json!("*"));
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let r = run(&mut e, Request::TypeText { text: "*".into(), submit: true }).await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert_eq!(w.count("POST", "/wda/keys"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1a_wda_scroll_target_ignores_unrelated_duplicates_with_one_refresh() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let source = |label: &str| {
+        format!(
+            r#"<App><XCUIElementTypeButton type="XCUIElementTypeButton" name="target" label="{label}" x="10" y="100" width="80" height="30"/><XCUIElementTypeButton type="XCUIElementTypeButton" label="Close" x="10" y="150" width="80" height="30"/><XCUIElementTypeButton type="XCUIElementTypeButton" label="Close" x="10" y="200" width="80" height="30"/></App>"#
+        )
+    };
+    w.on("GET", "/source", Reply::value(json!(source("Target"))));
+    w.once("GET", "/source", Reply::value(json!(source("Other"))));
+    let reads = w.count("GET", "/source");
+    let r = run(
+        &mut e,
+        Request::TapElement {
+            text: "Target".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 1 }),
+            selector: Default::default(),
+        },
+    )
+    .await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert_eq!(w.count("GET", "/source") - reads, 4);
+    assert_eq!(w.count("POST", "/actions"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1a_wda_refresh_drift_waits_within_remaining_budget() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let source = |label: &str, y| {
+        format!(
+            r#"<App><XCUIElementTypeButton type="XCUIElementTypeButton" name="target" label="{label}" x="10" y="{y}" width="80" height="30"/></App>"#
+        )
+    };
+    w.on("GET", "/source", Reply::value(json!(source("Target", 130))));
+    for (label, y) in [("Other", 100), ("Target", 100), ("Target", 100), ("Target", 120)].into_iter().rev() {
+        w.once("GET", "/source", Reply::value(json!(source(label, y))));
+    }
+    let reads = w.count("GET", "/source");
+    let r = run(
+        &mut e,
+        Request::TapElement {
+            text: "Target".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 1 }),
+            selector: Default::default(),
+        },
+    )
+    .await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert_eq!(w.count("GET", "/source") - reads, 6);
+    assert_eq!(w.count("POST", "/actions"), 2);
 }

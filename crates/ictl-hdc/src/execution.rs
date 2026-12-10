@@ -267,6 +267,32 @@ impl Page {
         rows
     }
 }
+impl Page {
+    fn collection_rows<'a>(
+        &'a self,
+        before: Option<&Self>,
+        scan: &ScrollCollect,
+    ) -> std::result::Result<Vec<&'a crate::parse::LayoutNode>, ExecutionError> {
+        let page = self.visible_rows(scan.down);
+        let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
+        let fixed = |a: &&crate::parse::LayoutNode, b: &&crate::parse::LayoutNode| {
+            node_identity(a) == node_identity(b)
+                && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
+                && old.iter().filter(|n| node_identity(n) == node_identity(a)).count() == 1
+                && page.iter().filter(|n| node_identity(n) == node_identity(b)).count() == 1
+        };
+        let head = old.iter().zip(&page).take_while(|(a, b)| fixed(a, b)).count();
+        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed(a, b)).count();
+        let old = &old[head..old.len() - tail];
+        let moving = &page[head..page.len() - tail];
+        // Adjacent sequence overlap preserves distinct equal labels and fixed headers.
+        let overlap = ictl_execution_core::identity::overlap(
+            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
+        )?;
+        Ok(moving[overlap..].to_vec())
+    }
+}
 impl ScrollPage for Page {
     type Row = ScrollRow;
     fn context_identity(&self) -> Option<String> {
@@ -280,17 +306,6 @@ impl ScrollPage for Page {
             || self.layout.nodes.iter().any(|n| {
                 n.kind.to_ascii_lowercase().contains("progress") || n.kind.to_ascii_lowercase().contains("loading")
             })
-        {
-            return None;
-        }
-        // Equal anonymous rows cannot establish progress or an endpoint after virtualization.
-        let mut identities = std::collections::HashSet::new();
-        if self
-            .layout
-            .nodes
-            .iter()
-            .filter(|n| !n.editable && !n.label.is_empty())
-            .any(|n| !identities.insert(node_identity(n)))
         {
             return None;
         }
@@ -318,9 +333,6 @@ impl ScrollPage for Page {
         ) {
             return None;
         }
-        if self.layout.nodes.iter().filter(|n| node_identity(n) == key).count() != 1 {
-            return None;
-        }
         Some(format!(
             "{}:{key}:{:?}:{:?}:{:?}",
             self.context,
@@ -330,22 +342,8 @@ impl ScrollPage for Page {
         ))
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<ScrollRow> {
-        let page = self.visible_rows(scan.down);
-        let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
-        let fixed = |a: &&crate::parse::LayoutNode, b: &&crate::parse::LayoutNode| {
-            node_identity(a) == node_identity(b) && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
-        };
-        let head = old.iter().zip(&page).take_while(|(a, b)| fixed(a, b)).count();
-        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed(a, b)).count();
-        let old = &old[head..old.len() - tail];
-        let moving = &page[head..page.len() - tail];
-        // Adjacent sequence overlap preserves distinct equal labels and fixed headers.
-        let overlap = ictl_execution_core::identity::overlap(
-            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-        )
-        .unwrap_or(0);
-        moving[overlap..]
+        let moving = self.collection_rows(before, scan).unwrap_or_default();
+        moving
             .iter()
             .filter(|n| scan.filter.is_empty() || n.label.to_lowercase().contains(&scan.filter.to_lowercase()))
             .map(|n| ScrollRow {
@@ -376,8 +374,7 @@ impl ScrollPage for Page {
         rank_matches(&self.snapshot, text, selector, MatchPurpose::Tap).ok()?.select_index(index)
     }
     fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> Result<()> {
-        let nodes = |p: &Self| p.visible_rows(scan.down).into_iter().map(track_node).collect::<Vec<_>>();
-        ictl_execution_core::identity::overlap(&nodes(before), &nodes(self)).map(|_| ())
+        self.collection_rows(Some(before), scan).map(|_| ())
     }
 }
 /// uitest CLI uses integer native pixels and integer px/s; allow at most 5ms quantization error.
@@ -554,8 +551,13 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
                     ictl_l10n::tr!("元素已消失", "Element disappeared")
                 }))
             }
-            Request::Settle { max_ms, .. } => {
-                let r = settle::settle(self, SettlePolicy::explicit(Duration::from_millis(max_ms)), cx).await?;
+            Request::Settle { max_ms, automatic } => {
+                let policy = if automatic && max_ms > 0 {
+                    SettlePolicy::automatic()
+                } else {
+                    SettlePolicy::explicit(Duration::from_millis(max_ms))
+                };
+                let r = settle::settle(self, policy, cx).await?;
                 Ok(Response::Text {
                     text: ictl_l10n::tr!("稳定性未核验", "Stability unverified").into(),
                     outcome: Some(Outcome {
@@ -901,6 +903,7 @@ impl<T: Transport, H: Host> TextBackend for Backend<'_, T, H> {
             }
             // No explicit password/completeness/window identity evidence: never verify/submit/replace.
             Ok(Some(TextField {
+                secure: Knowledge::Unknown,
                 identity: field.ids.first().cloned().unwrap_or_default(),
                 context: String::new(),
                 value: None,

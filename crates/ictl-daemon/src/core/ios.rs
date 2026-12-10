@@ -548,18 +548,28 @@ impl ContactBackend for Contact<'_, '_> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
         Box::pin(async move {
-            cx.checkpoint()?;
+            cx.checkpoint().map_err(|e| ExecutionError::BeforeSend(Box::new(e)))?;
             if initial {
-                self.host.recheck(cx).await?;
+                self.host.recheck(cx).await.map_err(|e| ExecutionError::BeforeSend(Box::new(e)))?;
             }
-            self.host.input.before_send().map_err(error)?;
-            let h =
-                self.host.g.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| error("HID session closed"))?;
+            self.host
+                .input
+                .before_send()
+                .map_err(|_| ExecutionError::BeforeSend(Box::new(ExecutionError::ContextChanged)))?;
+            let h = self
+                .host
+                .g
+                .tunnel
+                .as_mut()
+                .and_then(|t| t.open_hid())
+                .ok_or_else(|| ExecutionError::BeforeSend(Box::new(error("HID session closed"))))?;
             h.rotation = self.rotation;
             let r =
-                tokio::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.touch(true, point.0, point.1))
-                    .await;
+                tokio::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.contact_sample(point, cx)).await;
             self.host.g.hid_used = Some(Instant::now());
+            if let Ok(Err(e @ ExecutionError::BeforeSend(_))) = r {
+                return Err(e);
+            }
             if matches!(r, Ok(Ok(()))) {
                 self.host.input.sent();
                 Ok(Delivery::Sent)
@@ -569,8 +579,15 @@ impl ContactBackend for Contact<'_, '_> {
             }
         })
     }
-    fn release<'a>(&'a mut self, _: CleanupPermit, point: (f64, f64)) -> LocalFuture<'a, Result<(), ExecutionError>> {
+    fn release<'a>(
+        &'a mut self,
+        permit: CleanupPermit,
+        point: (f64, f64),
+    ) -> LocalFuture<'a, Result<(), ExecutionError>> {
         Box::pin(async move {
+            if permit.point() != point || !permit.validate() {
+                return Err(ExecutionError::ContextChanged);
+            }
             let h = self
                 .host
                 .g

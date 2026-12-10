@@ -111,10 +111,13 @@ pub fn new_rows_core<'a>(
             })
             .collect::<Vec<_>>()
     };
-    // Check before removing fixed edges: identical recycled rows can occupy the very same slots.
-    overlap(&nodes(before), &nodes(page))?;
     let (old, new) = without_still_column(before, page);
-    let fixed = |(a, b): (&&Element, &&Element)| key(a) == key(b) && a.center == b.center;
+    let fixed = |(a, b): (&&Element, &&Element)| {
+        key(a) == key(b)
+            && a.center == b.center
+            && old.iter().filter(|e| key(e) == key(a)).count() == 1
+            && new.iter().filter(|e| key(e) == key(b)).count() == 1
+    };
     let head = old.iter().zip(&new).take_while(|pair| fixed(*pair)).count();
     let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|pair| fixed(*pair)).count();
     let old = &old[head..old.len() - tail];
@@ -222,6 +225,21 @@ mod tests {
         let up = new_rows(&visible_page(&b, false), &visible_page(&a, false));
         assert_eq!(up.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["A"]);
         assert!(new_rows(&visible_page(&a, true), &visible_page(&a, true)).is_empty());
+    }
+
+    #[test]
+    fn p1a_core_collection_strips_fixed_edges_before_anonymous_overlap() {
+        let a = tree(&[("Header", 0), ("A", 100), ("B", 180), ("Footer", 800)]);
+        let b = tree(&[("Header", 0), ("B", 100), ("C", 180), ("Footer", 800)]);
+        let rows = new_rows_core(&visible_page(&a, true), &visible_page(&b, true)).unwrap();
+        assert_eq!(labels(&rows), ["C"]);
+    }
+
+    #[test]
+    fn p1a_core_collection_keeps_new_repeat_after_unique_neighbour_cut() {
+        let a = tree(&[("A", 100), ("Same", 180), ("B", 260)]);
+        let b = tree(&[("Same", 100), ("B", 180), ("Same", 260), ("C", 340)]);
+        assert_eq!(labels(&new_rows_core(&visible_page(&a, true), &visible_page(&b, true)).unwrap()), ["Same", "C"]);
     }
 
     /// Elements as `(type, label, x, y, width)`, 30 high, on a screen of `size`

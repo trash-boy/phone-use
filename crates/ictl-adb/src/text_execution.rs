@@ -69,6 +69,9 @@ impl<S: Shell, I: Images> Backend<'_, S, I> {
     }
 }
 impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
+    fn begin_input(&mut self) {
+        self.delivery = DeliveryTracker::default();
+    }
     fn input_delivery(&self) -> Delivery {
         self.delivery.finish()
     }
@@ -116,6 +119,10 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
             self.binding = Some((identity.clone(), window));
             self.executor.core_text_snapshot = Some((ictl_rt::Instant::now(), xml));
             Ok(Some(TextField {
+                secure: node.password.map_or(
+                    ictl_execution_core::model::Knowledge::Unknown,
+                    ictl_execution_core::model::Knowledge::Known,
+                ),
                 identity,
                 context,
                 value: readable.then(|| SensitiveValue::new(node.text)),
@@ -190,7 +197,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let cx = ExecutionContext::new(&clock, self.core_cancel.clone(), Duration::from_secs(8));
         let mut backend = Backend { executor: self, delivery: DeliveryTracker::default(), binding: None };
         let report = policy::type_with_policy(&mut backend, value, submit, replace, submit || replace, &cx).await;
-        if report.delivery == Delivery::Unknown {
+        if report.delivery == Delivery::Unknown || report.side_effect_delivery == Some(Delivery::Unknown) {
             backend.executor.core_input_unknown = true;
         }
         if report.failure.is_some() || !matches!(report.verification, Verification::Verified) {
@@ -207,6 +214,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 }
             });
             let mut error = ictl_protocol::ExecutionError::new(code, report.delivery, report.stage, trace);
+            error.side_effect_delivery = report.side_effect_delivery;
             error.reason = Some(
                 match report.verification {
                     Verification::Verified => "verified",
@@ -239,6 +247,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         Response::text_with(
             ictl_l10n::trf!("已输入 {} 个字符{note}{enter}", "Typed {} characters{note}{enter}", value.chars().count()),
             Outcome {
+                side_effect_delivery: report.side_effect_delivery,
                 field_verified: Some(report.verification == Verification::Verified),
                 delivery: Some(report.delivery),
                 ..Default::default()

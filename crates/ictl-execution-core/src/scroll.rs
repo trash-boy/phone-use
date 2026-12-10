@@ -41,7 +41,15 @@ pub trait ScrollBackend {
 /// Explicit, bounded target-at-rest fallback when visual evidence cannot confirm stability.
 pub async fn landed<B: ScrollBackend>(b: &mut B, cx: &ExecutionContext<'_>) -> Result<B::Page, ExecutionError> {
     let budget = cx.child(Duration::from_millis(2500));
-    let mut previous = budget.run(b.page(&budget)).await?;
+    let previous = budget.run(b.page(&budget)).await?;
+    landed_from(b, previous, &budget).await
+}
+async fn landed_from<B: ScrollBackend>(
+    b: &mut B,
+    mut previous: B::Page,
+    cx: &ExecutionContext<'_>,
+) -> Result<B::Page, ExecutionError> {
+    let budget = cx.child(Duration::from_millis(2500));
     loop {
         // Explicit localization may pay for trees; automatic settle never reaches this path.
         budget.sleep(Duration::from_millis(250)).await?;
@@ -114,8 +122,13 @@ pub async fn find_with_scroll<B: ScrollBackend>(
         && !page.reachable(text, selector, index, false)
         && let Some(at) = partial
     {
-        // Returning to a contains-only match also consumes the total search input limit.
-        while back <= scrolls - at && scrolls + back < search.max && !page.reachable(text, selector, index, false) {
+        // Reserve a bounded return allowance separately from the forward search maximum.
+        // Total strokes are at most 2 * search.max + 1, and every stroke shares cx.
+        let return_limit = (scrolls - at).saturating_add(1);
+        while back < return_limit
+            && !page.reachable(text, selector, index, true)
+            && !page.reachable(text, selector, index, false)
+        {
             cx.checkpoint()?;
             b.scroll(!search.down, None, false, cx).await?;
             let next = landed(b, cx).await?;
@@ -129,23 +142,30 @@ pub async fn find_with_scroll<B: ScrollBackend>(
     if scrolls + back > 0 && page.reachable(text, selector, index, false) {
         let identity = page.target_identity(text, selector, index).ok_or(ExecutionError::AmbiguousIdentity)?;
         let old_frame = page.identity_frame(cx.now());
-        let fresh = landed(b, cx).await?;
-        if page.context_identity() != fresh.context_identity() {
-            return Err(ExecutionError::ContextChanged);
-        }
-        if fresh.target_identity(text, selector, index).as_ref() != Some(&identity) {
-            return Err(ExecutionError::ContextChanged);
-        }
-        if let Some(before) = old_frame {
-            let after = fresh.identity_frame(cx.now()).ok_or(ExecutionError::ContextChanged)?;
-            let from = page.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
-            let to = fresh.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
-            if !crate::identity::associate(&before, &after)?
-                .iter()
-                .any(|track| track.before == from && track.after == to)
-            {
+        // Landing already provided stable samples. Pay for one independent refresh.
+        let mut fresh = cx.run(b.page(cx)).await?;
+        let validate = |fresh: &B::Page| -> Result<String, ExecutionError> {
+            if page.context_identity() != fresh.context_identity() {
                 return Err(ExecutionError::ContextChanged);
             }
+            if !fresh.reachable(text, selector, index, false) {
+                return Err(ExecutionError::ContextChanged);
+            }
+            let found = fresh.target_identity(text, selector, index).ok_or(ExecutionError::AmbiguousIdentity)?;
+            if let Some(before) = old_frame.as_ref() {
+                let after = fresh.identity_frame(cx.now()).ok_or(ExecutionError::ContextChanged)?;
+                let from = page.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
+                let to = fresh.target_index(text, selector, index).ok_or(ExecutionError::ContextChanged)?;
+                crate::identity::associate_target(before, &after, from, to)?;
+            } else if found != identity {
+                return Err(ExecutionError::ContextChanged);
+            }
+            Ok(found)
+        };
+        if validate(&fresh)? != identity {
+            // Only an associated, still-moving target pays for another landing window.
+            fresh = landed_from(b, fresh, cx).await?;
+            validate(&fresh)?;
         }
         page = fresh;
     }

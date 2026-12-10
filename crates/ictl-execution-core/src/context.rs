@@ -76,6 +76,8 @@ pub enum ExecutionError {
     ContextChanged,
     AmbiguousIdentity,
     Backend(String),
+    /// Backend proves no bytes for this primitive reached the transport.
+    BeforeSend(Box<ExecutionError>),
 }
 impl fmt::Display for ExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,6 +87,7 @@ impl fmt::Display for ExecutionError {
             Self::InvalidSelector => f.write_str("Give text, kind or id"),
             Self::ContextChanged => f.write_str("Execution context changed"),
             Self::AmbiguousIdentity => f.write_str("Element identity is ambiguous; take a fresh observation"),
+            Self::BeforeSend(error) => error.fmt(f),
             Self::Backend(message) => f.write_str(message),
         }
     }
@@ -143,7 +146,10 @@ impl<'a> ExecutionContext<'a> {
             Either::Left((result, _)) => result,
             Either::Right((error, _)) => Err(error),
         };
-        self.checkpoint()?;
+        // A completed receipt wins the deadline race; a post-I/O time check cannot undo it.
+        if self.cancel.is_cancelled() {
+            return Err(ExecutionError::Cancelled);
+        }
         result
     }
     pub async fn sleep(&self, duration: Duration) -> Result<(), ExecutionError> {

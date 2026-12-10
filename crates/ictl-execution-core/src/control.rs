@@ -381,6 +381,7 @@ pub fn release_unknown_response(mut response: ictl_protocol::Response) -> ictl_p
 /// Remote grants remain in flight at the authority until the executor replies; cancellation revokes the projection.
 #[derive(Clone)]
 pub struct InputScope {
+    identity: Arc<()>,
     lease: Option<ControlLease>,
     cancel: CancelHandle,
     writable: bool,
@@ -388,16 +389,25 @@ pub struct InputScope {
 tokio::task_local! { static INPUT_SCOPE: InputScope; }
 impl InputScope {
     pub fn local(lease: ControlLease) -> Self {
-        Self { cancel: lease.cancellation(), lease: Some(lease), writable: true }
+        Self { identity: Arc::new(()), cancel: lease.cancellation(), lease: Some(lease), writable: true }
     }
     pub fn read_only() -> Self {
-        Self { lease: None, cancel: CancelHandle::default(), writable: false }
+        Self { identity: Arc::new(()), lease: None, cancel: CancelHandle::default(), writable: false }
     }
     pub fn remote(cancel: CancelHandle, writable: bool) -> Self {
-        Self { lease: None, cancel, writable }
+        Self { identity: Arc::new(()), lease: None, cancel, writable }
     }
     pub async fn run<T>(&self, work: impl std::future::Future<Output = T>) -> T {
         INPUT_SCOPE.scope(self.clone(), work).await
+    }
+    pub(crate) fn same_cleanup_scope(captured: Option<&Self>) -> bool {
+        match (captured, Self::current()) {
+            (None, None) => true,
+            (Some(old), Some(current)) => {
+                old.writable && current.writable && Arc::ptr_eq(&old.identity, &current.identity)
+            }
+            _ => false,
+        }
     }
     pub fn current() -> Option<Self> {
         INPUT_SCOPE.try_with(Clone::clone).ok()
@@ -418,19 +428,42 @@ impl InputScope {
         Ok(())
     }
 }
-tokio::task_local! { static CLEANUP_SCOPE: (); }
-pub async fn cleanup_scope<T>(_permit: crate::gesture::CleanupPermit, work: impl std::future::Future<Output = T>) -> T {
-    CLEANUP_SCOPE.scope((), work).await
+tokio::task_local! { static CLEANUP_SCOPE: Option<String>; }
+pub async fn cleanup_scope<T>(
+    permit: crate::gesture::CleanupPermit,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T, ExecutionError> {
+    // Consume the unforgeable permit and bind the exception to this old contact's exact Up command.
+    let point = permit.point();
+    if !permit.validate() {
+        return Err(ExecutionError::ContextChanged);
+    }
+    let command = Some(format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1));
+    Ok(CLEANUP_SCOPE.scope(command, work).await)
 }
 /// Check after connection preparation and immediately before ordinary raw input.
 pub fn input_boundary() -> std::io::Result<()> {
-    if CLEANUP_SCOPE.try_with(|()| ()).is_ok() {
-        return Ok(());
+    if CLEANUP_SCOPE.try_with(|_| ()).is_ok() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Cleanup allows only the old contact's Up",
+        ));
     }
     INPUT_SCOPE
         .try_with(InputScope::check)
         .unwrap_or(Ok(()))
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+}
+/// Only the canonical Up for the consumed permit may cross a revoked ordinary shell boundary.
+pub fn shell_input_boundary(command: &str) -> std::io::Result<()> {
+    if let Ok(valid) = CLEANUP_SCOPE.try_with(|expected| expected.as_deref() == Some(command)) {
+        return if valid {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Invalid contact cleanup command"))
+        };
+    }
+    input_boundary()
 }
 
 /// Input-producing shell programs used by the Android/HDC adapters. Read-only probes stay available.

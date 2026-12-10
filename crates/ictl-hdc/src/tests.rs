@@ -1429,12 +1429,13 @@ fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
         script(FakeUi { layout: page, ..Default::default() });
         let r = dev
             .execute(
-                json!({"op":"tap_element","text":"missing","index":0,"scroll":{"down":true,"max":3}}),
+                json!({"op":"scroll_collect","down":true,"max_scrolls":3,"limit":50,"filter":"","until":""}),
                 &Abort::new(),
             )
             .await;
         assert_eq!(r["kind"], "error", "{r}");
-        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput")));
+        assert!(clicks(&seen).is_empty());
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 1);
         let mut first = search_page("Before", 1800);
         first["attributes"]["hostWindowId"] = json!("1");
         let mut changed = search_page("Cancel", 2000);
@@ -1664,4 +1665,80 @@ fn x1_shared_hdc_collection_identity_fixture() {
             }
         });
     }
+}
+
+#[test]
+fn p1a_hdc_rollback_after_forward_maximum() {
+    local(async {
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let partial = search_page("Cancel subscription", 1800);
+        let other = search_page("Other", 1800);
+        script(FakeUi {
+            layouts: vec![partial.clone(), other.clone(), other, partial.clone(), partial.clone(), partial].into(),
+            ..Default::default()
+        });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":1}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 2);
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 1850"]);
+    });
+}
+#[test]
+fn p1a_hdc_collection_strips_fixed_bars_before_overlap() {
+    local(async {
+        let make = |a: &str, b: &str| {
+            json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":vec![
+                json!({"attributes":{"type":"Button","text":"Header","bounds":"[20,100][220,150]"}}),
+                json!({"attributes":{"type":"Button","text":a,"bounds":"[20,500][220,550]"}}),
+                json!({"attributes":{"type":"Button","text":b,"bounds":"[20,600][220,650]"}}),
+                json!({"attributes":{"type":"Button","text":"Footer","bounds":"[20,2500][220,2550]"}}),
+            ]})
+        };
+        script(FakeUi { layouts: vec![make("A", "B"), make("B", "C"), make("B", "C")].into(), ..Default::default() });
+        let (dev, _) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let r = dev
+            .execute(
+                json!({"op":"scroll_collect","down":true,"max_scrolls":1,"limit":50,"filter":"","until":""}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        let labels: Vec<_> =
+            r["data"]["rows"].as_array().unwrap().iter().map(|n| n["label"].as_str().unwrap()).collect();
+        assert_eq!(labels, ["Header", "A", "B", "Footer", "C"]);
+    });
+}
+
+#[test]
+fn p1a_hdc_unique_target_survives_unrelated_duplicate_controls() {
+    local(async {
+        let make = |label: &str| {
+            json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":[
+                {"attributes":{"type":"Button","id":"target","text":label,"bounds":"[20,500][220,550]"}},
+                {"attributes":{"type":"Button","text":"Close","bounds":"[20,700][220,750]"}},
+                {"attributes":{"type":"Button","text":"Close","bounds":"[20,800][220,850]"}}
+            ]})
+        };
+        script(FakeUi {
+            layouts: vec![make("Other"), make("Target"), make("Target"), make("Target")].into(),
+            ..Default::default()
+        });
+        let (dev, seen) = connected().await;
+        dev.set_execution_core_enabled(true);
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Target","index":0,"scroll":{"down":true,"max":1}}),
+                &Abort::new(),
+            )
+            .await;
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(clicks(&seen), vec!["uitest uiInput click 120 525"]);
+    });
 }

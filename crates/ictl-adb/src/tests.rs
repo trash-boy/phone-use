@@ -1100,3 +1100,19 @@ fn m2b_native_ascii_and_adbkeyboard_verify_before_shell_enter() {
 
 #[path = "gesture_tests.rs"]
 mod gesture_tests;
+
+#[test]
+fn p1a_replace_failed_clear_preserves_side_effect_only() {
+    run(async {
+        let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+        let xml = cases[0]["trees"][1].as_str().unwrap().to_owned();
+        let shell = FakeShell { scrcpy: true, dumps: RefCell::new(vec![xml].into()), ..phone() };
+        let mut ex = AndroidExecutor::new("clear", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        let r = serde_json::to_value(ex.handle_json(json!({"op":"replace_text","text":"new","submit":true})).await)
+            .unwrap();
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        assert_eq!(r["error"]["sideEffectDelivery"], "sent", "{r}");
+        assert!(!ran(&ex).iter().any(|s| s.starts_with("paste ")));
+    });
+}

@@ -52,3 +52,6 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "crashreportcopymobile",
     "cryptexd",
 ] }
+
+[dev-dependencies]
+ictl-protocol.workspace = true
