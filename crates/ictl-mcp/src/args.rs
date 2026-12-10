@@ -268,6 +268,7 @@ pub enum Then {
 pub struct ThenOpts {
     pub then: Then,
     pub settle_ms: u64,
+    pub settle_auto: bool,
 }
 
 pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
@@ -306,7 +307,7 @@ pub fn parse_then(args: &Map<String, Value>) -> Result<ThenOpts, String> {
             ictl_l10n::tr!("then_settle 要在 0 到 10 秒之间", "then_settle must be between 0 and 10 seconds").into()
         );
     }
-    Ok(ThenOpts { then, settle_ms: (secs * 1000.0) as u64 })
+    Ok(ThenOpts { then, settle_ms: (secs * 1000.0) as u64, settle_auto: a.get("then_settle").is_none() })
 }
 
 /// Each tool's argument names: the properties of its input schema, the developer tools' and

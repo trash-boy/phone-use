@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add an opt-in browser iOS native/WDA execution-core slice for wait, evidence-budgeted settle and scroll search/collection. Preserve hit protection, await search-contact release on cancellation, and never replay unknown delivery. Enable with `PHONE_USE_IOS_EXECUTION_CORE=1` natively or the same localStorage key set to `1` before reconnecting; device baselines are still unverified, so the default stays off. Bounded screenshot hashes report scoped stability, while scrolls retain stopped-list fallback/cache reuse and structured settle evidence. Text and daemon migration are deferred.
+
 - Add the !Send native/WASM execution core's Android selector/wait slice, with exact-first matching, structural selectors, bounded cancellation and conservative disappearance evidence. It stays off pending device baselines: `PHONE_USE_ANDROID_EXECUTION_CORE=1` (native), or the same localStorage key set to `1` before reconnecting (browser); this does not enable full v2 semantics.
 
 - Restore the legacy remote button/tool/scheme restrictions across MCP and command parsing, preserve pool-only device selection, and accept optional null arguments as defaults in Strict mode.

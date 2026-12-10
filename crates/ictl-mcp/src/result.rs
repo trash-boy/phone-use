@@ -78,8 +78,12 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
 /// 守护进程响应 → MCP 结果。错误走工具错误（is_error），文字原样给客户端
 pub fn to_result(r: Response) -> CallToolResult {
     match r {
-        Response::Text { text, data, .. } => {
-            with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data)
+        Response::Text { text, data, outcome } => {
+            let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
+            if let Some(settle) = outcome.and_then(|o| o.settle) {
+                result.structured_content.get_or_insert_with(|| json!({}))["settle"] = json!(settle);
+            }
+            result
         }
         Response::Image { jpeg_base64, caption, geometry } => {
             let mut result = CallToolResult::success(vec![
@@ -196,6 +200,10 @@ where
         Response::Error { error, .. } => error.clone(),
         _ => None,
     };
+    let primary_settle = match &resp {
+        Response::Text { outcome, .. } => outcome.and_then(|o| o.settle),
+        _ => None,
+    };
     let (text, failed, check, settle, data) = match resp {
         Response::Text { text, outcome, data } => (
             text,
@@ -213,6 +221,9 @@ where
         other => return to_result(other),
     };
     let mut result = finish_action(text, failed, opts, check, settle, input, data, call).await;
+    if let Some(settle) = primary_settle {
+        result.structured_content.get_or_insert_with(|| json!({}))["settle"] = json!(settle);
+    }
     if let Some(error) = execution_error {
         result.structured_content.get_or_insert_with(|| json!({}))["error"] = json!(error);
     }
@@ -254,10 +265,13 @@ where
         }
     } else {
         if settle {
-            match call(Request::Settle { max_ms: opts.settle_ms }).await {
-                Response::Text { text: t, .. } => {
+            match call(Request::Settle { max_ms: opts.settle_ms, automatic: opts.settle_auto }).await {
+                Response::Text { text: t, outcome, .. } => {
                     text += &format!("\n{t}");
                     readback["settle"] = "ok".into();
+                    if let Some(settle) = outcome.and_then(|o| o.settle) {
+                        readback["settle_evidence"] = json!(settle);
+                    }
                 }
                 Response::Error { message, .. } => {
                     text += &ictl_l10n::trf!(

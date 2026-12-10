@@ -415,7 +415,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 }
                 text(ictl_l10n::trf!("已打开 {url}", "Opened {url}"))
             }
-            Request::Settle { max_ms } => {
+            Request::Settle { max_ms, .. } => {
                 ictl_rt::time::sleep(Duration::from_millis(max_ms.min(400))).await;
                 text(ictl_l10n::tr!("画面已稳定", "Screen settled"))
             }

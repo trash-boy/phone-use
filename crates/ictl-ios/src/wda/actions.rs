@@ -128,49 +128,63 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// Taps the `index`th element matching; scrolls to find it when asked. The bool: nothing was tapped
     pub(super) async fn tap_element(&mut self, target: TapTarget<'_>) -> Result<(String, bool)> {
         let TapTarget { text, index, max_age, scroll, selector } = target;
-        self.ensure_unlocked().await?;
+        if !(self.core.enabled && scroll.is_some()) {
+            self.ensure_unlocked().await?;
+        }
         let sel = observe::ui_selector(text, selector);
         let target_desc = observe::describe_selector(text, selector);
-        let mut tree = self.tree(max_age).await.map_err(|e| Error::preflight(e.message))?;
+        let mut tree;
         let (mut scrolled, mut back, mut at_end) = (0, 0, false);
-        if let Some(s) = scroll {
-            let failed_scroll = |e: Error, completed: u32| {
-                let message = ictl_l10n::trf!(
-                    "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
-                    "Scroll search failed after {completed} completed swipes; the target was not tapped. Inspect the screen: {e}"
-                );
-                e.with_message(message)
-            };
-            let mut partial_at = None;
-            loop {
-                self.input.check()?;
-                if search::reachable_exact(&tree, sel, index) {
-                    break;
+        if self.core.enabled
+            && let Some(s) = scroll
+        {
+            let report = crate::execution::find(self, text, selector, index, s).await?;
+            tree = report.page.tree;
+            scrolled = report.scrolls;
+            back = report.back;
+            at_end = report.at_end;
+        } else {
+            tree = self.tree(max_age).await.map_err(|e| Error::preflight(e.message))?;
+            if let Some(s) = scroll {
+                let failed_scroll = |e: Error, completed: u32| {
+                    let message = ictl_l10n::trf!(
+                        "查找目标时滚动失败（此前已完成 {completed} 次滑动），尚未点击目标；请查看屏幕：{e}",
+                        "Scroll search failed after {completed} completed swipes; the target was not tapped. Inspect the screen: {e}"
+                    );
+                    e.with_message(message)
+                };
+                let mut partial_at = None;
+                loop {
+                    self.input.check()?;
+                    if search::reachable_exact(&tree, sel, index) {
+                        break;
+                    }
+                    if partial_at.is_none() && search::reachable(&tree, sel, index) {
+                        partial_at = Some(scrolled);
+                    }
+                    if at_end || scrolled >= s.max {
+                        break;
+                    }
+                    let next =
+                        Box::pin(self.search_scroll(s.down, None)).await.map_err(|e| failed_scroll(e, scrolled))?;
+                    scrolled += 1;
+                    at_end = scroll::unchanged_viewport(&tree, &next);
+                    tree = next;
                 }
-                if partial_at.is_none() && search::reachable(&tree, sel, index) {
-                    partial_at = Some(scrolled);
-                }
-                if at_end || scrolled >= s.max {
-                    break;
-                }
-                let next = Box::pin(self.search_scroll(s.down, None)).await.map_err(|e| failed_scroll(e, scrolled))?;
-                scrolled += 1;
-                at_end = scroll::unchanged_viewport(&tree, &next);
-                tree = next;
-            }
-            if !search::reachable_exact(&tree, sel, index)
-                && !search::reachable(&tree, sel, index)
-                && let Some(k) = partial_at
-            {
-                while back <= scrolled - k && !search::reachable(&tree, sel, index) {
-                    tree = Box::pin(self.search_scroll(!s.down, None))
-                        .await
-                        .map_err(|e| failed_scroll(e, scrolled + back))?;
-                    back += 1;
+                if !search::reachable_exact(&tree, sel, index)
+                    && !search::reachable(&tree, sel, index)
+                    && let Some(k) = partial_at
+                {
+                    while back <= scrolled - k && !search::reachable(&tree, sel, index) {
+                        tree = Box::pin(self.search_scroll(!s.down, None))
+                            .await
+                            .map_err(|e| failed_scroll(e, scrolled + back))?;
+                        back += 1;
+                    }
                 }
             }
         }
-        if scrolled + back > 0 {
+        if !self.core.enabled && scrolled + back > 0 {
             tree = self.target_at_rest(tree, sel, index).await;
         }
         let searched = match (scrolled, at_end, back) {
@@ -509,6 +523,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     // --------------------------------------------------------------------------------------- collecting rows
 
     pub(super) async fn scroll_collect(&mut self, scan: &ScrollCollect) -> Result<(String, Data)> {
+        if self.core.enabled {
+            return crate::execution::collect(self, scan).await;
+        }
         self.ensure_unlocked().await?;
         if let Some(x) = scan.x {
             let width = self.screen_now().await.map_err(|e| Error::preflight(e.message))?.width;

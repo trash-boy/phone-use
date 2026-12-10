@@ -5,6 +5,7 @@ use super::*;
 impl<T: Transport> WdaClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
+            session_generation: 0,
             transport,
             bounded_capture: false,
             low_latency: false,
@@ -180,6 +181,7 @@ impl<T: Transport> WdaClient<T> {
             })?
             .to_owned();
         self.session = Some(id.clone());
+        self.session_generation += 1;
         self.idle_current = None;
         self.snapshot_applied = Some(0);
         if self.fast_stream || self.bounded_capture || self.low_latency {
@@ -197,6 +199,11 @@ impl<T: Transport> WdaClient<T> {
             }
         }
         Ok(id)
+    }
+
+    /// Local generation, even if a restarted WDA reuses the same opaque session ID.
+    pub fn session_generation(&self) -> u64 {
+        self.session_generation
     }
 
     /// 带会话的请求；会话失效时重建一次再试。

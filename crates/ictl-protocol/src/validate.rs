@@ -143,7 +143,7 @@ impl Request {
                 )
                 .into());
             }
-            Self::Settle { max_ms } if *max_ms > MAX_WAIT_MS => {
+            Self::Settle { max_ms, .. } if *max_ms > MAX_WAIT_MS => {
                 return Err(trf!("max_ms 不能超过 {MAX_WAIT_MS}", "max_ms can't exceed {MAX_WAIT_MS}").into());
             }
             Self::WaitFor { timeout_ms, .. } | Self::WaitForDisappearance { timeout_ms, .. }
@@ -351,8 +351,8 @@ mod tests {
             assert!(refused(&bad), "{bad:?}");
         }
         assert!(refused(&scan(1, 1, Some(f64::NAN))));
-        assert!(ok(&Request::Settle { max_ms: MAX_WAIT_MS }));
-        assert!(refused(&Request::Settle { max_ms: MAX_WAIT_MS + 1 }));
+        assert!(ok(&Request::Settle { max_ms: MAX_WAIT_MS, automatic: false }));
+        assert!(refused(&Request::Settle { max_ms: MAX_WAIT_MS + 1, automatic: false }));
         let wait = |text: &str, timeout_ms| Request::WaitForDisappearance {
             text: text.into(),
             timeout_ms,

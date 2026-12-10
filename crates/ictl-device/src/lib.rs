@@ -815,6 +815,11 @@ impl Tunnel {
         .await
     }
 
+    /// Discard a partial screenshot reply after bounded probe cancellation; preserve AX/HID connections.
+    pub fn discard_screenshot(&mut self) {
+        self.screenshots = None;
+    }
+
     /// HID 会话；没有就开一个：先启动显示媒体流（HID 的授权闸门，码率上限 `max_bitrate`，见 media.rs），再连
     /// universalhidservice 和 indigo。已经开着就照旧用，不管它的码率上限
     pub async fn hid(&mut self, screen: ScreenSize, max_bitrate: u32) -> Result<&mut HidSession> {

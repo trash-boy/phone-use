@@ -181,6 +181,8 @@ impl IncompleteReason {
 /// 解析后的元素树
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
+    /// Before visibility, container and text filtering; used by conservative disappearance evidence.
+    pub raw_node_count: usize,
     pub elements: Vec<Element>,
     blockers: Vec<Blocker>,
     /// 屏幕上有转圈的加载指示（ActivityIndicator，有没有文字都算）

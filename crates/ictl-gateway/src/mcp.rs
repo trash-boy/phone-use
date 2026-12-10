@@ -671,7 +671,7 @@ impl GatewayMcp {
                 if then_mode == Then::None {
                     CallToolResult::success(vec![ContentBlock::text(text)])
                 } else {
-                    let opts = ThenOpts { then: then_mode, settle_ms: 0 };
+                    let opts = ThenOpts { then: then_mode, settle_ms: 0, settle_auto: true };
                     self.finish(session, text, false, opts, false, false, cancel).await
                 }
             }
@@ -1058,7 +1058,7 @@ mod tests {
         for delivery in [ictl_protocol::Delivery::Sent, ictl_protocol::Delivery::Unknown] {
             let resp =
                 Response::error("field readback failed").with_failure(delivery, ictl_protocol::FailureStage::Readback);
-            let opts = ThenOpts { then: Then::None, settle_ms: 0 };
+            let opts = ThenOpts { then: Then::None, settle_ms: 0, settle_auto: true };
             let local = ictl_mcp::finish_response(&req, resp.clone(), opts.clone(), true, Some("phone-A"), |_| async {
                 panic!("no extra observation requested")
             })
@@ -1083,7 +1083,7 @@ mod tests {
             matched: None,
         };
         let resp = Response::text_data("Collected", Default::default(), Some(data.clone()));
-        let opts = ThenOpts { then: Then::None, settle_ms: 0 };
+        let opts = ThenOpts { then: Then::None, settle_ms: 0, settle_auto: true };
         let remote = mcp.finish_response(&session, &scan, resp.clone(), opts, CancellationToken::new()).await;
         assert_eq!(remote.structured_content, Some(json!(data)));
         assert_eq!(serde_json::to_value(remote).unwrap(), serde_json::to_value(ictl_mcp::to_result(resp)).unwrap());
@@ -1233,7 +1233,7 @@ mod tests {
                     &session,
                     &req,
                     response,
-                    ThenOpts { then: Then::None, settle_ms: 0 },
+                    ThenOpts { then: Then::None, settle_ms: 0, settle_auto: true },
                     CancellationToken::new(),
                 )
                 .await;
@@ -1258,7 +1258,13 @@ mod tests {
                 ictl_protocol::Outcome { field_verified: Some(true), ..Default::default() },
             );
             let result = mcp
-                .finish_response(&session, &req, resp, ThenOpts { then, settle_ms: 0 }, CancellationToken::new())
+                .finish_response(
+                    &session,
+                    &req,
+                    resp,
+                    ThenOpts { then, settle_ms: 0, settle_auto: true },
+                    CancellationToken::new(),
+                )
                 .await;
             let data = result.structured_content.unwrap();
             assert_eq!(data["delivery"], "sent");

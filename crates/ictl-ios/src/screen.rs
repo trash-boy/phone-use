@@ -123,6 +123,9 @@ impl IosExecutor {
     /// nothing is loading, at most `max`; a screen with few elements by its picture. Says whether the screen
     /// changed since before the action, and notes an alert
     pub(crate) async fn settle(&mut self, max: Duration) -> Result<String> {
+        if self.core.enabled {
+            return crate::execution::settle(self, max).await;
+        }
         let t0 = Instant::now();
         let seed = self.swiped.take().filter(|s| s.at.elapsed() < SWIPED_TREE_FRESH).map(|s| s.read);
         let (msg, tree) = self.settle_tree(max, seed).await?;
@@ -171,6 +174,11 @@ impl IosExecutor {
     /// with the elements in the same place along the swipe. Says when it was still moving; keeps the read that saw
     /// it stop for the next look at the screen
     pub(crate) async fn scrolled(&mut self, vertical: bool) -> String {
+        if self.core.enabled {
+            return crate::execution::settle_after_scroll(self)
+                .await
+                .unwrap_or_else(|_| crate::execution::unconfirmed_scroll_note());
+        }
         let t0 = Instant::now();
         let Ok((snap, mut prev)) = self.ax_app_read().await else { return String::new() };
         if settle::few_elements(&prev) {
@@ -198,6 +206,9 @@ impl IosExecutor {
         timeout: Duration,
         disappeared: bool,
     ) -> Result<String> {
+        if self.core.enabled {
+            return crate::execution::wait(self, text, selector, timeout, disappeared).await;
+        }
         self.ensure_unlocked().await?;
         let t0 = Instant::now();
         let sel = observe::ui_selector(text, selector);
@@ -311,6 +322,14 @@ impl Screen for IosExecutor {
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        if self.core.enabled
+            && let Some((at, tree, _)) =
+                self.core.stopped.as_ref().filter(|(at, _, _)| at.elapsed() < SWIPED_TREE_FRESH)
+        {
+            self.cache = Some((*at, tree.clone()));
+            self.timings.add("reused_tree", Instant::now());
+            return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;
+        }
         self.list_elements("", limit, Duration::ZERO, false).await
     }
 

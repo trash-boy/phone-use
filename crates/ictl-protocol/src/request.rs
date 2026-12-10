@@ -230,6 +230,9 @@ pub enum Request {
     /// 等界面稳定：连续两次读到的元素一样，最多等 `max_ms`。操作后顺带返回界面时先调它
     Settle {
         max_ms: u64,
+        /// Preserve default-then intent across transports. Legacy executors may ignore this hint.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        automatic: bool,
     },
     /// 查屏幕上有没有挡着的系统弹窗：有就返回提醒文字，没有返回空文字。不带 then 的操作做完后调
     AlertCheck,

@@ -239,6 +239,9 @@ M2a 只有读取及 selector 排序，permit 是后续输入的接缝，尚未�
 新路径零预算不发 I/O，消失必须完整、原始非空且可排除覆盖；多窗口尚不能排除全屏覆盖时保持 InsufficientEvidence。
 Android 真机性能基线仍未验证，阻塞默认切换；测试和未验证矩阵见 [M2a 验收记录](design/m2a-validation.md)。
 
+浏览器 iOS native/WDA 的 wait/settle/滚动查找实验使用 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器读取同名 localStorage 项并在重连时固定选择。
+实验仍默认关闭，iOS 真机基线未测；预算内尝试截图哈希，未确认稳定时保留滚动定位/停止列表回读。验证与回切见 [M3 验收记录](design/m3-validation.md)。
+
 M1 preserves v1 execution behavior. The parsed plan retains Auto versus Explicit then-settle intent, but the existing settle executor/default remains until its platform migration; this is not full execution semantics v2. Health/capability snapshots default to Unknown, carry per-capability TTL and epoch/revision, and are consumed as complete `health_updated` snapshots. Legacy ready/state events remain readable without inventing streaming-touch support. Initial probe/TTL constants are 2/10 seconds; browser background performance is not validated yet.
 
 MCP responses append `operationId`, `trace`, `delivery` and optional `error` to structured content, preserving existing geometry, elements, delivery/readback/stage and collection fields. Native traced daemon responses use the same optional facts on the existing flat Response wire format. Every MCP call receives a new server ID; these IDs provide correlation only, not cross-call or restart idempotency. No client `_meta` or query-operation tool is required. Legacy errors retain their user-facing message but receive a content-free conservative `OPERATION_NEEDS_RECONCILIATION` envelope; no message substring grants a retry. Runtime relay logs record lengths, durations, IDs and fixed error codes, never SDK error/timing strings or argument contents.

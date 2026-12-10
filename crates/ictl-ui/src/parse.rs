@@ -71,7 +71,16 @@ pub fn parse_tree(xml: &str, view: impl Into<View>) -> Tree {
 impl Tree {
     /// 读到的树放在 `view` 这样的屏幕上：留下的元素，和能盖住它们的东西（见 crate 的文档）
     pub fn of(source: &Source, view: impl Into<View>) -> Tree {
-        let view = view.into();
+        Self::build(source, view.into(), false)
+    }
+
+    /// Execution observations also retain visible, unlabelled structural candidates. Display/collection
+    /// callers continue to use `of`, with its established noise and duplicate-text filtering.
+    pub fn of_structural(source: &Source, view: impl Into<View>) -> Tree {
+        Self::build(source, view.into(), true)
+    }
+
+    fn build(source: &Source, view: View, structural: bool) -> Tree {
         let mut w = Walk {
             view,
             screen: view.screen,
@@ -82,12 +91,14 @@ impl Tree {
             tree: Tree::default(),
             stack: Vec::new(),
             n: 0,
+            structural,
         };
         for r in &source.roots {
             w.walk(r);
         }
         w.tree.incomplete = source.incomplete;
         w.tree.screen = Some(view.screen);
+        w.tree.raw_node_count = w.n;
         w.tree
     }
 }
@@ -119,6 +130,7 @@ struct Open {
 
 /// 一次走树
 struct Walk {
+    structural: bool,
     view: View,
     screen: ScreenSize,
     status_bar: Option<Rect>,
@@ -151,7 +163,7 @@ impl Walk {
 
     /// 一个节点：留不留、挡不挡别人，以及它的子节点要知道的
     fn open(&mut self, node: &Node) -> Open {
-        let Walk { view, screen, status_bar, rotate, seen, tree, stack, n } = self;
+        let Walk { view, screen, status_bar, rotate, seen, tree, stack, n, structural } = self;
         let (sw, sh) = (screen.width, screen.height);
         *n += 1;
         let n = *n;
@@ -248,7 +260,7 @@ impl Walk {
 
         let scroller = if SCROLLERS.contains(&kind.as_str()) { Some(visible) } else { parent.and_then(|p| p.scroller) };
         let kind_for_children = kind.clone();
-        let kept = text.filter(|text| {
+        let kept = text.or_else(|| structural.then(String::new)).filter(|text| {
             let noise = !onscreen
                 || (scr.w >= sw && scr.h >= sh)
                 || scroll_bar

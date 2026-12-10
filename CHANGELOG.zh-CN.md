@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增默认关闭的浏览器 iOS native/WDA 共享内核切片，迁移 wait、证据预算 settle 与滚动查找/收集；保留命中保护，搜索触摸取消时显式等待抬手，Unknown 投递不重发。本机设 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器将同名 localStorage 项设为 `1` 后重连；真机基线尚未验证，因此默认不开启；settle 接入预算内截图哈希和结构化证据，滚动保留停止列表回退及缓存复用。text 与 daemon 去重留待后续 PR。
+
 - 新增 native/WASM 共用的 !Send 执行内核 Android selector/wait 切片，保留精确优先，支持结构选择器、预算取消及保守的消失证据；真机基线未通过前默认关闭：本机设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`，浏览器将同名 localStorage 项设为 `1` 后重连；不代表启用完整 v2 语义。
 
 - 恢复 MCP 与 command 共享解析中的远程按键、工具和 URL scheme 限制，保留仅 pool 可切换设备的范围；Strict 模式下可选参数 null 恢复为缺省值。

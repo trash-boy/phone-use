@@ -18,13 +18,27 @@ impl Clock for FakeClock {
     }
 }
 pub struct FakeBackend {
+    pub screenshot_evidence: bool,
+    pub pixels: VecDeque<Vec<u8>>,
+    pub capture_hangs: bool,
+    pub snapshot_failure: Option<String>,
+    pub captures: Rc<Cell<u32>>,
     pub trees: VecDeque<Snapshot>,
     pub reads: Rc<Cell<u32>>,
     pub cancel_on_read: Option<CancelHandle>,
 }
 impl FakeBackend {
     pub fn new(trees: Vec<Snapshot>) -> Self {
-        Self { trees: trees.into(), reads: Rc::default(), cancel_on_read: None }
+        Self {
+            screenshot_evidence: false,
+            pixels: VecDeque::new(),
+            capture_hangs: false,
+            trees: trees.into(),
+            reads: Rc::default(),
+            cancel_on_read: None,
+            snapshot_failure: None,
+            captures: Rc::default(),
+        }
     }
 }
 impl DeviceBackend for FakeBackend {
@@ -32,11 +46,55 @@ impl DeviceBackend for FakeBackend {
         Box::pin(async move {
             cx.checkpoint()?;
             self.reads.set(self.reads.get() + 1);
+            if let Some(message) = &self.snapshot_failure {
+                return Err(ExecutionError::Backend(message.clone()));
+            }
             if let Some(cancel) = &self.cancel_on_read {
                 cancel.cancel();
             }
             let tree = if self.trees.len() > 1 { self.trees.pop_front() } else { self.trees.front().cloned() };
             tree.ok_or_else(|| ExecutionError::Backend("fake script exhausted".into()))
+        })
+    }
+    fn screenshot<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<CapturedImage, ExecutionError>> {
+        Box::pin(async move {
+            cx.checkpoint()?;
+            self.captures.set(self.captures.get() + 1);
+            if self.capture_hangs {
+                std::future::pending::<()>().await;
+            }
+            let pixels = if self.pixels.len() > 1 { self.pixels.pop_front() } else { self.pixels.front().cloned() };
+            Ok(CapturedImage {
+                rgba: pixels.unwrap_or_else(|| vec![0, 0, 0, 255]),
+                width: 1,
+                height: 1,
+                stamp: ObservationStamp::default(),
+                captured_at: cx.now(),
+            })
+        })
+    }
+    fn stability_sources(&self) -> Vec<crate::settle::EvidenceSource> {
+        if self.screenshot_evidence { vec![crate::settle::EvidenceSource::Screenshot] } else { vec![] }
+    }
+    fn stability_probe<'a>(
+        &'a mut self,
+        _source: crate::settle::EvidenceSource,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Option<crate::settle::StabilityEvidence>, ExecutionError>> {
+        Box::pin(async move {
+            let image = self.screenshot(cx).await?;
+            Ok(Some(crate::settle::StabilityEvidence {
+                sequence: u64::from(self.captures.get()),
+                captured_at: cx.now(),
+                stamp: image.stamp,
+                foreground: Knowledge::Unknown,
+                fingerprint: crate::settle::pixel_fingerprint(image.width, image.height, &image.rgba).unwrap(),
+                reliable: true,
+                loading: Knowledge::Unknown,
+            }))
         })
     }
 }

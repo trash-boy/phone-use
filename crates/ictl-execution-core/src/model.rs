@@ -74,8 +74,35 @@ pub struct Snapshot {
     pub full_screen_cover: Knowledge<bool>,
 }
 
-/// Read-only M2a boundary; deliberately no Send/Sync bounds and no spawn.
-/// Input, focus and stability primitives will be added with their real platform consumers.
+/// Pixels have their own availability and acquisition stamp; a tree failure does not poison them.
+pub struct CapturedImage {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub stamp: ObservationStamp,
+    pub captured_at: Duration,
+}
+
+/// Local backend boundary; deliberately no Send/Sync bounds and no spawn.
+/// Search contacts have a separate, explicitly awaited cleanup contract in `gesture`.
 pub trait DeviceBackend {
     fn snapshot<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Snapshot, ExecutionError>>;
+    fn screenshot<'a>(
+        &'a mut self,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<CapturedImage, ExecutionError>> {
+        Box::pin(async { Err(ExecutionError::Backend("Screenshot unavailable".into())) })
+    }
+    /// Acquisitions must be cancellable and bounded to 200ms. Experimental screenshot candidates may time out;
+    /// advertising a source does not assert that its device p95 has been measured or met.
+    fn stability_sources(&self) -> Vec<crate::settle::EvidenceSource> {
+        vec![]
+    }
+    fn stability_probe<'a>(
+        &'a mut self,
+        _source: crate::settle::EvidenceSource,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Option<crate::settle::StabilityEvidence>, ExecutionError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
