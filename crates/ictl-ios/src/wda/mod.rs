@@ -17,7 +17,7 @@ mod screen;
 #[cfg(test)]
 mod tests;
 mod text;
-mod text_core;
+pub mod text_core;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

@@ -1,5 +1,5 @@
-//! Browser iOS text mechanisms; focus/readback/submit policy lives in execution-core.
-use crate::{IosExecutor, abort::InputContext};
+//! Shared iOS text mechanisms; focus/readback/submit policy lives in execution-core.
+use crate::{IosExecutor, abort::InputContext, execution::Host};
 use ictl_execution_core::{
     context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock},
     model::SensitiveValue,
@@ -83,7 +83,8 @@ pub(crate) async fn execute<B: TextBackend>(
     )
 }
 
-fn native_field(screen: &ictl_device::ax::AxScreen, tree: &ictl_ui::Tree, epoch: u64) -> Option<TextField> {
+/// Project the unique readable AX focus without inferring missing values.
+pub fn native_field(screen: &ictl_device::ax::AxScreen, tree: &ictl_ui::Tree, epoch: u64) -> Option<TextField> {
     let mut fields = screen.app.iter().filter(|f| {
         f.focused
             && f.enabled
@@ -112,16 +113,36 @@ fn native_field(screen: &ictl_device::ax::AxScreen, tree: &ictl_ui::Tree, epoch:
     })
 }
 
-pub(crate) async fn native(host: &mut IosExecutor, text: &str, submit: bool) -> Response {
-    let input = host.input.clone();
+/// Native mechanisms supplied by each host; policy and clipboard/key cleanup remain shared.
+/// Preparation may connect services; `open_text_tunnel` never reconnects during cleanup or field guards.
+pub trait NativeHost: Host {
+    fn text_unlock<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>>;
+    fn text_tunnel<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>>;
+    fn open_text_tunnel(&mut self) -> Option<&mut ictl_device::Tunnel>;
+    fn text_tree<'a>(
+        &'a mut self,
+        screen: &'a ictl_device::ax::AxScreen,
+    ) -> LocalFuture<'a, Result<ictl_ui::Tree, ExecutionError>>;
+    fn text_hid<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>>;
+    fn text_rotation<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<ictl_device::Rotation, ExecutionError>>;
+    fn text_hid_used(&mut self);
+    fn text_readback(&mut self, tree: ictl_ui::Tree) {
+        self.state().text_readback = Some((ictl_rt::Instant::now(), tree));
+    }
+}
+pub async fn native<H: NativeHost>(host: &mut H, text: &str, submit: bool) -> Response {
+    let input = host.input().clone();
     execute(&mut NativeText { host, pending: None, before: None }, input, text, submit).await
 }
-struct NativeText<'a> {
-    host: &'a mut IosExecutor,
+struct NativeText<'a, H: NativeHost> {
+    host: &'a mut H,
     pending: Option<ictl_device::PendingRestore>,
     before: Option<ictl_device::ax::AxScreen>,
 }
-impl NativeText<'_> {
+impl<H: NativeHost> NativeText<'_, H> {
     async fn check_focus(&mut self, cx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
         let before = self.before.as_ref().ok_or(ExecutionError::ContextChanged)?;
         let field = before
@@ -135,7 +156,7 @@ impl NativeText<'_> {
             })
             .and_then(|f| f.object)
             .ok_or(ExecutionError::ContextChanged)?;
-        let t = self.host.tunnel.as_mut().filter(|t| t.ax_open()).ok_or(ExecutionError::ContextChanged)?;
+        let t = self.host.open_text_tunnel().filter(|t| t.ax_open()).ok_or(ExecutionError::ContextChanged)?;
         let result = cx
             .run(async {
                 let ax = t.ax().await.map_err(unreadable)?;
@@ -158,8 +179,10 @@ impl NativeText<'_> {
     async fn key(&mut self, paste: bool, cx: &ExecutionContext<'_>) -> Result<Delivery, ExecutionError> {
         cx.checkpoint()?;
         self.check_focus(cx).await?;
-        let input = &self.host.input;
-        let hid = self.host.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID unavailable"))?;
+        self.host.recheck(cx).await?;
+        let input = self.host.input().clone();
+        let hid =
+            self.host.open_text_tunnel().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID unavailable"))?;
         input.before_send().map_err(unreadable)?;
         // Never race this future against cancellation: it explicitly awaits both key releases.
         let result = hid
@@ -168,10 +191,10 @@ impl NativeText<'_> {
                 input.check().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))
             })
             .await;
-        self.host.hid_used = Some(ictl_rt::Instant::now());
+        self.host.text_hid_used();
         if result.is_err() {
             input.unknown();
-            self.host.core.release_unknown = true;
+            self.host.state().release_unknown = true;
             return Ok(Delivery::Unknown);
         }
         input.sent();
@@ -184,7 +207,7 @@ impl NativeText<'_> {
         let mut shown = None;
         loop {
             cx.checkpoint()?;
-            let t = self.host.tunnel.as_mut().ok_or_else(|| unreadable("Tunnel closed"))?;
+            let t = self.host.open_text_tunnel().ok_or_else(|| unreadable("Tunnel closed"))?;
             let mut overlay = before.clone();
             let result = cx
                 .run(async {
@@ -201,17 +224,19 @@ impl NativeText<'_> {
                 t.discard_ax();
             }
             result?;
-            let tree = cx.run(async { self.host.snapshot_tree(&overlay).await.map_err(unreadable) }).await?;
+            let tree = cx.run(async { self.host.text_tree(&overlay).await.map_err(unreadable) }).await?;
             if let Some((x, y)) = crate::text::paste_allow(&tree) {
                 let since = shown.get_or_insert_with(|| cx.now());
                 if cx.now().saturating_sub(*since) < Duration::from_millis(800) {
                     cx.sleep(Duration::from_millis(150)).await?;
                     continue;
                 }
-                let rotation = cx.run(async { self.host.touch_rotation().await.map_err(unreadable) }).await?;
+                let rotation = cx.run(async { self.host.text_rotation(cx).await.map_err(unreadable) }).await?;
+                self.host.recheck(cx).await?;
                 cx.checkpoint()?;
-                let input = self.host.input.clone();
-                let h = self.host.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID closed"))?;
+                let input = self.host.input().clone();
+                let h =
+                    self.host.open_text_tunnel().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID closed"))?;
                 h.rotation = rotation;
                 input.before_send().map_err(unreadable)?;
                 let down =
@@ -230,7 +255,7 @@ impl NativeText<'_> {
                 // Keep the clipboard tunnel and explicitly await the old contact's release, including on cancel.
                 let up = ictl_rt::time::timeout(Duration::from_millis(500), h.touch(false, x, y)).await;
                 if !matches!(up, Ok(Ok(()))) {
-                    self.host.core.release_unknown = true;
+                    self.host.state().release_unknown = true;
                     input.unknown();
                     return Err(unreadable("Prompt contact release unknown"));
                 }
@@ -245,33 +270,39 @@ impl NativeText<'_> {
         }
     }
 }
-impl TextBackend for NativeText<'_> {
+impl<H: NativeHost> TextBackend for NativeText<'_, H> {
     fn literal_controls(&self) -> bool {
         true
     }
     fn input_delivery(&self) -> Delivery {
-        self.host.input.delivery()
+        self.host.input().delivery()
     }
     fn focus<'a>(
         &'a mut self,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Option<TextField>, ExecutionError>> {
         Box::pin(async move {
+            self.host.recheck(cx).await?;
+            // A daemon unlock is a state machine with its own cleanup. Never drop it on cancellation.
+            self.host.text_unlock(cx).await?;
+            self.host.recheck(cx).await?;
             let result = cx
                 .run(async {
-                    self.host.ensure_unlocked().await.map_err(unreadable)?;
-                    let t = self.host.tunnel().await.map_err(unreadable)?;
+                    self.host.text_tunnel(cx).await?;
+                    self.host.recheck(cx).await?;
+                    let t = self.host.open_text_tunnel().ok_or_else(|| unreadable("Tunnel closed"))?;
                     let screen =
                         t.ax_screen(cx.remaining().min(crate::device::AX_WAIT), true).await.map_err(unreadable)?;
-                    let tree = self.host.snapshot_tree(&screen).await.map_err(unreadable)?;
-                    let result = native_field(&screen, &tree, self.host.core.text_epoch());
-                    self.host.core.text_readback = Some((ictl_rt::Instant::now(), tree));
+                    let tree = self.host.text_tree(&screen).await?;
+                    self.host.recheck(cx).await?;
+                    let result = native_field(&screen, &tree, self.host.state().text_epoch());
+                    self.host.text_readback(tree);
                     self.before = Some(screen);
                     Ok(result)
                 })
                 .await;
             if result.is_err()
-                && let Some(t) = self.host.tunnel.as_mut()
+                && let Some(t) = self.host.open_text_tunnel()
             {
                 t.discard_ax();
             }
@@ -284,24 +315,24 @@ impl TextBackend for NativeText<'_> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
         Box::pin(async move {
-            self.host.core.text_readback = None;
-            cx.run(async { self.host.hid().await.map_err(unreadable).map(|_| ()) }).await?;
+            self.host.state().text_readback = None;
+            self.host.text_hid(cx).await?;
+            self.host.recheck(cx).await?;
             cx.checkpoint()?;
             // Do not drop transaction I/O: the restore token must remain owned across partial writes.
             self.pending = Some(
                 self.host
-                    .tunnel
-                    .as_mut()
-                    .unwrap()
+                    .open_text_tunnel()
+                    .ok_or_else(|| unreadable("Tunnel closed"))?
                     .prepare_text_paste(text, cx.remaining())
                     .await
                     .map_err(unreadable)?,
             );
+            self.host.recheck(cx).await?;
             cx.checkpoint()?;
             self.host
-                .tunnel
-                .as_mut()
-                .unwrap()
+                .open_text_tunnel()
+                .ok_or_else(|| unreadable("Tunnel closed"))?
                 .stage_text_paste(self.pending.as_mut().unwrap(), cx.remaining())
                 .await
                 .map_err(unreadable)?;
@@ -316,10 +347,14 @@ impl TextBackend for NativeText<'_> {
     fn cleanup(&mut self) -> LocalFuture<'_, Result<(), ExecutionError>> {
         Box::pin(async move {
             if let Some(pending) = self.pending.take() {
-                let t = self.host.tunnel.as_mut().ok_or_else(|| unreadable("Tunnel closed"))?;
-                if matches!(t.restore_text_paste(pending).await, ictl_device::ClipboardRestore::Failed(_)) {
-                    self.host.core.release_unknown = true;
-                    self.host.input.unknown();
+                let restored = if let Some(t) = self.host.open_text_tunnel() {
+                    !matches!(t.restore_text_paste(pending).await, ictl_device::ClipboardRestore::Failed(_))
+                } else {
+                    false
+                };
+                if !restored {
+                    self.host.state().release_unknown = true;
+                    self.host.input().unknown();
                     return Err(unreadable("Clipboard restore unknown"));
                 }
             }
@@ -328,40 +363,51 @@ impl TextBackend for NativeText<'_> {
     }
     fn submit<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
         Box::pin(async move {
-            cx.run(async { self.host.hid().await.map_err(unreadable).map(|_| ()) }).await?;
-            self.host.core.text_readback = None;
+            self.host.text_hid(cx).await?;
+            self.host.recheck(cx).await?;
+            self.host.state().text_readback = None;
             self.key(false, cx).await
         })
+    }
+}
+
+impl NativeHost for IosExecutor {
+    fn text_unlock<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move { cx.run(async { self.ensure_unlocked().await.map_err(unreadable) }).await })
+    }
+    fn text_tunnel<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move { cx.run(async { self.tunnel().await.map(|_| ()).map_err(unreadable) }).await })
+    }
+    fn open_text_tunnel(&mut self) -> Option<&mut ictl_device::Tunnel> {
+        self.tunnel.as_mut()
+    }
+    fn text_tree<'a>(
+        &'a mut self,
+        screen: &'a ictl_device::ax::AxScreen,
+    ) -> LocalFuture<'a, Result<ictl_ui::Tree, ExecutionError>> {
+        Box::pin(async move { self.snapshot_tree(screen).await.map_err(unreadable) })
+    }
+    fn text_hid<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async move { cx.run(async { self.hid().await.map(|_| ()).map_err(unreadable) }).await })
+    }
+    fn text_rotation<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<ictl_device::Rotation, ExecutionError>> {
+        Box::pin(async move { cx.run(async { self.touch_rotation().await.map_err(unreadable) }).await })
+    }
+    fn text_hid_used(&mut self) {
+        self.hid_used = Some(ictl_rt::Instant::now());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    include!("../tests/fixtures/m3-native-text.rs");
     #[test]
     fn native_focus_keeps_secure_missing_and_truncated_values_unreadable() {
-        let field = ictl_ax::Element {
-            object: Some(ictl_ax::ObjectRef { pid: 42, id: 2, is_app: false }),
-            xc_type: 49,
-            focused: true,
-            enabled: true,
-            visible: true,
-            value_readable: true,
-            value: "canary".into(),
-            ..Default::default()
-        };
-        assert_eq!(ictl_ax::node::kind(&field), "TextField");
-        let mut screen = ictl_device::ax::AxScreen {
-            app: vec![field],
-            app_complete: true,
-            app_cutoff: None,
-            overlays: vec![],
-            overlays_complete: true,
-            overlays_cutoff: None,
-            app_pid: 42,
-            springboard_front: false,
-            at: ictl_rt::Instant::now(),
-        };
+        let mut screen = text_screen();
         let tree = ictl_ui::Tree::default();
         assert_eq!(native_field(&screen, &tree, 1).unwrap().value.unwrap().expose(), "canary");
         screen.app[0].value_readable = false;

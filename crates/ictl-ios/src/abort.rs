@@ -95,7 +95,7 @@ impl InputContext {
 
 /// All WDA input calls, including repairs and fallback buttons, pass this boundary.
 #[derive(Clone)]
-pub(crate) struct CancellableTransport<T> {
+pub struct CancellableTransport<T> {
     pub transport: T,
     pub input: InputContext,
 }
