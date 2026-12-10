@@ -6,46 +6,36 @@ use super::*;
 /// Conversation entries with consecutive actions of one task folded into one card.
 fn groups(c: Console) -> Vec<Value> {
     let conversation = c.device.session.with(|s| s["conversation"].as_array().cloned().unwrap_or_default());
-    let mut groups: Vec<Value> = Vec::new();
-    for message in conversation {
-        if message["kind"] == "action" {
-            if let Some(last) =
-                groups.last_mut().filter(|g| g["kind"] == "operations" && g["taskId"] == message["taskId"])
-            {
-                if let Some(actions) = last["actions"].as_array_mut() {
-                    actions.push(message);
-                }
-            } else {
-                groups.push(value!({"id": message["id"], "taskId": message["taskId"], "kind": "operations", "role": "assistant", "actions": [message]}));
-            }
-        } else {
-            groups.push(message);
-        }
-    }
-    groups
+    crate::continuity::conversation_groups(conversation)
 }
 
 #[component]
 fn Operations(entry: Memo<Value>) -> impl IntoView {
-    let actions = move || entry.with(|e| e["actions"].as_array().cloned().unwrap_or_default());
+    let actions = move || {
+        entry.with(|e| {
+            keyed_rows(
+                "chat:step",
+                &[e["taskId"].as_str().unwrap_or_default()],
+                e["actions"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+    };
     view! {
         <details class="operation-card">
             <summary>{move || format!("执行了 {} 步", actions().len())}</summary>
             <ol class="step-list">
-                {move || actions().into_iter().enumerate().map(|(index, step)| {
-                    let timing = timing_text(&step["timings"]);
-                    view! {
-                        <li>
-                            <span class="step-number">{step["number"].as_u64().unwrap_or(index as u64 + 1)}</span>
-                            <div>
-                                <strong>{tool_label(&string(&step, "tool"))}{(step["planned"] == true).then_some(" · 连续执行")}</strong>
-                                <p>{string(&step, "text")}</p>
-                                {(!timing.is_empty()).then(|| view! { <small class="step-timing">{timing}</small> })}
-                            </div>
-                            <span class=format!("step-state {}", string(&step, "state"))>{step_label(&string(&step, "state"))}</span>
-                        </li>
-                    }
-                }).collect_view()}
+                <For each={move || actions().into_iter().map(|s| string(&s,"_key")).collect::<Vec<_>>()} key=|id| id.clone() children=move |id| {
+                    let row_id=id.clone();
+                    let step=Memo::new(move |_| actions().into_iter().find(|s| s["_key"]==row_id).unwrap_or(Value::Null));
+                    view! { <li data-item-key=id>
+                        <span class="step-number">{move || step.with(|s| s["number"].as_u64().unwrap_or(0))}</span>
+                        <div><strong>{move || tool_label(&step.with(|s| string(s,"tool")))}{move || step.with(|s| (s["planned"] == true).then_some(" · 连续执行"))}</strong>
+                            <p>{move || step.with(|s| string(s,"text"))}</p>
+                            <Show when=move || step.with(|s| !timing_text(&s["timings"]).is_empty())><small class="step-timing">{move || step.with(|s| timing_text(&s["timings"]))}</small></Show>
+                        </div>
+                        <span class=move || format!("step-state {}",step.with(|s| string(s,"state")))>{move || step_label(&step.with(|s| string(s,"state")))}</span>
+                    </li> }
+                } />
             </ol>
         </details>
     }
@@ -53,11 +43,11 @@ fn Operations(entry: Memo<Value>) -> impl IntoView {
 
 #[component]
 fn ChatMessage(c: Console, id: String) -> impl IntoView {
-    let entry = Memo::new(move |_| groups(c).into_iter().find(|g| g["id"] == id).unwrap_or(Value::Null));
+    let entry = Memo::new(move |_| groups(c).into_iter().find(|g| g["_key"] == id).unwrap_or(Value::Null));
     let operations = entry.get_untracked()["kind"] == "operations";
     let resumable = move || matches!(entry.with(|e| string(e, "kind")).as_str(), "failed" | "stopped");
     view! {
-        <article class=move || format!("chat-message {}", entry.with(|e| string(e, "role")))>
+        <article data-item-key=move || entry.with(|e| string(e,"_key")) class=move || format!("chat-message {}", entry.with(|e| string(e, "role")))>
             {if operations {
                 view! { <Operations entry /> }.into_any()
             } else {
@@ -105,14 +95,14 @@ fn Confirmation(c: Console) -> impl IntoView {
     view! {
         <Show when=move || !confirmation.with(Value::is_null)>
             <article class="chat-message assistant">
-                <div class="confirmation" role="alert">
+                <div class="confirmation" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">
                     <strong>"这一步需要你的确认"</strong>
                     <p>{move || confirmation.with(|c| string(c, "reason"))}</p>
                     <code>{move || tool_label(&confirmation.with(|c| string(c, "tool")))}</code>
                     <pre>{move || confirmation.with(|c| serde_json::to_string_pretty(&c["args"]).unwrap_or_default())}</pre>
                     <div class="button-row">
-                        <button class="button secondary" disabled=move || c.device.busy.get() on:click=move |_| c.confirm(false)>"拒绝并停止"</button>
-                        <button class="button primary" disabled=move || c.device.busy.get() on:click=move |_| c.confirm(true)>"确认这一步"</button>
+                        <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() on:click=move |_| c.confirm(false)>"拒绝并停止"</button>
+                        <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() on:click=move |_| c.confirm(true)>"确认这一步"</button>
                     </div>
                 </div>
             </article>
@@ -128,7 +118,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
     let images = attachments::TaskImages::new(c);
     let model = RwSignal::new(String::new());
     let list = NodeRef::<leptos::html::Div>::new();
-    let follow = RwSignal::new(true);
+
     let composing = RwSignal::new(false);
     let models = move || c.ai.with(|ai| ai["models"].as_array().cloned().unwrap_or_default());
     let selected = move || {
@@ -141,6 +131,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
     let can_send = move || {
         (c.running() || d.ready())
             && d.view.with(|v| v["phase"] == "connected")
+            && !d.recovery_review.get()
             && c.ai_ready()
             && !d.busy.get()
             && !images.uploading.get()
@@ -164,26 +155,11 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         instruction.set(String::new());
                     }
                     images.clear();
-                    follow.set(true);
                 }
                 Ok(result)
             })
         }));
     };
-    Effect::new(move |_| {
-        d.session.track();
-        if follow.get_untracked() {
-            // Let Leptos paint before measuring the new list height.
-            spawn_local(async move {
-                let _ = resolved(timeout(0.0).into()).await;
-                if follow.get_untracked()
-                    && let Some(node) = list.get_untracked()
-                {
-                    node.set_scroll_top(node.scroll_height());
-                }
-            });
-        }
-    });
     let unavailable = move || match c.ai.with(|ai| ai["backend"].as_str().map(str::to_owned)).as_deref() {
         Some("cc") => "Claude 暂不可用，请检查 CC 桥接服务",
         Some("codex") => "Codex 暂不可用，请检查 Codex 桥接服务",
@@ -200,11 +176,8 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                 node_ref=list
                 role="log"
                 aria-label="聊天记录"
-                on:scroll=move |_| {
-                    if let Some(node) = list.get_untracked() {
-                        follow.set(node.scroll_height() - node.scroll_top() - node.client_height() < 64);
-                    }
-                }
+                data-reading-key=move || d.info.with(|i| if i.device_id.is_empty() { String::new() } else { format!("{}/chat",i.device_id) })
+                aria-live="polite"
             >
                 <Show when=move || groups(c).is_empty()>
                     <div class="empty-progress">
@@ -218,7 +191,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     </div>
                 </Show>
                 <For
-                    each={move || groups(c).into_iter().map(|g| string(&g, "id")).collect::<Vec<_>>()}
+                    each={move || groups(c).into_iter().map(|g| string(&g, "_key")).collect::<Vec<_>>()}
                     key=|id| id.clone()
                     children={move |id| view! { <ChatMessage c=c id=id /> }}
                 />

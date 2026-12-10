@@ -132,3 +132,25 @@ test('polling pauses while the tab is hidden and resumes immediately when visibl
   assert.equal(listeners.size, 0, 'stop removes the visibility listener');
   assert.equal(h.timers.size, 0);
 });
+
+test('visible/online recovery bypasses backoff and repeated wakeups never overlap an in-flight refresh', async () => {
+  const listeners=new Map();
+  const events={ addEventListener:(type,fn)=>listeners.set(type,fn), removeEventListener:type=>listeners.delete(type) };
+  const document={...events,hidden:false};
+  let count=0, release, fail=true;
+  const h=harness({client:{refresh:() => { count++; if(fail) return Promise.reject(Error('offline')); return new Promise(r=>release=r); }},options:{document,eventTarget:events}});
+  const stop=startSessionPolling(h.client,h.options);
+  await new Promise(r=>setImmediate(r));
+  for(let i=0;i<6;i++) await h.fire();
+  assert.equal([...h.timers.values()][0].ms,30000);
+  fail=false;
+  document.hidden=true;
+  document.hidden=false;
+  listeners.get('visibilitychange')();
+  assert.equal(count,8,'foreground retries before the old timer fires');
+  listeners.get('online')(); listeners.get('online')();
+  assert.equal(count,8,'wakeups cannot duplicate an in-flight request');
+  release({}); await new Promise(r=>setImmediate(r));
+  assert.equal(h.timers.size,1);
+  stop(); assert.equal(listeners.size,0); assert.equal(h.timers.size,0);
+});

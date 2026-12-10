@@ -138,7 +138,12 @@ impl Fleet {
         let requested_at = now();
         match api(&token, "GET", "/api/fleet", None).await {
             Ok(fleet) => {
-                let devices = fleet["devices"].as_array().cloned().unwrap_or_default();
+                if self.token.get_untracked() != token {
+                    return;
+                }
+                let devices = self.devices.with_untracked(|old| {
+                    crate::fleet::ordered_devices(old, fleet["devices"].as_array().cloned().unwrap_or_default())
+                });
                 let ids: HashSet<String> = devices.iter().filter_map(|d| d["id"].as_str().map(str::to_owned)).collect();
                 // forget phones that left
                 self.selected.update(|s| s.retain(|id| ids.contains(id)));
@@ -168,6 +173,14 @@ impl Fleet {
                     let token = token.clone();
                     spawn_local(async move {
                         if let Some(url) = frame_url(&token, &id).await {
+                            if self.token.get_untracked() != token
+                                || !self.devices.with_untracked(|ds| {
+                                    ds.iter().any(|d| d["id"] == id && d["frameRevision"].as_u64() == Some(revision))
+                                })
+                            {
+                                revoke(&url);
+                                return;
+                            }
                             self.frames.update(|f| {
                                 if crate::fleet::needs_frame(Some(revision), f.get(&id).map(|(_, r)| *r)) {
                                     if let Some((old, _)) = f.insert(id, (url, revision)) {
@@ -182,6 +195,9 @@ impl Fleet {
                 }
             }
             Err(e) => {
+                if self.token.get_untracked() != token {
+                    return;
+                }
                 if e == "访问令牌无效" {
                     self.token.set(String::new());
                 }
@@ -192,7 +208,11 @@ impl Fleet {
 
     fn send(self, instruction: String, auto_confirm: bool) {
         let sessions: Vec<String> = self.selected.get_untracked().into_iter().collect();
-        if instruction.trim().is_empty() || sessions.is_empty() || self.sending.get_untracked() {
+        if instruction.trim().is_empty()
+            || sessions.is_empty()
+            || self.sending.get_untracked()
+            || !self.error.with_untracked(String::is_empty)
+        {
             return;
         }
         self.sending.set(true);
@@ -264,6 +284,19 @@ pub fn FleetApp() -> impl IntoView {
         updated_at: RwSignal::new(0.0),
         clock: RwSignal::new(now()),
     };
+    watch_principal(f.token, None);
+    Effect::new(move |_| {
+        f.token.track();
+        f.devices.set(Vec::new());
+        f.selected.set(HashSet::new());
+        f.frames.update(|frames| {
+            for (url, _) in frames.values() {
+                revoke(url);
+            }
+            frames.clear();
+        });
+        f.notice.set(None);
+    });
     spawn_local(async move {
         loop {
             f.refresh().await;
@@ -426,7 +459,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             <Icon name="stop" />"全部停止"
                         </button>
                         <button type="submit" class="button primary"
-                            disabled=move || f.sending.get() || instruction.get().trim().is_empty()
+                            disabled=move || f.sending.get() || !f.error.with(String::is_empty) || instruction.get().trim().is_empty()
                                 || f.selected.with(HashSet::is_empty)>
                             <Icon name="send" />
                             {move || if f.sending.get() { "正在下达…".to_string() }
@@ -446,8 +479,8 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             <p>"还没有手机连接。在设备工作台用 USB 连上手机后，它会出现在这里。"</p>
                         </div>
                     </Show>
-                    <For each=move || f.devices.get() key=|d| d["id"].as_str().unwrap_or("").to_owned() let:device>
-                        <DeviceCard f id=device["id"].as_str().unwrap_or("").to_owned() />
+                    <For each=move || f.devices.get() key=crate::fleet::device_key let:device>
+                        <DeviceCard f key=crate::fleet::device_key(&device) />
                     </For>
                 </section>
                 <ActivityFeed f />
@@ -457,123 +490,99 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
 }
 
 #[component]
-fn DeviceCard(f: Fleet, id: String) -> impl IntoView {
-    let id = StoredValue::new(id);
+fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
+    let key = StoredValue::new(key);
     let device = Memo::new(move |_| {
-        f.devices.with(|list| list.iter().find(|d| d["id"] == id.get_value()).cloned().unwrap_or(Value::Null))
+        f.devices.with(|ds| {
+            ds.iter().find(|d| crate::fleet::device_key(d) == key.get_value()).cloned().unwrap_or(Value::Null)
+        })
     });
-    let frame = move || f.frames.with(|m| m.get(&id.get_value()).map(|(url, _)| url.clone()));
-    let selected = move || f.selected.with(|s| s.contains(&id.get_value()));
-    let ready = move || device.with(|d| d["ready"] == true);
-    let task = move || device.with(|d| d["task"].clone());
+    let id = move || device.with(|d| string(d, "id"));
+    let ready = move || f.error.with(String::is_empty) && device.with(|d| d["ready"] == true);
+    let task = Memo::new(move |_| device.with(|d| d["task"].clone()));
+    let steps = Memo::new(move |_| {
+        device.with(|d| {
+            keyed_rows(
+                "fleet:step",
+                &[
+                    d["platform"].as_str().unwrap_or_default(),
+                    d["deviceId"].as_str().unwrap_or_default(),
+                    d["task"]["id"].as_str().unwrap_or_default(),
+                ],
+                d["task"]["steps"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+    });
+    let events = Memo::new(move |_| {
+        device.with(|d| {
+            keyed_rows(
+                "fleet:log",
+                &[
+                    d["platform"].as_str().unwrap_or_default(),
+                    d["deviceId"].as_str().unwrap_or_default(),
+                    d["id"].as_str().unwrap_or_default(),
+                ],
+                d["mcpActivity"]["events"].as_array().cloned().unwrap_or_default(),
+            )
+        })
+    });
+    let selected = move || f.selected.with(|s| s.contains(&id()));
+    let confirm = move |approved| {
+        if !ready() {
+            return;
+        }
+        let t = task.get_untracked();
+        if t["confirmation"].is_object() {
+            f.task_action(
+                id(),
+                format!("tasks/{}/confirm", string(&t, "id")),
+                value!({"actionId":t["confirmation"]["actionId"],"approved":approved}),
+            );
+        }
+    };
     view! {
-        <article class="fleet-card" class:selected=selected class:offline=move || !ready()>
+        <article class="fleet-card" data-device-key=move || key.get_value() data-session-id=id class:selected=selected class:offline=move || !ready()>
             <div class="fleet-frame">
-                <Show when=move || !f.error.with(String::is_empty) || !ready() || device.with(|d| {
-                    d["frameAgeMs"].as_f64().is_none_or(|age| age + f.clock.get() - f.updated_at.get() > 5000.0)
+                <Show when=move || !ready() || device.with(|d| {
+                    d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
+                        || f.frames.with(|frames| frames.get(&id()).map(|(_,revision)|*revision)) != d["frameRevision"].as_u64()
                 })>
                     <span class="frame-stale" role="status">"过期 · 缓存画面"</span>
                 </Show>
-                {move || match frame() {
-                    Some(url) => view! { <img src=url alt="手机画面" /> }.into_any(),
-                    None => view! { <div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div> }.into_any(),
-                }}
-                {move || device.with(|d| d["mcpActivity"]["takeover"].is_object()).then(|| view! {
-                    <span class="fleet-flag warn">"请求人工接管"</span>
-                })}
+                <img alt="手机画面" hidden=move || !f.frames.with(|m| m.contains_key(&id())) src=move || f.frames.with(|m| m.get(&id()).map(|(url,_)|url.clone())) />
+                <Show when=move || !f.frames.with(|m| m.contains_key(&id()))><div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div></Show>
+                <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">"请求人工接管"</span></Show>
             </div>
             <div class="fleet-info">
-                <label class="check fleet-name">
-                    <input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
-                        let on = event_target_checked(&e);
-                        f.selected.update(|s| {
-                            if on { s.insert(id.get_value()); } else { s.remove(&id.get_value()); }
-                        });
-                    } />
-                    <strong>{move || f.device_name(&id.get_value())}</strong>
-                </label>
-                <p class="muted fleet-meta">
-                    {move || device.with(|d| format!(
-                        "{} · {}{}",
-                        platform_label(d["platform"].as_str().unwrap_or("")),
-                        if d["ready"] == true { "就绪" } else { "未就绪" },
-                        d["state"].as_str().filter(|s| !s.is_empty() && *s != "connected" && *s != "ready")
-                            .map(|s| format!("（{s}）")).unwrap_or_default()
-                    ))}
-                </p>
-                {move || {
-                    let t = task();
-                    if !t.is_object() {
-                        return view! { <p class="muted fleet-task-empty">"空闲"</p> }.into_any();
-                    }
-                    let state = t["state"].as_str().unwrap_or("").to_owned();
-                    let running = task_running(&t);
-                    let task_id = t["id"].as_str().unwrap_or("").to_owned();
-                    let steps: Vec<Value> = t["steps"].as_array().cloned().unwrap_or_default();
-                    let confirmation = t["confirmation"].clone();
-                    let outcome = t["message"].as_str().or(t["error"].as_str()).or(t["question"].as_str())
-                        .map(str::to_owned);
-                    let stop_id = task_id.clone();
-                    view! {
-                        <div class="fleet-task">
-                            <p class="fleet-instruction" title=t["instruction"].as_str().unwrap_or("").to_owned()>
-                                <span class=format!("fleet-state {}", if running { "busy" } else if state == "failed" { "error" } else { "done" })>
-                                    {task_label(&state)}
-                                </span>
-                                {t["instruction"].as_str().unwrap_or("").to_owned()}
-                            </p>
-                            <ol class="fleet-steps">
-                                {steps.into_iter().rev().take(3).map(|s| view! {
-                                    <li>
-                                        <span class="mono">{format!("#{} {}", s["number"], tool_name(&s["tool"]))}</span>
-                                        " "
-                                        <span class="muted">{s["reason"].as_str().unwrap_or("").to_owned()}</span>
-                                    </li>
-                                }).collect_view()}
-                            </ol>
-                            {outcome.map(|text| view! { <p class="fleet-outcome">{text}</p> })}
-                            {confirmation.is_object().then(|| {
-                                let action = confirmation["actionId"].as_str().unwrap_or("").to_owned();
-                                let (a1, a2, t1, t2) = (action.clone(), action, task_id.clone(), task_id.clone());
-                                view! {
-                                    <div class="fleet-confirm">
-                                        <p>{format!("确认执行 {}？{}", tool_name(&confirmation["tool"]),
-                                            confirmation["reason"].as_str().unwrap_or(""))}</p>
-                                        <div class="button-row">
-                                            <button class="button primary small" on:click=move |_| f.task_action(id.get_value(),
-                                                format!("tasks/{t1}/confirm"), serde_json::json!({"actionId": a1, "approved": true}))>"允许"</button>
-                                            <button class="button secondary small" on:click=move |_| f.task_action(id.get_value(),
-                                                format!("tasks/{t2}/confirm"), serde_json::json!({"actionId": a2, "approved": false}))>"拒绝"</button>
-                                        </div>
-                                    </div>
-                                }
-                            })}
-                            {running.then(|| view! {
-                                <button class="button danger small" on:click=move |_| f.task_action(id.get_value(),
-                                    format!("tasks/{stop_id}/stop"), serde_json::json!({}))>
-                                    <Icon name="stop" />"停止"
-                                </button>
-                            })}
-                        </div>
-                    }.into_any()
-                }}
-                {move || {
-                    let events: Vec<Value> = device.with(|d| d["mcpActivity"]["events"].as_array().cloned().unwrap_or_default());
-                    (!events.is_empty()).then(|| view! {
-                        <details class="fleet-mcp">
-                            <summary>{format!("外部 MCP 调用 {} 条", events.len())}</summary>
-                            <ul>
-                                {events.into_iter().rev().map(|e| view! {
-                                    <li class:error=e["status"] == "error">
-                                        <span class="mono">{clock(e["startedAt"].as_str().unwrap_or(""))}</span>
-                                        " "{e["tool"].as_str().unwrap_or("").to_owned()}
-                                        " "<span class="muted">{e["summary"].as_str().unwrap_or("").to_owned()}</span>
-                                    </li>
-                                }).collect_view()}
-                            </ul>
-                        </details>
-                    })
-                }}
+                <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
+                    f.selected.update(|s| { if event_target_checked(&e) {s.insert(id());} else {s.remove(&id());} });
+                } /><strong>{move || f.device_name(&id())}</strong></label>
+                <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){"就绪"}else{"未就绪"}))}</p>
+                <div class="fleet-task" hidden=move || !task.with(Value::is_object)>
+                    <p class="fleet-instruction"><span class=move || task.with(|t| format!("fleet-state {}", if task_running(t) { "busy" } else if t["state"]=="failed" { "error" } else { "done" }))>{move || task.with(|t| task_label(t["state"].as_str().unwrap_or("")))}</span>{move || task.with(|t| string(t,"instruction"))}</p>
+                    <ol class="fleet-steps" data-reading-key=move || format!("{}/steps/{}",key.get_value(),task.with(|t|string(t,"id"))) data-reading-direction="newest">
+                        <For each={move || steps.get().into_iter().rev().take(3).map(|s| string(&s,"_key")).collect::<Vec<_>>()} key=|id| id.clone() children=move |step_id| {
+                            let row_id=step_id.clone();
+                            let step=Memo::new(move |_| steps.with(|ss|ss.iter().find(|s|s["_key"]==row_id).cloned().unwrap_or(Value::Null)));
+                            view! { <li data-item-key=step_id><span class="mono">{move || step.with(|s|format!("#{} {}",s["number"],tool_name(&s["tool"])))}</span>" "<span class="muted">{move || step.with(|s|string(s,"reason"))}</span></li> }
+                        } />
+                    </ol>
+                    <p class="fleet-outcome">{move || task.with(|t|t["message"].as_str().or(t["error"].as_str()).or(t["question"].as_str()).unwrap_or("").to_owned())}</p>
+                    <div class="fleet-confirm" role="status" aria-live="polite" hidden=move || !task.with(|t|t["confirmation"].is_object())>
+                        <p>{move || task.with(|t|format!("确认执行 {}？{}",tool_name(&t["confirmation"]["tool"]),string(&t["confirmation"],"reason")))}</p>
+                        <div class="button-row"><button class="button primary small" disabled=move || !ready() on:click=move |_|confirm(true)>"允许"</button><button class="button secondary small" disabled=move || !ready() on:click=move |_|confirm(false)>"拒绝"</button></div>
+                    </div>
+                    <Show when=move || task.with(task_running)><button class="button danger small" on:click=move |_|f.task_action(id(),format!("tasks/{}/stop",task.with_untracked(|t|string(t,"id"))),value!({}))><Icon name="stop" />"停止"</button></Show>
+                </div>
+                <details class="fleet-mcp" hidden=move || events.with(Vec::is_empty)>
+                    <summary>{move ||format!("外部 MCP 调用 {} 条",events.with(Vec::len))}</summary>
+                    <ul data-reading-key=move ||format!("{}/mcp",key.get_value()) data-reading-direction="newest">
+                        <For each={move || events.get().into_iter().rev().map(|e|string(&e,"_key")).collect::<Vec<_>>()} key=|id|id.clone() children=move |event_id| {
+                            let row_id=event_id.clone(); let event=Memo::new(move |_|events.with(|es|es.iter().find(|e|e["_key"]==row_id).cloned().unwrap_or(Value::Null)));
+                            view! { <li data-item-key=event_id class:error=move ||event.with(|e|e["status"]=="error")><span class="mono">{move ||event.with(|e|clock(&string(e,"startedAt")))}</span>" "{move ||event.with(|e|string(e,"tool"))}" "<span class="muted">{move ||event.with(|e|string(e,"summary"))}</span></li> }
+                        } />
+                    </ul>
+                </details>
             </div>
         </article>
     }
@@ -583,52 +592,28 @@ fn DeviceCard(f: Fleet, id: String) -> impl IntoView {
 #[component]
 fn ActivityFeed(f: Fleet) -> impl IntoView {
     let items = Memo::new(move |_| {
-        let mut items: Vec<(String, String, String, String, bool)> = Vec::new();
-        f.devices.with(|list| {
-            for d in list {
-                let name = d["productName"].as_str().map(str::to_owned).unwrap_or_else(|| {
-                    format!("{} {}", platform_label(d["platform"].as_str().unwrap_or("")), short(&d["deviceId"]))
-                });
-                for s in d["task"]["steps"].as_array().into_iter().flatten() {
-                    items.push((
-                        s["startedAt"].as_str().unwrap_or("").to_owned(),
-                        name.clone(),
-                        format!("任务 {}", tool_name(&s["tool"])),
-                        s["reason"].as_str().unwrap_or("").to_owned(),
-                        matches!(s["state"].as_str(), Some("failed" | "rejected" | "uncertain")),
-                    ));
-                }
-                for e in d["mcpActivity"]["events"].as_array().into_iter().flatten() {
-                    items.push((
-                        e["startedAt"].as_str().unwrap_or("").to_owned(),
-                        name.clone(),
-                        format!("MCP {}", e["tool"].as_str().unwrap_or("")),
-                        e["error"].as_str().or(e["summary"].as_str()).unwrap_or("").to_owned(),
-                        e["status"] == "error",
-                    ));
+        let mut items = Vec::new();
+        f.devices.with(|devices| for d in devices {
+            for (kind, entries) in [("step",&d["task"]["steps"]),("log",&d["mcpActivity"]["events"])] {
+                let namespace = format!("feed:{kind}");
+                let scope = [d["platform"].as_str().unwrap_or_default(), d["deviceId"].as_str().unwrap_or_default(),
+                    if kind == "step" { d["task"]["id"].as_str().unwrap_or_default() } else { d["id"].as_str().unwrap_or_default() }];
+                for row in keyed_rows(&namespace, &scope, entries.as_array().cloned().unwrap_or_default()) {
+                    items.push(value!({"_key":row["_key"],"at":row["startedAt"],"name":d["productName"],"tool":tool_name(&row["tool"]),"detail":row["reason"].as_str().or(row["error"].as_str()).or(row["summary"].as_str()).unwrap_or(""),"error":row["status"]=="error" || matches!(row["state"].as_str(),Some("failed"|"rejected"|"uncertain"))}));
                 }
             }
         });
-        items.sort_by(|a, b| b.0.cmp(&a.0));
+        items.sort_by_key(|a| std::cmp::Reverse(string(a, "at")));
         items.truncate(FEED);
         items
     });
-    view! {
-        <aside class="fleet-feed panel" aria-label="活动">
-            <h2>"活动"</h2>
-            <Show when=move || items.with(Vec::is_empty)>
-                <p class="muted">"任务步骤和外部 MCP 调用会显示在这里。"</p>
-            </Show>
-            <ul>
-                {move || items.get().into_iter().map(|(at, name, what, detail, error)| view! {
-                    <li class:error=error>
-                        <span class="mono muted">{clock(&at)}</span>
-                        <strong>{name}</strong>
-                        <span>{what}</span>
-                        <span class="muted">{detail}</span>
-                    </li>
-                }).collect_view()}
-            </ul>
-        </aside>
-    }
+    view! { <aside class="fleet-feed panel" aria-label="活动"><h2>"活动"</h2>
+        <Show when=move ||items.with(Vec::is_empty)><p class="muted">"任务步骤和外部 MCP 调用会显示在这里。"</p></Show>
+        <ul class="fleet-feed-list" role="log" aria-live="polite" data-reading-key="fleet/feed" data-reading-direction="newest">
+            <For each={move ||items.get().into_iter().map(|e|string(&e,"_key")).collect::<Vec<_>>()} key=|id|id.clone() children=move |id| {
+                let row_id=id.clone(); let item=Memo::new(move |_|items.with(|es|es.iter().find(|e|e["_key"]==row_id).cloned().unwrap_or(Value::Null)));
+                view! { <li data-item-key=id class:error=move ||item.with(|e|e["error"]==true)><span class="mono muted">{move ||item.with(|e|clock(&string(e,"at")))}</span><strong>{move ||item.with(|e|string(e,"name"))}</strong><span>{move ||item.with(|e|string(e,"tool"))}</span><span class="muted">{move ||item.with(|e|string(e,"detail"))}</span></li> }
+            } />
+        </ul>
+    </aside> }
 }

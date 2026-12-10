@@ -248,7 +248,7 @@ impl BrowserClient {
             let chooser =
                 call(&sdk, "requestUSBAccess", &[obj(&[("log", log)])]).unwrap_or_else(|e| Promise::reject(&e).into());
             self.update(json(
-                serde_json::json!({"phase":"selecting","error":null,"warning":null,"device":null,"session":null}),
+                serde_json::json!({"phase":"selecting","error":null,"warning":null,"device":null,"session":null,"recoveryTimings":{"reconnect":crate::js::now()}}),
             ));
             Ok((attempt, chooser))
         })();
@@ -270,6 +270,14 @@ impl BrowserClient {
         self.publish_custody();
         if let Some(attempt) = attempt { self.cleanup(attempt) } else { Promise::resolve(&JsValue::UNDEFINED) }
     }
+    /// A foreground/network wake starts the warm clock; offline waiting is not
+    /// charged to the technical recovery budget. This method sends no input.
+    #[wasm_bindgen(js_name=beginRecovery)]
+    pub fn begin_recovery(&self) {
+        if !truth(&get(&get(&self.snapshot(), "session"), "ready")) {
+            self.update(obj(&[("recoveryTimings", obj(&[("reconnect", now().into())]))]));
+        }
+    }
     pub fn refresh(&self) -> Promise {
         let attempt = self.inner.borrow().attempt.clone();
         let sequence = {
@@ -285,7 +293,22 @@ impl BrowserClient {
                 let current = this.current(&a) && sequence == this.inner.borrow().refresh_sequence;
                 if current {
                     match &result {
-                        Ok(value) => this.update(obj(&[("session", value.clone())])),
+                        Ok(value) => {
+                            let old_session = get(&this.snapshot(), "session");
+                            if truth(&get(&old_session, "ready")) && !truth(&get(value, "ready")) {
+                                this.update(obj(&[("recoveryTimings", obj(&[("reconnect", now().into())]))]));
+                            }
+                            // The relay's connected snapshot proves its hello identity;
+                            // the USB chooser descriptor alone does not.
+                            let expected = text(&get(&this.snapshot(), "session"), "deviceId");
+                            if text(value, "state") == "connected" && text(value, "deviceId") == expected {
+                                this.recovery_mark("hello");
+                                if truth(&get(value, "ready")) {
+                                    this.recovery_mark("capabilities");
+                                }
+                            }
+                            this.update(obj(&[("session", value.clone())]));
+                        }
                         Err(e) => {
                             let status = number(e, "status");
                             if status == 401.0 || status == 404.0 {
@@ -297,6 +320,9 @@ impl BrowserClient {
                             } else {
                                 let session = get(&this.snapshot(), "session");
                                 if truth(&session) {
+                                    if truth(&get(&session, "ready")) {
+                                        this.update(obj(&[("recoveryTimings", obj(&[("reconnect", now().into())]))]));
+                                    }
                                     let session = copy(&session);
                                     set(&session, "ready", &false.into());
                                     set(&session, "state", &"unavailable".into());
@@ -797,6 +823,13 @@ impl BrowserClient {
             JsValue::UNDEFINED
         });
     }
+    fn recovery_mark(&self, name: &str) {
+        let timing = copy(&get(&self.snapshot(), "recoveryTimings"));
+        if get(&timing, name).is_undefined() || get(&timing, name).is_null() {
+            set(&timing, name, &crate::js::now().into());
+            self.update(obj(&[("recoveryTimings", timing)]));
+        }
+    }
     async fn complete_connection(&self, a: Rc<RefCell<Attempt>>, chooser: JsValue) -> Result<JsValue, JsValue> {
         let result = self.prepare_connection(a.clone(), chooser).await;
         let outcome = if let Err(e) = result {
@@ -838,6 +871,7 @@ impl BrowserClient {
             return Ok(());
         }
         let hello = get(&target, "hello");
+        self.recovery_mark("usbHello");
         let serial = text(&hello, "serialNumber");
         let platform = a.borrow().platform.clone();
         let uid = match platform.as_str() {

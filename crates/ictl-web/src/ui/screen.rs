@@ -249,6 +249,8 @@ fn LocalLive(
             node_ref=canvas_ref
             class="phone-screen"
             aria-label="手机实时画面"
+            tabindex="0"
+            aria-describedby="keyboard-ownership"
             on:pointerdown=move |e| { let g = at(&e); begin(e, d, g, loaded.get_untracked()); }
             on:pointermove=move |e| { let g = at(&e); sample(e, d, g, position, false, feedback_at); }
             on:pointerup=move |e| { let g = at(&e); sample(e, d, g, position, true, feedback_at); }
@@ -406,12 +408,15 @@ pub(super) fn LiveScreen(
                     node_ref=image_ref
                     hidden=local
                     class="phone-screen"
+                    tabindex="0"
+                    aria-describedby="keyboard-ownership"
                     src=move || if local() { String::new() } else { source().unwrap_or_default() }
                     alt="手机当前屏幕"
                     draggable="false"
                     on:load=move |e| {
                         if let Some(image) = e.current_target().and_then(|v| v.dyn_into::<HtmlImageElement>().ok()) {
                             measure(&image);
+                            fade_frame(image.as_ref());
                         }
                     }
                     on:error=move |_| {
@@ -450,7 +455,7 @@ fn TouchOverlay(c: Console, size: RwSignal<(f64, f64)>, loaded: RwSignal<bool>) 
     view! {
         <svg class="touch-overlay" viewBox=move || { let (w,h)=size.get(); format!("0 0 {w} {h}") }
             preserveAspectRatio="xMidYMid meet" hidden=move || !loaded.get() aria-label="输入状态反馈">
-            <For each=move || d.input.with(|s| s.overlays.iter().map(|o| o.id).collect::<Vec<_>>()) key=|id| *id
+            <For each=move || d.input.with(|s| s.overlays.iter().map(|o| o.id).collect::<Vec<_>>()) key=move |id| item_key("overlay", &[&d.session_id(), &id.to_string()])
                 children=move |id| view! { <InputMark d id size /> } />
             {move || {
                 // Event ids are scoped by session. Repeated status polls update a single group.
@@ -508,6 +513,7 @@ pub(super) fn InputControls(c: Console) -> impl IntoView {
                     })>"已核对，刷新画面"</button>
             </Show>
         </div>
-        <p class="input-notice" role="status">{move || d.input.with(|s| s.notice.clone())}</p>
+        <p id="keyboard-ownership" class="keyboard-ownership">"键盘归浏览器；手机文字仅通过输入框显式发送，未启用键盘转发。"</p>
+        <p class="input-notice" role="status" aria-live="polite">{move || d.input.with(|s| s.notice.clone())}</p>
     }
 }

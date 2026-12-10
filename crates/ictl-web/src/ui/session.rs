@@ -224,6 +224,10 @@ pub struct DeviceSession {
     pub input_mode: RwSignal<String>,
     pub frame_at: RwSignal<Option<f64>>,
     pub frame_cutoff: RwSignal<f64>,
+    pub recovery_review: RwSignal<bool>,
+    pub recovery_visible: RwSignal<bool>,
+    recovery_observed: RwSignal<Option<f64>>,
+    recovery_actionable: RwSignal<Option<f64>>,
     pub reconcile_after: RwSignal<Option<f64>>,
     input_capture: StoredValue<Option<(JsValue, i32)>, LocalStorage>,
     input_geometry: StoredValue<Option<Geometry>, LocalStorage>,
@@ -335,6 +339,10 @@ impl DeviceSession {
             input_mode: RwSignal::new("auto".into()),
             frame_at: RwSignal::new(None),
             frame_cutoff: RwSignal::new(0.0),
+            recovery_review: RwSignal::new(false),
+            recovery_visible: RwSignal::new(false),
+            recovery_observed: RwSignal::new(None),
+            recovery_actionable: RwSignal::new(None),
             reconcile_after: RwSignal::new(None),
             input_capture: StoredValue::new_local(None),
             input_geometry: StoredValue::new_local(None),
@@ -360,7 +368,7 @@ impl DeviceSession {
                 device.session.with(|s| {
                     value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
                 }),
-                device.can_control(),
+                device.control_available(),
             );
             let old = previous.get_value();
             if current != old {
@@ -378,9 +386,34 @@ impl DeviceSession {
                 }
                 if current.0 != old.0 || current.1 != old.1 || !current.2 {
                     device.frame_at.set(None);
+                    device.input.update(|s| s.stale = true);
                     device.frame_cutoff.set(now());
                 }
                 previous.set_value(current);
+            }
+        });
+        let had_connection = StoredValue::new_local(false);
+        Effect::new(move |_| {
+            let ready = device.ready();
+            if ready {
+                had_connection.set_value(true);
+                remember_connection();
+            } else if had_connection.get_value() {
+                device.recovery_review.set(true);
+                device.recovery_visible.set(true);
+                device.recovery_observed.set(None);
+                device.recovery_actionable.set(None);
+            }
+            if ready && !device.input.with(|s| s.stale) {
+                if device.recovery_observed.get_untracked().is_none() {
+                    device.recovery_observed.set(Some(now()));
+                }
+                if !device.recovery_review.get()
+                    && device.control_available()
+                    && device.recovery_actionable.get_untracked().is_none()
+                {
+                    device.recovery_actionable.set(Some(now()));
+                }
             }
         });
         device.watch();
@@ -434,6 +467,9 @@ impl DeviceSession {
         })
     }
     pub fn can_control(self) -> bool {
+        !self.recovery_review.get() && self.control_available()
+    }
+    pub fn control_available(self) -> bool {
         self.ready()
             && !self.task_running()
             && self.session.with(|s| {
@@ -441,6 +477,30 @@ impl DeviceSession {
                     .as_str()
                     .is_none_or(|phase| matches!(phase, "ActorOwned" | "HumanOwned"))
             })
+    }
+    pub fn recovery_timing_text(self) -> String {
+        self.view.with(|v| {
+            let t = &v["recoveryTimings"];
+            let start = t["reconnect"].as_f64();
+            let point = |at: Option<f64>| {
+                start.zip(at).map(|(s, a)| format!("{:.0}ms", (a - s).max(0.0))).unwrap_or_else(|| "待完成".into())
+            };
+            let human = self
+                .recovery_observed
+                .get()
+                .zip(self.recovery_actionable.get())
+                .map(|(a, b)| format!("{:.0}ms", (b - a).max(0.0)))
+                .unwrap_or_else(|| "待核对（无时限）".into());
+            format!(
+                "重连 {} → hello {} → 能力 {} → 新观察 {} → 可操作 {}；核对/授权等待 {}（不计技术预算）",
+                point(start),
+                point(t["hello"].as_f64()),
+                point(t["capabilities"].as_f64()),
+                point(self.recovery_observed.get()),
+                point(self.recovery_actionable.get()),
+                human
+            )
+        })
     }
     pub fn live(self) -> bool {
         matches!(self.frame.get(), Frame::Stream(_))

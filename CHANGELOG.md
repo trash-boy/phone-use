@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix U1 entity keys across chat messages, task steps, numeric MCP log sequences and fleet/feed lists. Scope and escape identities consistently, preserve folded cards when their first step changes, and extend DOM continuity regressions to reorder/append and cross-session ID reuse.
+
+- Add U1 A-side continuity: preserve fleet/step/log DOM identity, anchor reading positions and restore non-secret per-principal session preferences, expose reconnect/observation/review timing, and keep modal focus contained and returned. Fresh observations and human review gate recovered controls; no input, token, image or approval is stored or replayed. Browser/device validation remains pending; see [U1 validation](docs/design/u1-validation.md).
+
 - Add U1 A-side discrete interaction safety: calibrated device-point slop/hysteresis, complete pointer cancellation, bounded input queues, receipt-based deduplicated overlays and stale-frame input gates. Preserve Unknown without replay, require explicit gesture modes without verified density, and harden fake TCP servers against local port probes. See [validation and remaining hardware checks](docs/design/u1-validation.md).
 
 - Add the M6a host WDA supervisor for browser iOS and daemon: at most three automatic restarts with 1/2/4-second backoff, bounded startup/probing, sticky Failed and human Retry. Retire old session/element references, preserve Unknown input fences and never replay actions. Publish revisioned M1 health/capabilities to UI/MCP; gateway task recovery waits for the supervisor and fresh evidence. Preserve the explicit first browser Ready barrier before dispatching iOS status or accepting supervisor readiness. See [validation and limits](docs/design/m6a-validation.md).
