@@ -20,3 +20,8 @@ mod tests;
 mod text_tests;
 
 pub mod control;
+
+#[cfg(test)]
+mod wda_supervisor_tests;
+
+pub mod wda_supervisor;

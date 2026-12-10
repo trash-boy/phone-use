@@ -30,3 +30,89 @@ test('ensureDeveloperImage returns failure health instead of losing the mount er
   assert.deepEqual(failure, { ok: false, error: 'DDI mount refused' });
   assert.deepEqual(await ensureDeveloperImage({ ensureDdi: async () => null }, {}, () => {}), { ok: true });
 });
+
+test('supervisor publishes full M1 revisions and Failed never becomes legacy ready', () => {
+  const events = [];
+  const publish = healthPublisher(event => events.push(event), { ok: true });
+  for (const [phase, revision] of [['ready', 1], ['recovering', 2], ['failed', 3], ['ready', 4]]) {
+    publish({ state: phase === 'ready' ? 'ready' : 'error', native: false,
+      supervisor: { phase, revision, reason: 'runner exited' },
+      health: { deviceEpoch: 9, revision, capabilities: { deviceEpoch: 9, revision } } });
+  }
+  assert.deepEqual(events.map(e => [e.type, e.snapshot.revision]),
+    [1, 2, 3, 4].map(revision => ['health_updated', revision]));
+});
+
+test('restart worker replaces only WDA, owns cleanup, and never sends business input', async () => {
+  const { wdaRestartWorker, WDA_ENV } = await import('../web/ios/bridge.mjs');
+  const calls = [];
+  const restart = wdaRestartWorker({ ios: { openSetup: async () => ({
+    processes: async bundle => { calls.push(['processes', bundle]); return [{ pid: 42 }]; },
+    signal: async (...args) => calls.push(['signal', ...args]),
+    launchInBackground: async (...args) => calls.push(['launch', ...args]),
+    close: async () => calls.push(['close']),
+  }) }, bundleId: 'runner' });
+  await restart(new AbortController().signal);
+  assert.deepEqual(calls, [['processes', 'runner'], ['signal', 42, 9], ['launch', 'runner', WDA_ENV], ['close']]);
+});
+
+test('timed-out subscriber waits for worker cleanup and cancels late launches', async () => {
+  const { wdaRestartWorker } = await import('../web/ios/bridge.mjs');
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  let opens = 0, launches = 0, closes = 0;
+  const restart = wdaRestartWorker({ ios: { openSetup: async () => {
+    opens++;
+    return { processes: async () => { await pending; return []; },
+      launchInBackground: async () => { launches++; }, close: async () => { closes++; } };
+  } }, bundleId: 'runner' });
+  const abort = new AbortController();
+  const first = restart(abort.signal);
+  await Promise.resolve(); await Promise.resolve();
+  abort.abort();
+  const nextAbort = new AbortController();
+  const next = restart(nextAbort.signal);
+  nextAbort.abort();
+  release();
+  await assert.rejects(first, /closed/);
+  await assert.rejects(next, /cancelled/);
+  assert.deepEqual([opens, launches, closes], [1, 0, 1]);
+});
+
+test('supervised initial failure remains connected for health and human Retry', async () => {
+  const { openWdaSession } = await import('../web/ios/bridge.mjs');
+  const session = { status: async () => ({ state: 'error' }) };
+  let supplied;
+  const restart = () => {};
+  const result = await openWdaSession({ openSession: async options => { supplied = options; return session; } },
+    { restart, progress: () => {}, log: () => {} });
+  assert.equal(result, session);
+  assert.equal(supplied.wda.restart, restart);
+});
+
+test('concurrent restart subscribers serialize physical workers through cleanup', async () => {
+  const { wdaRestartWorker } = await import('../web/ios/bridge.mjs');
+  let active = 0, peak = 0, launches = 0;
+  const restart = wdaRestartWorker({ ios: { openSetup: async () => {
+    active++; peak = Math.max(peak, active);
+    return { processes: async () => [], launchInBackground: async () => { launches++; }, close: async () => { active--; } };
+  } }, bundleId: 'runner' });
+  await Promise.all([restart(), restart(), restart()]);
+  assert.deepEqual([active, peak, launches], [0, 1, 3]);
+});
+
+test('browser explicitly announces first Ready once, and recovery uses revisioned health', () => {
+  const events = [];
+  const publish = healthPublisher(event => events.push(event), { ok: true }, { announceReady: true });
+  const status = (phase, revision) => ({ state: phase === 'ready' ? 'ready' : 'error', native: false,
+    supervisor: { phase, revision }, health: { revision } });
+  publish(status('recovering', 1));
+  assert.deepEqual(events.map(event => event.type), ['health_updated']);
+  publish(status('ready', 2));
+  assert.deepEqual(events.map(event => event.type), ['health_updated', 'health_updated', 'ready']);
+  publish(status('ready', 2));
+  publish(status('recovering', 3));
+  publish(status('ready', 4));
+  assert.equal(events.filter(event => event.type === 'ready').length, 1);
+  assert.deepEqual(events.filter(event => event.type === 'health_updated').map(event => event.snapshot.revision), [1, 2, 2, 3, 4]);
+});

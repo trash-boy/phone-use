@@ -899,3 +899,177 @@ async fn cancelled_input_with_lost_reply_reports_unknown_without_retry() {
     assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
     assert_eq!(transport.inputs.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_exit_backoff_no_replay_and_fresh_observation() {
+    use std::{cell::Cell, rc::Rc};
+    let w = wda();
+    let mut e = ready(&w).await;
+    let launches = Rc::new(Cell::new(0));
+    let calls = launches.clone();
+    e.set_restart(Box::new(move || {
+        calls.set(calls.get() + 1);
+        Box::pin(async { Ok(()) })
+    }));
+    let old_generation = e.client.session_generation();
+    w.on("GET", "/status", Reply::unavailable());
+    e.checked_at = None;
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "recovering");
+    assert_eq!(e.status()["health"]["capabilities"]["entries"]["screenshot"]["availability"], "unavailable");
+    assert_eq!(launches.get(), 0);
+    let inputs = w.count("POST", "/actions");
+    let rejected = run(&mut e, Request::Tap { x: 2., y: 3., count: 1 }).await;
+    assert_eq!(rejected.delivery(&Request::Tap { x: 2., y: 3., count: 1 }), Delivery::NotSent);
+    assert!(matches!(run(&mut e, Request::Daemon).await, Response::Text { .. }));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    e.maintain().await;
+    assert_eq!(launches.get(), 1);
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "launching", "launch acknowledgement is not readiness");
+    e.maintain().await;
+    assert_eq!(launches.get(), 1, "probe wait must not create another worker");
+    w.on("GET", "/status", Reply::Json(200, json!({"value":{"ready":true}})));
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "ready");
+    assert!(e.client.session_generation() > old_generation);
+    assert!(e.cache.is_none());
+    let blocked = run(&mut e, Request::Tap { x: 2., y: 3., count: 1 }).await;
+    assert!(matches!(blocked, Response::Error { .. }), "Ready is not fresh observation");
+    assert_eq!(w.count("POST", "/actions"), inputs);
+    assert!(matches!(run(&mut e, Request::Screenshot { region: None }).await, Response::Image { .. }));
+    assert!(matches!(run(&mut e, Request::Tap { x: 2., y: 3., count: 1 }).await, Response::Text { .. }));
+    assert_eq!(w.count("POST", "/actions"), inputs + 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_exhaustion_requires_explicit_retry_and_cannot_probe_ready() {
+    use std::{cell::Cell, rc::Rc};
+    let w = wda();
+    let mut e = ready(&w).await;
+    let launches = Rc::new(Cell::new(0));
+    let calls = launches.clone();
+    e.set_restart(Box::new(move || {
+        calls.set(calls.get() + 1);
+        Box::pin(async { Err("launch failed".into()) })
+    }));
+    w.on("GET", "/status", Reply::unavailable());
+    e.checked_at = None;
+    e.maintain().await;
+    for delay in [1, 2, 4] {
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        e.maintain().await;
+        e.maintain().await;
+    }
+    assert_eq!(launches.get(), 3);
+    assert_eq!(e.status()["supervisor"]["phase"], "failed");
+    w.on("GET", "/status", Reply::Json(200, json!({"value":{"ready":true}})));
+    assert!(!e.prepare().await);
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    e.maintain().await;
+    assert_eq!(launches.get(), 3);
+    assert!(e.retry_wda());
+    e.set_restart(Box::new(|| Box::pin(async { Ok(()) })));
+    e.maintain().await;
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "ready");
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_unknown_input_is_not_replayed_and_survives_ready() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_restart(Box::new(|| Box::pin(async { Ok(()) })));
+    let before = e.core.text_epoch();
+    let request = Request::Tap { x: 2., y: 3., count: 1 };
+    w.once("POST", "/actions", Reply::interrupted());
+    let response = run(&mut e, request.clone()).await;
+    assert_eq!(response.delivery(&request), Delivery::Unknown);
+    assert_eq!(w.count("POST", "/actions"), 1);
+    w.on("GET", "/status", Reply::unavailable());
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "recovering");
+    assert!(e.core.text_epoch() > before);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    e.maintain().await;
+    w.on("GET", "/status", Reply::Json(200, json!({"value":{"ready":true}})));
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "ready");
+    assert!(matches!(run(&mut e, request.clone()).await, Response::Error { .. }));
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert!(matches!(run(&mut e, Request::Screenshot { region: None }).await, Response::Image { .. }));
+    assert!(matches!(run(&mut e, request).await, Response::Text { .. }));
+    assert_eq!(w.count("POST", "/actions"), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_invalid_session_input_is_unknown_and_retires_cached_elements() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_restart(Box::new(|| Box::pin(async { Ok(()) })));
+    e.tree(Duration::ZERO).await.unwrap();
+    assert!(e.cache.is_some());
+    let epoch = e.core.text_epoch();
+    w.once(
+        "POST",
+        "/actions",
+        Reply::Json(404, json!({"value":{"error":"invalid session id","message":"runner restarted"}})),
+    );
+    let request = Request::Tap { x: 2., y: 3., count: 1 };
+    let response = run(&mut e, request).await;
+    assert_eq!(response.delivery(&Request::Tap { x: 2., y: 3., count: 1 }), Delivery::Unknown);
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert!(e.core.text_epoch() > epoch);
+    assert!(e.cache.is_none());
+    assert!(e.fence.lease(Owner::Actor).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_hung_worker_has_one_slot_and_a_bounded_deadline() {
+    use std::{cell::Cell, rc::Rc};
+    let w = wda();
+    let mut e = ready(&w).await;
+    let count = Rc::new(Cell::new(0));
+    let calls = count.clone();
+    e.set_restart(Box::new(move || {
+        calls.set(calls.get() + 1);
+        Box::pin(std::future::pending())
+    }));
+    w.on("GET", "/status", Reply::unavailable());
+    e.checked_at = None;
+    e.maintain().await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    e.maintain().await;
+    for _ in 0..4 {
+        e.maintain().await;
+    }
+    assert_eq!(count.get(), 1);
+    let response = run(&mut e, Request::Tap { x: 2., y: 3., count: 1 }).await;
+    assert_eq!(response.failure_stage(), Some(FailureStage::Connect));
+    assert_eq!(w.count("POST", "/actions"), 0);
+    tokio::time::advance(ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT).await;
+    e.maintain().await;
+    assert_eq!(e.status()["supervisor"]["phase"], "recovering");
+    assert!(e.status()["supervisor"]["reason"].as_str().unwrap().contains("timed out"));
+    assert_eq!(count.get(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn supervisor_session_change_during_preparation_rejects_old_input_before_send() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    e.set_restart(Box::new(|| Box::pin(async { Ok(()) })));
+    e.tree(Duration::ZERO).await.unwrap();
+    assert!(e.client.session_generation() > 0);
+    e.client.set_idle_settings(ictl_wda::IdleSettings::DEFAULT).await.unwrap();
+    w.once(
+        "POST",
+        "/appium/settings",
+        Reply::Json(404, json!({"value":{"error":"invalid session id","message":"runner restarted"}})),
+    );
+    let request = Request::Tap { x: 2., y: 3., count: 1 };
+    let response = run(&mut e, request.clone()).await;
+    assert_eq!(response.delivery(&request), Delivery::NotSent);
+    assert_eq!(w.count("POST", "/actions"), 0);
+    assert_eq!(e.status()["supervisor"]["phase"], "recovering");
+}

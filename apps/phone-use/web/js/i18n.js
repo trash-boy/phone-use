@@ -35,6 +35,13 @@ Object.assign(EN, { '画面已连接 · 等待屏幕尺寸和方向，仅可观�
 Object.assign(EN, {
   '设置': 'Settings', '界面语言': 'Language', '没有可用的 AI': 'No AI available'
 });
+Object.assign(EN, {
+  '重试 WDA': 'Retry WDA',
+  'WDA 恢复失败，需要人工重试': 'WDA recovery failed; manual Retry required',
+  'WDA 自动恢复次数已用尽。处理手机上的提示后，手动重试；就绪后重新观察屏幕。': 'WDA automatic recovery is exhausted. Address the prompt on the phone, Retry, then observe again after it is ready.',
+  '正在准备 WebDriverAgent，每次启动最多 2 分钟。恢复期间不发送依赖 WDA 的输入，就绪后请重新观察屏幕。': 'Preparing WebDriverAgent, at most 2 minutes per launch. WDA input is blocked during recovery; observe again after it is ready.',
+  '正在准备 WebDriverAgent，每次启动最多 2 分钟。这台设备没有 HID 后备，恢复期间不能截图和操作。': 'Preparing WebDriverAgent, at most 2 minutes per launch. This device has no HID fallback; screenshots and input are unavailable during recovery.'
+});
 function tr(zh) { return LANG === 'en' ? (EN[zh] ?? zh) : zh; }
 /* 静态标记里的文字和提示（aria-label、title、placeholder、alt）开始时译一次 */
 (function translateStatic() {
@@ -76,7 +83,7 @@ language.addEventListener('change', () => {
  *   GET  /api/apps?system=1       → { apps: [{ name, bundle_id }] }
  *   GET  /api/elements?filter=    → { elements: [{ type, label, x, y, width, height }] }  // x、y 是左上角，单位点
  *   GET  /api/alert               → { alert: null | { text, frame?: { x, y, width, height }, buttons: [{ label, x, y, width }] } }  // 系统弹窗，单位点：弹窗的框（左上角）、按钮中心和宽；画面是手机自己的视频时页面定时问（2～6 秒，见 alertLoop）
- *   state 取值：Absent | NeedsTrust | DeveloperModeOff | NeedsSigning | WdaStarting | NeedsUnlock | NeedsAutomationPin | Preparing | Ready
+ *   state 取值：Absent | NeedsTrust | DeveloperModeOff | NeedsSigning | WdaStarting | WdaFailed | NeedsUnlock | NeedsAutomationPin | Preparing | Ready
  *
  * AI 任务：交给本机的 Claude Code 或 Codex，它只能用 phone-use 的 MCP 工具；每一步都经守护进程过一道闸，
  * 所以暂停、接管、确认在那里生效，和用哪个 agent 无关：

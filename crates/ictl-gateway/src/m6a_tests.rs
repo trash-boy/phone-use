@@ -156,3 +156,88 @@ async fn m6a_execution_token_cannot_borrow_human_ownership_via_command() {
     assert_eq!(sent.load(Ordering::SeqCst), 1);
     g.close().await;
 }
+
+#[tokio::test]
+async fn m6a_supervisor_failed_keeps_http_and_mcp_status_readable() {
+    let (g, s, _, _dir) = fixture_with_input(false, false).await;
+    s.controller.get().unwrap().handle_event(&crate::relay::Frame::json(crate::relay::EVENT, 0,
+        &json!({"deviceId":"android:fixture","event":{"type":"state","state":"failed","message":"WDA manual Retry required"}}))).unwrap();
+    let route = format!("/api/sessions/{}/command", s.id);
+    let (code, body) = call(&g, Method::POST, &route, &s.token,
+        Some(json!({"deviceId":"android:fixture","requestId":"failed-status","tool":"iphone_status","args":{}}))).await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["kind"], "text");
+    assert!(matches!(s.execute_mcp_request(&ictl_protocol::Request::Status, s.cancel.clone()).await.unwrap(), ictl_protocol::Response::Text { .. }));
+    g.close().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn m6a_first_ios_status_waits_for_browser_ready_without_dispatching() {
+    let (g, _, _, _dir) = fixture().await;
+    let serial = "00008020-000925043499002E";
+    let s = g
+        .create_session(Device {
+            serial_number: serial.into(),
+            platform: Platform::Ios,
+            vendor_id: 1,
+            product_id: 1,
+            product_name: None,
+        })
+        .await
+        .unwrap();
+    s.hello.cancel();
+    let (outbound, mut frames) = mpsc::channel(8);
+    let controller = BrowserController::new(Platform::Ios, serial.into(), outbound, s.cancel.clone());
+    s.controller.set(controller.clone()).ok().unwrap();
+    *s.state.lock().await = "connected".into();
+    let event = |value| {
+        controller
+            .handle_event(&relay::Frame::json(relay::EVENT, 0, &json!({"deviceId":serial,"event":value})))
+            .unwrap()
+    };
+    assert_eq!(s.summary().await.state, "connecting");
+    assert!(!s.summary().await.ready);
+    event(json!({"type":"state","state":"pairing","message":"Tap Trust on the iPhone"}));
+    let request = {
+        let g = g.clone();
+        let s = s.clone();
+        tokio::spawn(async move {
+            call(
+                &g,
+                Method::POST,
+                &format!("/api/sessions/{}/command", s.id),
+                &s.token,
+                Some(json!({"deviceId":serial,"requestId":"waits-for-browser","tool":"iphone_status","args":{}})),
+            )
+            .await
+        })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), frames.recv()).await.is_err(),
+        "nothing is sent before the device is ready"
+    );
+    assert!(!request.is_finished());
+    assert_eq!(s.summary().await.state, "pairing");
+    event(json!({"type":"state","state":"degraded","message":"WDA recovering before initial readiness"}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), frames.recv()).await.is_err(),
+        "initial degraded state is not permission to dispatch"
+    );
+    assert!(!request.is_finished());
+    event(json!({"type":"ready","detail":{"model":"iPhone fixture"}}));
+    let frame = tokio::time::timeout(Duration::from_secs(1), frames.recv()).await.unwrap().unwrap();
+    let value: Value = serde_json::from_slice(&frame.payload).unwrap();
+    assert_eq!(value["request"]["op"], "status");
+    controller
+        .handle_result(relay::Frame::json(
+            relay::RESULT,
+            frame.request_id,
+            &json!({"deviceId":serial,"result":{"kind":"text","text":"ready"}}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(request.await.unwrap().0, 200);
+    assert!(s.summary().await.ready);
+    assert!(frames.try_recv().is_err());
+    g.close().await;
+}

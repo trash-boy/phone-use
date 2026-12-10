@@ -1022,6 +1022,19 @@ fn reads_from_other_sites_are_refused() {
 
 #[test]
 fn page_actions_map_to_daemon_requests() {
+    assert_eq!(action("wda-retry", &json!({})), None);
+    assert_eq!(action("wda-retry", &json!({"generation":-1})), None);
+    assert_eq!(
+        action("wda-retry", &json!({"generation":7})),
+        Some(Request::TaskControl {
+            id: "current".into(),
+            action: "retry_wda".into(),
+            step: Some(7),
+            approve: true,
+            by: None,
+            for_pid: None,
+        })
+    );
     assert_eq!(action("tap", &json!({"x": 10.0, "y": 20.5})), Some(Request::Tap { x: 10.0, y: 20.5, count: 1 }));
     assert_eq!(
         action("swipe", &json!({"x1": 1, "y1": 2, "x2": 3, "y2": 4, "seconds": 9})),

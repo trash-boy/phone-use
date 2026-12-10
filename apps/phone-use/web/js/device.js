@@ -3,15 +3,16 @@ const CHECKS = [
   { name: tr('信任这台电脑'), fail: ['NeedsTrust'], hint: tr('运行 <code>phone-use setup --reconfigure</code> 选「手机」，在设备上点「信任」。') },
   { name: tr('开发者模式'), fail: ['DeveloperModeOff'], hint: tr('在设备「设置 › 隐私与安全性 › 开发者模式」里打开，重启后确认。') },
   { name: tr('WDA 已签名安装'), fail: ['NeedsSigning'], hint: tr('运行 <code>phone-use sign</code>，用免费 Apple ID 签名并安装。'), action: 'sign' },
-  { name: tr('WDA 运行中'), fail: ['WdaStarting', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
+  { name: tr('WDA 运行中'), fail: ['WdaStarting', 'WdaFailed', 'NeedsUnlock', 'NeedsAutomationPin'], hint: '' }
 ];
 /* 原生控制（iOS 27 起不用 WDA）：不签名、不启动 WDA，只挂开发者镜像、连无障碍服务 */
 const NATIVE_CHECKS = [...CHECKS.slice(0, 3),
   { name: tr('开发者镜像、无障碍服务'), fail: ['Preparing', 'NeedsUnlock'], hint: '' }
 ];
-const STARTING_NO_HID = tr('正在挂开发者镜像、启动 WebDriverAgent，最长约 2 分钟。这台设备低于 iOS 27，没有 HID 后备，期间不能截图和操作。');
+const STARTING_NO_HID = tr('正在准备 WebDriverAgent，每次启动最多 2 分钟。这台设备没有 HID 后备，恢复期间不能截图和操作。');
 const STARTING_HINT = {
-  WdaStarting: tr('正在挂开发者镜像、启动 WebDriverAgent，最长约 2 分钟。期间截图和点击会改走 HID 后备。'),
+  WdaStarting: tr('正在准备 WebDriverAgent，每次启动最多 2 分钟。恢复期间不发送依赖 WDA 的输入，就绪后请重新观察屏幕。'),
+  WdaFailed: tr('WDA 自动恢复次数已用尽。处理手机上的提示后，手动重试；就绪后重新观察屏幕。'),
   NeedsUnlock: tr('设备重启后还没解锁过，需要在设备上手动解锁一次。'),
   NeedsAutomationPin: tr('设备重启后首次启用 UI 自动化，请在设备上输入锁屏密码。'),
   Preparing: tr('正在挂开发者镜像、连接无障碍服务，通常几秒到半分钟。')
@@ -60,6 +61,12 @@ async function signWda() {
   S.signing = true; renderFeed(); if (S.devTab === 'status') renderStatusPanel();
   show(tr('正在签名并安装 WebDriverAgent，大约 1–2 分钟，保持手机解锁…'));
   try { await act('/api/sign', {}); } finally { S.signing = false; await loadDeviceState(); }
+}
+async function retryWda() {
+  const generation = S.daemon?.control?.generation;
+  if (!Number.isSafeInteger(generation)) return;
+  await act('/api/wda-retry', { generation });
+  await loadDeviceState();
 }
 function renderDevices() {
   if (S.mode === 'detecting') return;
@@ -166,6 +173,7 @@ function renderStatusPanel() {
       <div><span class="check-name">${c.name}<span class="sr-only">${tr('：')}${label}</span></span>
       ${hint ? `<span class="check-hint">${hint}</span>` : ''}
       ${sign ? `<button type="button" class="btn btn-sm" data-action="sign"${S.signing ? ' disabled' : ''}>${esc(S.signing ? tr('正在签名安装…') : tr('签名并安装 WDA'))}</button>` : ''}
+      ${issue && ['failed', 'needs_human'].includes(d.wda_supervisor?.phase) ? `<button type="button" class="btn btn-sm" data-action="wda-retry">${esc(tr('重试 WDA'))}</button>` : ''}
       ${issue && d.last_error ? `<span class="check-err">${esc(d.last_error)}</span>` : ''}</div></li>`;
   });
   navigatorHTML('#nav-checks', (rows.length ? `<ol class="nav-check-list">${rows.join('')}</ol>` : '') +

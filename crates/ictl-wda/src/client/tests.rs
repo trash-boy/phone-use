@@ -106,7 +106,7 @@ async fn legacy_wda_uses_a_fresh_interface_rotation_without_retrying_the_missing
 }
 
 #[tokio::test]
-async fn session_is_recreated_once_after_invalid_session() {
+async fn readonly_session_is_recreated_once_after_invalid_session() {
     let m = Mock::with(&[
         (200, r#"{"sessionId":"A","value":{}}"#),
         (404, r#"{"value":{"error":"invalid session id","message":"gone\nmore"}}"#),
@@ -114,9 +114,9 @@ async fn session_is_recreated_once_after_invalid_session() {
         (200, r#"{"value":null}"#),
     ]);
     let mut c = WdaClient::new(&m);
-    c.press_button("home").await.unwrap();
+    c.in_session("GET", "/source", None, DEFAULT_TIMEOUT).await.unwrap();
     let paths: Vec<_> = m.seen.lock().unwrap().iter().map(|s| s.1.clone()).collect();
-    assert_eq!(paths, ["/session", "/session/A/wda/pressButton", "/session", "/session/B/wda/pressButton"]);
+    assert_eq!(paths, ["/session", "/session/A/source", "/session", "/session/B/source"]);
 }
 
 #[tokio::test]
@@ -977,4 +977,41 @@ async fn prepared_actions_never_recover_or_replay_invalid_sessions() {
     assert_eq!(w.count("POST", "/session"), sessions);
     assert!(c.prepared_session_generation().is_none());
     assert_eq!(w.count("GET", "/wda/activeAppInfo"), 0, "no follow-up health request");
+}
+
+#[tokio::test]
+async fn supervisor_replacement_retires_prepared_elements_and_input_generations() {
+    use crate::fake::ScriptedWda;
+    let w = ScriptedWda::new();
+    let mut c = WdaClient::new(w.clone());
+    c.session_id().await.unwrap();
+    let old = c.session_generation();
+    c.invalidate_session();
+    assert!(c.prepared_session_generation().is_none());
+    c.session_id().await.unwrap();
+    assert!(c.session_generation() > old);
+    let count = w.count("POST", "/actions");
+    assert!(matches!(
+        c.actions_once(&swipe_steps((10., 100.), (10., 50.), 1000), old, Duration::from_secs(1)).await,
+        Err(WdaError::BeforeInput(_))
+    ));
+    assert_eq!(w.count("POST", "/actions"), count);
+}
+
+#[tokio::test]
+async fn supervisor_session_loss_never_replays_legacy_input() {
+    use crate::fake::{Reply, ScriptedWda};
+    let w = ScriptedWda::new();
+    let mut c = WdaClient::new(w.clone());
+    c.session_id().await.unwrap();
+    let old = c.session_generation();
+    w.once(
+        "POST",
+        "/wda/pressButton",
+        Reply::Json(404, json!({"value":{"error":"invalid session id","message":"runner restarted"}})),
+    );
+    assert!(c.press_button("home").await.is_err());
+    assert_eq!(w.count("POST", "/wda/pressButton"), 1);
+    assert_eq!(w.count("POST", "/session"), 1);
+    assert!(c.session_generation() > old);
 }

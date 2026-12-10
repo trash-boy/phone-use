@@ -6,6 +6,7 @@ impl<T: Transport> WdaClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
             session_generation: 0,
+            input_generation: None,
             transport,
             bounded_capture: false,
             low_latency: false,
@@ -205,6 +206,37 @@ impl<T: Transport> WdaClient<T> {
         Ok(id)
     }
 
+    /// Pin an ordinary host operation to the session it started with. Preparation reads may recover,
+    /// but that cannot silently carry old input into the replacement session.
+    pub fn guard_input_generation(&mut self, input: bool) {
+        self.input_generation = input.then_some(self.session_generation);
+    }
+    pub(super) fn check_input_generation(&self) -> Result<()> {
+        if self.input_generation.is_some_and(|generation| generation != 0 && generation != self.session_generation) {
+            return Err(WdaError::BeforeInput(Box::new(WdaError::Unavailable(
+                "WDA session changed; input not sent; observe again".into(),
+            ))));
+        }
+        Ok(())
+    }
+
+    /// Host observed a runner loss/replacement. Retire session-local references without replay or I/O.
+    pub fn invalidate_session(&mut self) {
+        self.session = None;
+        self.session_generation += 1;
+        self.screen = None;
+        self.screen_at = None;
+        self.orientation = None;
+        self.idle_current = None;
+        self.idle_baseline = None;
+        self.snapshot_applied = None;
+        self.lock_state_trusted = false;
+        self.rotation_unsupported = false;
+        self.snapshot_read = 0;
+        self.detection_point_set = false;
+        self.unanswered.store(0, Ordering::Relaxed);
+    }
+
     /// Local generation, even if a restarted WDA reuses the same opaque session ID.
     /// A generation that can accept a single prepared input, without creating or recovering a session.
     pub fn prepared_session_generation(&self) -> Option<u64> {
@@ -215,7 +247,7 @@ impl<T: Transport> WdaClient<T> {
         self.session_generation
     }
 
-    /// 带会话的请求；会话失效时重建一次再试。
+    /// 带会话的读取可在会话失效时重建一次；输入绝不重放。
     ///
     /// 改变手机状态的请求（`acts`）没有应答时，马上结束这个会话（`DELETE /session/:id`，WDA 16.15.3 不排队处理它）：
     /// WDA 在主线程上一个一个处理请求，我们不等了它还会接着做。排在慢请求后面的点击、滑动会在报了失败之后很久才落到屏幕上
@@ -231,12 +263,18 @@ impl<T: Transport> WdaClient<T> {
         for attempt in 0..2 {
             let input = acts(method, path);
             let sid = self.session_id().await.map_err(|e| if input { e.before_input() } else { e })?;
+            if input {
+                self.check_input_generation()?;
+            }
             let abandon = input.then_some(sid.as_str());
             let r =
                 self.call_or_abandon(method, &format!("/session/{sid}{path}"), body.clone(), timeout, abandon).await;
             match r {
                 Err(WdaError::Remote { kind, .. }) if attempt == 0 && kind == "invalid session id" => {
-                    self.session = None
+                    self.invalidate_session();
+                    if input {
+                        return Err(WdaError::Interrupted("WDA session changed; input was not replayed".into()));
+                    }
                 }
                 Err(e) if abandon.is_some() && e.no_answer() => {
                     self.forget_session();

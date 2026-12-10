@@ -49,6 +49,8 @@ function stageNote() {
       return d.signed_in
         ? `${esc(name)} ${esc(tr('上还没装 WebDriverAgent。'))}<br>${signButton(tr('签名并安装 WDA'))}`
         : `${esc(name)} ${esc(tr('上还没装 WebDriverAgent，需要先登录 Apple ID：在终端运行'))} <code>phone-use setup --reconfigure</code>${esc(tr('，选「Apple ID」。'))}`;
+    case 'WdaFailed':
+      return `${esc(d.state_text || d.last_error || tr('WDA 恢复失败，需要人工重试'))}<br><button type="button" data-action="wda-retry" class="btn btn-primary btn-sm">${esc(tr('重试 WDA'))}</button>`;
     case 'WdaStarting':
       // 启动失败过就把原因摆出来（守护进程会自动重试），不要一直说「通常 10–60 秒」
       // 启动失败常见的一种是签名证书变了（给另一台设备重签时换了证书），重签这台就好；登录了 Apple ID 就给个按钮

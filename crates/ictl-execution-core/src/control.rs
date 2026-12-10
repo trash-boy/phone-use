@@ -186,6 +186,29 @@ impl ControlFence {
             false
         }
     }
+    /// Backend identity was lost. Keep holder/generation, retire every input grant and old observation.
+    /// A returned executor plus fresh evidence can reconcile; a held contact still needs explicit cleanup.
+    pub fn backend_lost(&self) {
+        let mut s = self.0.lock().unwrap();
+        if s.phase == ControlPhase::Closed {
+            return;
+        }
+        s.revoked.cancel();
+        s.revoked = CancelHandle::default();
+        if s.in_flight > 0 || s.unknown || s.contact {
+            if !s.unknown {
+                s.reconcile_on_observation = s.phase == ControlPhase::ActorOwned;
+            }
+            s.unknown = true;
+            s.settle();
+        } else if matches!(s.phase, ControlPhase::ActorOwned | ControlPhase::Reobserving) {
+            s.phase = ControlPhase::Reobserving;
+        } else {
+            s.unknown = true;
+            s.reconcile_on_observation = false;
+            s.settle();
+        }
+    }
     /// Stops a task/owner without granting anyone else an uncertain executor.
     pub fn revoke(&self) {
         let mut s = self.0.lock().unwrap();

@@ -132,6 +132,14 @@ pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
     let num = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
     Some(match name {
+        "wda-retry" => Request::TaskControl {
+            id: "current".into(),
+            action: "retry_wda".into(),
+            step: Some(b.get("generation")?.as_u64()?),
+            approve: true,
+            by: None,
+            for_pid: None,
+        },
         "tap" => Request::Tap { x: num("x")?, y: num("y")?, count: 1 },
         "long_press" => Request::LongPress { x: num("x")?, y: num("y")?, seconds: num("seconds")?.clamp(0.3, 5.0) },
         "swipe" => Request::Swipe {

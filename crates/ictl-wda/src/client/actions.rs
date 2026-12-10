@@ -153,6 +153,7 @@ impl<T: Transport> WdaClient<T> {
     /// Send one complete pointer gesture in the already observed session. Unknown delivery is never replayed.
     /// Preparation and host authorization must finish before this method; there is no session recovery here.
     pub async fn actions_once(&mut self, steps: &[PointerStep], generation: u64, budget: Duration) -> Result<()> {
+        self.check_input_generation()?;
         let sid =
             self.session.as_ref().filter(|_| self.session_generation == generation).ok_or_else(|| {
                 WdaError::BeforeInput(Box::new(WdaError::Unavailable("Gesture session changed".into())))

@@ -1,7 +1,7 @@
 //! WebDriverAgent background launch, stall detection, recovery, and device log streaming.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ictl_device::{Device, DeviceError, LogStream, Tunnel};
 use ictl_wda::{WdaClient, WdaError, WdaRunner, http::DeviceTransport};
@@ -12,6 +12,7 @@ use crate::machine::DeviceState;
 use crate::notify::Event;
 
 use super::{ensure_ddi, then_wake};
+use ictl_execution_core::wda_supervisor::Phase;
 
 /// 正常 2～10 秒就绪。手机重启后未授权 automation 时，testmanagerd 握手每次卡 30 秒、要重试一两次，
 /// 60 秒常常等不到 runner 启动，也就认不出「需要输入密码」
@@ -100,16 +101,13 @@ impl Daemon {
         // 后台启动的那个不能再接上：忘掉它，重新后台启动时会先结束它
         self.forget_detached_here(g);
         self.update_display(g, None).await;
+        self.wda_lost(g, &why);
         self.drop_session(g).await;
-        let (Some(device), Some(bundle)) = (g.device.clone(), g.persisted.wda_bundle.clone()) else { return };
-        if g.starting.is_none() && g.backoff.ready(Instant::now()) {
-            self.spawn_start(g, device, bundle);
-        }
     }
 
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
-    pub(super) fn forget_detached_here(&self, g: &mut Inner) {
+    pub(crate) fn forget_detached_here(&self, g: &mut Inner) {
         let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
         if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), &udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
@@ -228,19 +226,60 @@ impl Daemon {
             return false;
         }
         self.update_display(g, None).await;
+        self.wda_lost(g, "WDA process exited or health failed");
         true
     }
 
+    pub(crate) fn wda_supervisor_status(&self, g: &Inner) -> serde_json::Value {
+        let s = &g.wda_supervisor;
+        serde_json::json!({"phase":s.phase().as_str(), "revision":s.revision(), "generation":s.generation(),
+            "attempt":s.attempts(), "maxRestarts":ictl_execution_core::wda_supervisor::MAX_RESTARTS,
+            "reason":s.reason(), "retryInMs":s.due().map(|at| at.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64)})
+    }
+
+    pub(crate) fn wda_lost(&self, g: &mut Inner, reason: &str) {
+        let before = g.wda_supervisor.revision();
+        g.wda_supervisor.lost(tokio::time::Instant::now(), reason);
+        if g.wda_supervisor.revision() != before {
+            self.tasks.fence.backend_lost();
+            g.dev.ios_core.invalidate();
+            g.elements_cache = None;
+            g.swiped_tree = None;
+            g.swiped_snap = None;
+            let state = if g.wda_supervisor.phase() == Phase::Failed {
+                DeviceState::WdaFailed { last_error: reason.into() }
+            } else {
+                DeviceState::WdaStarting { last_error: Some(reason.into()) }
+            };
+            self.set_state(g, state);
+            // The 10s maintenance interval must not stretch the 1/2/4s retry schedule.
+            if let Some(due) = g.wda_supervisor.due() {
+                let wake = self.wake.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(due).await;
+                    wake.notify_one();
+                });
+            }
+        }
+    }
+
     /// 在后台启动 WDA：挂开发者镜像（单独开一条隧道，用完关掉）→ 启动 runner 等就绪。
-    /// 最长约 2 分钟（等「Enable UI Automation」密码时），期间不持锁：工具调用照常走 HID 后备路线
+    /// 启动与探测合计最多 2 分钟；worker 不持设备锁，WDA 依赖写入在恢复期间拒绝。
     pub(super) fn spawn_start(&self, g: &mut Inner, device: Device, bundle: String) {
+        if g.starting.is_some() {
+            return;
+        }
+        let Ok(lease) = crate::maintenance::shared() else { return };
+        if !g.wda_supervisor.begin_launch(tokio::time::Instant::now()) {
+            return;
+        }
         // 正在等密码、等解锁时保持这个状态，免得每次重试都在两个状态间来回切、刷日志
         let waiting_pin = g.state == DeviceState::NeedsAutomationPin;
         if !matches!(g.state, DeviceState::NeedsAutomationPin | DeviceState::NeedsUnlock) {
             self.set_state(g, DeviceState::WdaStarting { last_error: None });
         }
         let start_timeout = if waiting_pin { PIN_ATTEMPT } else { WDA_START_TIMEOUT };
-        // while waiting for the passcode it is launched again every half minute: once in the event log is enough
+        // A human Retry from the passcode state uses the shorter prompt attempt.
         if !waiting_pin {
             self.log.log(ictl_l10n::log_tr!(
                 "启动 WDA（后台启动，不持有 XCTest 会话）",
@@ -260,10 +299,10 @@ impl Daemon {
         let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
-        let Ok(lease) = crate::maintenance::shared() else { return };
         let wake = self.wake.clone();
         g.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
+            tokio::time::timeout(ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT, async move {
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
             // 挂上的镜像版本、后台 WDA 的处理结果、启动前打开的系统日志流
@@ -325,6 +364,7 @@ impl Daemon {
                 Err(WdaError::NotReadyInTime(_)) if waiting_pin => StartOutcome::Wda(WdaError::NeedsAutomationPin),
                 Err(e) => StartOutcome::Wda(e),
             }
+            }).await.unwrap_or_else(|_| StartOutcome::Wda(WdaError::StartFailed("WDA startup timed out".into())))
         })));
     }
 
@@ -373,13 +413,13 @@ impl Daemon {
             }
             StartOutcome::NeedsUnlock => {
                 // 不退避的话，紧接着的 online() 会立刻重新启动，状态被改回「正在启动」，用户看不到要解锁
-                g.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
+                g.wda_supervisor.needs_human("Unlock the phone, then Retry WDA");
                 self.set_state(g, DeviceState::NeedsUnlock);
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
                 // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
                 self.ddi_failed(g, mount_failed);
-                g.backoff.failed(Instant::now());
+                self.wda_lost(g, &e);
                 self.set_state(
                     g,
                     DeviceState::WdaStarting {
@@ -388,7 +428,7 @@ impl Daemon {
                 );
             }
             StartOutcome::Wda(WdaError::NeedsAutomationPin) => {
-                g.backoff.waiting_for_pin(Instant::now());
+                g.wda_supervisor.needs_human("Enter the Enable UI Automation passcode, then Retry WDA");
                 self.set_state(g, DeviceState::NeedsAutomationPin);
                 self.notify(g, Event::NeedsAutomationPin);
             }
@@ -399,7 +439,7 @@ impl Daemon {
                     StartOutcome::Wda(e) => (e, false),
                     _ => unreachable!("上面只匹配了这两种"),
                 };
-                g.backoff.failed(Instant::now());
+
                 // 接上的后台 WDA 没应答：忘掉它，下一次重新后台启动（会先结束它）
                 self.forget_detached_here(g);
                 // StartFailed 自己就以「WDA 启动失败：」开头，日志和状态里再加一遍就重复了
@@ -408,13 +448,24 @@ impl Daemon {
                     e => e.to_string(),
                 };
                 self.log.log(&ictl_l10n::log_trf!("WDA 启动失败：{e}", "WDA failed to start: {e}"));
+                self.wda_lost(g, &e);
                 let refused = refused_in_background || ictl_wda::runner::launch_refused(&e);
                 self.set_state(g, DeviceState::WdaStarting { last_error: Some(e) });
-                if refused {
+                if refused && g.wda_supervisor.phase() != Phase::Failed {
+                    g.wda_supervisor.needs_human("Trust the developer or re-sign WDA, then Retry");
                     self.maybe_heal_certificate(g);
                 }
             }
         }
+        if g.wda_supervisor.phase() == Phase::Failed {
+            self.set_state(
+                g,
+                DeviceState::WdaFailed {
+                    last_error: g.wda_supervisor.reason().unwrap_or("WDA restart limit reached").into(),
+                },
+            );
+        }
+        self.publish(g);
     }
 }
 
@@ -468,5 +519,78 @@ async fn open_log(device: &Device) -> Option<LogStream> {
             );
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+    use crate::protocol::{Request, Response};
+    use std::time::Instant;
+    #[tokio::test(start_paused = true)]
+    async fn failures_are_bounded_and_only_human_retry_resets_the_host() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (d, dir) = crate::core::tests::test_daemon("wda-supervisor");
+                let mut g = d.inner.lock().await;
+                g.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
+                let start = tokio::time::Instant::now();
+                assert!(g.wda_supervisor.begin_launch(start));
+                g.wda_supervisor.ready();
+                let epoch = g.dev.ios_core.text_epoch();
+                let old_grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+                d.wda_lost(&mut g, "runner exited");
+                assert!(old_grant.current());
+                assert!(old_grant.check().is_err());
+                assert!(g.dev.ios_core.text_epoch() > epoch);
+                d.publish(&g);
+                drop(g);
+                let status = d.handle(Request::Daemon, Instant::now(), Default::default()).await;
+                let Response::Text { text, .. } = status else {
+                    panic!("status unavailable");
+                };
+                let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(status["health"]["device"], "unavailable");
+                let mut g = d.inner.lock().await;
+                for seconds in [1, 2, 4] {
+                    tokio::time::advance(Duration::from_secs(seconds)).await;
+                    assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                    g.starting = Some(tokio::task::spawn_local(async {
+                        StartOutcome::Wda(WdaError::StartFailed("synthetic launch failure".into()))
+                    }));
+                    tokio::task::yield_now().await;
+                    d.poll_start(&mut g).await;
+                }
+                assert_eq!(g.wda_supervisor.phase(), Phase::Failed);
+                assert!(matches!(g.state, DeviceState::WdaFailed { .. }));
+                assert!(!g.wda_supervisor.begin_launch(start + Duration::from_secs(3600)));
+                let generation = d.tasks.fence.snapshot().generation;
+                drop(g);
+                let req = Request::TaskControl {
+                    id: "current".into(),
+                    action: "retry_wda".into(),
+                    step: Some(generation),
+                    approve: true,
+                    by: None,
+                    for_pid: None,
+                };
+                let denied = d
+                    .handle(
+                        req.clone(),
+                        Instant::now(),
+                        crate::core::CallCtx { task: Some("agent-token".into()), ..Default::default() },
+                    )
+                    .await;
+                assert!(matches!(denied, Response::Error { .. }));
+                let accepted = d.handle(req, Instant::now(), Default::default()).await;
+                assert!(matches!(accepted, Response::Text { .. }), "{accepted:?}");
+                assert_eq!(d.inner.lock().await.wda_supervisor.phase(), Phase::Missing);
+                assert!(
+                    d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).is_err(),
+                    "Retry must not clear the observation fence"
+                );
+                std::fs::remove_dir_all(dir).unwrap();
+            })
+            .await;
     }
 }

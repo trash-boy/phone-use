@@ -1,0 +1,176 @@
+//! Host-owned WDA lifecycle policy. No transport, input replay, signing or resource ownership here.
+use ictl_protocol::{Availability, CapabilitySnapshot, CapabilitySource, CapabilityState, HealthSnapshot, Support};
+use ictl_rt::time::Instant;
+use std::time::Duration;
+
+/// §8.3 specifies the delay, but no attempt count. Three automatic restarts is the conservative host default.
+pub const MAX_RESTARTS: u32 = 3;
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(120);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Missing,
+    Launching,
+    Ready,
+    Recovering,
+    NeedsHuman,
+    Failed,
+    Stopped,
+}
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Launching => "launching",
+            Self::Ready => "ready",
+            Self::Recovering => "recovering",
+            Self::NeedsHuman => "needs_human",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    phase: Phase,
+    attempts: u32,
+    revision: u64,
+    generation: u64,
+    due: Option<Instant>,
+    reason: Option<String>,
+}
+impl Default for Supervisor {
+    fn default() -> Self {
+        Self { phase: Phase::Missing, attempts: 0, revision: 1, generation: 0, due: None, reason: None }
+    }
+}
+impl Supervisor {
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+    pub fn due(&self) -> Option<Instant> {
+        self.due
+    }
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+    fn transition(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.revision += 1;
+    }
+    /// Consumes the only launch slot. Success must still be verified by status AND XCTest probes.
+    pub fn begin_launch(&mut self, now: Instant) -> bool {
+        match self.phase {
+            Phase::Missing => {}
+            Phase::Recovering if self.due.is_some_and(|due| now >= due) => self.attempts += 1,
+            _ => return false,
+        }
+        self.due = None;
+        self.generation += 1;
+        self.transition(Phase::Launching);
+        true
+    }
+    pub fn ready(&mut self) {
+        if matches!(self.phase, Phase::Failed | Phase::Stopped) {
+            return;
+        }
+        self.due = None;
+        self.reason = None;
+        // Keep attempts across brief successes: a flapping runner must also reach Failed.
+        self.transition(Phase::Ready);
+    }
+    /// Repeated unavailable samples do not move the deadline or consume more attempts.
+    pub fn lost(&mut self, now: Instant, reason: impl Into<String>) {
+        if matches!(self.phase, Phase::Recovering | Phase::Failed | Phase::Stopped | Phase::NeedsHuman) {
+            return;
+        }
+        self.reason = Some(reason.into());
+        if self.attempts >= MAX_RESTARTS {
+            self.due = None;
+            self.transition(Phase::Failed);
+        } else {
+            let delay = Duration::from_secs(1u64 << self.attempts).min(MAX_BACKOFF);
+            self.due = Some(now + delay);
+            self.transition(Phase::Recovering);
+        }
+    }
+    pub fn needs_human(&mut self, reason: impl Into<String>) {
+        if matches!(self.phase, Phase::Stopped | Phase::Failed) {
+            return;
+        }
+        self.reason = Some(reason.into());
+        self.due = None;
+        self.transition(Phase::NeedsHuman);
+    }
+    /// Only a human Retry may reset an exhausted budget; it never clears the control fence.
+    pub fn retry(&mut self) -> bool {
+        if !matches!(self.phase, Phase::Failed | Phase::NeedsHuman) {
+            return false;
+        }
+        self.attempts = 0;
+        self.due = None;
+        self.reason = None;
+        self.transition(Phase::Missing);
+        true
+    }
+    pub fn stop(&mut self) {
+        self.due = None;
+        self.transition(Phase::Stopped);
+    }
+    /// Full M1 snapshot. This route has no independently verified screenshot/HID fallback.
+    pub fn health(&self, epoch: u64) -> HealthSnapshot {
+        let availability = if self.phase == Phase::Ready { Availability::Available } else { Availability::Unavailable };
+        let mut capabilities = CapabilitySnapshot {
+            device_epoch: epoch,
+            revision: self.revision,
+            execution_semantics: ictl_protocol::VersionRange { min: 1, max: 1 },
+            ..Default::default()
+        };
+        for id in ["screenshot", "elements", "coordinate_input", "element_input", "text_insert", "scroll_collect"] {
+            capabilities.entries.insert(
+                id.into(),
+                CapabilityState {
+                    support: Support::Native,
+                    availability,
+                    reason: self.reason.clone(),
+                    source: CapabilitySource::Host,
+                    dependencies: vec!["wda".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        capabilities.entries.insert(
+            "wda".into(),
+            CapabilityState {
+                support: Support::Native,
+                availability,
+                reason: self.reason.clone(),
+                source: CapabilitySource::Host,
+                constraints: [
+                    ("phase".into(), self.phase.as_str().into()),
+                    ("generation".into(), self.generation.into()),
+                    ("attempt".into(), self.attempts.into()),
+                    ("maxRestarts".into(), MAX_RESTARTS.into()),
+                ]
+                .into(),
+                ..Default::default()
+            },
+        );
+        HealthSnapshot {
+            device_epoch: epoch,
+            revision: self.revision,
+            transport: Availability::Available,
+            device: availability,
+            capabilities,
+        }
+    }
+}

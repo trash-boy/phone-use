@@ -912,6 +912,9 @@ impl TaskDevice for SessionDevice {
             .controller
             .get()
             .ok_or_else(|| ApiError::unavailable("Native control transport is not ready"))?;
+        if controller.snapshot()["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "failed" {
+            return Err(ApiError::unavailable("WDA supervisor Failed; human Retry required"));
+        }
         let daemon = controller.request(json!({"op":"daemon"}), Duration::from_secs(3), cancel).await;
         Ok(daemon
             .ok()
@@ -920,7 +923,20 @@ impl TaskDevice for SessionDevice {
             .is_some_and(|state| state["state"]["state"] == "ready"))
     }
     async fn execute(&self, command: Value, cancel: CancellationToken) -> Result<Value> {
-        self.session.run_task_command(command, cancel, &self.lease).await
+        let result = self.session.run_task_command(command, cancel, &self.lease).await;
+        // The same holder can encounter the host's recovery fence before sending its next plan.
+        // Preserve NotSent and enter the existing observe/re-plan loop; only the host restarts WDA.
+        if result.as_ref().is_err_and(|error| error.status == 409)
+            && self.lease.valid(&self.session.control)
+            && let Some(reason) = self.session.controller.get().and_then(|c| c.wda_recovery())
+        {
+            return Ok(serde_json::to_value(
+                ictl_protocol::Response::error(reason)
+                    .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight),
+            )
+            .unwrap());
+        }
+        result
     }
 }
 impl TaskPlanner for Model {

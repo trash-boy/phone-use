@@ -52,6 +52,16 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             <Show when=move || !d.info.with(|i| i.warning.is_empty())>
                 <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
             </Show>
+            <Show when=move || d.session.with(|s| matches!(s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(), Some("failed" | "needs_human")))>
+                <p class="notice warn" role="status">"WDA 需要人工处理。完成手机上的提示后重试；就绪后请重新观察屏幕。"</p>
+                <button class="button secondary" disabled=move || d.busy.get() on:click=move |_| {
+                    spawn_local(d.run(|client| {
+                        crate::js::call(&client.local_session(), "retryWda", &[])
+                            .map(|value| js_sys::Promise::resolve(&value))
+                            .unwrap_or_else(|error| js_sys::Promise::reject(&error))
+                    }));
+                }>"重试 WDA"</button>
+            </Show>
             <super::apple::ApplePanel c />
             <div class="button-row">
                 <Show when=move || d.occupied()>

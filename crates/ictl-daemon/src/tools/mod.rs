@@ -306,6 +306,14 @@ impl Daemon {
             daemon_line = format!("{l}\n{daemon_line}");
         }
         let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        if !self.native(g)
+            && !matches!(
+                g.wda_supervisor.phase(),
+                ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
+            )
+        {
+            return (format!("{daemon_line}\nWDA {}", g.wda_supervisor.phase().as_str()), StatusData::default());
+        }
         let w = match self.route(g) {
             Route::Wda(w) => w,
             Route::Native => {

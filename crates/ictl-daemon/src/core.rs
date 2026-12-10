@@ -99,6 +99,14 @@ impl DisplayGeometry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub(crate) health_checked_at: Option<tokio::time::Instant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<ictl_protocol::HealthSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wda_supervisor: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<crate::diagnostics::HealthDiagnostics>,
     /// Older daemons do not report process identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,6 +357,9 @@ pub(crate) struct Inner {
     pub infos: HashMap<String, crate::devices::CachedInfo>,
     /// HID 和截图用的隧道（HID 会话归它所有）
     pub tunnel: Option<Tunnel>,
+    pub wda_supervisor: ictl_execution_core::wda_supervisor::Supervisor,
+    pub wda_health_epoch: u64,
+    pub wda_checked_at: Option<tokio::time::Instant>,
     pub runner: Option<WdaRunner>,
     pub wda: Option<WdaClient<DeviceTransport>>,
     /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
@@ -515,6 +526,9 @@ pub(crate) fn wda_down(state: &DeviceState, info: Option<&DeviceInfo>) -> String
         )
         .into();
     }
+    if let DeviceState::WdaFailed { .. } = state {
+        return state.describe();
+    }
     // 原生控制（iOS 27 起不用 WDA）：只是还没准备好
     if let DeviceState::Preparing { .. } = state {
         return ictl_l10n::trf!(
@@ -600,6 +614,9 @@ impl Daemon {
             lease: None,
             infos: HashMap::new(),
             tunnel: None,
+            wda_supervisor: Default::default(),
+            wda_health_epoch: 1,
+            wda_checked_at: None,
             runner: None,
             wda: None,
             starting: None,
@@ -626,6 +643,10 @@ impl Daemon {
             next_resign: now + Duration::from_secs(60),
         };
         let first = Snapshot {
+            control: None,
+            health: None,
+            wda_supervisor: None,
+            health_checked_at: None,
             diagnostics: None,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),
@@ -828,6 +849,9 @@ impl Daemon {
             self.restore_pasteboard(g, false).await;
         }
         self.drop_session(g).await;
+        g.wda_supervisor = Default::default();
+        g.wda_health_epoch += 1;
+        g.wda_checked_at = None;
         g.dev = PerDevice::default();
     }
 
@@ -897,6 +921,12 @@ impl Daemon {
                 .unwrap_or_else(|| DeviceInfo { udid: selected.to_owned(), ..Default::default() })
         });
         self.snap.send_replace(Snapshot {
+            control: None,
+            health_checked_at: g.wda_checked_at,
+            health: (!self.native(g) && g.device.is_some()).then(|| g.wda_supervisor.health(g.wda_health_epoch)),
+            wda_supervisor: g.device.is_some().then(|| {
+                if self.native(g) { serde_json::json!({"phase":"not_required"}) } else { self.wda_supervisor_status(g) }
+            }),
             diagnostics: None,
             version: Some(env!("CARGO_PKG_VERSION").into()),
             pid: Some(std::process::id()),

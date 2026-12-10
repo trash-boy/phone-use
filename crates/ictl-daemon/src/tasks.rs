@@ -511,6 +511,10 @@ impl Tasks {
 
     /// The task requests that aren't about the device; `None` for any other request
     /// `peer`: the process that sent it
+    pub(crate) fn human_maintenance(&self, token: Option<&str>, peer: Option<u32>, for_pid: Option<u32>) -> bool {
+        token.is_none() && self.active().is_none_or(|task| !from_agent(&task, token, [peer, for_pid]))
+    }
+
     pub async fn handle(
         &self,
         req: &Request,

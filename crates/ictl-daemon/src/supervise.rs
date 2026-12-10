@@ -375,6 +375,9 @@ impl Daemon {
             None => return self.set_state(g, DeviceState::NeedsSigning),
         };
 
+        if matches!(g.wda_supervisor.phase(), ictl_execution_core::wda_supervisor::Phase::Failed) {
+            return;
+        }
         // WDA 健康：本进程的 runner 还活着，且 /status ready
         let runner_alive = g.runner.as_ref().is_some_and(|r| r.alive());
         let began = Instant::now();
@@ -392,6 +395,7 @@ impl Daemon {
             ),
         };
         let ready = matches!(health, Ok(true)) && runner_alive;
+        g.wda_checked_at = Some(tokio::time::Instant::now());
         if let Some(runner) = &g.runner {
             let evidence = runner.diagnostics();
             let id = evidence.snapshot().identity.runner_id;
@@ -405,10 +409,12 @@ impl Daemon {
             return self.restart_stalled_wda(g).await;
         }
         if ready && g.wda.as_ref().is_some_and(|w| w.unanswered() > 0) {
+            self.wda_lost(g, "WDA XCTest probe did not answer");
             // 刚有请求没应答、还没到判定卡死：先不采样屏幕（同样经 XCTest，每次还要白等 10 秒）
             return;
         }
         if ready {
+            g.wda_supervisor.ready();
             g.health_misses.reset();
             g.health_link_down.reset();
             g.wda_misses.reset();
@@ -424,6 +430,7 @@ impl Daemon {
             return;
         }
         if runner_alive {
+            self.wda_lost(g, "WDA health probe failed");
             let now = Instant::now();
             let (category, response_failure) = health_failure(&health);
             let link_restart =
@@ -446,17 +453,25 @@ impl Daemon {
                 return;
             }
         }
+        if g.starting.is_some() {
+            return;
+        }
+        if g.runner.is_none() && g.wda_supervisor.phase() == ictl_execution_core::wda_supervisor::Phase::Missing {
+            self.spawn_start(g, device, bundle);
+            return;
+        }
         if !self.confirm_wda_loss(g, false).await {
             return;
         }
         if g.runner.is_some() {
             self.log.log(ictl_l10n::log_tr!("WDA 不可用", "WDA unavailable"));
+            self.forget_detached_here(g);
             // 隧道和 HID 也一起丢：WDA 掉线常常是底层连接断了（例如 usbmuxd 重启），
             // 留着旧隧道，下次查镜像就报 socket io failed 并白白退避 60 秒
             self.drop_session(g).await;
         }
         g.wda_misses.reset();
-        if g.starting.is_some() || !g.backoff.ready(Instant::now()) {
+        if g.starting.is_some() {
             return;
         }
         self.spawn_start(g, device, bundle);

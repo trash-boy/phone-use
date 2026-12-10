@@ -19,6 +19,10 @@ mod tests;
 mod text;
 pub mod text_core;
 
+use ictl_execution_core::{
+    control::{ControlFence, Owner},
+    wda_supervisor::{Phase, Supervisor},
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -76,7 +80,7 @@ enum State {
 }
 
 /// While ready, `/status` is asked this often between requests: a WDA that ended shows up on the page
-const HEALTH_EVERY: Duration = Duration::from_secs(15);
+const HEALTH_EVERY: Duration = Duration::from_secs(2);
 /// While not ready, WDA is looked for this often (the passcode entered, the runner launched)
 const RETRY_EVERY: Duration = Duration::from_secs(2);
 
@@ -87,8 +91,16 @@ struct Swiped {
     still: bool,
 }
 
+pub type RestartWda = Box<dyn Fn() -> crate::LocalFuture<'static, std::result::Result<(), String>>>;
+
 pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     pub(crate) core: crate::execution::CoreState,
+    supervisor: Supervisor,
+    health_epoch: u64,
+    fence: ControlFence,
+    restart: Option<RestartWda>,
+    restart_deadline: Option<ictl_rt::time::Instant>,
+    restart_job: Option<crate::LocalFuture<'static, std::result::Result<(), String>>>,
     client: WdaClient<CancellableTransport<T>>,
     input: InputContext,
     /// For a new client once WDA was launched again (its stall count starts over)
@@ -202,8 +214,16 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         options: WdaOptions,
     ) -> Self {
         let input = InputContext::default();
+        let core = crate::execution::CoreState::default();
+        let health_epoch = core.text_epoch();
         Self {
-            core: crate::execution::CoreState::default(),
+            core,
+            health_epoch,
+            supervisor: Supervisor::default(),
+            fence: ControlFence::default(),
+            restart: None,
+            restart_job: None,
+            restart_deadline: None,
             client: fast_client(CancellableTransport { transport: transport.clone(), input: input.clone() }),
             input,
             transport,
@@ -231,27 +251,61 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         }
     }
 
+    /// The browser host supplies setup/DVT startup, never a business action.
+    pub fn set_restart(&mut self, restart: RestartWda) {
+        self.restart = Some(restart);
+    }
+
+    /// Explicit local human Retry. Routine readiness/prepare calls cannot reset Failed.
+    pub fn retry_wda(&mut self) -> bool {
+        self.supervisor.retry()
+    }
+
+    fn lost(&mut self, problem: WdaProblem, message: String) {
+        self.state = State::Error(problem, message.clone());
+        if matches!(self.supervisor.phase(), Phase::Ready | Phase::Missing | Phase::Launching) {
+            self.supervisor.lost(ictl_rt::time::Instant::now(), message);
+            self.fence.backend_lost();
+            self.core.invalidate();
+            self.client.invalidate_session();
+            self.cache = None;
+            self.swiped = None;
+            self.look = crate::look::Look::default();
+            self.screen = None;
+            self.unlocked_at = None;
+            self.lock_checked_at = None;
+        }
+        if problem == WdaProblem::AutomationPasscode {
+            self.supervisor.needs_human("Enable UI Automation passcode required");
+        }
+        self.watch_automation();
+    }
+
     /// Looks for WDA once: ready when `/status` says so and XCTest answers through it. Whether it is ready
     pub async fn prepare(&mut self) -> bool {
+        if self.restart.is_some()
+            && matches!(self.supervisor.phase(), Phase::Recovering | Phase::Launching | Phase::Failed | Phase::Stopped)
+        {
+            return false;
+        }
         self.state = State::Preparing;
         if self.client.stalled() {
             self.core.invalidate();
             // launched again since (or still stuck: then it stalls again)
-            self.client =
-                fast_client(CancellableTransport { transport: self.transport.clone(), input: self.input.clone() });
+            self.client.invalidate_session();
         }
         let r = self.probe().await;
         self.checked_at = Some(Instant::now());
         match r {
             Ok(()) => {
                 self.state = State::Ready;
+                self.supervisor.ready();
                 self.stop_watch();
                 *lock(&self.automation) = AutomationState::default();
             }
             Err((problem, message)) => {
                 tracing::debug!("WDA not ready: {message}");
-                self.state = State::Error(problem, message);
-                self.watch_automation();
+                self.lost(problem, message);
             }
         }
         self.state == State::Ready
@@ -368,7 +422,10 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             State::Error(WdaProblem::AutomationPasscode, _) => "needs_automation_pin",
             _ => "wda_starting",
         };
+        let device_state = if self.supervisor.phase() == Phase::Failed { "failed" } else { device_state };
         serde_json::json!({
+            "supervisor": self.supervisor_status(),
+            "health": self.supervisor.health(self.health_epoch),
             "platform": "ios",
             "native": false,
             "wda": true,
@@ -384,6 +441,13 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         })
     }
 
+    fn supervisor_status(&self) -> serde_json::Value {
+        serde_json::json!({"phase": self.supervisor.phase().as_str(), "revision":self.supervisor.revision(),
+            "generation":self.supervisor.generation(), "attempt":self.supervisor.attempts(),
+            "maxRestarts":ictl_execution_core::wda_supervisor::MAX_RESTARTS, "reason":self.supervisor.reason(),
+            "retryInMs":self.supervisor.due().map(|at|at.saturating_duration_since(ictl_rt::time::Instant::now()).as_millis() as u64)})
+    }
+
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }
@@ -396,26 +460,99 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     /// When [`Self::maintain`] has something to do: WDA looked for again (every [`RETRY_EVERY`] while not ready,
     /// [`HEALTH_EVERY`] while ready)
     pub fn next_maintenance(&self) -> Option<Instant> {
+        if self.restart.is_some() {
+            match self.supervisor.phase() {
+                Phase::Failed | Phase::Stopped => return None,
+                Phase::Recovering => {
+                    return self
+                        .supervisor
+                        .due()
+                        .map(|at| Instant::now() + at.saturating_duration_since(ictl_rt::time::Instant::now()));
+                }
+                Phase::Missing | Phase::Launching => return Some(Instant::now()),
+                _ => {}
+            }
+        }
         let every = if self.state == State::Ready { HEALTH_EVERY } else { RETRY_EVERY };
         Some(self.checked_at.map_or_else(Instant::now, |t| t + every))
     }
 
     /// Housekeeping between requests: is WDA still there (while ready), has it come up (while not)
     pub async fn maintain(&mut self) {
+        if self.restart.is_some() && self.maintain_supervisor().await {
+            return;
+        }
         if self.next_maintenance().is_some_and(|at| at > Instant::now()) {
             return;
         }
-        if self.state == State::Ready && !self.client.stalled() {
+        if self.state == State::Ready {
             self.checked_at = Some(Instant::now());
-            if matches!(self.client.ready().await, Ok(true)) {
-                return;
+            match self.probe().await {
+                Ok(()) if !self.client.stalled() => {
+                    self.supervisor.ready();
+                    return;
+                }
+                Ok(()) => self.lost(WdaProblem::Stuck, "WDA stalled".into()),
+                Err((problem, message)) => self.lost(problem, message),
             }
+            return;
         }
         self.prepare().await;
     }
 
+    /// Poll the single host worker without holding the session lock across startup. The host maintenance
+    /// loop polls at most once per tick; the worker owns its cleanup, including late JS completion.
+    async fn maintain_supervisor(&mut self) -> bool {
+        if let Some(job) = self.restart_job.as_mut() {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(result) = job.as_mut().poll(&mut cx) else {
+                return true;
+            };
+            self.restart_job = None;
+            if let Err(message) = result {
+                self.lost(WdaProblem::Unreachable, message);
+                return true;
+            }
+        }
+        if self.supervisor.phase() == Phase::Launching {
+            let deadline = self.restart_deadline.expect("launch has a bounded probe deadline");
+            match ictl_rt::time::timeout_at(deadline, self.probe()).await {
+                Ok(Ok(())) => {
+                    self.supervisor.ready();
+                    self.state = State::Ready;
+                    self.checked_at = Some(Instant::now());
+                    self.stop_watch();
+                }
+                Ok(Err((problem, message))) if problem == WdaProblem::AutomationPasscode => self.lost(problem, message),
+                Ok(Err((problem, message))) if ictl_rt::time::Instant::now() < deadline => {
+                    self.state = State::Error(problem, message);
+                    self.watch_automation();
+                }
+                _ => self.lost(WdaProblem::Unreachable, "WDA startup/probe timed out".into()),
+            }
+            return true;
+        }
+        if matches!(self.supervisor.phase(), Phase::Failed | Phase::Stopped) {
+            return true;
+        }
+        if self.supervisor.begin_launch(ictl_rt::time::Instant::now()) {
+            let job = self.restart.as_ref().expect("host restart configured")();
+            let deadline = ictl_rt::time::Instant::now() + ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT;
+            self.restart_deadline = Some(deadline);
+            self.restart_job = Some(Box::pin(async move {
+                ictl_rt::time::timeout_at(deadline, job)
+                    .await
+                    .unwrap_or_else(|_| Err("WDA host startup timed out".into()))
+            }));
+            return true;
+        }
+        self.supervisor.phase() == Phase::Recovering
+    }
+
     /// Stops reading the phone's log. WDA keeps running on the phone
     pub async fn close(mut self) {
+        self.supervisor.stop();
+        self.restart_job = None;
         self.stop_watch();
     }
 
@@ -485,12 +622,36 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         if let Request::Touch { phase, .. } = req {
             return touch_unsupported(phase);
         }
+        if self.restart.is_some() && !matches!(req, Request::Status) && self.supervisor.phase() != Phase::Ready {
+            return Response::error(format!(
+                "WDA unavailable ({}): {}",
+                self.supervisor.phase().as_str(),
+                self.supervisor.reason().unwrap_or("waiting for host supervisor")
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Connect);
+        }
         let budgeted = self.core.enabled && crate::execution::owns_budget(&req);
         if !matches!(req, Request::Status) && self.state != State::Ready && !budgeted && !self.prepare().await {
             let State::Error(_, e) = &self.state else { unreachable!("not ready") };
             let message = ictl_l10n::trf!("WDA 还没准备好:{e}", "WDA isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
         }
+        let observation = self.fence.observation();
+        let observes = matches!(
+            req,
+            Request::Screenshot { .. } | Request::Observe { .. } | Request::ListElements { max_age_ms: 0, .. }
+        );
+        let host_flight = if self.restart.is_some() && req.is_device_action() {
+            let Some(flight) = self.fence.lease(Owner::Actor).ok().and_then(|lease| self.fence.start(&lease).ok())
+            else {
+                return Response::error("WDA recovered; take a fresh observation before input")
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
+            };
+            Some(flight)
+        } else {
+            None
+        };
+        let request = req.clone();
         let acted = req.is_device_action();
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         if acted {
@@ -509,7 +670,22 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 | Request::TerminateApp { .. }
                 | Request::PressButton { .. }
         );
+        self.client.guard_input_generation(acted);
+        let session_generation = self.client.session_generation();
         let r = Box::pin(self.dispatch(req, meta)).await;
+        self.client.guard_input_generation(false);
+        if session_generation != 0 && self.client.session_generation() != session_generation {
+            if self.restart.is_some()
+                && (acted
+                    || self.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::NeedsReconciliation)
+            {
+                self.lost(WdaProblem::NotReady, "WDA session changed; waiting for host recovery".into());
+            }
+            self.core.invalidate();
+            self.cache = None;
+            self.swiped = None;
+            self.look = crate::look::Look::default();
+        }
         // a gesture the phone took resets its auto-lock: it is still unlocked (a button may have locked it)
         if acted && !switches_app && self.unlocked_at.is_some() && !matches!(r, Response::Error { .. }) {
             self.unlocked_at = Some(Instant::now());
@@ -524,7 +700,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             }
         }
         if let Some(why) = self.client.stall_reason() {
-            self.state = State::Error(
+            self.lost(
                 WdaProblem::Stuck,
                 ictl_l10n::trf!(
                     "WDA 卡住了({}),要重新启动它",
@@ -532,14 +708,19 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                     why.describe()
                 ),
             );
-            self.watch_automation();
         } else if matches!(r, Response::Error { .. }) {
             // perhaps WDA went away: looked at by the next maintenance, now
             self.checked_at = None;
-        } else {
-            self.checked_at = Some(Instant::now());
         }
-        self.input.finish(r)
+        let r = self.input.finish(r);
+        if let Some(flight) = host_flight {
+            let (delivery, release) = ictl_execution_core::control::response_facts(&request, &r);
+            flight.finish(delivery, release);
+        }
+        if self.restart.is_some() && observes && !matches!(r, Response::Error { .. }) {
+            observation.observed();
+        }
+        r
     }
 
     /// What is answered without the phone
@@ -568,12 +749,19 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             State::Error(WdaProblem::AutomationPasscode, _) => serde_json::json!({"state": "needs_automation_pin"}),
             State::Error(_, e) => serde_json::json!({"state": "wda_starting", "last_error": e}),
         };
+        let state = if self.supervisor.phase() == Phase::Failed {
+            serde_json::json!({"state":"failed", "last_error":self.supervisor.reason()})
+        } else {
+            state
+        };
         let display = self.screen.map(
             |s| serde_json::json!({"id": format!("{}x{}", s.width, s.height), "width": s.width, "height": s.height}),
         );
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "executor": "browser",
+            "supervisor":self.supervisor_status(),
+            "health":self.supervisor.health(self.health_epoch),
             "state": state,
             "device": self.info,
             "devices": [self.info],
