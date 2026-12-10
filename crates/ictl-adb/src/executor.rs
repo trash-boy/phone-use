@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use crate::text::{self, UiNode, quote};
 use crate::{Display, Images, Rect, Shell};
 
+#[path = "core.rs"]
+mod core;
+
 /// Largest JPEG a host should render: base64 of it fits the relay's 1 MiB frames with room to spare
 pub const MAX_JPEG_BYTES: usize = 480 * 1024;
 const SHELL: Duration = Duration::from_secs(15);
@@ -171,6 +174,13 @@ pub struct AndroidExecutor<S, I> {
     windows_dump: AtomicBool,
     /// Where the current request's time went: (stage, times, ms)
     timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
+    core_enabled: bool,
+    core_cancel: ictl_execution_core::context::CancelHandle,
+    core_trace: Option<Box<ictl_protocol::TraceContext>>,
+    core_revision: u64,
+    core_epoch: u64,
+    core_geometry_generation: u64,
+    core_geometry: Option<core::GeometryEvidence>,
 }
 
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
@@ -178,7 +188,35 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub fn new(serial: impl Into<String>, shell: S, images: I) -> Self {
         let serial: String = serial.into();
         let serial = serial.strip_prefix("android:").map(str::to_owned).unwrap_or(serial);
-        Self { shell, images, serial, view: None, windows_dump: AtomicBool::new(true), timings: Default::default() }
+        #[cfg(not(target_arch = "wasm32"))]
+        let core_enabled = std::env::var(ictl_protocol::env::ANDROID_EXECUTION_CORE).as_deref() == Ok("1");
+        #[cfg(target_arch = "wasm32")]
+        let core_enabled = false;
+        Self {
+            shell,
+            images,
+            serial,
+            view: None,
+            windows_dump: AtomicBool::new(true),
+            timings: Default::default(),
+            core_enabled,
+            core_cancel: Default::default(),
+            core_trace: None,
+            core_revision: 0,
+            core_epoch: core::next_device_epoch(),
+            core_geometry_generation: 0,
+            core_geometry: None,
+        }
+    }
+
+    /// Experimental selector/wait only. Keep disabled until the Android device baseline passes.
+    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
+        self.core_enabled = enabled;
+    }
+
+    /// Local control signal for the next/current core wait; no Send requirement or queue round trip.
+    pub fn set_wait_cancel(&mut self, cancel: ictl_execution_core::context::CancelHandle) {
+        self.core_cancel = cancel;
     }
 
     pub fn serial(&self) -> &str {
@@ -245,6 +283,12 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// Answers a request given as JSON (the gateway's frame): an unknown operation is an error answer
     pub async fn handle_json(&mut self, value: Value) -> Response {
+        self.core_trace = value
+            .get("trace")
+            .cloned()
+            .and_then(|t| serde_json::from_value::<ictl_protocol::TraceContext>(t).ok())
+            .filter(ictl_protocol::TraceContext::is_valid)
+            .map(Box::new);
         let op = value.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
         match serde_json::from_value::<Request>(value) {
             Ok(req) => self.handle(req).await,
@@ -761,7 +805,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         scroll: Option<ScrollSearch>,
         selector: &ElementSelector,
     ) -> Result<Response> {
-        if wanted.trim().is_empty() && selector.id.as_deref().unwrap_or("").is_empty() {
+        if wanted.trim().is_empty()
+            && selector.id.as_deref().unwrap_or("").is_empty()
+            && (!self.core_enabled || selector.kind.as_deref().unwrap_or("").is_empty())
+        {
             bail!("{}", ictl_l10n::tr!("要点击的元素文字不能为空", "The element's text must not be empty"));
         }
         let scrolls = scroll.map_or(0, |s| s.max);
@@ -770,7 +817,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let mut partial_at = None;
         loop {
             let (nodes, view) = self.nodes(LAYOUT).await?;
-            let (found, fallback) = matching_nodes(nodes.iter().filter(|n| n.enabled), wanted, selector);
+            let (found, fallback) = if self.core_enabled {
+                core::matching_nodes(&nodes, wanted, selector)?
+            } else {
+                matching_nodes(nodes.iter().filter(|n| n.enabled), wanted, selector)
+            };
             let target = found.get(index);
             if fallback && target.is_some() && partial_at.is_none() {
                 partial_at = Some(scrolled);
@@ -924,6 +975,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         timeout_ms: u64,
         selector: &ElementSelector,
     ) -> Result<Response> {
+        if self.core_enabled {
+            return Ok(self.wait_core(wanted, present, timeout_ms, selector).await.unwrap_or_else(|e| {
+                Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Readback)
+            }));
+        }
         if wanted.trim().is_empty()
             && selector.id.as_deref().is_none_or(str::is_empty)
             && selector.kind.as_deref().is_none_or(str::is_empty)

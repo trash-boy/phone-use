@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增 native/WASM 共用的 !Send 执行内核 Android selector/wait 切片，保留精确优先，支持结构选择器、预算取消及保守的消失证据；真机基线未通过前默认关闭：本机设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`，浏览器将同名 localStorage 项设为 `1` 后重连；不代表启用完整 v2 语义。
+
 - 恢复 MCP 与 command 共享解析中的远程按键、工具和 URL scheme 限制，保留仅 pool 可切换设备的范围；Strict 模式下可选参数 null 恢复为缺省值。
 
 - 修复 M1 原生任务步骤被误当作设备工具的问题；Android relay 参数错误按请求回复并保持队列可用，恢复字段诊断及定向脱敏后的设备错误，明确共享读取的 I/O 归属。

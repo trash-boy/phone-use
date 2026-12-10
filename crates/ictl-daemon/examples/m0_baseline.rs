@@ -137,7 +137,7 @@ impl Images for CountImages {
 }
 
 enum Backend {
-    Android(AndroidExecutor<CountShell, CountImages>),
+    Android(Box<AndroidExecutor<CountShell, CountImages>>),
     Ios { socket: PathBuf, device: String },
 }
 
@@ -448,11 +448,11 @@ async fn run(c: Config, output: &str) -> Result<()> {
             if !server.devices().await?.iter().any(|d| d.ready() && d.serial == c.device) {
                 bail!("requested Android device is not connected");
             }
-            Backend::Android(AndroidExecutor::new(
+            Backend::Android(Box::new(AndroidExecutor::new(
                 &c.device,
                 CountShell { inner: server.shell(&c.device), meter: meter.clone() },
                 CountImages(meter.clone()),
-            ))
+            )))
         }
         ("ios", "native" | "wda") => {
             Backend::Ios { socket: c.socket.clone().context("socket required for iOS")?, device: c.device.clone() }

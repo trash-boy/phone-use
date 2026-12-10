@@ -1,0 +1,215 @@
+[
+  {
+    "name": "exact-later",
+    "xml": "<hierarchy><node text=\"Cancel subscription\" class=\"android.widget.Button\" bounds=\"[0,0][100,100]\"/><node text=\"Cancel\" class=\"android.widget.Button\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "Cancel",
+      "index": 0
+    },
+    "kind": "text",
+    "tap": "input tap 50 250",
+    "parity": true
+  },
+  {
+    "name": "exact-index-miss",
+    "xml": "<hierarchy><node text=\"Cancel subscription\" bounds=\"[0,0][100,100]\"/><node text=\"Cancel\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "Cancel",
+      "index": 1
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": true
+  },
+  {
+    "name": "kind-id-alias",
+    "xml": "<hierarchy><node text=\"Run\" class=\"android.widget.Button\" resource-id=\"pkg:id/run\" bounds=\"[0,0][100,100]\"/><node text=\"Run\" class=\"android.widget.TextView\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "Run",
+      "selector": {
+        "kind": "Button",
+        "id": "run"
+      },
+      "index": 0
+    },
+    "kind": "text",
+    "tap": "input tap 50 50",
+    "parity": true
+  },
+  {
+    "name": "wait-editable-exact-excluded",
+    "xml": "<hierarchy><node text=\"Saved\" class=\"android.widget.EditText\" bounds=\"[0,0][100,100]\"/><node text=\"Saved result\" class=\"android.widget.TextView\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for",
+      "text": "Saved",
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "text": "Saved result",
+    "tap": null,
+    "parity": true
+  },
+  {
+    "name": "wait-editable-only",
+    "xml": "<hierarchy><node text=\"Saved\" class=\"android.widget.EditText\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for",
+      "text": "Saved",
+      "timeout_ms": 1
+    },
+    "kind": "error",
+    "tap": null,
+    "parity": true
+  },
+  {
+    "name": "wait-disappeared",
+    "xml": "<hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": true
+  },
+  {
+    "name": "structure-only-tap",
+    "xml": "<hierarchy><node class=\"android.widget.Button\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "",
+      "selector": {
+        "kind": "Button"
+      },
+      "index": 0
+    },
+    "kind": "text",
+    "tap": "input tap 50 50",
+    "parity": false
+  },
+  {
+    "name": "structure-only-editable-wait",
+    "xml": "<hierarchy><node class=\"android.widget.EditText\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for",
+      "text": "",
+      "selector": {
+        "kind": "EditText"
+      },
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "raw-type",
+    "xml": "<hierarchy><node class=\"android.widget.Button\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for",
+      "text": "",
+      "selector": {
+        "kind": "android.widget.Button"
+      },
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "empty-does-not-disappear",
+    "xml": "<hierarchy></hierarchy>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 1
+    },
+    "kind": "error",
+    "text": "InsufficientEvidence",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "raw-nonempty-visible-empty",
+    "xml": "<hierarchy><node text=\"Hidden\" visible-to-user=\"false\" bounds=\"[0,0][100,100]\"/></hierarchy>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": true
+  },
+  {
+    "name": "partial-does-not-disappear",
+    "xml": "<hierarchy><node text=\"Other\" bounds=\"bad\"/></hierarchy>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 1
+    },
+    "kind": "error",
+    "text": "InsufficientEvidence",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "unresolved-window-cover",
+    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][100,100]\"><hierarchy><node text=\"Other\" bounds=\"[0,0][100,100]\"/></hierarchy></window></display></displays>",
+    "request": {
+      "op": "wait_for_disappearance",
+      "text": "Missing",
+      "timeout_ms": 1
+    },
+    "kind": "error",
+    "text": "InsufficientEvidence",
+    "tap": null,
+    "parity": false
+  },
+  {
+    "name": "disabled-exact-excluded",
+    "xml": "<hierarchy><node text=\"Run\" enabled=\"false\" bounds=\"[0,0][100,100]\"/><node text=\"Run\" enabled=\"true\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "Run",
+      "index": 0
+    },
+    "kind": "text",
+    "tap": "input tap 50 250",
+    "parity": true
+  },
+  {
+    "name": "identifier-text-alias-exact",
+    "xml": "<hierarchy><node text=\"Cancel subscription\" bounds=\"[0,0][100,100]\"/><node resource-id=\"pkg:id/Cancel\" bounds=\"[0,200][100,300]\"/></hierarchy>",
+    "request": {
+      "op": "tap_element",
+      "text": "Cancel",
+      "index": 0,
+      "selector": {
+        "mode": "exact"
+      }
+    },
+    "kind": "text",
+    "tap": "input tap 50 250",
+    "parity": false
+  },
+  {
+    "name": "geometry-falls-back-to-image",
+    "xml": "<displays><display id=\"0\"><window layer=\"0\" type=\"TYPE_APPLICATION\" bounds=\"[0,0][1080,2400]\"><hierarchy><node text=\"Target\" bounds=\"[0,0][100,100]\"/></hierarchy></window></display></displays>",
+    "request": {
+      "op": "wait_for",
+      "text": "Target",
+      "timeout_ms": 1000
+    },
+    "kind": "text",
+    "tap": null,
+    "parity": true,
+    "noViewport": true
+  }
+]

@@ -34,8 +34,12 @@ impl ictl_adb::Shell for Phone {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "current_thread")]
 async fn the_gateway_drives_an_android_phone_through_the_node() {
+    tokio::task::LocalSet::new().run_until(gateway_drives_android()).await;
+}
+
+async fn gateway_drives_android() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -60,7 +64,7 @@ async fn the_gateway_drives_an_android_phone_through_the_node() {
     let mut device = AndroidDevice::new("emulator-5554", "Pixel 9", phone.clone(), ictl_adb::NativeImages);
     let node = Node::new(&base, "secret", None).unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let serving = tokio::spawn(async move {
+    let serving = tokio::task::spawn_local(async move {
         node.serve(&mut device, async {
             let _ = stopped.await;
         })

@@ -1,0 +1,181 @@
+use std::{cell::Cell, fmt, future::Future, pin::Pin, rc::Rc, task::Poll, time::Duration};
+
+use futures_util::{
+    future::{Either, poll_fn, select},
+    task::AtomicWaker,
+};
+use ictl_protocol::Delivery;
+
+use crate::model::ObservationStamp;
+pub use ictl_protocol::TraceContext;
+
+pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+/// Monotonic time and sleeping are injected; no policy depends on a native runtime or threads.
+pub trait Clock {
+    fn now(&self) -> Duration;
+    fn sleep(&self, duration: Duration) -> LocalFuture<'_, ()>;
+}
+
+pub struct RuntimeClock(ictl_rt::time::Instant);
+impl Default for RuntimeClock {
+    fn default() -> Self {
+        Self(ictl_rt::time::Instant::now())
+    }
+}
+impl Clock for RuntimeClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(&self, duration: Duration) -> LocalFuture<'_, ()> {
+        Box::pin(ictl_rt::time::sleep(duration))
+    }
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: Cell<bool>,
+    wake: AtomicWaker,
+}
+
+/// Local control handle, updated outside the actor's ordinary work queue.
+#[derive(Clone, Default)]
+pub struct CancelHandle(Rc<CancelState>);
+impl CancelHandle {
+    pub fn cancel(&self) {
+        self.0.cancelled.set(true);
+        self.0.wake.wake();
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.get()
+    }
+    async fn cancelled(&self) {
+        poll_fn(|cx| {
+            self.0.wake.register(cx.waker());
+            if self.is_cancelled() { Poll::Ready(()) } else { Poll::Pending }
+        })
+        .await;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutionError {
+    Cancelled,
+    BudgetExhausted,
+    InvalidSelector,
+    ContextChanged,
+    Backend(String),
+}
+impl fmt::Display for ExecutionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("Execution cancelled"),
+            Self::BudgetExhausted => f.write_str("Execution budget exhausted"),
+            Self::InvalidSelector => f.write_str("Give text, kind or id"),
+            Self::ContextChanged => f.write_str("Execution context changed"),
+            Self::Backend(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for ExecutionError {}
+
+/// Only cancellation and one total deadline; reusable identity/authority/trace live elsewhere.
+pub struct ExecutionContext<'a> {
+    clock: &'a dyn Clock,
+    cancel: CancelHandle,
+    deadline: Duration,
+}
+impl<'a> ExecutionContext<'a> {
+    pub fn new(clock: &'a dyn Clock, cancel: CancelHandle, budget: Duration) -> Self {
+        Self { clock, cancel, deadline: clock.now().saturating_add(budget) }
+    }
+    pub fn remaining(&self) -> Duration {
+        self.deadline.saturating_sub(self.clock.now())
+    }
+    pub fn checkpoint(&self) -> Result<(), ExecutionError> {
+        if self.cancel.is_cancelled() {
+            Err(ExecutionError::Cancelled)
+        } else if self.remaining().is_zero() {
+            Err(ExecutionError::BudgetExhausted)
+        } else {
+            Ok(())
+        }
+    }
+    pub fn now(&self) -> Duration {
+        self.clock.now()
+    }
+    /// Bounds the entire operation, including backend fallback reads. Dropping a read is not input delivery.
+    pub async fn run<T>(&self, future: impl Future<Output = Result<T, ExecutionError>>) -> Result<T, ExecutionError> {
+        self.checkpoint()?;
+        let stop = async {
+            let cancel = Box::pin(self.cancel.cancelled());
+            let deadline = self.clock.sleep(self.remaining());
+            match select(cancel, deadline).await {
+                Either::Left(_) => ExecutionError::Cancelled,
+                Either::Right(_) => ExecutionError::BudgetExhausted,
+            }
+        };
+        // Poll the operation first so immediately ready fake reads don't advance a virtual timer.
+        let result = match select(Box::pin(future), Box::pin(stop)).await {
+            Either::Left((result, _)) => result,
+            Either::Right((error, _)) => Err(error),
+        };
+        self.checkpoint()?;
+        result
+    }
+    pub async fn sleep(&self, duration: Duration) -> Result<(), ExecutionError> {
+        self.run(async {
+            self.clock.sleep(duration.min(self.remaining())).await;
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ExecutionBinding {
+    pub operation_id: String,
+    pub expected: ObservationStamp,
+}
+
+/// Future input seam. M2a has no raw input method and never requests an input permit.
+/// Hosts must reauthorize at the actual transport send, serialized with fence revocation.
+pub trait PermitSource {
+    fn authorize_input(&self, binding: &ExecutionBinding) -> Result<InputPermit, ExecutionError>;
+}
+
+pub struct InputPermit {
+    stamp: ObservationStamp,
+}
+impl InputPermit {
+    /// Called by the trusted host authority after its own lease check, never by a wire DTO parser.
+    pub fn checked(binding: &ExecutionBinding, current: ObservationStamp) -> Result<Self, ExecutionError> {
+        if binding.expected != current {
+            return Err(ExecutionError::ContextChanged);
+        }
+        Ok(Self { stamp: current })
+    }
+    pub fn stamp(&self) -> ObservationStamp {
+        self.stamp
+    }
+}
+
+/// Stack-local delivery accumulation, returned in reports rather than hidden in cx.
+pub struct DeliveryTracker(Delivery);
+impl Default for DeliveryTracker {
+    fn default() -> Self {
+        Self(Delivery::NotSent)
+    }
+}
+impl DeliveryTracker {
+    pub fn record(&mut self, delivery: Delivery) {
+        self.0 = match (self.0, delivery) {
+            (Delivery::Unknown, _) | (_, Delivery::Unknown) => Delivery::Unknown,
+            (Delivery::Sent, _) | (_, Delivery::Sent) => Delivery::Sent,
+            _ => Delivery::NotSent,
+        };
+    }
+    pub fn finish(self) -> Delivery {
+        self.0
+    }
+}

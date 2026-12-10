@@ -912,6 +912,8 @@ AI复合手势同样由ContactGuard包住每次按下，取消只停止后续普
 
 ## 13. 迁移计划与验证
 
+M2a 实现记录（2026-12-09）：已接入默认关闭的 Android selector/wait 切片，采用本设计允许的独立 `ictl-execution-core`；本机环境变量与浏览器 localStorage 开关均为 `PHONE_USE_ANDROID_EXECUTION_CORE=1`。§13.2 真机基线仍未验证，阻塞默认切换。边界、契约测试和未验证项见 [M2a 验收记录](m2a-validation.md)，不代表整个草案或 v2 已实施。
+
 ### 13.1 跨平台契约套件（逐阶段补齐）
 
 这是最终测试目录，**不是 M0 的一次性前置工作**。M0 只固定两批 P0 已修复的不变量并采性能基线；selector/wait 的新增语义在 M2a、输入与 settle 在对应平台阶段、持久化在可选档各自先补测试。真实队列 trace 属于 M1，不塞入 M0。

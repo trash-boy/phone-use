@@ -2377,10 +2377,12 @@ dependencies = [
  "anyhow",
  "base64 0.23.1",
  "futures-util",
+ "ictl-execution-core",
  "ictl-l10n",
  "ictl-protocol",
  "ictl-rt",
  "image",
+ "quick-xml",
  "serde_json",
  "tokio",
 ]
@@ -2446,6 +2448,16 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "ictl-execution-core"
+version = "0.3.3"
+dependencies = [
+ "futures-util",
+ "ictl-protocol",
+ "ictl-rt",
+ "tokio",
 ]
 
 [[package]]

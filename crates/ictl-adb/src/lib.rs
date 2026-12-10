@@ -21,6 +21,7 @@ pub mod server;
 pub mod text;
 
 pub use executor::{AndroidExecutor, MAX_JPEG_BYTES};
+pub use ictl_execution_core as execution_core;
 pub use ictl_protocol::screen::{Display, MAX_SCREENSHOT_EDGE, Rect, View};
 #[cfg(feature = "native")]
 pub use native_images::NativeImages;

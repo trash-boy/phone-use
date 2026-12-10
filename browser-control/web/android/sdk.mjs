@@ -13,6 +13,10 @@ const SERVER_PATH = "/data/local/tmp/ictl-scrcpy-3.3.3.jar";
 import wasm from "../wasm.mjs";
 export const { readBytes, runShell } = wasm;
 function ensureOpen(target) { if (target.closed) throw new Error("Android connection cancelled"); }
+function executionCoreEnabled() {
+  try { return globalThis.localStorage?.getItem("PHONE_USE_ANDROID_EXECUTION_CORE") === "1"; }
+  catch { return false; }
+}
 export async function pairDevice({ registryApiUrl, token, target, log = () => {} }) {
   try {
     ensureOpen(target); log("Claiming usbmux interface");
@@ -62,7 +66,8 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       }
     }
     // The shared Android executor (ictl-adb, as a native node runs it) on this page's ADB, video and control
-    const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller });
+    const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller,
+      executionCore: executionCoreEnabled() });
     // The page's live view draws scrcpy's decoded video here, without the gateway; `view` maps its pixels
     if (target.video) {
       const video = target.video;

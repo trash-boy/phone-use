@@ -31,8 +31,13 @@ struct Args {
     adb_port: u16,
 }
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    // The same local backend futures run here, in daemon actors, and on the browser thread.
+    tokio::task::LocalSet::new().run_until(run()).await
+}
+
+async fn run() -> Result<()> {
     let args = Args::parse();
     let node = Node::new(&args.gateway, &args.token, args.origin.as_deref())?;
     let adb = AdbServer::at("127.0.0.1", args.adb_port);
@@ -71,7 +76,7 @@ async fn main() -> Result<()> {
                     let (node, mut device, serial) = (node.clone(), AndroidDevice::adb(&adb, d), d.serial.clone());
                     running.insert(
                         d.serial.clone(),
-                        tokio::spawn(async move {
+                        tokio::task::spawn_local(async move {
                             match node.serve(&mut device, std::future::pending()).await {
                                 Ok(()) => {}
                                 Err(e) => eprintln!("phone-use-node: {serial}: {e:#}"),

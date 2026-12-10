@@ -218,7 +218,8 @@ impl AndroidCommands {
             signal: RefCell::new(JsValue::UNDEFINED),
             clipboard_sequence: Cell::new(1),
         }));
-        let executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
+        let mut executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
+        executor.set_execution_core_enabled(get(&options, "executionCore").as_bool() == Some(true));
         Self { host, executor: Rc::new(Mutex::new(executor)), view: Rc::new(Cell::new(None)) }
     }
 
@@ -243,7 +244,20 @@ impl AndroidCommands {
             let mut executor = this.executor.lock().await;
             abort_check(&signal)?;
             *this.host.0.signal.borrow_mut() = signal.clone();
+            let cancel = ictl_adb::execution_core::context::CancelHandle::default();
+            let following = cancel.clone();
+            let listener = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || following.cancel());
+            if let Some(signal) = signal.dyn_ref::<web_sys::AbortSignal>() {
+                signal.add_event_listener_with_callback("abort", listener.as_ref().unchecked_ref())?;
+                if signal.aborted() {
+                    cancel.cancel();
+                }
+            }
+            executor.set_wait_cancel(cancel);
             let response = executor.handle_json(request).await;
+            if let Some(signal) = signal.dyn_ref::<web_sys::AbortSignal>() {
+                let _ = signal.remove_event_listener_with_callback("abort", listener.as_ref().unchecked_ref());
+            }
             let timing = executor.take_timing();
             this.view.set(executor.view());
             drop(executor);

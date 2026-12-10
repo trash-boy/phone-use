@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/ictl-rt",
+    "crates/ictl-execution-core",
     "crates/ictl-ax",
     "crates/ictl-ui",
     "crates/ictl-look",
@@ -110,6 +111,7 @@ plume_store = { path = "vendor/plume_store" }
 omnisette = { path = "vendor/omnisette", default-features = false, features = ["remote-anisette", "remote-anisette-v3"] }
 
 ictl-rt = { path = "crates/ictl-rt" }
+ictl-execution-core = { path = "crates/ictl-execution-core" }
 ictl-ax = { path = "crates/ictl-ax" }
 ictl-ui = { path = "crates/ictl-ui" }
 ictl-look = { path = "crates/ictl-look" }
