@@ -276,3 +276,5 @@ Remote trust audit (shared by MCP, `/command` and native relay validation):
 | Device endpoint selection guard | `RemoteScope::Device` is the default and cannot select another device. Only authenticated pool MCP supplies `RemoteScope::Pool`; tool arguments cannot grant it. |
 
 The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table compares the legacy Strict parser and gateway scope guard, then drives both gateway entry parsers without sockets. Optional-null handling is independent of argument coercion: `iphone_swipe.seconds: null` is the legacy 0.3-second default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
+
+HDC 共享执行策略实验：`PHONE_USE_HDC_EXECUTION_CORE=1`，默认关闭；浏览器直接构造可设 `executionCore: true`。能力与未验证项见 [M5 验收](design/m5-validation.md)。

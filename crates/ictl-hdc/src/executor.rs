@@ -136,6 +136,18 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if let Err(e) = parsed.validate(ArgPolicy::Strict) {
             return to_value(&Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
+        let enabled = self.0.state.borrow().execution_core;
+        let _guard = if enabled { Some(self.0.execution_lock.lock().await) } else { None };
+        if self.0.state.borrow().input_unknown && crate::execution::writes(&parsed) {
+            return to_value(&crate::execution::failure(
+                ictl_protocol::ErrorCode::OperationNeedsReconciliation,
+                Delivery::Unknown,
+                FailureStage::Preflight,
+            ));
+        }
+        if enabled && crate::execution::handles(&parsed) {
+            return to_value(&crate::execution::execute(self, parsed, abort).await);
+        }
         match self.handle(parsed, abort).await {
             Ok(r) => to_value(&r),
             Err(e) => to_value(&Response::error(format!("{e:#}"))),
@@ -158,10 +170,12 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                     "nativeWidth": v.native_width, "nativeHeight": v.native_height})
                 });
                 let state = if self.is_ready() { "ready" } else { "connecting" };
-                Ok(Response::text(
-                    json!({"state": {"state": state, "platform": "harmony"}, "persisted": {"screen": screen}})
-                        .to_string(),
-                ))
+                let mut status =
+                    json!({"state": {"state": state, "platform": "harmony"}, "persisted": {"screen": screen}});
+                if self.0.state.borrow().execution_core {
+                    status["capabilities"] = serde_json::to_value(self.execution_core_capabilities())?;
+                }
+                Ok(Response::text(status.to_string()))
             }
             Request::Status => self.op_status(abort).await,
             Request::ListDevices => {
@@ -234,7 +248,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         }
     }
 
-    async fn ui_input(&self, subcmd: &str, abort: &Abort) -> Result<()> {
+    pub(crate) async fn ui_input(&self, subcmd: &str, abort: &Abort) -> Result<()> {
         let out = self.exec_shell_text(&format!("uitest uiInput {subcmd}"), SHELL_MS, abort).await?;
         let lower = out.to_ascii_lowercase();
         if lower.contains("invalid parameters")
@@ -250,6 +264,9 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     /// The view of a new screenshot: its coordinates are current
     fn set_view(&self, view: View) {
         let mut st = self.0.state.borrow_mut();
+        if st.view.is_some_and(|old| !old.shows(&view.display())) {
+            st.geometry_generation += 1;
+        }
         st.view = Some(view);
         st.turned = false;
     }
@@ -317,7 +334,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     /// The view taps map through; takes a screenshot first if there is none yet.
-    async fn ensure_view(&self, abort: &Abort) -> Result<View> {
+    pub(crate) async fn ensure_view(&self, abort: &Abort) -> Result<View> {
         if self.0.state.borrow().turned {
             bail!("鸿蒙屏幕方向或尺寸已变化，请先重新截取全屏再操作");
         }
@@ -442,7 +459,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     /// The current layout in native pixels, with the view it maps through.
-    async fn layout(&self, timeout_ms: u64, abort: &Abort) -> Result<(Layout, View)> {
+    pub(crate) async fn layout(&self, timeout_ms: u64, abort: &Abort) -> Result<(Layout, View)> {
         let raw = self.exec_shell_text(LAYOUT_CMD, timeout_ms, abort).await?;
         let start = raw.find('{').ok_or_else(|| anyhow!("HarmonyOS dumpLayout returned no JSON"))?;
         let root: Value = serde_json::from_str(raw[start..].trim_end()).context("parse HarmonyOS layout JSON")?;
@@ -457,6 +474,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 let mut st = self.0.state.borrow_mut();
                 st.view = Some(view);
                 st.turned = true;
+                st.geometry_generation += 1;
                 view
             }
             (None, Some((w, h))) => {

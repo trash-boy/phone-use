@@ -179,6 +179,7 @@ impl HarmonyDevice {
                             usb.clone(),
                             host.clone(),
                         );
+                        device.set_execution_core_enabled(get(&options, "executionCore").as_bool() == Some(true));
                         let this = HarmonyDevice {
                             device,
                             usb,

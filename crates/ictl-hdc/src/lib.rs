@@ -9,6 +9,7 @@
 //! I/O through [`Transport`] and [`Host`]. The opt-in `native` feature supplies nusb USB I/O, a tokio host and
 //! a persisted RSA identity for the local daemon.
 
+mod execution;
 mod executor;
 pub mod live;
 #[cfg(all(feature = "native", not(target_arch = "wasm32")))]

@@ -482,6 +482,11 @@ fn annotations_and_param_docs() {
 #[test]
 fn defaults_match_toolkit() {
     assert_eq!(
+        to_request("iphone_long_press", &args(json!({"x": 1, "y": 2}))).unwrap(),
+        to_request("iphone_long_press", &args(json!({"x": 1, "y": 2, "seconds": 1.0}))).unwrap(),
+        "the device Request has no omitted/default seconds provenance"
+    );
+    assert_eq!(
         to_request("iphone_list_elements", &Map::new()).unwrap(),
         Request::ListElements { filter: String::new(), limit: 150, max_age_ms: 0, keep_locked: false }
     );
@@ -830,4 +835,29 @@ async fn m2b_scroll_side_delivery_survives_success_error_and_collection() {
     let facts = result.structured_content.unwrap();
     assert_eq!(facts["delivery"], "sent");
     assert_eq!(facts["stop_reason"], "end");
+}
+
+#[tokio::test]
+async fn system_fixed_hold_survives_mcp_direct_and_then_results() {
+    let response = Response::text_with(
+        "Using the system-fixed hold duration",
+        protocol::Outcome { system_fixed_hold: true, delivery: Some(protocol::Delivery::Sent), ..Default::default() },
+    );
+    let result = to_result(response.clone());
+    assert_eq!(result.structured_content.unwrap()["system_fixed_hold"], true);
+    let request = Request::LongPress { x: 1., y: 2., seconds: 1. };
+    for then in [false, true] {
+        let opts = if then {
+            parse_then(&args(json!({"then":"screenshot","then_settle":0}))).unwrap()
+        } else {
+            parse_then(&Map::new()).unwrap()
+        };
+        let result = finish_response(&request, response.clone(), opts, false, None, |_| async {
+            Response::Image { jpeg_base64: String::new(), caption: "screen".into(), geometry: None }
+        })
+        .await;
+        assert_eq!(result.structured_content.unwrap()["system_fixed_hold"], true);
+    }
+    let legacy = to_result(Response::text("Legacy long-press"));
+    assert!(legacy.structured_content.is_none());
 }

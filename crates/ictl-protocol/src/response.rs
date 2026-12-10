@@ -134,6 +134,9 @@ pub struct Outcome {
     /// Non-empty text input: whether a subsequent field read saw the requested text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_verified: Option<bool>,
+    /// The backend used its system-fixed long-press/drag hold, not an exact requested hold duration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub system_fixed_hold: bool,
     /// A replacement can verify the desired value without sending any input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<Delivery>,
