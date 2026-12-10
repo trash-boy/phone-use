@@ -161,7 +161,6 @@ pub(crate) struct State {
     /// The screen turned since the view's screenshot (seen in a layout dump): coordinates from it are refused
     pub(crate) turned: bool,
     pub(crate) geometry_generation: u64,
-    pub(crate) execution_core: bool,
     pub(crate) input_unknown: bool,
     pub(crate) core_cancel: Option<ictl_execution_core::context::CancelHandle>,
 }
@@ -206,7 +205,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 decoder: UsbStreamDecoder::for_session(session_id),
                 status_message: "正在与鸿蒙设备进行 HDC 握手…".into(),
                 next_channel: 1,
-                execution_core: ictl_protocol::env::get(ictl_protocol::env::HDC_EXECUTION_CORE).as_deref() == Some("1"),
                 ..Default::default()
             }),
         }))

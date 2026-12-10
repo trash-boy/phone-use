@@ -5,106 +5,30 @@
 //! (taps, swipes, element boxes) is in that screenshot's pixels. The executor maps them to native pixels for `uitest`.
 
 use crate::{
-    parse::{Layout, LayoutNode, jpeg_dimensions, parse_foreground_bundle, parse_launch_candidates, shell_quote},
+    parse::{Layout, jpeg_dimensions, parse_foreground_bundle, parse_launch_candidates, shell_quote},
     session::{Abort, HdcDevice, Host, Rect, Transport},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
-use ictl_protocol::{
-    ArgPolicy, Data, Delivery, ElementData, ElementSelector, FailureStage, MAX_TAP_COUNT, MatchMode, Outcome, Request,
-    Response, ScrollCollect, ScrollMatch, ScrollRow, ScrollSearch, ScrollStop, screen::View,
-};
+use ictl_protocol::{ArgPolicy, Data, Delivery, ElementData, FailureStage, Request, Response, screen::View};
 use serde_json::{Value, json};
 
 const SHELL_MS: u64 = 15_000;
 const CAPTURE_MS: u64 = 20_000;
 const LAYOUT_MS: u64 = 10_000;
-const SWIPE_SPEED_MIN: f64 = 200.0;
-const SWIPE_SPEED_MAX: f64 = 40_000.0;
-/// `KEYCODE_MOVE_END`
-const KEY_MOVE_END: u32 = 2082;
 /// Files per shell (`$$`): a command left running by a cancelled request can't overwrite or delete the next one's
 const SCREENSHOT_CMD: &str = "f=/data/local/tmp/ictl_s_$$.jpeg; (snapshot_display -f $f >/dev/null 2>&1 || screenshot $f >/dev/null 2>&1) && cat $f; rm -f $f";
 const LAYOUT_CMD: &str =
     "f=/data/local/tmp/ictl_l_$$.json; uitest dumpLayout -p $f >/dev/null 2>&1 && cat $f; rm -f $f";
-
-/// A screenshot point → native pixel for `uitest`.
-fn to_native(view: &View, x: f64, y: f64) -> Result<(i64, i64)> {
-    view.to_native(x, y).ok_or_else(|| {
-        anyhow!("坐标 ({x}, {y}) 超出最近一次鸿蒙截图 {}x{} 的范围，请重新截图", view.width, view.height)
-    })
-}
 
 /// A native element box → screenshot coordinates.
 fn to_view(view: &View, e: &ElementData) -> ElementData {
     view.element(&e.kind, &e.label, Rect { x: e.x, y: e.y, width: e.width, height: e.height })
 }
 
-/// A selector's `kind` and `id` are filters: a node lacking them never matches (an unknown id matches nothing)
-fn node_matches(n: &LayoutNode, text: &str, selector: &ElementSelector) -> bool {
-    if let Some(kind) = selector.kind.as_deref().filter(|k| !k.is_empty())
-        && !n.kind.eq_ignore_ascii_case(kind)
-    {
-        return false;
-    }
-    if let Some(id) = selector.id.as_deref().filter(|i| !i.is_empty())
-        && !n.ids.iter().any(|v| v == id)
-    {
-        return false;
-    }
-    if text.is_empty() {
-        return !n.label.is_empty() || selector.has_structure();
-    }
-    match selector.mode {
-        MatchMode::Exact => n.label == text,
-        MatchMode::Auto | MatchMode::Contains => n.label.to_lowercase().contains(&text.to_lowercase()),
-    }
-}
-
-// Auto chooses within the exact matches first, including when the caller supplies an index.
-fn matching_nodes<'a>(
-    nodes: impl Iterator<Item = &'a LayoutNode> + Clone,
-    text: &str,
-    selector: &ElementSelector,
-) -> (Vec<&'a LayoutNode>, bool) {
-    if selector.mode == MatchMode::Auto {
-        let exact = ElementSelector { mode: MatchMode::Exact, ..selector.clone() };
-        let found: Vec<_> = nodes.clone().filter(|n| node_matches(n, text, &exact)).collect();
-        if !found.is_empty() {
-            return (found, false);
-        }
-    }
-    (nodes.filter(|n| node_matches(n, text, selector)).collect(), selector.mode == MatchMode::Auto)
-}
-
-fn contains_note(fallback: bool) -> &'static str {
-    if fallback {
-        ictl_l10n::tr!(
-            "（没有文字完全相同的，匹配的是包含它的）",
-            " (no exact text match; matched an element containing it)"
-        )
-    } else {
-        ""
-    }
-}
-
-/// Text as compared after typing: a field may group digits ("7,777") or wrap lines
-fn normalized(text: &str) -> String {
-    text.chars().filter(|c| !c.is_whitespace() && !matches!(c, ',' | '\u{2009}' | '\u{202f}')).collect()
-}
-
-/// A password field shows dots, not what was typed
-fn masked(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(|c| matches!(c, '•' | '●' | '*' | '·'))
-}
-
 /// Bundle prefixes of the system's own apps and services (`include_system=false` leaves them out)
 const SYSTEM_BUNDLES: [&str; 6] =
     ["com.ohos.", "ohos.", "com.huawei.hmos.", "com.huawei.ohos.", "com.huawei.hms.", "com.huawei.system"];
-
-fn empty_selector_error() -> Response {
-    Response::error("请给出要找的文字，或元素的 kind / id").with_failure(Delivery::NotSent, FailureStage::Preflight)
-}
 
 fn to_value(response: &Response) -> Value {
     serde_json::to_value(response).unwrap_or_else(|e| json!({"kind": "error", "message": e.to_string()}))
@@ -136,8 +60,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if let Err(e) = parsed.validate(ArgPolicy::Strict) {
             return to_value(&Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight));
         }
-        let enabled = self.0.state.borrow().execution_core;
-        let _guard = if enabled { Some(self.0.execution_lock.lock().await) } else { None };
+        let _guard = self.0.execution_lock.lock().await;
         if self.0.state.borrow().input_unknown && crate::execution::writes(&parsed) {
             return to_value(&crate::execution::failure(
                 ictl_protocol::ErrorCode::OperationNeedsReconciliation,
@@ -145,7 +68,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 FailureStage::Preflight,
             ));
         }
-        if enabled && crate::execution::handles(&parsed) {
+        if crate::execution::handles(&parsed) {
             return to_value(&crate::execution::execute(self, parsed, abort).await);
         }
         match self.handle(parsed, abort).await {
@@ -172,9 +95,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 let state = if self.is_ready() { "ready" } else { "connecting" };
                 let mut status =
                     json!({"state": {"state": state, "platform": "harmony"}, "persisted": {"screen": screen}});
-                if self.0.state.borrow().execution_core {
-                    status["capabilities"] = serde_json::to_value(self.execution_core_capabilities())?;
-                }
+                status["capabilities"] = serde_json::to_value(self.execution_core_capabilities())?;
                 Ok(Response::text(status.to_string()))
             }
             Request::Status => self.op_status(abort).await,
@@ -184,53 +105,12 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             Request::Screenshot { region } => self.op_screenshot(region, abort).await,
             Request::Observe { limit, snapshot_timeout_ms } => self.op_observe(limit, snapshot_timeout_ms, abort).await,
             Request::ListElements { filter, limit, .. } => self.op_list_elements(&filter, limit, abort).await,
-            Request::Tap { x, y, count } => self.op_tap(x, y, count, abort).await,
-            Request::TapSequence { points } => {
-                let view = self.ensure_view(abort).await?;
-                let native = points.iter().map(|&(x, y)| to_native(&view, x, y)).collect::<Result<Vec<_>>>()?;
-                for (x, y) in native {
-                    self.ui_input(&format!("click {x} {y}"), abort).await?;
-                }
-                Ok(Response::text("已完成连续点击"))
-            }
-            Request::LongPress { x, y, .. } => {
-                let (nx, ny) = to_native(&self.ensure_view(abort).await?, x, y)?;
-                self.ui_input(&format!("longClick {nx} {ny}"), abort).await?;
-                Ok(Response::text(format!("已长按 ({x:.0}, {y:.0})")))
-            }
-            Request::Swipe { from, to, seconds, hold } => self.op_swipe(from, to, seconds, hold > 0.0, abort).await,
-            Request::TapElement { text, index, scroll, selector, .. } => {
-                if text.trim().is_empty() && !selector.has_structure() {
-                    return Ok(empty_selector_error());
-                }
-                self.op_tap_element(&text, index, scroll, &selector, abort).await
-            }
-            Request::TypeText { text, submit } => self.op_type_text(&text, false, submit, abort).await,
-            Request::ReplaceText { text, submit } => self.op_type_text(&text, true, submit, abort).await,
             Request::PressButton { button } => self.op_press_button(&button, abort).await,
             Request::ListApps { include_system } => self.op_list_apps(include_system, abort).await,
-            Request::ScrollCollect(scan) => self.op_scroll_collect(&scan, abort).await,
             Request::LaunchApp { app } => self.op_launch_app(&app, abort).await,
             Request::TerminateApp { app } => self.op_terminate_app(&app, abort).await,
             Request::OpenUrl { url } => self.op_open_url(&url, abort).await,
-            Request::Settle { max_ms, .. } => {
-                self.sleep(max_ms.min(400), abort).await?;
-                Ok(Response::text("画面已稳定"))
-            }
             Request::AlertCheck => Ok(Response::text("")),
-            Request::WaitFor { text, timeout_ms, selector }
-            | Request::WaitForDisappearance { text, timeout_ms, selector }
-                if text.trim().is_empty() && !selector.has_structure() =>
-            {
-                let _ = timeout_ms;
-                Ok(empty_selector_error())
-            }
-            Request::WaitFor { text, timeout_ms, selector } => {
-                self.op_wait(&text, true, timeout_ms, &selector, abort).await
-            }
-            Request::WaitForDisappearance { text, timeout_ms, selector } => {
-                self.op_wait(&text, false, timeout_ms, &selector, abort).await
-            }
             other => {
                 let op = serde_json::to_value(&other)
                     .ok()
@@ -238,13 +118,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                     .unwrap_or_default();
                 bail!("HarmonyOS 不支持操作 {op}")
             }
-        }
-    }
-
-    async fn sleep(&self, ms: u64, abort: &Abort) -> Result<()> {
-        match crate::session::race(&self.0.host, ms, abort, std::future::pending::<()>()).await {
-            crate::session::Raced::Aborted => abort.check(),
-            _ => Ok(()),
         }
     }
 
@@ -534,235 +407,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         })
     }
 
-    async fn op_tap(&self, x: f64, y: f64, count: u32, abort: &Abort) -> Result<Response> {
-        let (nx, ny) = to_native(&self.ensure_view(abort).await?, x, y)?;
-        if count == 2 {
-            self.ui_input(&format!("doubleClick {nx} {ny}"), abort).await?;
-        } else {
-            for _ in 0..count.clamp(1, MAX_TAP_COUNT) {
-                self.ui_input(&format!("click {nx} {ny}"), abort).await?;
-            }
-        }
-        Ok(Response::text(format!("已点击 ({x:.0}, {y:.0})")))
-    }
-
-    async fn swipe_native(
-        &self,
-        from: (i64, i64),
-        to: (i64, i64),
-        seconds: f64,
-        drag: bool,
-        abort: &Abort,
-    ) -> Result<()> {
-        let dist = (((from.0 - to.0).pow(2) + (from.1 - to.1).pow(2)) as f64).sqrt();
-        let dur = if seconds > 0.0 { seconds.clamp(0.05, 5.0) } else { 0.3 };
-        let speed = (dist / dur).clamp(SWIPE_SPEED_MIN, SWIPE_SPEED_MAX).round() as u32;
-        let verb = if drag { "drag" } else { "swipe" };
-        self.ui_input(&format!("{verb} {} {} {} {} {speed}", from.0, from.1, to.0, to.1), abort).await
-    }
-
-    async fn op_swipe(
-        &self,
-        from: (f64, f64),
-        to: (f64, f64),
-        seconds: f64,
-        drag: bool,
-        abort: &Abort,
-    ) -> Result<Response> {
-        let view = self.ensure_view(abort).await?;
-        let a = to_native(&view, from.0, from.1)?;
-        let b = to_native(&view, to.0, to.1)?;
-        self.swipe_native(a, b, seconds, drag, abort).await?;
-        Ok(Response::text(format!("已滑动 ({:.0},{:.0}) → ({:.0},{:.0})", from.0, from.1, to.0, to.1)))
-    }
-
-    async fn op_tap_element(
-        &self,
-        text: &str,
-        index: usize,
-        scroll: Option<ScrollSearch>,
-        selector: &ElementSelector,
-        abort: &Abort,
-    ) -> Result<Response> {
-        let max_scrolls = scroll.map(|s| s.max.min(15)).unwrap_or(0);
-        let down = scroll.is_none_or(|s| s.down);
-        let wanted = if text.is_empty() { selector.id.clone().unwrap_or_default() } else { text.to_owned() };
-        let mut found_any = false;
-        let (mut scrolled, mut back) = (0, 0);
-        let mut partial_at = None;
-        loop {
-            let (layout, view) = self.layout(LAYOUT_MS, abort).await?;
-            let (matches, fallback) = matching_nodes(layout.nodes.iter(), text, selector);
-            found_any |= !matches.is_empty();
-            let target = matches.get(index);
-            if fallback && target.is_some() && partial_at.is_none() {
-                partial_at = Some(scrolled);
-            }
-            if let Some(target) =
-                target.filter(|_| !fallback || scroll.is_none() || scrolled >= max_scrolls || back > 0)
-            {
-                // a menu or dialog is open and the target isn't in it: the tap would only close the popup
-                if let Some(overlay) = layout.overlay.as_deref()
-                    && !target.in_overlay
-                {
-                    return Ok(Response::error(format!(
-                        "屏幕上开着一个弹出层（{overlay}），{} \"{}\" 在它下面：点下去只会关掉弹出层，所以没有点。先关掉它（按返回或点弹出层外的空白处）再点；确定要点就用 iphone_tap 按坐标点",
-                        target.kind, target.label
-                    ))
-                    .with_failure(Delivery::NotSent, FailureStage::Preflight));
-                }
-                let tap_target = layout.tap_target(target);
-                let (tx, ty) = tap_target.center();
-                self.ui_input(&format!("click {} {}", tx.round() as i64, ty.round() as i64), abort).await?;
-                let ((vx, vy), moved) = if (tx, ty) == target.center() {
-                    (to_view(&view, &target.element()).center(), String::new())
-                } else {
-                    let p = view.element("", "", Rect { x: tx, y: ty, width: 0.0, height: 0.0 });
-                    let direction = if ty < target.center().1 { "上方" } else { "下方" };
-                    let kind = tap_target.kind.to_ascii_lowercase();
-                    let description =
-                        if kind.contains("image") || kind.contains("icon") { "图标" } else { "可点元素" };
-                    ((p.x, p.y), format!(" {direction}的{description}"))
-                };
-                return Ok(Response::text(
-                    format!("已点击 {} \"{}\"{moved} @({vx:.0},{vy:.0})", target.kind, target.label)
-                        + contains_note(fallback)
-                        + &if back > 0 {
-                            ictl_l10n::trf!(
-                                "（滑了 {scrolled} 次没有完全匹配，又往回滑了 {back} 次）",
-                                " (scrolled {scrolled} times without an exact match, then {back} back)"
-                            )
-                        } else {
-                            String::new()
-                        },
-                ));
-            }
-            let forward = scrolled < max_scrolls;
-            if forward || partial_at.is_some_and(|at| back <= scrolled - at) {
-                let (w, h) = (view.native_width, view.native_height);
-                let mid = (w * 0.5).round() as i64;
-                let (hi, lo) = ((h * 0.72).round() as i64, (h * 0.28).round() as i64);
-                let (y1, y2) = if down == forward { (hi, lo) } else { (lo, hi) };
-                self.swipe_native((mid, y1), (mid, y2), 0.35, false, abort).await?;
-                self.sleep(350, abort).await?;
-                if forward {
-                    scrolled += 1;
-                } else {
-                    back += 1;
-                }
-            } else {
-                break;
-            }
-        }
-        let why = if found_any {
-            format!("匹配的元素没有第 {} 个（index 从 0 数）", index + 1)
-        } else {
-            format!("没找到匹配 \"{wanted}\" 的元素")
-        };
-        Ok(Response::Text {
-            text: format!("{why}，什么都没点；先用 iphone_list_elements 或截图看看屏幕"),
-            outcome: Some(Outcome { tapped_nothing: true, ..Outcome::default() }),
-            data: None,
-        })
-    }
-
-    /// The text of the focused input, `None` when no input has the focus (or the layout can't be read)
-    async fn focused_text(&self, abort: &Abort) -> Result<Option<String>> {
-        match self.layout(LAYOUT_MS, abort).await {
-            Ok((layout, _)) => Ok(layout.focused_input().map(|n| n.text.clone())),
-            Err(_) => {
-                abort.check()?;
-                Ok(None)
-            }
-        }
-    }
-
-    async fn key_events(&self, codes: &[u32], abort: &Abort) -> Result<()> {
-        let cmd = codes.iter().map(|c| format!("uitest uiInput keyEvent {c}")).collect::<Vec<_>>().join("; ");
-        self.exec_shell_text(&cmd, SHELL_MS * 2, abort).await?;
-        Ok(())
-    }
-
-    async fn op_type_text(&self, text: &str, replace: bool, submit: bool, abort: &Abort) -> Result<Response> {
-        let before = match self.layout(LAYOUT_MS, abort).await {
-            Ok((layout, _)) => Some(layout),
-            Err(_) => {
-                abort.check()?;
-                None
-            }
-        };
-        let field = before.as_ref().and_then(|l| l.focused_input().cloned());
-        // no focused input (and none a web page might hide): typing would go nowhere
-        if let Some(layout) = &before
-            && field.is_none()
-            && layout.reports_focus
-            && !layout.has_web
-        {
-            return Ok(Response::error(
-                "屏幕上没有获得焦点的输入框，什么都没输入：先点中输入框（键盘弹出后）再输入。计算器这类自绘按键的界面请逐个点按键",
-            )
-            .with_failure(Delivery::NotSent, FailureStage::Preflight));
-        }
-        let verify = field.as_ref().is_some_and(|f| !masked(&f.text));
-        if replace {
-            // Ctrl+A then Delete (as Midscene and Open-AutoGLM clear a HarmonyOS text field).
-            self.key_events(&[2072, 2017], abort).await?;
-            self.key_events(&[2055], abort).await?;
-            if verify && let Some(left) = self.focused_text(abort).await?.filter(|t| !normalized(t).is_empty()) {
-                // select-all didn't take (a custom field): from the end, one Backspace per character
-                let mut codes = vec![KEY_MOVE_END];
-                codes.extend(std::iter::repeat_n(2055, (left.chars().count() + 2).min(64)));
-                self.key_events(&codes, abort).await?;
-                if let Some(still) = self.focused_text(abort).await?.filter(|t| !normalized(t).is_empty()) {
-                    bail!("这个输入框清不空（清除后读回 \"{still}\"），没有输入新文字");
-                }
-            }
-        }
-        let lines: Vec<&str> = text.split('\n').collect();
-        for (i, line) in lines.iter().enumerate() {
-            if !line.is_empty() {
-                self.ui_input(&format!("text {}", shell_quote(line)?), abort).await?;
-            }
-            if i + 1 < lines.len() {
-                self.ui_input("keyEvent 2054", abort).await?;
-            }
-        }
-        let mut note = "";
-        if verify {
-            let expected = normalized(text);
-            let mut got = None;
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    self.sleep(300, abort).await?;
-                }
-                got = self.focused_text(abort).await?;
-                let ok = got
-                    .as_deref()
-                    .map(normalized)
-                    .is_some_and(|g| if replace { g == expected } else { g.contains(&expected) });
-                if ok {
-                    break;
-                }
-            }
-            match got {
-                Some(g) if (if replace { normalized(&g) == expected } else { normalized(&g).contains(&expected) }) => {}
-                Some(g) => bail!(
-                    "输入后读回输入框是 \"{g}\"，和要输入的 \"{text}\" 对不上（这个输入框可能过滤、格式化或没清空原来的字），{}",
-                    if submit { "没有按回车" } else { "请检查" }
-                ),
-                None => note = "（输入后输入框失去了焦点，没能读回核对）",
-            }
-        } else {
-            note = "（没能读回输入框核对，请截图确认）";
-        }
-        if submit {
-            self.ui_input("keyEvent 2054", abort).await?;
-        }
-        let verb = if replace { "已替换输入" } else { "已输入" };
-        let enter = if submit { "，并按了回车" } else { "" };
-        Ok(Response::text(format!("{verb} {} 个字符{enter}{note}", text.chars().count())))
-    }
-
     async fn op_press_button(&self, button: &str, abort: &Abort) -> Result<Response> {
         let key = match button {
             "home" => "Home",
@@ -892,142 +536,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .map(|l| l.chars().take(64).collect::<String>());
         if let Some(name) = name {
             self.0.state.borrow_mut().dev_name = name;
-        }
-    }
-
-    async fn op_scroll_collect(&self, scan: &ScrollCollect, abort: &Abort) -> Result<Response> {
-        let filter = scan.filter.to_lowercase();
-        let until = scan.until.to_lowercase();
-        let max_scrolls = scan.max_scrolls.min(ictl_protocol::MAX_SEARCH_SCROLLS);
-        let limit = scan.limit.max(1);
-        let (mut layout, mut view) = self.layout(LAYOUT_MS, abort).await?;
-        if let Some(x) = scan.x
-            && x > view.width
-        {
-            return Ok(Response::error(format!("x 超出了屏幕宽度（{}），什么都没做", view.width))
-                .with_failure(Delivery::NotSent, FailureStage::Preflight));
-        }
-        let key = |n: &LayoutNode| (n.kind.clone(), n.label.clone());
-        let page_of = |layout: &Layout| -> Vec<LayoutNode> {
-            let mut page: Vec<LayoutNode> = layout.labelled().filter(|n| !n.editable).cloned().collect();
-            page.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
-            if !scan.down {
-                page.reverse();
-            }
-            page
-        };
-        let mut seen: Vec<(String, String)> = Vec::new();
-        let mut previous: Option<Vec<(String, String)>> = None;
-        let (mut rows, mut lines, mut scrolls) = (Vec::new(), Vec::new(), 0u32);
-        loop {
-            let page = page_of(&layout);
-            let keys: Vec<(String, String)> = page.iter().map(key).collect();
-            for n in &page {
-                let k = key(n);
-                if seen.contains(&k) || rows.len() >= limit {
-                    continue;
-                }
-                seen.push(k);
-                if !filter.is_empty()
-                    && !n.label.to_lowercase().contains(&filter)
-                    && !n.kind.to_lowercase().contains(&filter)
-                {
-                    continue;
-                }
-                lines.push(format!("{} \"{}\"", n.kind, n.label));
-                rows.push(ScrollRow {
-                    kind: n.kind.clone(),
-                    label: n.label.clone(),
-                    name: n.ids.first().cloned().unwrap_or_default(),
-                    value: String::new(),
-                });
-            }
-            let matched = (!until.is_empty())
-                .then(|| page.iter().find(|n| n.label.to_lowercase().contains(&until)))
-                .flatten()
-                .cloned();
-            let end = previous.as_ref().is_some_and(|p| *p == keys);
-            let reason = if matched.is_some() {
-                Some(ScrollStop::Found)
-            } else if rows.len() >= limit {
-                Some(ScrollStop::Limit)
-            } else if end {
-                Some(ScrollStop::End)
-            } else if scrolls >= max_scrolls {
-                Some(ScrollStop::MaxScrolls)
-            } else {
-                None
-            };
-            if let Some(reason) = reason {
-                let why = match reason {
-                    ScrollStop::Found => "找到目标",
-                    ScrollStop::Limit => "已达到行数上限",
-                    ScrollStop::End => "滚动后可见内容没有变化",
-                    ScrollStop::MaxScrolls => "已达到滚动次数上限",
-                    ScrollStop::Interrupted => "滚动已中断",
-                };
-                let mut text = format!("滑动 {scrolls} 次，收集 {} 行，{why}", rows.len());
-                let matched = matched.map(|n| {
-                    let element = to_view(&view, &n.element());
-                    let (tx, ty) = layout.tap_point(&n);
-                    let p = view.element("", "", Rect { x: tx, y: ty, width: 0.0, height: 0.0 });
-                    text += &format!("\n{} \"{}\" @({},{})", n.kind, n.label, p.x, p.y);
-                    Box::new(ScrollMatch { element, point: (p.x, p.y) })
-                });
-                for line in lines {
-                    text.push('\n');
-                    text.push_str(&line);
-                }
-                return Ok(Response::Text {
-                    text,
-                    outcome: None,
-                    data: Some(Data::ScrollCollection { stop_reason: reason, scrolls, rows, matched }),
-                });
-            }
-            previous = Some(keys);
-            let (w, h) = (view.native_width, view.native_height);
-            let x = match scan.x {
-                Some(x) => to_native(&view, x.min(view.width - 1.0), view.height / 2.0)?.0,
-                None => (w * 0.5).round() as i64,
-            };
-            let (hi, lo) = ((h * 0.72).round() as i64, (h * 0.28).round() as i64);
-            let (y1, y2) = if scan.down { (hi, lo) } else { (lo, hi) };
-            self.swipe_native((x, y1), (x, y2), 0.6, false, abort).await?;
-            self.sleep(500, abort).await?;
-            scrolls += 1;
-            (layout, view) = self.layout(LAYOUT_MS, abort).await?;
-        }
-    }
-
-    async fn op_wait(
-        &self,
-        text: &str,
-        want_present: bool,
-        timeout_ms: u64,
-        selector: &ElementSelector,
-        abort: &Abort,
-    ) -> Result<Response> {
-        let deadline = self.0.host.now_ms() + timeout_ms.min(30_000) as f64;
-        let wanted = if text.is_empty() { selector.id.clone().unwrap_or_default() } else { text.to_owned() };
-        loop {
-            let (layout, view) = self.layout(LAYOUT_MS, abort).await?;
-            // what was typed into an input doesn't count as the app showing it
-            let (matches, fallback) = matching_nodes(layout.nodes.iter().filter(|n| !n.editable), text, selector);
-            let found = matches.first();
-            if want_present && let Some(el) = found {
-                let (cx, cy) = to_view(&view, &el.element()).center();
-                return Ok(Response::text(
-                    format!("已出现 {} \"{}\" @({cx:.0},{cy:.0})", el.kind, el.label) + contains_note(fallback),
-                ));
-            }
-            if !want_present && found.is_none() {
-                return Ok(Response::text(format!("已消失 \"{wanted}\"")));
-            }
-            if self.0.host.now_ms() >= deadline {
-                let verb = if want_present { "出现" } else { "消失" };
-                bail!("等待 \"{wanted}\" {verb}超时");
-            }
-            self.sleep(400, abort).await?;
         }
     }
 }

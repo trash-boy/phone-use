@@ -359,8 +359,7 @@ impl AndroidCommands {
             signal: RefCell::new(JsValue::UNDEFINED),
             clipboard_sequence: Cell::new(1),
         }));
-        let mut executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
-        executor.set_execution_core_enabled(get(&options, "executionCore").as_bool() == Some(true));
+        let executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
         Self { host, executor: Rc::new(Mutex::new(executor)), view: Rc::new(Cell::new(None)) }
     }
 

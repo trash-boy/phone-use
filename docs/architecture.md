@@ -224,7 +224,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 `PHONE_USE_LEGACY_TOOL_PARSER=1` temporarily selects the previous native MCP/model-command/daemon parser paths. Unset (default) selects the shared contract. It does not disable P0 control, cancellation, deadline or approval checks. The WASM relay uses the contract with `ictl-mcp` default features disabled; `server` isolates rmcp, HTTP and native client code. Browser rollback requires the previous page build, rather than an environment variable in the page.
 
-### M2a：Android selector/wait 实验切片
+### Android 唯一执行内核路径
 
 `ictl-execution-core` 是设计 §3/S1 已批准的唯一新增执行 crate，只依赖 protocol、rt 和本地 future 工具。
 `DeviceBackend::snapshot` 和 `LocalFuture` 无 Send/Sync 要求，core 不 spawn、不读环境变量、不建立 socket。
@@ -232,14 +232,12 @@ daemon 使用既有 foreign Actor 的 LocalSet；`phone-use-node` 也使用 curr
 cx 只保存总截止时间与取消；binding、permit 和 trace 独立，delivery 在栈内累计并通过 WaitReport 返回。
 M2a 只有读取及 selector 排序，permit 是后续输入的接缝，尚未接入发送 fence，不宣称输入生命周期或 v2 已完成。
 
-默认保留旧 selector/wait。本机 daemon/node 在启动前设置 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器控制台执行
-`localStorage.setItem("PHONE_USE_ANDROID_EXECUTION_CORE", "1")` 后重连 Android，或构造 `AndroidCommands({ ..., executionCore: true })`。
-切回时先静止队列，本机移除环境变量并重启，浏览器删除同名 localStorage 项并重连；每个执行器实例固定其选择。
+Android native daemon/node 与 WASM 浏览器的 selector/wait、文本、有限手势、scroll search/collect 和 settle 统一使用共享执行内核，已删除旧实现、环境变量与 localStorage／构造开关，不提供回退。
 精确组内应用 index，不越界回退包含组；EditText 不作为文本等待证据，显式结构等待可等待输入框。
 新路径零预算不发 I/O，消失必须完整、原始非空且可排除覆盖；多窗口尚不能排除全屏覆盖时保持 InsufficientEvidence。
-Android 真机性能基线仍未验证，阻塞默认切换；测试和未验证矩阵见 [M2a 验收记录](design/m2a-validation.md)。
+维护者接受 Android／鸿蒙完整真机基线未完成的风险，执行内核为唯一路径；测试和历史未验证矩阵见 [M2a 验收记录](design/m2a-validation.md)。
 
-M2b 的 Android 文本第一切片复用上述开关：focused/password/完整性与唯一字段绑定进入共享 append/replace 策略；可读字段核验成功才提交，密码／未知提交在输入前拒绝。普通不提交 append 只做一份焦点树，报告未核验；核验 append/replace 通常 2R/3R，窗口守卫成本另计。取消等待浏览器按键 Up，未知投递禁写且不重发。同开关现已迁入有限原子 tap/swipe/long_press、scroll search/collect 和证据 settle：自动 400ms／零 dump、新视频帧像素哈希、共享视口指纹／终点滞回、独立 UP 及 Unknown 禁写。daemon/node 取消时持有执行 future 等待收尾，未启用实时 shell Move 流；可变 hold 无精确机制时拒绝。真机成本与物理释放仍未验证，不宣布完整 v2；验收及剩余范围见 [M2b 文本验收](design/m2b-validation.md)。
+Android 文本使用唯一内核路径：focused/password/完整性与唯一字段绑定进入共享 append/replace 策略；可读字段核验成功才提交，密码／未知提交在输入前拒绝。普通不提交 append 只做一份焦点树，报告未核验；核验 append/replace 通常 2R/3R，窗口守卫成本另计。取消等待浏览器按键 Up，未知投递禁写且不重发。同一路径执行有限原子 tap/swipe/long_press、scroll search/collect 和证据 settle：自动 400ms／零 dump、新视频帧像素哈希、共享视口指纹／终点滞回、独立 UP 及 Unknown 禁写。daemon/node 取消时持有执行 future 等待收尾，未启用实时 shell Move 流；可变 hold 无精确机制时拒绝。真机成本与物理释放仍未验证，不宣布完整 v2；验收及剩余范围见 [M2b 文本验收](design/m2b-validation.md)。
 
 浏览器 iOS native/WDA 的 wait/settle/滚动查找实验使用 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器读取同名 localStorage 项并在重连时固定选择。
 实验仍默认关闭，iOS 真机基线未测；预算内尝试截图哈希，未确认稳定时保留滚动定位/停止列表回读。验证与回切见 [M3 验收记录](design/m3-validation.md)。
@@ -277,4 +275,4 @@ Remote trust audit (shared by MCP, `/command` and native relay validation):
 
 The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table compares the legacy Strict parser and gateway scope guard, then drives both gateway entry parsers without sockets. Optional-null handling is independent of argument coercion: `iphone_swipe.seconds: null` is the legacy 0.3-second default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
 
-HDC 共享执行策略实验：`PHONE_USE_HDC_EXECUTION_CORE=1`，默认关闭；浏览器直接构造可设 `executionCore: true`。能力与未验证项见 [M5 验收](design/m5-validation.md)。
+HDC native/WASM 共享执行内核现为唯一路径：selector/wait、文本、有限手势、scroll search/collect 和 settle 不再保留旧实现或开关，无回退。完整真机基线仍未完成，维护者接受此风险；能力与历史未验证项见 [M5 验收](design/m5-validation.md)。

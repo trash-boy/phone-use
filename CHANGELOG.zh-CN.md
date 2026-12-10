@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **BREAKING：** Android／鸿蒙执行内核成为唯一路径，移除 `PHONE_USE_ANDROID_EXECUTION_CORE`、`PHONE_USE_HDC_EXECUTION_CORE`、同名 localStorage 项及 `executionCore` 构造选项；删除旧实现，无回退。维护者接受完整真机基线未完成的风险；iOS 不变。
+
 - 修复 iOS 新内核 settle 文案，区分元素树与像素证据；复用本次 source 的前台及覆盖证据，移除 wait 冗余请求。自动与显式 settle 在单次请求内复用一条 MJPEG 流并保留帧到达序号，遵守取消、剩余预算及 250 ms 证据窗口，无廉价流时显式等待回退 PNG。
 
 - 修复 macOS/iOS 26 开发者镜像检查：CoreDevice 确认可用且兼容时跳过 cryptexd 查询。DDI 准备失败按 5–60 秒退避持续重试，不消耗 WDA 崩溃重启额度、不影响已有 Ready runner；保留连续三次挂载失败清缓存及真实崩溃最多三次自动重启。
