@@ -1,12 +1,7 @@
 <div align="center">
   <a href="https://github.com/trash-boy/phone-use">
-    <img src="docs/images/banner.zh-CN.svg" alt="Phone Use：让 AI agent 操作真实的手机" width="100%">
+    <img src="docs/images/banner.zh-CN.svg" alt="Phone Use：让 AI 操作真实设备" width="100%">
   </a>
-
-  <p align="center">
-    让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机。手机插在任何装了 Chrome 的电脑上，在浏览器里直接控制；也可以在 Linux 或 Mac 上运行本机版 <code>phone-use</code>。一个网关、一套协议，以 MCP 工具交给 Claude、Codex 等任何 AI。
-  </p>
-
   <p align="center">
     <img src="https://img.shields.io/badge/%E8%AE%BE%E5%A4%87-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="设备：iPhone、安卓、鸿蒙">
     <img src="https://img.shields.io/badge/%E6%B5%8F%E8%A7%88%E5%99%A8-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="浏览器：Chrome / Edge（WebUSB）">
@@ -14,264 +9,389 @@
     <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-CE422B?style=flat&logo=rust&logoColor=white" alt="Rust"></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/trash-boy/phone-use?style=flat" alt="License"></a>
   </p>
-
-  <p align="center">
-    <a href="#浏览器路线"><strong>🌐 浏览器路线</strong></a>
-    &nbsp;·&nbsp;
-    <a href="#本机路线phone-use"><strong>💻 本机路线</strong></a>
-    &nbsp;·&nbsp;
-    <a href="docs/v2-browser-stack.md">📐 架构</a>
-    &nbsp;·&nbsp;
-    <a href="https://github.com/trash-boy/phone-use/issues">🐛 问题反馈</a>
-    &nbsp;·&nbsp;
-    <a href="README.md">🌐 English</a>
-  </p>
-
-  <br>
-  <img src="docs/images/demo-stopwatch.webp" alt="左边 Claude Code 调用 iphone_launch_app 和 iphone_tap_element，右边 iPhone 上时钟的秒表正在计时" width="900">
-  <p><sub>让 Claude Code「打开时钟，切到秒表并启动」。左边是 Claude Code 的工具调用（只截了前半段），右边是完成后的手机。</sub></p>
+  <p><a href="README.md">English</a> · <strong>简体中文</strong></p>
+  <p><a href="#浏览器路线">浏览器路线</a> · <a href="#本机路线">本机路线</a> · <a href="#架构">架构</a></p>
+  <img src="docs/images/demo-stopwatch.webp" alt="演示：AI 客户端调用工具，在真实 iPhone 上启动秒表。" width="900">
+  <p><sub>演示：AI 客户端调用工具，在真实 iPhone 上启动秒表。</sub></p>
 </div>
 
-## 简介
+## 这是什么
 
-AI agent 已经能操作浏览器和电脑桌面，但真实的手机难得多：每个平台都有自己的调试协议、驱动和签名，工具又是零散的几块，每一块都要单独安装、看护。
+Phone Use 让 MCP 客户端操作通过 USB 连接的 iPhone/iPad、Android 和 HarmonyOS NEXT 设备。
+它适合开发 AI agent、验证移动端流程，以及需要让 AI 操作自己设备的用户：
+先读截图或元素树，再定位目标、执行操作，并检查结果。
+Claude Code、Codex、Cursor 等 MCP 客户端使用相同的设备工具和执行契约。
 
-Phone Use 把 iPhone、安卓和鸿蒙放到**一个网关、一套协议**（`ictl_protocol::Request`/`Response`）后面，三个平台用同一套 MCP 工具。它源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT），基于 [idevice](https://github.com/jkcoxson/idevice)、[Impactor](https://github.com/claration/impactor)、[WebDriverAgent](https://github.com/appium/WebDriverAgent)、[Tango ADB](https://github.com/yume-chan/ya-webadb) 和 [scrcpy](https://github.com/Genymobile/scrcpy)。
+## 两种接入方式
 
-接手机有两条路线：
-
-| 路线 | 设备代码在哪运行 | 支持的手机 | 适合 |
-| --- | --- | --- | --- |
-| **浏览器路线** | Chrome 标签页里，Rust 编译成 WebAssembly；手机接在这台电脑的 USB 上（WebUSB） | iPhone / iPad、安卓、鸿蒙 NEXT | 手机插在任何电脑上，电脑上什么都不用装；远程 AI 经网关的 MCP 接入 |
-| **本机路线**（`phone-use`） | 手机所接的 Linux 或 Mac 上的常驻守护进程 | iPhone / iPad、安卓、HarmonyOS NEXT | 单机、无人值守，本机 AI 客户端经 stdio 接入 |
-
-## 浏览器路线
-
-```
- 手机 ─USB─ Chrome 标签页（Rust → WebAssembly）
-              │  iPhone：usbmux → lockdown → WebDriverAgent（iOS 17–26）或原生 HID / 无障碍（iOS 27+）
-              │  安卓：ADB + scrcpy        鸿蒙：HDC
-              │  每个会话一条鉴权过的 WebSocket，只传高层请求和压缩后的结果
-              ▼
- 网关（ictl-gateway）：会话、MCP（/mcp、/api/sessions/{id}/mcp）、AI 任务、OCR、模型调用、WDA 签名
-```
-
-- **手机旁边什么都不用装**：用 Chrome 或 Edge 打开页面，选手机、允许 USB 即可。设备协议栈在页面里运行，网络上只走命令和压缩后的结果。
-- **三个平台一个样**：截图、元素列表、点击、滑动、长按、输入文字（含中文）、按键、App 和链接，iPhone、安卓、鸿蒙用同样的工具和坐标。
-- **页面里的实时画面**：iPhone 用 WebDriverAgent 的 MJPEG 或 iOS 27 的视频，安卓用 scrcpy 的 H.264，在本地直接绘制，不绕网关；可以直接在画面上点和滑。鸿蒙目前显示截图。
-- **AI 从哪都能接**：`/mcp`（所有会话，用 `iphone_select_device` 切换）和 `/api/sessions/{id}/mcp`（单个会话）提供 Streamable-HTTP MCP；页面里也能把任务交给 Claude、Codex 或其他模型，所有 AI 后端一视同仁。
-- **人始终说了算**：网关同一时间只让一方控制，页面可以随时接管任务，agent 遇到短信验证码、面容 ID、付款等情况可以用 `phone_request_human_takeover` 请人接手。
-
-### 支持的手机
-
-| | iPhone / iPad | 安卓 | 鸿蒙 NEXT（纯血鸿蒙） |
-| --- | --- | --- | --- |
-| 系统版本 | iOS 17+（推荐 iOS 27+） | Android 8+ | HarmonyOS 5+ / OpenHarmony；HarmonyOS 2/3/4 请选 **安卓** |
-| 手机上要做的 | 信任电脑、打开开发者模式；iOS 17–26 用免费 Apple ID 给 WebDriverAgent 签名（网关的签名服务） | 打开 USB 调试，允许浏览器的 RSA 授权 | 开发者选项 → 打开 USB 调试，允许调试授权弹窗 |
-| 页面里的协议栈 | usbmux、lockdown；WebDriverAgent（iOS 17–26）或原生 HID / 无障碍（iOS 27+） | ADB（Tango）+ 临时推送的 scrcpy 3.3.3 server，不装 APK | HDC，纯 Rust 实现（RSA-3072 握手、通道复用） |
-| 画面和元素 | MJPEG 帧或截图；WDA / 无障碍元素树 | scrcpy H.264 帧或 `screencap`；`uiautomator` | `snapshot_display` JPEG；`uitest dumpLayout` |
-| 输入 | WDA 手势或 HID | `input` 和 scrcpy 控制通道（文字经剪贴板粘贴） | `uitest uiInput`（手势、中文文字、按键） |
-| 按键 | Home、音量、锁屏 | Home、返回、音量、锁屏 | Home、返回、音量、电源 |
-| 实时画面 | ✅ | ✅ | 暂为截图 |
-| 状态 | 验收环境实测可用 | 验收环境实测可用（含实时画面） | 实验性 |
-
-纯血鸿蒙在电脑上**什么都不用装**：不需要 DevEco Studio，也不需要 `hdc`。连接前先退出本机的 `hdc` 或 DevEco Studio，让页面能占用手机的 USB 接口。支付、密码这类受系统保护的画面无法截图，网关会提示 agent 调用 `phone_request_human_takeover` 请人接手。
-
-要求：Chrome 或 Edge（Safari、Firefox 不支持 WebUSB）和能传数据的线。目前在 macOS 上开发和测试；Windows 上安卓装好厂商的 USB 调试驱动应该可用，iPhone 需要把苹果驱动换成 WinUSB，尚未验证。网关的运行与部署见 [browser-control/README.md](browser-control/README.md)，设计与线协议见 [docs/v2-browser-stack.md](docs/v2-browser-stack.md)。
-
-## 本机路线：phone-use
-
-配置保存在 `~/.config/phone-use`，数据保存在 `~/.local/share/phone-use`。旧 `iphone-control` 安装没有自动迁移，请先按[手动升级说明](CHANGELOG.zh-CN.md#unreleased)停用旧服务并移动配置/数据。
-
-本机路线分三层，核心是设备控制：
-
-| 层 | 做什么 | 要不要开控制台 |
+| | 浏览器路线 | 本机路线 |
 | --- | --- | --- |
-| **设备控制**（核心） | 常驻守护进程独占手机，提供 MCP 工具；断线、重启后自动恢复；AI 任务的暂停、接管和人工确认 | 不要 |
-| **接入** | 本机的 AI 客户端经 stdio 接入；别的机器经 HTTP MCP（`/mcp`）、`mcp --url` 接入 | 本机不要，远程要开控制台服务 |
-| **控制台**（可选） | 浏览器里看实时画面、直接操作、下达 AI 任务 | 就是它 |
+| 谁持有设备 | 使用 WebUSB 的 Chrome/Edge 标签页 | `phone-use` daemon |
+| 手机旁的电脑 | 支持 WebUSB 的浏览器，无需安装 Phone Use daemon | 安装了 `phone-use` 的 Linux 或 macOS |
+| AI 如何接入 | 网关的 Streamable HTTP MCP | 经本机 Unix socket 连接的 MCP stdio |
+| 设备传输 | 编译为 WASM 的浏览器 USB 协议栈，Android 配有 SDK 桥接 | 系统 usbmuxd、本地 ADB server、原生 USB HDC |
+| 连接持续条件 | 标签页保持打开，手机保持连接 | daemon 前台运行，或作为用户服务常驻 |
+| 适用场景 | 把浏览器旁的手机交给远程 agent | 常驻控制，以及本机 AI 客户端 |
 
-iPhone/iPad 的设备控制有两条路线，按 iOS 版本自动选：
+浏览器网关与本机 Viewer 是两个独立的服务。
+网关默认使用 **8787** 端口，`phone-use viewer` 默认使用 **8200**。
+Viewer 也能通过 HTTP MCP 提供本机 daemon 的能力，见[远程使用](website/guide/remote.md)。
 
-- **iOS 27 及以上：原生控制（默认）**。读界面用系统的无障碍服务，点按、滑动、按键走 HID，启动 App 走 CoreDevice。手机上什么都不装，不用 Apple ID、不用签名，几秒就绪。
-- **iOS 17–26：WebDriverAgent**。用免费 Apple ID 签名后装到手机上，7 天到期前自动重签。这条路线继续维护。
+## 架构
 
-> [!TIP]
-> **推荐用 iOS 27 及以上的设备**，或者把手机升级到 iOS 27：不用登录 Apple ID、不用签名，重启后也不用在手机上输「UI 自动化」的密码，更没有签名过期、证书被吊销、WebDriverAgent 卡死这类问题。
+```text
+Remote MCP client -> gateway -> browser session (WebUSB/WASM) --+
+Local MCP client -> phone-use mcp -> daemon (Unix socket) ------+
+Local Viewer / CLI ----------------> daemon ------------------+
+                                                              v
+                           ictl_protocol::Request / Response
+                                                              |
+                           ictl-execution-core (shared policy)
+                           ControlFence | selectors | wait
+                           evidence settle | scroll | text | gestures
+                                                              |
+                     +--------------------+-------------------+
+                     v                    v                   v
+iOS: native HID / accessibility     Android: ADB         HarmonyOS NEXT:
+     (iOS 27+) or WDA               + browser scrcpy     USB HDC
+```
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="website/public/architecture-zh-dark.svg">
-    <img src="website/public/architecture-zh-light.svg" alt="架构：AI 客户端经 stdio 调用 phone-use mcp，可选的控制台经 HTTPS 服务浏览器和远程 agent，两者都经 Unix socket 交给守护进程。守护进程是核心：经 USB 操作 iPhone 或 iPad，iOS 27 起用原生控制，iOS 17–26 用 WebDriverAgent，控制台关着也照常运行" width="900">
-  </picture>
-</p>
+网关负责鉴权、浏览器会话和远程任务路由；daemon 负责本机连接与设备生命周期。
+浏览器会话在 USB 设备所在的电脑上执行设备请求。
+三个平台都通过后端适配器使用 `ictl-execution-core`，由宿主提供传输、图像编解码和运行时服务。
+工具参数共用 `ictl-mcp` 中的契约。
 
-### 功能特性
+共享执行内核统一以下规则：
 
-<p align="center">
-  <img src="docs/images/features.zh-CN.svg" alt="设备控制（核心）：iOS 27 原生控制、18 个 MCP 工具、少走往返、无人值守、人工把关、诊断与通知。接入：本机接入、远程接入。控制台（可选）" width="900">
-</p>
+- **控制栅栏 ControlFence：** 用控制权租约与代次同时约束请求准入和实际发送输入的边界。
+  交接要等待执行器停止、触点释放；完成状态不确定时，需要先核对状态、重新观察，
+  才能继续输入。
+- **选择器与 wait：** 在取消、超时和设备、控制权、画面几何上下文的约束下，
+  处理元素匹配、出现或消失，以及观察是否仍然有效。
+- **settle 稳定检测：** 只对已有证据范围报告稳定，区分**元素树**与**像素**。
+  自动检测使用可用的低成本证据；请求完成或等待了一段时间，都不能证明界面稳定。
+  像素稳定也不能证明前台应用、焦点或目标身份正确。
+- **滚动：** 有界查找与收集比较相邻视口的重叠内容，并报告停止原因。
+  找到了某一行，与是否已向目标发送点击，是两件事。
+- **文字：** 输入和替换会检查焦点输入框，并在可读取时回读核对。
+  替换、提交受核验约束；受保护或无法读取的输入框会限制可提供的保证。
+- **手势：** 取消或出错后仍尝试抬手收尾；无法确认触点释放时阻止后续输入。
+  送达状态分为 `NotSent`、`Sent`、`Unknown`；**Unknown 不自动重放**。
 
-**设备控制（核心）**
+WDA 生命周期采用共享 supervisor：验证就绪状态、最多三次自动崩溃重启、
+有上限的重启延迟，以及 DDI 准备失败时独立的前置条件退避。
+DDI 重试不消耗 runner 的崩溃预算；人工重试需要携带当前代次。
 
-- **看屏幕、点屏幕**：截图（可放大某块区域）、点击、滑动、长按、输入文字（支持中文）、硬件按键
-- **按界面元素操作**：读元素树、按文字点击（自动避开悬浮栏、键盘挡住的部分）、启动和结束 App、打开链接、等某段文字出现
-- **省往返**：任何操作都可以等界面稳定后顺带返回操作后的样子，说明界面变没变，并提示页面是否还在加载、有没有弹窗挡着；`iphone_batch` 一次执行最多 20 步
-- **无人值守**：拔插、手机重启、连接中断后自动恢复，不开控制台也一直提供服务；WebDriverAgent 卡死会被重启，签名到期前自动重签
-- **人工把关**：AI 任务可以随时暂停、接管、停止；付款、删除、发消息之前要你确认，Agent 不能批准自己的任务
-- **多台设备**：接多台 iPhone / iPad、安卓、HarmonyOS NEXT，随时切换控制哪一台
-- **可选的自动解锁（仅 iPhone/iPad）**：每输一位都核对，密码错了只试一次就停用
-- **告警通知**：手机离线、重启后需要输密码、重签失败、守护进程异常重启时，经 Telegram 或 Bark 推送
-- **诊断**：`doctor` 从 USB 起逐层检查，每项失败都告诉你怎么修
+### Workspace 成员
 
-**接入**
+下表按根目录 [Cargo workspace](Cargo.toml) 的实际成员列出；vendor 依赖另计。
 
-- **本机**：Claude Code、Codex 或任何 MCP 客户端经 stdio 接入；`task run` 让任何 agent 平台在任务里运行，你能看到每一步
-- **远程**：控制台服务同一端口上有 HTTP MCP（`/mcp`），对局域网开放时走 HTTPS、要登录令牌（可以是只读的）；`mcp --url`、`task --url` 操作另一台机器上的手机
+| Workspace 成员 | 职责 |
+| --- | --- |
+| [`ictl-rt`](crates/ictl-rt/Cargo.toml) | 统一原生与浏览器的计时和任务调度。 |
+| [`ictl-execution-core`](crates/ictl-execution-core/Cargo.toml) | 共享执行策略、控制栅栏和 WDA 生命周期策略。 |
+| [`ictl-ax`](crates/ictl-ax/Cargo.toml) | iOS 27+ 原生无障碍协议和元素树。 |
+| [`ictl-ui`](crates/ictl-ui/Cargo.toml) | 解析、筛选并统一无障碍元素。 |
+| [`ictl-look`](crates/ictl-look/Cargo.toml) | 画面坐标、图像证据和界面观察辅助逻辑。 |
+| [`ictl-device`](crates/ictl-device/Cargo.toml) | Apple 设备发现、配对、隧道、DDI 和 HID。 |
+| [`ictl-ios`](crates/ictl-ios/Cargo.toml) | 对接原生及 WDA 后端，执行 iOS 请求。 |
+| [`ictl-wda`](crates/ictl-wda/Cargo.toml) | WebDriverAgent runner 与设备 HTTP 传输。 |
+| [`ictl-protocol`](crates/ictl-protocol/Cargo.toml) | 请求、响应、执行元数据与环境变量目录。 |
+| [`ictl-l10n`](crates/ictl-l10n/Cargo.toml) | 工具、CLI 和服务的中英文消息。 |
+| [`ictl-webinspector`](crates/ictl-webinspector/Cargo.toml) | iOS Web Inspector 目标发现与 JavaScript 执行。 |
+| [`ictl-sign`](crates/ictl-sign/Cargo.toml) | Apple 账号会话、描述文件和 WDA 签名。 |
+| [`ictl-unlock`](crates/ictl-unlock/Cargo.toml) | 按需启用的 iOS 密码解锁及出错停用。 |
+| [`ictl-daemon`](crates/ictl-daemon/Cargo.toml) | 本机设备持有、监控、任务与 Unix socket 服务。 |
+| [`ictl-mcp`](crates/ictl-mcp/Cargo.toml) | 工具目录、共享参数契约和 MCP 结果封装。 |
+| [`phone-use`](apps/phone-use/Cargo.toml) | 本机 CLI、daemon 入口、stdio MCP 与 Viewer。 |
+| [`ictl-gateway`](crates/ictl-gateway/Cargo.toml) | 浏览器会话、HTTP MCP 鉴权与任务路由。 |
+| [`ictl-web`](crates/ictl-web/Cargo.toml) | Rust/WASM 浏览器界面和设备传输适配。 |
+| [`ictl-hdc`](crates/ictl-hdc/Cargo.toml) | 原生与浏览器共用的鸿蒙 USB HDC 协议和执行器。 |
+| [`ictl-adb`](crates/ictl-adb/Cargo.toml) | 共享 Android 执行器与本地 ADB server 客户端。 |
+| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | 把本地 ADB 设备接为网关执行会话。 |
 
-**控制台（可选）**
+## 支持设备与平台要求
 
-- **iPhone/iPad 实时画面**：iOS 27 起直接用手机自己的视频（约每秒 60 帧），其他情况用 H.264；有弱网模式
-- **直接操作**：鼠标像手指一样点按、拖动；看不到的系统弹窗画在画面上，也能点
-- **下达任务**：把任务交给本机的 Claude Code 或 Codex，看着它做，随时接管
+| 设备 | 浏览器路线 | 本机路线 |
+| --- | --- | --- |
+| iPhone / iPad，iOS 17–26 | 信任与配对、开发者模式、Apple ID 及签名后的 WDA | 要求相同；Linux 需安装系统 `usbmuxd` |
+| iPhone / iPad，iOS 27+ | 原生 HID/无障碍控制，无需为原生控制登录 Apple ID 或签名 WDA | 要求相同；Linux 需安装系统 `usbmuxd` |
+| Android | Android 8+、shell v2、USB 调试，并接受浏览器的 RSA 授权 | 安装 platform-tools，启动本地 ADB server，接受 USB 调试授权 |
+| HarmonyOS NEXT / OpenHarmony | 开启 USB 调试并接受 HDC 授权 | 要求相同；内置 USB HDC，无需安装 `hdc` 或 DevEco Studio |
 
-### 各平台要求
+iOS 设备需解锁、信任电脑并开启开发者模式；开发者服务还需对应的开发者磁盘镜像（DDI）。
+签名和准备过程需要访问 Apple 服务。
+本机主机支持 Linux x86_64/aarch64，以及 macOS 11+ 的 Intel/Apple Silicon 电脑。
+Windows 不属于本机 daemon 的支持目标；浏览器 USB 驱动兼容性需要在主机上核实。
 
-需要能传数据的线，以及 Linux 主机或 Mac（macOS 11 及以上，Apple Silicon 或 Intel）。
+浏览器使用支持 WebUSB 的 Chrome 或 Edge，页面需在 HTTPS 或 localhost 上运行。
+在 USB 选择框和手机上授权。连接前释放其他 USB 占用：Android 的本地 ADB、Android Studio、scrcpy，
+以及鸿蒙的 `hdc`、DevEco Studio 或本机 daemon。本机 Android 路线可以共用 ADB server。
+使用 Android 调试接口的 HarmonyOS 2/3/4 设备应选择 Android 路线。
 
-- **iPhone / iPad：** iOS 17 起支持，推荐 iOS 27 及以上的原生控制，不用 Apple ID 和签名。需信任电脑、打开开发者模式；iOS 17–26 需免费 Apple ID 给 WebDriverAgent 签名。Linux 上需安装系统的 `usbmuxd`。
-- **安卓：** 安装 Android platform-tools（`adb`），运行 `adb start-server`，打开 USB 调试，并在手机上接受 RSA 授权提示。守护进程使用本地 ADB server，可与其他 adb 工具共存。
-- **HarmonyOS NEXT：** 电脑上什么都不用装，原生 USB HDC 不需要 `hdc` 或 DevEco Studio。打开 USB 调试，第一次在手机上点「允许 USB 调试」。本机路线有自己的密钥，与浏览器路线分开，保存在 `~/.local/share/phone-use/hdc`。Linux 的 Debian 包会安装 `70-phone-use-hdc.rules`；签名安装器会放好规则文件并打印需要提权执行的安装命令。从源码安装时，在仓库根目录执行一次，重载规则后重新插拔手机：
+Linux 上访问鸿蒙 USB 可能需要安装仓库中的 udev 规则，执行后重新插拔手机：
 
 ```bash
 sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
 sudo udevadm control --reload-rules
 ```
 
-**一台手机一个控制方：** 本机守护进程占用鸿蒙手机的 HDC 接口时，这台电脑上的浏览器路线、`hdc`、DevEco 都不能使用它。交给其他控制方前先停止守护进程（`phone-use service stop`，前台运行时按 Ctrl-C）；重新启动守护进程前先关闭其他连接。安卓则共用 ADB server。
+工具能否使用取决于后端能力。签名、自动解锁、应用安装/卸载、日志、崩溃报告和 Web Inspector
+仅支持 iOS。鸿蒙预览使用截图。
+Android 浏览器输入通过 scrcpy 剪贴板粘贴；本机非 ASCII 输入需要当前启用 ADBKeyBoard 输入法。
+密码框、受保护画面和不可访问的控件会限制观察能力。
+坐标以最近一次观察的截图几何信息为准；旋转后原坐标可能失效。
 
-### 选择设备
+## 快速开始
 
-`phone-use devices` 和 MCP 工具 `iphone_list_devices` 列出三个平台的设备。iPhone/iPad 仍用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`。用 `phone-use select android:<serial>`、`phone-use select harmony:<serial>` 或 `iphone_select_device` 切换。也可在 `~/.config/phone-use/env` 中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>`，然后重启服务来固定设备。各平台沿用这个变量名；固定后不能切换。
+### 浏览器路线
 
-签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App **仅支持 iPhone/iPad**。安卓和鸿蒙共用屏幕、输入和 App 操作的 `iphone_*` MCP 工具名。
+仓库中的 Compose 文件会构建网关、浏览器资源和签名资源。
+网关主机需安装 Docker 和 Compose；手机仍接在打开浏览器的电脑上。
 
-### 快速开始
+```bash
+cd browser-control
+cp .env.example .env
+# 编辑 .env，把 CONTROL_ACCESS_TOKEN 换成自己的长随机令牌。
+docker compose up --build -d
+```
 
-**从本仓库编译本机命令**（需 Rust 1.89+ 和 C 编译器；iPhone/iPad 在 Linux 上还需安装系统的 usbmuxd）：
+1. 打开 `http://127.0.0.1:8787`，输入令牌，选择设备平台。
+2. 连接 USB，允许浏览器和设备访问，按提示完成 iOS 配对、开发者模式或签名。
+3. 保持页面打开，按下表配置 MCP 客户端的地址和鉴权。
+
+| 端点 | 鉴权 | 范围 |
+| --- | --- | --- |
+| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | 已连接会话池；可用 `iphone_select_device` 切换会话 |
+| `/api/sessions/{id}/mcp` | `Authorization: Bearer <session token>` | 固定一个会话，不能切设备；会话结束后令牌失效 |
+
+只想开放一台设备时，使用页面提供的会话端点与令牌。
+在 Claude Code、Codex 或其他支持 HTTP 的客户端中，配置 **Streamable HTTP**、完整 URL
+和对应的 Bearer 请求头。所有客户端使用同一协议与权限规则。
+页面针对某个客户端提供的复制按钮只是配置辅助。
+
+从其他电脑访问时，用同一个 HTTPS origin 提供页面、API 和 WebSocket，
+并把 `PUBLIC_BASE_URL`、`ALLOWED_ORIGINS` 配成实际地址。Compose 默认只绑定本机回环地址。
+手动控制和外部 MCP 不依赖模型后端；页面自身的 AI 任务支持 `LLM_BACKEND=cc`、`codex`
+或 `openai`，需要另行配置对应桥接或模型服务。
+详见[浏览器配置](browser-control/README.md)和[部署说明](deploy/README.md)。
+
+开发前端需要仓库固定的 [Rust 工具链](rust-toolchain.toml)、Node 22.13+，
+以及 wasm-bindgen CLI 0.2.130。在仓库根目录执行：
+
+```bash
+cargo install wasm-bindgen-cli --version 0.2.130 --locked
+cd browser-control
+npm ci
+npm run build
+npm start
+```
+
+启动前同样按上文创建 `.env`。`npm start` 通过 Cargo 运行 Rust 二进制 `iphone-control-gateway`。
+`npm run web:dev` 可在 5173 端口启动开发前端。
+
+### 本机路线
+
+在仓库根目录用 Rust 和 C 编译器安装。workspace 的最低 Rust 版本是 1.89；
+当前检出的开发工具链由 `rust-toolchain.toml` 固定。
 
 ```bash
 cargo install --path apps/phone-use --locked
 ```
 
-本仓库目前不发布 Release，详见[从源码编译](website/deploy/source.md)。
+根目录 `install.sh` 只打印安装指引，不会下载安装。
+发布者可以用 [packaging](packaging/release.py) 制作发行包；使用实际提供 `phone-use` 的发行版。
+原生构建依赖见[源码编译指南](website/deploy/source.md)。
 
-**iPhone/iPad：首次设置引导**
-
-用数据线接好手机，运行：
+**iPhone/iPad** 接线并解锁后，运行交互引导：
 
 ```bash
-phone-use
+phone-use setup
 ```
 
-第一次运行时，它在终端里一步步带你完成设置：语言、代理、后台服务、配对、开发者模式（iOS 26 及以下还有 Apple ID、签名并安装 WebDriverAgent），可选的自动解锁和通知，最后注册到 Claude Code 和 Codex。按提示在手机上操作即可。做过的步骤会跳过；设置好以后再运行 `phone-use` 只显示状态。
-
-然后打开一个新的 Claude Code 或 Codex 会话，试着说：「打开时钟，切到秒表并启动」。到这里设备控制就完整可用了，控制台不是必需的。想在浏览器里看着手机，可以运行 `phone-use viewer` 打开浏览器里的控制台（http://127.0.0.1:8200，用 `phone-use viewer token` 打印的链接登录），在实时画面上直接操作，或把任务交给本机的 Claude Code 或 Codex；局域网和别的机器也能用，见[控制台与远程使用](website/guide/remote.md)。
-
-更多：[分步指南](website/guide/getting-started.md) · [从源码编译](website/deploy/source.md) · [macOS 指南](website/deploy/macos.md) · [其他 MCP 客户端](website/guide/mcp-clients.md)
-
-**安卓 / HarmonyOS NEXT：直接启动守护进程**
-
-设备设置引导目前仅适用于 iPhone/iPad。安卓和鸿蒙按上面的要求接好手机后，运行：
+引导处理服务安装、配对、开发者模式，以及使用 WDA 时的 Apple 登录与签名。
+**Android** 先安装 platform-tools，运行 `adb start-server`。
+**Android 或鸿蒙** 接线、接受调试授权后运行：
 
 ```bash
-phone-use service install   # 安装并启动后台服务；或在另一个终端运行 phone-use daemon
+phone-use service install
 phone-use devices
-phone-use select android:<serial>   # 鸿蒙用 harmony:<serial>；替换为实际 ID
-phone-use mcp-config        # 打印 MCP 注册命令，按输出注册到 AI 客户端
+phone-use select android:SERIAL
+# 鸿蒙改用 devices 列出的 harmony:SERIAL。
 ```
 
-用 `phone-use status`、`phone-use doctor` 检查设备状态。
+设备设置向导只处理 iOS。不安装服务时，可用 `phone-use daemon` 在前台运行。
+macOS 用户服务使用 launchd，Linux 使用 systemd。执行操作前检查设备是否就绪：
 
-### MCP 工具
+```bash
+phone-use status
+phone-use doctor
+phone-use mcp-config
+```
 
-| 工具 | 作用 |
+为任一客户端注册本机 stdio MCP；程序和 socket 路径换成上述输出中的实际值：
+
+```bash
+claude mcp add iphone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+codex mcp add iphone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+```
+
+其他客户端使用相同的程序和参数。采用 JSON 格式的客户端可配置为：
+
+```json
+{
+  "mcpServers": {
+    "iphone": {
+      "command": "/absolute/path/phone-use",
+      "args": ["--socket", "/actual/ctl.sock", "mcp", "--local"]
+    }
+  }
+}
+```
+
+引导能为已安装的 Claude Code 和 Codex 注册 MCP；`mcp-config` 目前打印的是 Claude Code 命令。
+其中的程序和 socket 路径适用于其他客户端。注册后开启新的客户端会话，
+可以先让 AI 列设备、读屏幕，再打开应用并核对结果。
+
+### 配置与本机 Viewer
+
+配置文件为 `~/.config/phone-use/env`，修改后执行 `phone-use service restart`。
+普通用户数据默认在 `~/.local/share/phone-use`，root 默认在 `/var/lib/phone-use`。
+隔离设备或服务时可指定 `--data-dir`、`--socket` 或 `--instance`。
+`PHONE_USE_LANG=en` 或 `zh` 控制消息语言。完整环境变量目录见
+[`env.rs`](crates/ictl-protocol/src/env.rs)，用法见[配置](website/guide/configuration.md)。
+
+```bash
+phone-use viewer
+# 在另一个终端打印登录链接和令牌：
+phone-use viewer token
+```
+
+Viewer 在 `http://127.0.0.1:8200` 提供控制台和 `/mcp`，本机访问也要令牌鉴权。
+`viewer --lan` 通过 HTTPS 开放局域网访问。另一台机器上的 stdio 客户端可用
+`phone-use mcp --url https://HOST:8200` 转接 Viewer；设置 `PHONE_USE_VIEWER_TOKEN`，
+使用自签证书时加 `--ca cert.pem`。这个桥接命令连接的是 Viewer。
+
+## MCP 工具一览
+
+下表按 `crates/ictl-mcp/src/schema.rs` 中的工具名生成，并加入任务确认和人工接管条目；
+远程禁用项取自 `contract.rs`。三个平台共用 `iphone_*` 前缀。
+远程列指**浏览器网关** MCP。本机开发者工具需 `PHONE_USE_DEV_TOOLS=1` 且连接 iOS 设备；
+`iphone_confirm` 只在本机任务调用中列出。
+
+| 工具 | 用途 | 本机 stdio | 网关远程 MCP |
+| --- | --- | --- | --- |
+| `iphone_status` | 查看设备就绪状态和当前控制方式。 | 是 | 是 |
+| `iphone_screenshot` | 截取全屏或放大指定区域。 | 是 | 是 |
+| `iphone_list_elements` | 读取可见界面元素及其位置。 | 是 | 是 |
+| `iphone_scroll_collect` | 边滚动边收集文字，可在找到指定内容时停止。 | 是 | 是 |
+| `iphone_tap` | 按截图坐标点击，支持连续多次点击。 | 是 | 是 |
+| `iphone_tap_element` | 按选择器查找并点击元素，可滚动查找。 | 是 | 是 |
+| `iphone_long_press` | 在指定坐标长按。 | 是 | 是 |
+| `iphone_swipe` | 在两个坐标之间滑动或拖动。 | 是 | 是 |
+| `iphone_type_text` | 输入或替换当前输入框的文字，可选择提交。 | 是 | 是 |
+| `iphone_press_button` | 按主屏幕、返回、音量或锁屏键，以平台能力为准。 | 是 | 是 |
+| `iphone_list_apps` | 列出已安装应用及其标识。 | 是 | 是 |
+| `iphone_launch_app` | 按应用标识启动应用。 | 是 | 是 |
+| `iphone_terminate_app` | 按应用标识结束应用。 | 是 | 是 |
+| `iphone_open_url` | 在设备上打开链接。 | 是 | 是 |
+| `iphone_wait_for` | 等待匹配的文字出现或消失。 | 是 | 是 |
+| `iphone_list_devices` | 列出本机设备或网关会话。 | 是 | 是 |
+| `iphone_select_device` | 选择后续调用操作的设备。 | 是 | 仅 `/mcp` |
+| `iphone_batch` | 预检后依次执行最多 20 步，失败即停止。 | 是 | 是 |
+| `iphone_app_logs` | 读取 iOS 应用或设备日志。 | 开发者工具 | 禁用 |
+| `iphone_crash_reports` | 列出或读取 iOS 崩溃报告。 | 开发者工具 | 禁用 |
+| `iphone_install_app` | 将本机 IPA 安装到 iOS 设备。 | 开发者工具 | 禁用 |
+| `iphone_uninstall_app` | 卸载 iOS 应用。 | 开发者工具 | 禁用 |
+| `iphone_web_targets` | 列出 iOS 上可检查的网页和 WebView。 | 开发者工具 | 禁用 |
+| `iphone_web_eval` | 在可检查的 iOS 网页中执行 JavaScript。 | 开发者工具 | 禁用 |
+| `iphone_confirm` | 在本机任务中等待用户批准敏感操作。 | 仅任务内 | 禁用 |
+| `phone_request_human_takeover` | 请求人工接管网关会话，交回后继续。 | 不提供 | 是 |
+
+目标有可访问文字时，优先使用 `iphone_list_elements` 的结果构造选择器。
+`iphone_tap_element` 支持 `text`、`kind`、`id`、`match` 及可选的 `scroll`、`max_scrolls`；
+`iphone_wait_for` 用 `state=appeared|disappeared` 选择等待出现或消失。
+动作工具可用 `then=screenshot|elements|none` 和 `then_settle` 请求后续观察。
+`iphone_type_text` 用 `replace=true` 替换全文，用 `submit=true` 按回车。
+完整参数及边界以当前公布的 schema 为准，另见[工具说明](docs/tools.md)。
+
+## 常用命令
+
+下表列出公开 CLI 操作；参数细节用 `phone-use <command> --help` 查看。
+
+| 命令 | 用途 |
 | --- | --- |
-| `iphone_status` | 连接状态、是否锁屏、前台 App、屏幕尺寸 |
-| `iphone_screenshot` | 截图（单位为点）；给出 `x/y/width/height` 时放大这块区域 |
-| `iphone_list_elements` | 带文字的元素和中心点坐标；可按文字或类型筛选 |
-| `iphone_tap` / `iphone_tap_element` | 按坐标或按元素文字点击 |
-| `iphone_swipe` / `iphone_long_press` | 滑动（列表停稳后返回）、长按 |
-| `iphone_type_text` | 在当前输入框输入文字；输完读回核对，丢字会补上 |
-| `iphone_press_button` | `home`、`volume_up`、`volume_down`、`lock` |
-| `iphone_list_apps` / `iphone_launch_app` / `iphone_terminate_app` | 管理 App：iPhone/iPad 用名字或 Bundle ID；安卓/鸿蒙用包名 |
-| `iphone_open_url` | 打开链接或 URL Scheme |
-| `iphone_wait_for` | 等某段文字出现（或用 `state: "disappeared"` 等它消失），代替反复截图 |
-| `iphone_scroll_collect` | 一次调用里滑过一个列表、收集各行文字，或滑到某段文字出现为止 |
-| `iphone_batch` | 一次执行最多 20 步，出错就停 |
-| `iphone_list_devices` | 列出 USB 上接着的 iPhone/iPad、安卓、HarmonyOS NEXT，标出正在控制哪台 |
-| `iphone_select_device` | 改为控制另一台，或改回自动选 |
+| `phone-use` / `setup [--reconfigure]` | 首次引导或显示状态；重新设置指定项目 |
+| `daemon` / `mcp [--local]` | 启动设备 daemon / 本机 stdio MCP |
+| `mcp-config` | 打印注册所需的程序和 socket 信息 |
+| `status [--all]` / `doctor` | 查看当前或全部实例，执行诊断 |
+| `devices` / `select <device>` | 列设备；按 ID、名称或 `auto` 选择 |
+| `service install\|uninstall\|start\|stop\|restart\|status` | 管理 daemon 用户服务 |
+| `instance add <name> --device <ID>` / `instance list` / `instance remove <name>` | 为设备管理独立的命名实例 |
+| `viewer [--port 8200] [--lan]` / `viewer token` | 运行本机控制台，查看登录信息 |
+| `viewer token add\|list\|show\|remove` | 管理命名令牌；`add` 可加 `--read-only` |
+| `service viewer install\|uninstall\|start\|stop\|restart` | 管理 Viewer 服务 |
+| `task run -- <command>` / `task list` / `task events <id>` | 启动外部 agent 任务，查询任务与事件 |
+| `task pause\|resume\|takeover\|handback\|stop <id>` | 控制任务状态 |
+| `task approve\|reject <id>` / `task finish` | 处理确认请求，报告任务结束 |
+| `login [email]` / `sign` / `resign [--force]` | Apple 账号与 WDA 签名 |
+| `wda-retry --generation <n>` | 对当前代次的 WDA 发起人工重试 |
+| `reconcile --generation <n> --executor-stopped --contact-released` | 确认执行器已停、触点已释放，之后仍需新观察 |
+| `passcode set\|clear` / `unlock-reset [--device <UDID>]` | 设置或重新启用 iOS 自动解锁 |
+| `wda-bridge [--port 8100]` | 显式向本机回环地址开放 WDA |
+| `notify-test [event]` | 测试已配置的通知 |
+| `update` / `update check [--json]` | 检查或安装当前安装方式支持的更新 |
+| `update apply\|unpin\|recover` / `update policy <policy>` | 管理验证后的更新、版本固定与更新策略 |
+| `completions <bash\|zsh\|fish>` | 输出 shell 补全脚本 |
 
-设 `PHONE_USE_DEV_TOOLS=1` 增加 6 个仅限 iPhone/iPad 的[开发者工具](docs/tools.md#developer-tools-opt-in)（英文）：日志、崩溃报告、安装和卸载 App，以及 Web Inspector 的两个工具（列出网页、在网页里执行 JavaScript）。默认关闭，开启前先看[安全说明](SECURITY.md#developer-tools)（英文）。
+## 如何理解可靠性结果
 
-操作类工具可以带 `then: "elements" | "screenshot"`，顺带返回操作后的界面。截图的像素就是点击坐标，agent 看到哪里就能点哪里。游戏、地图、视频自己绘制界面，没有元素树，只能看截图按坐标操作。完整参数见 [docs/tools.md](docs/tools.md)（英文）。
+调用方应读取 MCP `structuredContent`，包括 `operationId`、`trace`，无需解析中英文提示文字。
+字段按实际情况提供；没有证据不能视为成功。
 
-工具说明和结果、命令行输出、日志默认是简体中文；设 `PHONE_USE_LANG=en` 改成英文（见[配置](website/guide/configuration.md)）。
-
-### 常用命令
-
-| 命令 | 作用 |
+| 字段 | 含义与调用方处理方式 |
 | --- | --- |
-| （不带命令） | 第一次是设置引导；设置好以后显示状态（后台服务没在运行时先启动它） |
-| `setup [--reconfigure]` | 重新走一遍设置引导；`--reconfigure` 只改其中一项（语言、代理、后台服务、Apple ID、手机、自动解锁、通知、注册 MCP） |
-| `service install\|uninstall\|start\|stop\|restart\|status` | 后台服务（macOS 是 launchd，Linux 是 systemd 用户服务） |
-| `daemon` | 常驻守护进程；由后台服务运行，也可以手动启动 |
-| `mcp [--url <控制台>]` | MCP 服务，由 AI 客户端拉起；加 `--url` 时转接到另一台机器的控制台 |
-| `status` | 守护进程状态、描述文件还剩多久、最近日志 |
-| `doctor` | 逐层诊断，每项失败都给出修复办法 |
-| `login` | Apple ID 会话失效时重新登录（只有用 WebDriverAgent 的设备需要） |
-| `sign` | 立即签名并安装 WebDriverAgent（同上） |
-| `resign [--force]` | 快过期才重签 WebDriverAgent（或立即重签）（同上） |
-| `passcode set\|clear` | 开启或关闭一台 iPhone/iPad 的自动解锁（密码按设备分开存） |
-| `unlock-reset` | 自动解锁被停用后恢复（仅 iPhone/iPad） |
-| `devices` / `select <UDID\|设备名\|auto>` | 列出接着的设备 / 切换控制哪一台 |
-| `notify-test [事件]` | 发送测试通知 |
-| `mcp-config` | 打印注册 MCP 的命令 |
-| `wda-bridge [--port]` | 把 WebDriverAgent 桥接到 127.0.0.1 给别的工具用，用完就停（只用于 WebDriverAgent 设备） |
-| `viewer [--port] [--lan]` | 控制台页面，地址 127.0.0.1:8200，要登录（`viewer token` 显示令牌和登录链接，可以加只读令牌）：实时画面可直接点击、滑动、输入，设备面板，还能把任务交给本机的 Claude Code 或 Codex 执行。`--lan` 对局域网开放（HTTPS），同一个端口上还有 MCP over HTTP（`/mcp`） |
-| `task run [--url <控制台>] -- <命令>` | 给别的 agent 平台用的 AI 任务；`--url` 时手机在另一台机器上。`task list`、`pause`、`approve` 等查看和控制任务 |
-| `viewer token [add <名字> [--read-only]\|list\|show <名字>\|remove <名字>]` | 控制台的登录令牌：显示 owner 的令牌，或者加有名字的、只读的令牌 |
-| `service viewer install\|uninstall\|start\|stop\|restart` | 把控制台装成单独的后台服务 |
-| `update [check\|apply\|policy\|unpin\|recover]` | 不带子命令：检查并安装更新；也可以分步做；`unpin` 解除安装时固定的版本（不会因此打开自动更新），`recover` 把中断的替换做完或退回 |
-| `completions <shell>` | 生成 Bash、Zsh 或 Fish 的补全脚本 |
+| `delivery=not_sent` | 主操作未送出输入；只读调用也使用此值。仍需检查已报告的副作用，解决原因后再决定是否重试。 |
+| `delivery=sent` | 输入已送达，不代表界面或业务目标已完成，需要检查结果。 |
+| `delivery=unknown` | 无法确定送达状态。不要自动重放，应先观察并核对执行状态。 |
+| `readback.screen`、`readback.settle` | `ok`、`failed`、`not_requested` 表示后续读取状态；读取失败不会撤销已输入的内容。 |
+| `readback.field` | 有核验结果时，以 `verified`、`unverified`、`failed` 表示输入框回读情况。 |
+| `settle`、`readback.settle_evidence` | `status` 为 `stable`、`unverified`、`timed_out`；已知时 `scope` 为 `tree` 或 `pixels`，同时检查 `reason`、`samples`。 |
+| `error.code`、`error.stage` | 机器可读的错误及发生阶段，结合 delivery 决定恢复动作。 |
 
-全部命令和参数见[命令行](website/guide/cli.md)。
+`readback.settle=ok` 只说明稳定检测请求返回了结果，仍要检查证据中的状态。
+仅有像素稳定，不能确认输入框、应用身份或提交成功。
+超时或回读失败后，应单独读屏，再决定是否需要继续输入。
+批量操作出错后会停止后续步骤，已经执行的步骤不会回滚。
 
-运行 `phone-use update` 检查最新稳定版。有新版时，受管服务安装签名更新，Homebrew 安装通过原来的 tap 升级，Debian 软件包通过 apt 升级。版本已是最新时会直接提示。源码安装请按[源码升级说明](website/deploy/source.md#升级)操作。
+## 文档索引
 
-只想检查版本，可打开 Viewer 的「关于与更新」，或运行 `phone-use update check --json`。受管服务可用 `phone-use update policy auto-patch` 开启空闲时自动安装签名补丁，用 `phone-use update policy notify` 改回只检查。升级前请阅读[更新日志](CHANGELOG.zh-CN.md)。
-
-源码安装用 `phone-use service uninstall` 和 `cargo uninstall phone-use` 卸载，数据保留。设置在 `~/.config/phone-use/env`，由设置引导写好；手改后运行 `phone-use service restart`，见[配置说明](website/guide/configuration.md)。所有状态都在 `~/.local/share/phone-use`：Apple ID 会话和签名私钥、本机 HDC 密钥，开启自动解锁时还有锁屏密码。**要备份，不要提交或分享。**
-
-## 文档
-
-| | |
+| 主题 | 文件 |
 | --- | --- |
-| 入门 | [什么是 Phone Use](website/guide/what-is-phone-use.md) · [限制](website/guide/what-is-phone-use.md#限制) · [快速开始](website/guide/getting-started.md) · [接入 AI 客户端](website/guide/mcp-clients.md) · [工具一览](website/guide/tools.md) |
-| 使用 | [配置](website/guide/configuration.md) · [命令行](website/guide/cli.md) · [多台设备](website/guide/multi-device.md) · [通知](website/guide/notifications.md) · [自动解锁](website/guide/auto-unlock.md) · [控制台与远程使用](website/guide/remote.md) |
-| 安装 | [安装](website/guide/getting-started.md#install) · [从源码编译](website/deploy/source.md) · [macOS](website/deploy/macos.md) · [数据与备份](website/deploy/backup.md) |
-| 问题 | [常见问题](website/troubleshoot/faq.md) · [排错（英文）](docs/troubleshooting.md) · [Issues](https://github.com/trash-boy/phone-use/issues) |
-| 安全 | [安全与隐私](website/guide/security.md) · [SECURITY.md](SECURITY.md)：存了什么、谁能访问、怎么报告漏洞 |
-| 开发 | [贡献指南](CONTRIBUTING.md) · [架构](docs/architecture.md) · [关键取舍](docs/decisions.md) · [更新日志](CHANGELOG.zh-CN.md) |
-| 许可证 | [THIRD_PARTY.md](THIRD_PARTY.md)：vendor 组件、版本和许可证 |
+| 入门与客户端 | [快速开始](website/guide/getting-started.md) · [MCP 客户端](website/guide/mcp-clients.md) |
+| 日常使用 | [CLI](website/guide/cli.md) · [配置](website/guide/configuration.md) · [远程与 Viewer](website/guide/remote.md) |
+| 设备与任务 | [多设备](website/guide/multi-device.md) · [命名实例](website/guide/instances.md) · [任务控制](docs/task-control.md) |
+| 可选服务 | [自动解锁](website/guide/auto-unlock.md) · [通知](website/guide/notifications.md) |
+| 内部设计 | [架构](docs/architecture.md) · [浏览器协议栈](docs/v2-browser-stack.md) · [执行内核设计与迁移记录](docs/design/execution-core.md) |
+| 构建与部署 | [源码编译](website/deploy/source.md) · [浏览器开发](browser-control/README.md) · [部署](deploy/README.md) |
+| 排错与安全 | [故障排查](docs/troubleshooting.md) · [安全说明](SECURITY.md) |
+| 变更与许可 | [更新记录](CHANGELOG.zh-CN.md) · [第三方声明](THIRD_PARTY.md) · [许可细节](docs/licensing.md) |
 
-> [!WARNING]
-> 这个工具能完全控制你的手机，agent 可能点到付款、删除、发送这类按钮，请在 MCP 客户端里保持工具调用确认。本项目与 Apple 无关；只在你自己的设备和账号上使用。开启自动解锁前请先读 [SECURITY.md](SECURITY.md)。
+设计与迁移记录包含历史基线；当前行为以源码和工具 schema 为准。
+部分内部文档目前仅提供中文。
 
-## 参与贡献
+## 贡献
 
-欢迎通过 [Issues](https://github.com/trash-boy/phone-use/issues) 反馈问题、提交 Pull Request，详见[贡献指南](CONTRIBUTING.md)。
+开发与验证方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+提交 [issue](https://github.com/trash-boy/phone-use/issues) 时，请附可复现步骤和设备、平台信息。
 
-## License
+## 许可证与致谢
 
-[MIT](LICENSE)。Phone Use 基于 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）；第三方组件见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+Phone Use 采用 [MIT 许可证](LICENSE)，源自
+[Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
+项目使用了 [idevice](https://github.com/jkcoxson/idevice)、
+[Impactor](https://github.com/claration/impactor)、
+[WebDriverAgent](https://github.com/appium/WebDriverAgent)、
+[Tango ADB](https://github.com/yume-chan/ya-webadb) 和
+[scrcpy](https://github.com/Genymobile/scrcpy)。
+各组件许可证与声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
