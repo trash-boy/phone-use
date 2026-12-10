@@ -4,7 +4,7 @@
 //! One device is one session: `POST /api/sessions` (the gateway's access token) gives a relay URL and a session
 //! token; the WebSocket opened with them carries the relay's frames ([`ictl_protocol::relay`]). The node says hello
 //! (the device), then answers each request (an `ictl_protocol::Request`) with a result (an `ictl_protocol::Response`),
-//! one at a time; a cancel signals and awaits opted-in core input cleanup; legacy and queued requests may be dropped. When the socket closes the gateway ends the session: staying
+//! one at a time; a cancel signals and awaits core input cleanup; queued requests may be dropped. When the socket closes the gateway ends the session: staying
 //! connected means a new session ([`Node::serve`] again).
 
 use std::collections::VecDeque;
@@ -55,9 +55,6 @@ impl AndroidDevice {
 }
 
 impl<S: ictl_adb::Shell, I: ictl_adb::Images> AndroidDevice<S, I> {
-    pub fn execution_core_enabled(&self) -> bool {
-        self.executor.execution_core_enabled()
-    }
     pub fn new(serial: &str, model: &str, shell: S, images: I) -> Self {
         Self { executor: ictl_adb::AndroidExecutor::new(serial, shell, images), model: model.to_owned() }
     }

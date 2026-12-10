@@ -6,7 +6,6 @@ use ictl_execution_core::{
         DeviceBackend, Knowledge, NodeKey, ObservationStamp, SensitiveValue, Snapshot, SnapshotQuality,
         UiNode as CoreNode,
     },
-    selector::{MatchPurpose, rank_matches},
     wait::{WaitEvidence, wait_for},
 };
 
@@ -59,7 +58,7 @@ pub(super) fn mapped(nodes: &[UiNode], stamp: ObservationStamp, captured_at: Dur
     }
 }
 
-/// The legacy visible-node parser is intentionally forgiving. Absence needs stricter raw evidence.
+/// The visible-node parser is intentionally forgiving. Absence needs stricter raw evidence.
 pub(super) fn raw_evidence(xml: &str) -> (usize, SnapshotQuality) {
     use quick_xml::{Reader, events::Event};
     let mut reader = Reader::from_str(xml);
@@ -112,16 +111,6 @@ pub(super) fn raw_evidence(xml: &str) -> (usize, SnapshotQuality) {
     )
 }
 
-pub(super) fn matching_nodes<'a>(
-    nodes: &'a [UiNode],
-    wanted: &str,
-    selector: &ElementSelector,
-) -> Result<(Vec<&'a UiNode>, bool)> {
-    let tree = mapped(nodes, ObservationStamp::default(), Duration::ZERO);
-    let found = rank_matches(&tree, wanted, selector, MatchPurpose::Tap)?;
-    Ok((found.indices.iter().map(|i| &nodes[*i]).collect(), found.fallback))
-}
-
 struct AndroidBackend<'a, S, I> {
     executor: &'a mut AndroidExecutor<S, I>,
     nodes: Vec<UiNode>,
@@ -160,7 +149,7 @@ impl<S: Shell, I: Images> DeviceBackend for AndroidBackend<'_, S, I> {
                 },
                 cx.now(),
             );
-            // The legacy parser filters invisible/occluded/invalid bounds and caps visible nodes at 5000.
+            // The visible-node parser filters invisible/occluded/invalid bounds and caps visible nodes at 5000.
             // Preserve raw evidence separately; truncated or malformed projections cannot prove absence.
             (tree.raw_node_count, tree.quality) = raw_evidence(&xml);
             // Multi-window occlusion filtering cannot rule out a full-screen overlay yet.

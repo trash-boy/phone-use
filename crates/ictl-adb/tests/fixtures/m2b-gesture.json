@@ -1,6 +1,6 @@
 [
   {
-    "name": "initial exact parity",
+    "name": "initial exact match",
     "request": {
       "op": "tap_element",
       "text": "Target",
@@ -13,8 +13,7 @@
       "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>"
     ],
     "tap": "input tap 120 550",
-    "scrolls": 0,
-    "parity": true
+    "scrolls": 0
   },
   {
     "name": "contains stops immediately",
@@ -34,8 +33,7 @@
       "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
     ],
     "tap": "input tap 120 350",
-    "scrolls": 0,
-    "parity": true
+    "scrolls": 0
   },
   {
     "name": "snap must settle before click",
@@ -60,7 +58,6 @@
       "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,500][220,600]\"/></node></hierarchy>"
     ],
     "tap": "input tap 120 550",
-    "legacyTap": "input tap 120 950",
     "scrolls": 1
   },
   {
@@ -226,8 +223,7 @@
       "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node text=\"Target extra\" resource-id=\"com.example:id/row0\" class=\"android.widget.Button\" enabled=\"true\" bounds=\"[20,300][220,400]\"/></node></hierarchy>"
     ],
     "scrolls": 0,
-    "miss": true,
-    "parity": true
+    "miss": true
   },
   {
     "name": "auto prefers exact over initial contains",

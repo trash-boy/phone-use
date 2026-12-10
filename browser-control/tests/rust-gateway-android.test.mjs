@@ -22,6 +22,11 @@ function canvas(t, base64) {
   t.after(() => { globalThis.OffscreenCanvas = previous; });
 }
 
+function inputLayout(label, text) {
+  const value = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
+  return `<hierarchy rotation="0"><node class="android.widget.FrameLayout" package="com.example" bounds="[0,0][1080,2400]"><node class="android.widget.TextView" text="${label}" enabled="true" bounds="[0,0][100,100]"/><node class="android.widget.EditText" focused="true" password="false" package="com.example" resource-id="com.example:id/input" text="${value}" enabled="true" focusable="true" bounds="[100,200][980,320]"/></node></hierarchy>`;
+}
+
 contract('Android uses browser ADB RPC with session isolation, compressed observations, deduplication and disconnect cleanup', async t => {
   const { AndroidRelay } = await import('../web/android/relay.mjs');
   const { AndroidCommands } = await import('../web/android/core.mjs');
@@ -31,9 +36,15 @@ contract('Android uses browser ADB RPC with session isolation, compressed observ
   assert.equal(s.deviceId,'android:R5C_ABC-123'); assert.match(s.relayUrl,/\/device\/ws\?/);
   const duplicate = await app.api('/api/sessions',token,{device:android}); assert.equal(duplicate.status,409);
   const calls=[];canvas(t,'anBlZw==');
+  let input='';
   const commands = new AndroidCommands({deviceId:s.deviceId,video:video(),
-    shell:async command=>{calls.push(command);if(command.startsWith('uiautomator'))return '<hierarchy><node text="设置" enabled="true" bounds="[0,0][100,100]"/></hierarchy>';return '';},
-    controller:{setClipboard:async value=>calls.push(value.content)},
+    shell:async command=>{
+      calls.push(command);
+      if(command.startsWith('dumpsys window'))return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+      if(command.startsWith('uiautomator'))return inputLayout('设置',input);
+      return '';
+    },
+    controller:{setClipboard:async value=>{calls.push(value.content);input+=value.content;}},
   });
   const ws = new WebSocket(s.relayUrl,{origin});
   const relay = new AndroidRelay(ws,s.deviceId,(request,signal)=>commands.execute(request,signal));
@@ -77,9 +88,15 @@ contract('Android AI tasks observe the Android device and require confirmation b
   const selected={platform:'android',serialNumber:'AI_TEST',vendorId:1256,productId:1234};
   const s=await app.session({device:selected});
   const typed=[],keys=[],captures={n:0};canvas(t,fixtureImageBase64);
+  let input='';
   const commands=new AndroidCommands({deviceId:s.deviceId,video:video(captures),
-    controller:{setClipboard:async message=>typed.push(message.content)},
-    shell:async command=>{if(command.startsWith('input keyevent')) keys.push(command);return '<hierarchy><node text="结果" bounds="[0,0][100,100]"/></hierarchy>';},
+    controller:{setClipboard:async message=>{typed.push(message.content);input+=message.content;}},
+    shell:async command=>{
+      if(command.startsWith('dumpsys window'))return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+      if(command.startsWith('uiautomator'))return inputLayout('结果',input);
+      if(command.startsWith('input keyevent'))keys.push(command);
+      return '';
+    },
   });
   const ws=new WebSocket(s.relayUrl,{origin});
   const relay=new AndroidRelay(ws,s.deviceId,(request,signal)=>commands.execute(request,signal));

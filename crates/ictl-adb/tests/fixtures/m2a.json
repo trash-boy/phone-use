@@ -8,8 +8,7 @@
       "index": 0
     },
     "kind": "text",
-    "tap": "input tap 50 250",
-    "parity": true
+    "tap": "input tap 50 250"
   },
   {
     "name": "exact-index-miss",
@@ -20,8 +19,7 @@
       "index": 1
     },
     "kind": "text",
-    "tap": null,
-    "parity": true
+    "tap": null
   },
   {
     "name": "kind-id-alias",
@@ -36,8 +34,7 @@
       "index": 0
     },
     "kind": "text",
-    "tap": "input tap 50 50",
-    "parity": true
+    "tap": "input tap 50 50"
   },
   {
     "name": "wait-editable-exact-excluded",
@@ -49,8 +46,7 @@
     },
     "kind": "text",
     "text": "Saved result",
-    "tap": null,
-    "parity": true
+    "tap": null
   },
   {
     "name": "wait-editable-only",
@@ -61,8 +57,7 @@
       "timeout_ms": 1
     },
     "kind": "error",
-    "tap": null,
-    "parity": true
+    "tap": null
   },
   {
     "name": "wait-disappeared",
@@ -73,8 +68,7 @@
       "timeout_ms": 1000
     },
     "kind": "text",
-    "tap": null,
-    "parity": true
+    "tap": null
   },
   {
     "name": "structure-only-tap",
@@ -88,8 +82,7 @@
       "index": 0
     },
     "kind": "text",
-    "tap": "input tap 50 50",
-    "parity": false
+    "tap": "input tap 50 50"
   },
   {
     "name": "structure-only-editable-wait",
@@ -103,8 +96,7 @@
       "timeout_ms": 1000
     },
     "kind": "text",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "raw-type",
@@ -118,8 +110,7 @@
       "timeout_ms": 1000
     },
     "kind": "text",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "empty-does-not-disappear",
@@ -131,8 +122,7 @@
     },
     "kind": "error",
     "text": "InsufficientEvidence",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "raw-nonempty-visible-empty",
@@ -143,8 +133,7 @@
       "timeout_ms": 1000
     },
     "kind": "text",
-    "tap": null,
-    "parity": true
+    "tap": null
   },
   {
     "name": "partial-does-not-disappear",
@@ -156,8 +145,7 @@
     },
     "kind": "error",
     "text": "InsufficientEvidence",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "unresolved-window-cover",
@@ -169,8 +157,7 @@
     },
     "kind": "error",
     "text": "InsufficientEvidence",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "disabled-exact-excluded",
@@ -181,8 +168,7 @@
       "index": 0
     },
     "kind": "text",
-    "tap": "input tap 50 250",
-    "parity": true
+    "tap": "input tap 50 250"
   },
   {
     "name": "identifier-text-alias-exact",
@@ -196,8 +182,7 @@
       }
     },
     "kind": "text",
-    "tap": "input tap 50 250",
-    "parity": false
+    "tap": "input tap 50 250"
   },
   {
     "name": "geometry-falls-back-to-image",
@@ -209,7 +194,6 @@
     },
     "kind": "text",
     "tap": null,
-    "parity": true,
     "noViewport": true
   },
   {
@@ -222,8 +206,7 @@
     },
     "kind": "text",
     "text": "Missing",
-    "tap": null,
-    "parity": false
+    "tap": null
   },
   {
     "name": "unresolved-application-window-cover",
@@ -235,7 +218,6 @@
     },
     "kind": "error",
     "text": "InsufficientEvidence",
-    "tap": null,
-    "parity": false
+    "tap": null
   }
 ]

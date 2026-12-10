@@ -312,7 +312,6 @@ async fn connected() -> (Dev, Rc<RefCell<Vec<String>>>) {
     let (tx, rx) = mpsc::unbounded();
     let key = HdcKeypair::generate(2048).unwrap();
     let dev = HdcDevice::new("harmony:MATE70PRO".into(), 512, key, ChanTransport(tx), TokioHost(Instant::now()));
-    dev.set_execution_core_enabled(false);
     let seen = Rc::new(RefCell::new(Vec::new()));
     spawn_daemon(dev.clone(), rx, seen.clone(), 0, true);
     dev.connect(5000, &Abort::new()).await.expect("HDC handshake");
@@ -398,20 +397,21 @@ fn elements_input_and_apps_produce_protocol_responses() {
         assert_eq!(dev.view(), Some(View::for_native(1260.0, 2720.0)));
 
         let tapped = dev.execute(json!({"op":"tap_element","text":"搜索","index":0}), &abort).await;
-        assert!(tapped["text"].as_str().unwrap().contains("搜索"), "{tapped}");
+        assert_eq!(tapped["outcome"]["delivery"], "sent", "{tapped}");
         assert!(seen.borrow().iter().any(|c| c == "uitest uiInput click 200 230"), "{:?}", seen.borrow());
         let missing = dev.execute(json!({"op":"tap_element","text":"不存在","index":0}), &abort).await;
         assert_eq!(missing["outcome"]["tapped_nothing"], true);
         as_protocol(&missing);
 
         let typed = dev.execute(json!({"op":"type_text","text":"你好鸿蒙","submit":true}), &abort).await;
-        assert_eq!(typed["kind"], "text", "{typed}");
+        assert_eq!(typed["kind"], "error", "{typed}");
+        assert_eq!(typed["failure"]["delivery"], "not_sent", "{typed}");
         let launched = dev.execute(json!({"op":"launch_app","app":"com.huawei.hmos.settings"}), &abort).await;
         assert!(launched["text"].as_str().unwrap().contains("EntryAbility"), "{launched}");
         let status = dev.execute(json!({"op":"status"}), &abort).await;
         assert!(status["text"].as_str().unwrap().contains("com.huawei.hmos.settings"), "{status}");
         let waited = dev.execute(json!({"op":"wait_for","text":"搜索","timeout_ms":1000}), &abort).await;
-        assert!(waited["text"].as_str().unwrap().starts_with("已出现"), "{waited}");
+        assert_eq!(waited["text"], "元素已出现", "{waited}");
 
         let observed = dev.execute(json!({"op":"observe","limit":10,"snapshot_timeout_ms":2000}), &abort).await;
         let obs: Value = serde_json::from_str(observed["text"].as_str().unwrap()).unwrap();
@@ -432,8 +432,8 @@ fn elements_input_and_apps_produce_protocol_responses() {
         assert_eq!(taps["failure"]["stage"], "preflight", "{taps}");
 
         let cmds = seen.borrow().clone();
-        assert!(cmds.iter().any(|c| c == "uitest uiInput text '你好鸿蒙'"), "{cmds:?}");
-        assert!(cmds.iter().any(|c| c == "uitest uiInput keyEvent 2054"), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| c.starts_with("uitest uiInput text ")), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| c == "uitest uiInput keyEvent 2054"), "{cmds:?}");
         assert!(
             cmds.iter().any(|c| c == "aa start -a 'EntryAbility' -b 'com.huawei.hmos.settings' -m 'entry'"),
             "{cmds:?}"
@@ -597,12 +597,13 @@ fn ids_filter_matches_and_an_unknown_id_taps_nothing() {
         assert!(clicks(&seen).is_empty(), "{:?}", clicks(&seen));
         // the right id alone finds it; an empty selector is refused before anything happens
         let r = dev.execute(json!({"op":"tap_element","text":"","index":0,"selector": {"id": "sys"}}), &abort).await;
-        assert!(r["text"].as_str().unwrap().contains("系统"), "{r}");
+        assert_eq!(r["outcome"]["delivery"], "sent", "{r}");
         let r = dev.execute(json!({"op":"tap_element","text":" ","index":0}), &abort).await;
         assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
         // index past the matches says so
         let r = dev.execute(json!({"op":"tap_element","text":"7","index":1}), &abort).await;
-        assert!(r["text"].as_str().unwrap().contains("没有第 2 个"), "{r}");
+        assert_eq!(r["outcome"]["tapped_nothing"], true, "{r}");
+        assert_eq!(r["outcome"]["delivery"], "not_sent", "{r}");
         assert_eq!(clicks(&seen).len(), 1);
     });
 }
@@ -618,40 +619,7 @@ fn wait_for_ignores_what_was_typed_into_an_input() {
             .await;
         assert_eq!(r["kind"], "error", "{r}");
         let gone = dev.execute(json!({"op":"wait_for_disappearance","text":"7,777","timeout_ms":300}), &abort).await;
-        assert!(gone["text"].as_str().unwrap().starts_with("已消失"), "{gone}");
-    });
-}
-
-#[test]
-fn typing_needs_a_focused_input_and_is_read_back() {
-    local(async {
-        let (dev, seen) = connected().await;
-        let abort = Abort::new();
-        // no input has the focus: nothing is typed
-        let mut unfocused = calculator(vec![]);
-        unfocused["children"][0]["attributes"]["focused"] = json!("false");
-        script(FakeUi { layout: unfocused, ..FakeUi::default() });
-        let r = dev.execute(json!({"op":"type_text","text":"NoFocusTest","submit":false}), &abort).await;
-        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
-        assert!(!seen.borrow().iter().any(|c| c.contains("uiInput text")), "{:?}", seen.borrow());
-
-        // a calculator field: select-all doesn't take, letters are dropped
-        script(FakeUi { layout: calculator(vec![]), field: "77".into(), digits_only: true, ..FakeUi::default() });
-        let r = dev.execute(json!({"op":"replace_text","text":"42","submit":false}), &abort).await;
-        assert_eq!(r["kind"], "text", "{r}");
-        assert_eq!(field_text(), "42", "cleared from the end, then typed");
-        let r = dev.execute(json!({"op":"replace_text","text":"12abc34","submit":true}), &abort).await;
-        assert_eq!(r["kind"], "error", "{r}");
-        assert!(r["message"].as_str().unwrap().contains("1234"), "{r}");
-        assert!(!seen.borrow().iter().any(|c| c.ends_with("keyEvent 2054")), "no Enter after a mismatch");
-        // empty text clears it
-        let r = dev.execute(json!({"op":"replace_text","text":"","submit":false}), &abort).await;
-        assert_eq!(r["kind"], "text", "{r}");
-        assert_eq!(field_text(), "");
-        // appending checks the text arrived (grouping commas are fine)
-        script(FakeUi { layout: calculator(vec![]), field: "7,77".into(), select_all: true, ..FakeUi::default() });
-        let r = dev.execute(json!({"op":"type_text","text":"7","submit":false}), &abort).await;
-        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(gone["text"], "元素已消失", "{gone}");
     });
 }
 
@@ -794,30 +762,6 @@ fn neighbour_selection_respects_geometry_size_and_clickable_ties() {
 }
 
 #[test]
-fn launcher_tap_message_reports_the_neighbour_in_screenshot_pixels() {
-    local(async {
-        let (dev, seen) = connected().await;
-        script(FakeUi { layout: launcher_cell(true), ..FakeUi::default() });
-        let abort = Abort::new();
-        let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
-        assert_eq!(r["text"], "已点击 Text \"实用工具\" 上方的图标 @(220,469)", "{r}");
-        assert_eq!(clicks(&seen), vec!["uitest uiInput click 465 990"]);
-
-        // Put the icon below the label to check the direction in the success message too.
-        let mut desktop = launcher_cell(true);
-        desktop["children"][0]["attributes"]["bounds"] = json!("[330,860][600,1350]");
-        desktop["children"][0]["children"][0]["attributes"]["bounds"] = json!("[380,1150][550,1330]");
-        script(FakeUi { layout: desktop, ..FakeUi::default() });
-        let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
-        assert_eq!(r["text"], "已点击 Text \"实用工具\" 下方的图标 @(220,588)", "{r}");
-
-        script(FakeUi { layout: calculator(vec![]), ..FakeUi::default() });
-        let r = dev.execute(json!({"op":"tap_element","text":"7","index":0}), &abort).await;
-        assert_eq!(r["text"], "已点击 Text \"7\" @(94,752)", "{r}");
-    });
-}
-
-#[test]
 fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
     local(async {
         let (dev, seen) = connected().await;
@@ -829,8 +773,8 @@ fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
         let r = dev
             .execute(json!({"op":"tap_element","text":"7","index":0,"selector":{"kind":"Text","mode":"exact"}}), &abort)
             .await;
-        assert_eq!(r["kind"], "error", "{r}");
-        assert!(r["message"].as_str().unwrap().contains("Menu"), "{r}");
+        assert_eq!(r["outcome"]["tapped_nothing"], true, "{r}");
+        assert_eq!(r["outcome"]["delivery"], "not_sent", "{r}");
         assert!(clicks(&seen).is_empty());
         let r = dev.execute(json!({"op":"tap_element","text":"科学计算器","index":0}), &abort).await;
         assert_eq!(r["kind"], "text", "{r}");
@@ -843,7 +787,7 @@ fn a_tap_under_an_open_menu_is_refused_and_a_folder_label_taps_its_icon() {
         script(FakeUi { layout: desktop, ..FakeUi::default() });
         seen.borrow_mut().clear();
         let r = dev.execute(json!({"op":"tap_element","text":"实用工具","index":0}), &abort).await;
-        assert_eq!(r["text"], "已点击 Text \"实用工具\" 上方的可点元素 @(94,518)", "{r}");
+        assert_eq!(r["outcome"]["delivery"], "sent", "{r}");
         assert_eq!(clicks(&seen), vec!["uitest uiInput click 200 1100".to_owned()]);
     });
 }
@@ -912,7 +856,7 @@ fn scroll_collect_reads_rows_until_the_list_stops_moving() {
             )
             .await;
         assert_eq!(r["data"]["stop_reason"], "end", "{r}");
-        assert_eq!(r["data"]["scrolls"], 1, "{r}");
+        assert_eq!(r["data"]["scrolls"], 3, "endpoint requires landed and probe evidence: {r}");
         let labels: Vec<&str> =
             r["data"]["rows"].as_array().unwrap().iter().map(|r| r["label"].as_str().unwrap()).collect();
         assert_eq!(labels, vec!["系统", "7"], "{r}");
@@ -938,31 +882,6 @@ fn a_host_named_phone_takes_its_marketing_name() {
         dev.0.state.borrow_mut().dev_name = "localhost".into();
         dev.load_product_name(&Abort::new()).await;
         assert_eq!(dev.device_name(), "HUAWEI Mate 40E");
-    });
-}
-
-#[test]
-fn auto_prefers_exact_label_before_contains() {
-    local(async {
-        let (dev, seen) = connected().await;
-        script(FakeUi {
-            layout: calculator(vec![
-                json!({"attributes":{"type":"Button","text":"Cancel subscription","bounds":"[0,1800][100,1900]"}}),
-                json!({"attributes":{"type":"Button","text":"Cancel","bounds":"[0,2000][100,2100]"}}),
-            ]),
-            ..Default::default()
-        });
-        let abort = Abort::new();
-        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":0}), &abort).await;
-        assert!(clicks(&seen).last().unwrap().contains("click 50 2050"), "{r}");
-        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":1}), &abort).await;
-        assert!(r["text"].as_str().unwrap().contains("没有第 2 个"), "{r}");
-        let r = dev.execute(json!({"op":"wait_for","text":"Cancel","timeout_ms":1000}), &abort).await;
-        assert!(!r["text"].as_str().unwrap().contains("subscription"), "{r}");
-        for op in ["tap_element", "wait_for"] {
-            let r = dev.execute(json!({"op":op,"text":"subscription","index":0,"timeout_ms":1000}), &abort).await;
-            assert!(r["text"].as_str().unwrap().contains("包含"), "{r}");
-        }
     });
 }
 
@@ -1020,43 +939,6 @@ fn search_page(label: &str, y: u32) -> Value {
 }
 
 #[test]
-fn scroll_search_prefers_later_exact_and_backtracks_only_without_one() {
-    local(async {
-        for (pages, expected_swipes, expected_click) in [
-            (vec![search_page("Cancel subscription", 1800), search_page("Cancel", 2000)], 1, "click 200 2050"),
-            (
-                vec![
-                    search_page("Cancel subscription", 1800),
-                    search_page("Other", 2000),
-                    search_page("Last", 2100),
-                    search_page("Other", 2000),
-                    search_page("Cancel subscription", 1800),
-                ],
-                4,
-                "click 200 1850",
-            ),
-        ] {
-            let (dev, seen) = connected().await;
-            script(FakeUi { layouts: pages.into(), ..Default::default() });
-            let r = dev
-                .execute(
-                    json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}),
-                    &Abort::new(),
-                )
-                .await;
-            let commands = seen.borrow();
-            let swipes: Vec<_> = commands.iter().filter(|c| c.contains("uiInput swipe")).collect();
-            assert_eq!(swipes.len(), expected_swipes, "{r}: {commands:?}");
-            assert!(commands.iter().any(|c| c.ends_with(expected_click)), "{commands:?}");
-            if expected_swipes == 4 {
-                assert_ne!(swipes[0], swipes[2], "backtracking reverses the swipe");
-                assert!(r["text"].as_str().unwrap().contains("back") || r["text"].as_str().unwrap().contains("往回"));
-            }
-        }
-    });
-}
-
-#[test]
 fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
     local(async {
         let (dev, seen) = connected().await;
@@ -1073,7 +955,6 @@ fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
 fn m5_missing_evidence_and_duration_fail_closed() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         for request in [
             json!({"op":"type_text","text":"secret","submit":true}),
             json!({"op":"replace_text","text":"secret","submit":true}),
@@ -1097,7 +978,6 @@ fn m5_missing_evidence_and_duration_fail_closed() {
 fn m5_rotation_rejection_is_not_consumed() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let abort = Abort::new();
         dev.execute(json!({"op":"screenshot"}), &abort).await;
         script(FakeUi {
@@ -1117,7 +997,6 @@ fn m5_rotation_rejection_is_not_consumed() {
 fn m5_text_focus_cover_and_readability_are_not_inferred() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         for (focused, overlay) in [(None, false), (Some(false), false), (Some(true), false), (Some(true), true)] {
             let mut field =
                 json!({"attributes":{"type":"TextInput","id":"field","text":"","bounds":"[100,200][500,300]"}});
@@ -1153,7 +1032,6 @@ fn m5_text_focus_cover_and_readability_are_not_inferred() {
 fn m5_wait_missing_cover_and_settle_do_not_invent_evidence() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         script(FakeUi {
             layout: calculator(vec![json!({"attributes":{"type":"Dialog","bounds":"[0,0][1260,2720]"}})]),
             ..Default::default()
@@ -1174,10 +1052,9 @@ fn m5_wait_missing_cover_and_settle_do_not_invent_evidence() {
 }
 
 #[test]
-fn m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback() {
+fn m5_cancel_awaits_atomic_click_and_unknown_blocks_input() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
         let abort = Abort::new();
         script(FakeUi { input_abort: Some(abort.clone()), ..Default::default() });
@@ -1189,11 +1066,8 @@ fn m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback() {
         let r = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
         assert_eq!(r["failure"]["delivery"], "unknown", "{r}");
         let sent = clicks(&seen).len();
-        for enabled in [true, false] {
-            dev.set_execution_core_enabled(enabled);
-            let r = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
-            assert_eq!(r["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{r}");
-        }
+        let r = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
+        assert_eq!(r["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{r}");
         assert_eq!(clicks(&seen).len(), sent);
         assert!(
             dev.execution_core_capabilities().entries["gesture.live_touch"].support
@@ -1206,7 +1080,6 @@ fn m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback() {
 fn m5_shared_selector_prefers_exact_and_wait_excludes_input_value() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         script(FakeUi {
             layout: calculator(vec![
                 json!({"attributes":{"type":"Button","text":"Cancel subscription","bounds":"[10,1700][100,1800]"}}),
@@ -1233,7 +1106,6 @@ fn m5_shared_selector_prefers_exact_and_wait_excludes_input_value() {
 fn m5_host_cancel_handle_is_consumed_per_operation() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let cancel = dev.prepare_cancellation().unwrap();
         cancel.cancel();
         let r = dev.execute(json!({"op":"tap","x":1,"y":1}), &Abort::new()).await;
@@ -1241,8 +1113,7 @@ fn m5_host_cancel_handle_is_consumed_per_operation() {
         assert!(clicks(&seen).is_empty());
         let r = dev.execute(json!({"op":"tap","x":1,"y":1}), &Abort::new()).await;
         assert_eq!(r["kind"], "text", "{r}");
-        dev.set_execution_core_enabled(false);
-        assert!(dev.prepare_cancellation().is_none());
+        assert!(dev.prepare_cancellation().is_some());
     });
 }
 
@@ -1250,7 +1121,6 @@ fn m5_host_cancel_handle_is_consumed_per_operation() {
 fn m5_finite_slow_swipe_uses_requested_duration_without_clamping() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
         // Native screenshot scale is 2720 / 1280: these endpoints span exactly 680 native px.
         let r = dev.execute(json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}), &Abort::new()).await;
@@ -1275,7 +1145,6 @@ fn m5_finite_slow_swipe_uses_requested_duration_without_clamping() {
 fn m5_shared_scroll_reaches_later_exact_and_collects_to_end() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let first = search_page("Cancel subscription", 1800);
         let last = search_page("Cancel", 2000);
         script(FakeUi {
@@ -1312,7 +1181,6 @@ fn m5_shared_scroll_reaches_later_exact_and_collects_to_end() {
 fn m5_scroll_waits_out_rebound_and_preserves_duplicate_rows() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let a = search_page("Before", 1800);
         let transient = search_page("Cancel", 1700);
         let landed = search_page("Cancel", 2000);
@@ -1348,7 +1216,6 @@ fn m5_scroll_cancellation_and_unknown_do_not_restore_or_click() {
     local(async {
         for uncertain in [false, true] {
             let (dev, seen) = connected().await;
-            dev.set_execution_core_enabled(true);
             let abort = Abort::new();
             script(FakeUi {
                 layout: search_page("Cancel subscription", 1800),
@@ -1376,7 +1243,6 @@ fn m5_scroll_cancellation_and_unknown_do_not_restore_or_click() {
 fn m5_scroll_contains_restores_only_after_endpoint_and_within_limit() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let partial = search_page("Cancel subscription", 1800);
         let other = search_page("Other", 2000);
         let mut pages = vec![partial.clone()];
@@ -1402,7 +1268,6 @@ fn m5_scroll_contains_restores_only_after_endpoint_and_within_limit() {
 fn m5_dump_focus_text_without_password_provenance_never_submits() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         for password in [None, Some(true), Some(false)] {
             let mut field = json!({"attributes":{"type":"TextInput","id":"field","accessibilityId":"42","hostWindowId":"7","bundleName":"com.huawei.hmos.settings","focused":"true","text":"existing","bounds":"[100,200][500,300]"}});
             if let Some(password) = password {
@@ -1426,7 +1291,6 @@ fn m5_dump_focus_text_without_password_provenance_never_submits() {
 fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let mut page = search_page("Same", 1800);
         page["children"]
             .as_array_mut()
@@ -1464,7 +1328,6 @@ fn m5_fixed_system_hold_restores_default_long_press_and_drag() {
     local(async {
         use ictl_protocol::{ArgPolicy, Request, tools};
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         // Check the retained rollback parser too; MCP contract defaults are tested in ictl-mcp.
         #[allow(deprecated)]
         let implicit = tools::tool_to_request(
@@ -1516,24 +1379,20 @@ fn m5_fixed_system_hold_restores_default_long_press_and_drag() {
 }
 
 #[test]
-fn m5_fixed_hold_keeps_legacy_and_awaited_receipt_behavior() {
+fn m5_fixed_hold_keeps_awaited_receipt_behavior() {
     local(async {
-        for enabled in [false, true] {
-            let (dev, seen) = connected().await;
-            dev.set_execution_core_enabled(enabled);
-            for request in [
-                json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
-                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
-            ] {
-                let r = dev.execute(request, &Abort::new()).await;
-                assert_eq!(r["kind"], "text", "{r}");
-                assert_eq!(r["outcome"]["system_fixed_hold"], if enabled { json!(true) } else { Value::Null }, "{r}");
-            }
-            assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput longClick")).count(), 1);
-            assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput drag")).count(), 1);
-        }
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
+        for request in [
+            json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
+        ] {
+            let r = dev.execute(request, &Abort::new()).await;
+            assert_eq!(r["kind"], "text", "{r}");
+            assert_eq!(r["outcome"]["system_fixed_hold"], json!(true), "{r}");
+        }
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput longClick")).count(), 1);
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput drag")).count(), 1);
+        let (dev, seen) = connected().await;
         let abort = Abort::new();
         script(FakeUi { layout: calculator(vec![]), input_abort: Some(abort.clone()), ..Default::default() });
         let r = dev.execute(json!({"op":"long_press","x":100,"y":100,"seconds":1.0}), &abort).await;
@@ -1550,30 +1409,24 @@ fn m5_fixed_hold_keeps_legacy_and_awaited_receipt_behavior() {
 }
 
 #[test]
-fn m5_coordinate_gestures_keep_legacy_zero_dump_cost() {
+fn m5_coordinate_gestures_keep_zero_dump_cost() {
     local(async {
-        let mut input_sequences = Vec::new();
-        for enabled in [false, true] {
-            let (dev, seen) = connected().await;
-            dev.set_execution_core_enabled(enabled);
-            // A screenshot coordinate space, as in normal subsequent no-then input requests.
-            dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
-            // A broken layout must not disable coordinate-only gestures.
-            script(FakeUi { layout: json!(null), ..Default::default() });
-            for request in [
-                json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
-                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}),
-                json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
-            ] {
-                seen.borrow_mut().clear();
-                let r = dev.execute(request, &Abort::new()).await;
-                assert_eq!(r["kind"], "text", "{r}");
-                assert_eq!(seen.borrow().iter().filter(|c| c.contains("dumpLayout")).count(), 0, "{:?}", seen.borrow());
-                assert_eq!(seen.borrow().iter().filter(|c| c.starts_with("aa dump")).count(), 0, "{:?}", seen.borrow());
-                input_sequences.push(seen.borrow().clone());
-            }
+        let (dev, seen) = connected().await;
+        // A screenshot coordinate space, as in normal subsequent no-then input requests.
+        dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
+        // A broken layout must not disable coordinate-only gestures.
+        script(FakeUi { layout: json!(null), ..Default::default() });
+        for request in [
+            json!({"op":"long_press","x":100,"y":100,"seconds":1.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0}),
+            json!({"op":"swipe","from":[100,100],"to":[100,420],"seconds":1.0,"hold":1.5}),
+        ] {
+            seen.borrow_mut().clear();
+            let r = dev.execute(request, &Abort::new()).await;
+            assert_eq!(r["kind"], "text", "{r}");
+            assert_eq!(seen.borrow().iter().filter(|c| c.contains("dumpLayout")).count(), 0, "{:?}", seen.borrow());
+            assert_eq!(seen.borrow().iter().filter(|c| c.starts_with("aa dump")).count(), 0, "{:?}", seen.borrow());
         }
-        assert_eq!(&input_sequences[..3], &input_sequences[3..]);
     });
 }
 
@@ -1581,7 +1434,6 @@ fn m5_coordinate_gestures_keep_legacy_zero_dump_cost() {
 fn m5_execution_messages_follow_request_language() {
     local(async {
         let (dev, _) = connected().await;
-        dev.set_execution_core_enabled(true);
         dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
         for language in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
             for (request, zh, en) in [
@@ -1610,7 +1462,6 @@ fn x1_shared_hdc_cancellation_fixture() {
     tokio::task::LocalSet::new().block_on(&rt, async {
         for case in fixture["cancellation"].as_array().unwrap() {
             let (dev, seen) = connected().await;
-            dev.set_execution_core_enabled(true);
             dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
             let abort = Abort::new();
             let fault = case["fault"].as_str().unwrap();
@@ -1636,7 +1487,6 @@ fn x1_shared_hdc_cancellation_fixture() {
                 // Retired-channel completion must never authorize the next command.
                 tokio::time::advance(std::time::Duration::from_secs(30)).await;
                 tokio::task::yield_now().await;
-                dev.set_execution_core_enabled(false);
                 let next = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
                 assert_eq!(next["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{next}");
                 assert_eq!(clicks(&seen).len(), 1);
@@ -1656,7 +1506,6 @@ fn x1_shared_hdc_collection_identity_fixture() {
             let new = make("after");
             script(FakeUi { layouts: vec![old, new.clone(), new].into(), ..Default::default() });
             let (dev, _) = connected().await;
-            dev.set_execution_core_enabled(true);
             let r = dev
                 .execute(
                     json!({"op":"scroll_collect","down":true,"max_scrolls":1,"limit":50,"filter":"","until":""}),
@@ -1677,7 +1526,6 @@ fn x1_shared_hdc_collection_identity_fixture() {
 fn p1a_hdc_rollback_after_forward_maximum() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let partial = search_page("Cancel subscription", 1800);
         let other = search_page("Other", 1800);
         script(FakeUi {
@@ -1708,7 +1556,6 @@ fn p1a_hdc_collection_strips_fixed_bars_before_overlap() {
         };
         script(FakeUi { layouts: vec![make("A", "B"), make("B", "C"), make("B", "C")].into(), ..Default::default() });
         let (dev, _) = connected().await;
-        dev.set_execution_core_enabled(true);
         let r = dev
             .execute(
                 json!({"op":"scroll_collect","down":true,"max_scrolls":1,"limit":50,"filter":"","until":""}),
@@ -1737,7 +1584,6 @@ fn p1a_hdc_unique_target_survives_unrelated_duplicate_controls() {
             ..Default::default()
         });
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let r = dev
             .execute(
                 json!({"op":"tap_element","text":"Target","index":0,"scroll":{"down":true,"max":1}}),
@@ -1753,7 +1599,6 @@ fn p1a_hdc_unique_target_survives_unrelated_duplicate_controls() {
 fn p1b_complete_layout_disappears_and_duplicate_labels_do_not_block_unique_target() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         let mut page = search_page("Target", 1800);
         page["children"].as_array_mut().unwrap().extend([
             json!({"attributes":{"type":"Text","text":"Same","bounds":"[100,200][300,250]"}}),
@@ -1778,7 +1623,6 @@ fn p1b_complete_layout_disappears_and_duplicate_labels_do_not_block_unique_targe
 fn p1b_hdc_replace_and_multiline_readback_and_clean_rejection() {
     local(async {
         let (dev, _) = connected().await;
-        dev.set_execution_core_enabled(true);
         let field = json!({"attributes":{"type":"TextInput","id":"field","hostWindowId":"7","bundleName":"com.huawei.hmos.settings","focused":"true","text":"","bounds":"[100,200][500,300]"}});
         let layout = json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":[field]});
         script(FakeUi { layout: layout.clone(), field: "old".into(), select_all: true, ..Default::default() });
@@ -1797,7 +1641,6 @@ fn p1b_hdc_replace_and_multiline_readback_and_clean_rejection() {
 fn p1b_hdc_zero_edge_and_quantized_slow_swipe() {
     local(async {
         let (dev, _) = connected().await;
-        dev.set_execution_core_enabled(true);
         dev.0.state.borrow_mut().view = Some(View::for_native(1260., 2720.));
         for request in [
             json!({"op":"swipe","from":[0,100],"to":[0,420],"seconds":1.0}),
@@ -1827,7 +1670,6 @@ fn p1b_hdc_explicit_reconciliation_restores_input() {
 fn p1b_hdc_failed_clear_keeps_side_effects_and_never_inserts() {
     local(async {
         let (dev, seen) = connected().await;
-        dev.set_execution_core_enabled(true);
         script(FakeUi { layout: calculator(vec![]), field: "old".into(), select_all: false, ..Default::default() });
         let r = dev.execute(json!({"op":"replace_text","text":"secret-new","submit":false}), &Abort::new()).await;
         assert_eq!(r["error"]["code"], "FIELD_MISMATCH", "{r}");
@@ -1842,7 +1684,6 @@ fn p1b_hdc_failed_clear_keeps_side_effects_and_never_inserts() {
 fn p1b_hdc_multiline_verification_preserves_whitespace() {
     local(async {
         let (dev, _) = connected().await;
-        dev.set_execution_core_enabled(true);
         script(FakeUi { layout: calculator(vec![]), field: "".into(), select_all: true, ..Default::default() });
         let r = dev.execute(json!({"op":"replace_text","text":" first\nlast ","submit":false}), &Abort::new()).await;
         assert_eq!(r["kind"], "text", "{r}");

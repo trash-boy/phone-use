@@ -62,48 +62,6 @@ fn center(n: &UiNode) -> (i64, i64) {
     (((n.x + n.right) / 2.0).round() as i64, ((n.y + n.bottom) / 2.0).round() as i64)
 }
 
-fn matches(n: &UiNode, wanted: &str, selector: &ElementSelector) -> bool {
-    if let Some(kind) = selector.kind.as_deref().filter(|k| !k.is_empty())
-        && !n.kind.eq_ignore_ascii_case(kind)
-        && !n.kind.rsplit('.').next().is_some_and(|short| short.eq_ignore_ascii_case(kind))
-    {
-        return false;
-    }
-    if let Some(id) = selector.id.as_deref().filter(|i| !i.is_empty())
-        && n.id != id
-        && !n.id.ends_with(&format!(":id/{id}"))
-    {
-        return false;
-    }
-    if wanted.is_empty() {
-        return true;
-    }
-    let fields = [n.text.as_str(), n.desc.as_str(), n.id.as_str()];
-    match selector.mode {
-        MatchMode::Exact => fields.contains(&wanted),
-        MatchMode::Auto | MatchMode::Contains => {
-            let wanted = wanted.to_lowercase();
-            fields.iter().any(|f| f.to_lowercase().contains(&wanted))
-        }
-    }
-}
-
-// Auto chooses within the exact matches first, including when the caller supplies an index.
-fn matching_nodes<'a>(
-    nodes: impl Iterator<Item = &'a UiNode> + Clone,
-    wanted: &str,
-    selector: &ElementSelector,
-) -> (Vec<&'a UiNode>, bool) {
-    if selector.mode == MatchMode::Auto {
-        let exact = ElementSelector { mode: MatchMode::Exact, ..selector.clone() };
-        let found: Vec<_> = nodes.clone().filter(|n| matches(n, wanted, &exact)).collect();
-        if !found.is_empty() {
-            return (found, false);
-        }
-    }
-    (nodes.filter(|n| matches(n, wanted, selector)).collect(), selector.mode == MatchMode::Auto)
-}
-
 fn contains_note(fallback: bool) -> &'static str {
     if fallback {
         ictl_l10n::tr!(
@@ -169,7 +127,7 @@ struct Shot {
 }
 
 /// One Android device: answers requests one at a time (`&mut self`). Core inputs must be signalled and awaited
-/// through cleanup (`prepare_cancellation` / `set_wait_cancel`); only legacy requests may be cancelled by dropping.
+/// through cleanup (`prepare_cancellation` / `set_wait_cancel`); hosts await cancellation cleanup before dropping the executor.
 pub struct AndroidExecutor<S, I> {
     shell: S,
     images: I,
@@ -179,7 +137,6 @@ pub struct AndroidExecutor<S, I> {
     windows_dump: AtomicBool,
     /// Where the current request's time went: (stage, times, ms)
     timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
-    core_enabled: bool,
     core_input_unknown: bool,
     core_stopped: Option<(ictl_rt::Instant, String)>,
     core_settle_cache: Option<(ictl_rt::Instant, ictl_protocol::SettleOutcome)>,
@@ -197,10 +154,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub fn new(serial: impl Into<String>, shell: S, images: I) -> Self {
         let serial: String = serial.into();
         let serial = serial.strip_prefix("android:").map(str::to_owned).unwrap_or(serial);
-        #[cfg(not(target_arch = "wasm32"))]
-        let core_enabled = std::env::var(ictl_protocol::env::ANDROID_EXECUTION_CORE).as_deref() == Ok("1");
-        #[cfg(target_arch = "wasm32")]
-        let core_enabled = false;
         Self {
             shell,
             images,
@@ -208,7 +161,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             view: None,
             windows_dump: AtomicBool::new(true),
             timings: Default::default(),
-            core_enabled,
             core_input_unknown: false,
             core_text_snapshot: None,
             core_stopped: None,
@@ -233,24 +185,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         self.core_settle_cache = None;
     }
 
-    pub fn execution_core_enabled(&self) -> bool {
-        self.core_enabled
-    }
-
-    /// Experimental selector/wait/text/gesture policy. Keep disabled until the Android device baseline passes.
-    pub fn set_execution_core_enabled(&mut self, enabled: bool) {
-        self.core_enabled = enabled;
-        self.core_text_snapshot = None;
-        self.core_stopped = None;
-        self.core_settle_cache = None;
-    }
-
     /// Native actor seam: cancel the current core operation, then await its future to release resources.
-    /// Legacy hosts retain their existing cancellation behavior when this returns None.
     pub fn prepare_cancellation(&mut self) -> Option<ictl_execution_core::context::CancelHandle> {
-        if !self.core_enabled {
-            return None;
-        }
         let cancel = ictl_execution_core::context::CancelHandle::default();
         self.core_cancel = cancel.clone();
         Some(cancel)
@@ -368,7 +304,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn handle_inner(&mut self, req: Request) -> Result<Response> {
-        if self.core_enabled && gesture_execution::handles(&req) {
+        if gesture_execution::handles(&req) {
             return Ok(self.gesture_core(req).await);
         }
         Ok(match req {
@@ -389,46 +325,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             Request::Screenshot { region } => self.screenshot(region).await?,
             Request::Observe { limit, snapshot_timeout_ms } => self.observe(limit, snapshot_timeout_ms).await?,
             Request::ListElements { filter, limit, .. } => self.list_elements(&filter, limit).await?,
-            Request::Tap { x, y, count } => {
-                let (nx, ny) = to_native(&self.coordinate_view().await?, x, y)?;
-                let one = format!("input tap {nx} {ny}");
-                self.run(&vec![one; count as usize].join(" && ")).await?;
-                text(ictl_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})"))
-            }
-            Request::TapSequence { points } => {
-                let view = self.coordinate_view().await?;
-                let taps = points
-                    .iter()
-                    .map(|&(x, y)| to_native(&view, x, y).map(|(nx, ny)| format!("input tap {nx} {ny}")))
-                    .collect::<Result<Vec<_>>>()?;
-                self.run(&taps.join(" && ")).await?;
-                text(ictl_l10n::trf!("已依次点击 {} 个点", "Tapped {} points in turn", taps.len()))
-            }
-            Request::LongPress { x, y, seconds } => {
-                let (nx, ny) = to_native(&self.coordinate_view().await?, x, y)?;
-                let ms = (seconds.clamp(0.3, 10.0) * 1000.0).round() as u64;
-                self.run(&format!("input swipe {nx} {ny} {nx} {ny} {ms}")).await?;
-                text(ictl_l10n::trf!("已长按 ({x:.0}, {y:.0})", "Long-pressed ({x:.0}, {y:.0})"))
-            }
-            Request::Swipe { from, to, seconds, hold } => {
-                let view = self.coordinate_view().await?;
-                let a = to_native(&view, from.0, from.1)?;
-                let b = to_native(&view, to.0, to.1)?;
-                self.swipe(a, b, seconds, hold).await?;
-                text(ictl_l10n::trf!(
-                    "已滑动 ({:.0},{:.0}) → ({:.0},{:.0})",
-                    "Swiped ({:.0},{:.0}) → ({:.0},{:.0})",
-                    from.0,
-                    from.1,
-                    to.0,
-                    to.1
-                ))
-            }
-            Request::TapElement { text: wanted, index, scroll, selector, .. } => {
-                self.tap_element(&wanted, index, scroll, &selector).await?
-            }
-            Request::TypeText { text: t, submit } => self.type_text(&t, false, submit).await?,
-            Request::ReplaceText { text: t, submit } => self.type_text(&t, true, submit).await?,
+            Request::TypeText { text, submit } => self.text_core(&text, false, submit).await,
+            Request::ReplaceText { text, submit } => self.text_core(&text, true, submit).await,
             Request::PressButton { button } => {
                 let code = match button.as_str() {
                     "home" => 3,
@@ -476,16 +374,16 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 }
                 text(ictl_l10n::trf!("已打开 {url}", "Opened {url}"))
             }
-            Request::Settle { max_ms, .. } => {
-                ictl_rt::time::sleep(Duration::from_millis(max_ms.min(400))).await;
-                text(ictl_l10n::tr!("画面已稳定", "Screen settled"))
-            }
             Request::AlertCheck => text(String::new()),
             Request::WaitFor { text: wanted, timeout_ms, selector } => {
-                self.wait(&wanted, true, timeout_ms, &selector).await?
+                self.wait_core(&wanted, true, timeout_ms, &selector).await.unwrap_or_else(|e| {
+                    Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Readback)
+                })
             }
             Request::WaitForDisappearance { text: wanted, timeout_ms, selector } => {
-                self.wait(&wanted, false, timeout_ms, &selector).await?
+                self.wait_core(&wanted, false, timeout_ms, &selector).await.unwrap_or_else(|e| {
+                    Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Readback)
+                })
             }
             other => {
                 let op = serde_json::to_value(&other)
@@ -590,24 +488,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// The view taps map through, checked against the display first: a phone turned since the screenshot would
     /// put the tap somewhere else
-    async fn coordinate_view(&mut self) -> Result<View> {
-        let display = self.display().await;
-        let view = match (self.view, display) {
-            (Some(v), Some(d)) if !v.shows(&d) => bail!(
-                "{}",
-                ictl_l10n::tr!(
-                    "安卓屏幕方向或尺寸已变化，请先重新截图再操作",
-                    "The Android screen turned or changed size; take a screenshot again before acting"
-                )
-            ),
-            (Some(v), _) => v,
-            (None, Some(d)) => View::for_display(d),
-            (None, None) => self.capture().await?.view,
-        };
-        self.view = Some(view);
-        Ok(view)
-    }
-
     fn caption(view: &View) -> String {
         ictl_l10n::trf!(
             "Android 全屏 {}x{} 像素，坐标使用截图像素（原生 {}x{}）",
@@ -789,11 +669,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         Ok((nodes, view))
     }
 
-    async fn nodes(&mut self, timeout: Duration) -> Result<(Vec<UiNode>, View)> {
-        let xml = self.dump(timeout).await?;
-        self.nodes_from(&xml).await
-    }
-
     /// (text, elements in screenshot coordinates up to `limit`, how many matched)
     async fn elements_from(
         &mut self,
@@ -853,164 +728,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     // ----------------------------------------------------------------------------------------------- the input
 
-    async fn swipe(&self, from: (i64, i64), to: (i64, i64), seconds: f64, hold: f64) -> Result<()> {
-        let ms = ((if seconds > 0.0 { seconds.clamp(0.05, 5.0) } else { 0.3 }) * 1000.0).round() as u64;
-        if hold > 0.0 {
-            // a finger that rests first, then moves (dragging an icon): `draganddrop` holds at the start
-            let total = ms + (hold.clamp(0.0, 5.0) * 1000.0).round() as u64;
-            let out = self
-                .exec_text(&format!("input draganddrop {} {} {} {} {total} 2>&1", from.0, from.1, to.0, to.1), SHELL)
-                .await?;
-            if !text::reports_error(&out) && !out.contains("Unknown") {
-                return Ok(());
-            }
-            self.run(&format!("input swipe {} {} {} {} {total}", from.0, from.1, to.0, to.1)).await?;
-            return Ok(());
-        }
-        self.run(&format!("input swipe {} {} {} {} {ms}", from.0, from.1, to.0, to.1)).await?;
-        Ok(())
-    }
-
-    async fn tap_element(
-        &mut self,
-        wanted: &str,
-        index: usize,
-        scroll: Option<ScrollSearch>,
-        selector: &ElementSelector,
-    ) -> Result<Response> {
-        if wanted.trim().is_empty()
-            && selector.id.as_deref().unwrap_or("").is_empty()
-            && (!self.core_enabled || selector.kind.as_deref().unwrap_or("").is_empty())
-        {
-            bail!("{}", ictl_l10n::tr!("要点击的元素文字不能为空", "The element's text must not be empty"));
-        }
-        let scrolls = scroll.map_or(0, |s| s.max);
-        let down = scroll.is_none_or(|s| s.down);
-        let (mut scrolled, mut back) = (0, 0);
-        let mut partial_at = None;
-        loop {
-            let (nodes, view) = self.nodes(LAYOUT).await?;
-            let (found, fallback) = if self.core_enabled {
-                core::matching_nodes(&nodes, wanted, selector)?
-            } else {
-                matching_nodes(nodes.iter().filter(|n| n.enabled), wanted, selector)
-            };
-            let target = found.get(index);
-            if fallback && target.is_some() && partial_at.is_none() {
-                partial_at = Some(scrolled);
-            }
-            if let Some(target) = target.filter(|_| !fallback || scroll.is_none() || scrolled >= scrolls || back > 0) {
-                let (cx, cy) = center(target);
-                self.run(&format!("input tap {cx} {cy}")).await?;
-                let e = element(&view, target);
-                let (vx, vy) = e.center();
-                let searched = if back > 0 {
-                    ictl_l10n::trf!(
-                        "（滑了 {scrolled} 次没有完全匹配，又往回滑了 {back} 次）",
-                        " (scrolled {scrolled} times without an exact match, then {back} back)"
-                    )
-                } else {
-                    String::new()
-                };
-                let note = contains_note(fallback);
-                return Ok(text(ictl_l10n::trf!(
-                    "已点击 {} \"{}\" @({vx:.0},{vy:.0}){note}{searched}",
-                    "Tapped {} \"{}\" @({vx:.0},{vy:.0}){note}{searched}",
-                    e.kind,
-                    e.label,
-                )));
-            }
-            let forward = scrolled < scrolls;
-            if forward || partial_at.is_some_and(|at| back <= scrolled - at) {
-                let (w, h) = (view.native_width, view.native_height);
-                let mid = (w * 0.5).round() as i64;
-                let (hi, lo) = ((h * 0.72).round() as i64, (h * 0.28).round() as i64);
-                let (y1, y2) = if down == forward { (hi, lo) } else { (lo, hi) };
-                self.swipe((mid, y1), (mid, y2), 0.35, 0.0).await?;
-                ictl_rt::time::sleep(Duration::from_millis(350)).await;
-                if forward {
-                    scrolled += 1;
-                } else {
-                    back += 1;
-                }
-            } else {
-                break;
-            }
-        }
-        Ok(Response::Text {
-            text: ictl_l10n::trf!(
-                "没找到包含 \"{wanted}\" 的元素，先列一下元素或截图看看屏幕",
-                "No element with \"{wanted}\"; list the elements or take a screenshot first"
-            ),
-            outcome: Some(Outcome { tapped_nothing: true, ..Outcome::default() }),
-            data: None,
-        })
-    }
-
-    async fn type_text(&mut self, t: &str, replace: bool, submit: bool) -> Result<Response> {
-        if self.core_enabled {
-            return Ok(self.text_core(t, replace, submit).await);
-        }
-        if replace {
-            // select all (Ctrl+A, Android 12 and later) and delete; older systems: to the end, then backspaces
-            let out = self.exec_text("input keycombination 113 29 2>&1", SHELL).await?;
-            if text::reports_error(&out) || out.contains("Unknown") {
-                let backspaces = vec!["67"; 200].join(" ");
-                self.run(&format!("input keyevent 123 && input keyevent {backspaces}")).await?;
-            } else {
-                self.press(KEY_DEL).await?;
-            }
-        }
-        let t0 = ictl_rt::Instant::now();
-        ictl_execution_core::control::input_boundary()?;
-        let pasted = !t.is_empty() && self.shell.paste(t).await?;
-        if pasted {
-            self.time("paste", t0);
-        }
-        if !t.is_empty() && !pasted {
-            if plain(&t.replace('\n', "")) {
-                let lines: Vec<&str> = t.split('\n').collect();
-                let mut commands = Vec::new();
-                for (i, line) in lines.iter().enumerate() {
-                    commands.extend(input_text_commands(line));
-                    if i + 1 < lines.len() {
-                        commands.push(format!("input keyevent {KEY_ENTER}"));
-                    }
-                }
-                self.run(&commands.join(" && ")).await?;
-            } else {
-                self.type_unicode(t).await?;
-            }
-        }
-        if submit {
-            self.press(KEY_ENTER).await?;
-        }
-        let verb = if replace {
-            ictl_l10n::tr!("已替换输入", "Replaced the text with")
-        } else {
-            ictl_l10n::tr!("已输入", "Typed")
-        };
-        let enter = if submit { ictl_l10n::tr!("，并按了回车", ", then pressed Enter") } else { "" };
-        Ok(text(ictl_l10n::trf!("{verb} {} 个字符{enter}", "{verb} {} characters{enter}", t.chars().count())))
-    }
-
-    /// Text beyond ASCII through ADBKeyBoard when it is the current keyboard (`input text` types ASCII only)
-    async fn type_unicode(&self, t: &str) -> Result<()> {
-        let ime = self.exec_text("settings get secure default_input_method", SHELL).await?;
-        if ime.trim() != ADB_KEYBOARD {
-            bail!(
-                "{}",
-                ictl_l10n::tr!(
-                    "安卓上输入中文等非 ASCII 文字需要 ADBKeyBoard 输入法（github.com/senzhk/ADBKeyBoard）：安装后在手机上把它设为当前键盘",
-                    "Typing text beyond ASCII (Chinese, emoji) on Android needs the ADBKeyBoard input method (github.com/senzhk/ADBKeyBoard): install it and make it the current keyboard"
-                )
-            );
-        }
-        let encoded = b64(t.as_bytes());
-        self.run(&format!("am broadcast -a ADB_INPUT_B64 --es msg {}", quote(&encoded))).await?;
-        Ok(())
-    }
-
     async fn launch(&mut self, app: &str) -> Result<Response> {
         if !text::package_id(app) {
             bail!(
@@ -1043,59 +760,6 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             bail!("{}", ictl_l10n::trf!("启动 {app} 失败：{}", "Launching {app} failed: {}", out.trim()));
         }
         Ok(text(ictl_l10n::trf!("已启动 {app}", "Launched {app}")))
-    }
-
-    async fn wait(
-        &mut self,
-        wanted: &str,
-        present: bool,
-        timeout_ms: u64,
-        selector: &ElementSelector,
-    ) -> Result<Response> {
-        if self.core_enabled {
-            return Ok(self.wait_core(wanted, present, timeout_ms, selector).await.unwrap_or_else(|e| {
-                Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Readback)
-            }));
-        }
-        if wanted.trim().is_empty()
-            && selector.id.as_deref().is_none_or(str::is_empty)
-            && selector.kind.as_deref().is_none_or(str::is_empty)
-        {
-            bail!("{}", ictl_l10n::tr!("请给出要等待的文字或元素", "Give the text or element to wait for"));
-        }
-        let t0 = ictl_rt::Instant::now();
-        let timeout = Duration::from_millis(timeout_ms);
-        loop {
-            let (nodes, view) = self.nodes(LAYOUT).await?;
-            let (found, fallback) =
-                matching_nodes(nodes.iter().filter(|n| !n.kind.eq_ignore_ascii_case("EditText")), wanted, selector);
-            match found.first() {
-                Some(n) if present => {
-                    let e = element(&view, n);
-                    let (cx, cy) = e.center();
-                    return Ok(text(ictl_l10n::trf!(
-                        "已出现 {} \"{}\" @({cx:.0},{cy:.0}){}",
-                        "Appeared: {} \"{}\" @({cx:.0},{cy:.0}){}",
-                        e.kind,
-                        e.label,
-                        contains_note(fallback)
-                    )));
-                }
-                None if !present => return Ok(text(ictl_l10n::trf!("已消失 \"{wanted}\"", "Gone: \"{wanted}\""))),
-                _ => {}
-            }
-            if t0.elapsed() >= timeout {
-                bail!(
-                    "{}",
-                    if present {
-                        ictl_l10n::trf!("等待 \"{wanted}\" 出现超时", "Timed out waiting for \"{wanted}\" to appear")
-                    } else {
-                        ictl_l10n::trf!("等待 \"{wanted}\" 消失超时", "Timed out waiting for \"{wanted}\" to disappear")
-                    }
-                );
-            }
-            ictl_rt::time::sleep(Duration::from_millis(400)).await;
-        }
     }
 }
 

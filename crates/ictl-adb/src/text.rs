@@ -257,7 +257,7 @@ pub struct UiNode {
     pub id: String,
     /// The class's last part (`Button` for `android.widget.Button`)
     pub kind: String,
-    /// Full platform class; retained before the legacy short kind projection.
+    /// Full platform class; retained before the short kind projection.
     pub raw_type: String,
     pub x: f64,
     pub y: f64,

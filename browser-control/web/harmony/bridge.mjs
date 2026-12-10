@@ -61,10 +61,6 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     // Claims the HDC interface and authenticates; the phone may ask "Allow USB debugging" (up to 120 s).
     target.harmony = await HarmonyDevice.open(target.device, {
       deviceId: target.hello.serialNumber,
-      executionCore: (() => {
-        try { return globalThis.localStorage?.getItem("PHONE_USE_HDC_EXECUTION_CORE") === "1"; }
-        catch { return false; }
-      })(),
       log,
       signal: target.abort.signal,
       onClose: () => target.relay?.close(),

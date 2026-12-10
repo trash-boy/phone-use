@@ -43,7 +43,6 @@ async fn m2b_node_cancel_stop_or_disconnect_quiesces_an_inflight_android_gesture
     let calls = Rc::new(RefCell::new(vec![]));
     let mut device =
         AndroidDevice::new("core", "fake", Shell { calls: calls.clone(), started: RefCell::new(Some(tx)) }, Images);
-    device.executor.set_execution_core_enabled(true);
     let cancel = device.prepare_cancellation();
     let work = device.handle(json!({"op":"long_press","x":50,"y":100,"seconds":2}));
     tokio::pin!(work);
@@ -56,7 +55,7 @@ async fn m2b_node_cancel_stop_or_disconnect_quiesces_an_inflight_android_gesture
 }
 
 #[tokio::test(start_paused = true)]
-async fn p1b_legacy_cancel_keeps_heartbeat_live_and_suppresses_result() {
+async fn p1b_generic_device_cancel_keeps_heartbeat_live_and_suppresses_result() {
     struct Slow;
     impl Device for Slow {
         fn identity(&self) -> Value {
@@ -126,7 +125,6 @@ async fn p1b_relay_trace_and_contact_quarantine_survive_reconnect() {
         Lost(Shell { calls: calls.clone(), started: RefCell::new(None) }),
         Images,
     );
-    device.executor.set_execution_core_enabled(true);
     let node = Node::new("http://localhost", "token", None).unwrap();
     for round in 0..2 {
         let created = Created {

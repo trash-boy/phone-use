@@ -7,29 +7,17 @@ import { BrowserClient } from "../web/client.mjs";
 import { readFileSync } from "node:fs";
 const m2aCases = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2a.json", import.meta.url), "utf8"));
 for (const scenario of m2aCases) test(`M2a shared native/WASM: ${scenario.name}`, async () => {
-  const outputs = [];
-  for (const executionCore of [false, true]) {
-    const { adapter, state, shell } = fixture({ executionCore });
-    state.tree = () => scenario.xml;
-    if (scenario.noViewport) state.screen = "";
-    const response = await adapter.execute(scenario.request, signal(), "en");
-    outputs.push(response);
-    if (executionCore || scenario.parity) {
-      assert.equal(response.kind, scenario.kind);
-      if (scenario.text) assert.ok((response.text ?? response.message).includes(scenario.text), JSON.stringify(response));
-      assert.deepEqual(shell().filter(c => c.startsWith("input tap")), scenario.tap ? [`${scenario.tap} 2>&1`] : []);
-    }
-  }
-  if (scenario.parity) {
-    assert.equal(outputs[0].kind, outputs[1].kind);
-    assert.equal(outputs[0].text, outputs[1].text);
-    assert.equal(outputs[0].message, outputs[1].message);
-    assert.deepEqual(outputs[0].outcome, outputs[1].outcome);
-  }
+  const { adapter, state, shell } = fixture();
+  state.tree = () => scenario.xml;
+  if (scenario.noViewport) state.screen = "";
+  const response = await adapter.execute(scenario.request, signal(), "en");
+  assert.equal(response.kind, scenario.kind);
+  if (scenario.text) assert.ok((response.text ?? response.message).includes(scenario.text), JSON.stringify(response));
+  assert.deepEqual(shell().filter(c => c.startsWith("input tap")), scenario.tap ? [`${scenario.tap} 2>&1`] : []);
 });
 test("M2a cancellation stops a pending read and the plain-dump fallback", async () => {
   const controller = new AbortController(), calls = [];
-  const { adapter } = fixture({ executionCore: true, shell: async (command) => {
+  const { adapter } = fixture({ shell: async (command) => {
     calls.push(command);
     controller.abort();
     return new Promise(() => {});
@@ -39,7 +27,7 @@ test("M2a cancellation stops a pending read and the plain-dump fallback", async 
 });
 test("M2a total budget bounds a shell that ignores its timeout", async () => {
   const calls = [];
-  const { adapter } = fixture({ executionCore: true, shell: async (command, _signal, timeout) => {
+  const { adapter } = fixture({ shell: async (command, _signal, timeout) => {
     calls.push([command, timeout]);
     return new Promise(() => {});
   } });
@@ -125,11 +113,19 @@ test("Android coordinate actions map to display pixels and stop when the phone t
   assert.equal(swiped.kind, "error");
   assert.ok(!shell().slice(length).some((c) => c.startsWith("input")), "no input after the phone turned");
 });
-test("Android text goes through scrcpy's clipboard paste, Enter through key injection; a missing target taps nothing", async () => {
-  const { adapter, calls } = fixture();
-  await adapter.execute({ op: "type_text", text: "你好，Android 👋", submit: true }, signal());
-  assert.deepEqual(calls[0], ["clipboard", { content: "你好，Android 👋", paste: true, sequence: 1n }]);
-  assert.deepEqual(calls.slice(1, 3), [["key", 66, 0], ["key", 66, 1]]);
+test("Android verified text pastes through scrcpy and only then submits; missing target taps nothing", async () => {
+  const scenario = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b.json", import.meta.url), "utf8"))
+    .find(c => c.request.submit && !c.code);
+  let reads = 0;
+  const { adapter, calls } = fixture({ shell: async command => {
+    if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+    if (command.startsWith("uiautomator")) return scenario.trees[Math.min(reads++, scenario.trees.length - 1)];
+    return "";
+  }});
+  const typed = await adapter.execute(scenario.request, signal());
+  assert.equal(typed.outcome.field_verified, true);
+  assert.deepEqual(calls.filter(c => c[0] === "clipboard"), [["clipboard", { content: scenario.request.text, paste: true, sequence: 1n }]]);
+  assert.deepEqual(calls.filter(c => c[0] === "key"), [["key", 66, 0], ["key", 66, 1]]);
   const result = await adapter.execute({ op: "tap_element", text: "not present", index: 0 }, signal());
   assert.equal(result.outcome.tapped_nothing, true);
   const bad = await adapter.execute({ op: "launch_app", app: "x; touch /bad" }, signal());
@@ -287,7 +283,8 @@ test("Unicode adapter produces a real published scrcpy clipboard packet with the
   const { ScrcpyOptions3_3_3, ScrcpyControlMessageSerializer } = await import('@yume-chan/scrcpy');
   const serializer = new ScrcpyControlMessageSerializer(new ScrcpyOptions3_3_3({video:false,audio:false,control:true}));
   let bytes;
-  const { adapter } = fixture({controller:{async setClipboard(message) {
+  const tree = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b.json", import.meta.url), "utf8"))[0].trees[0];
+  const { adapter } = fixture({shell: async command => command.startsWith("dumpsys window") ? "mCurrentFocus=Window{42 u0 com.example/.Main}" : command.startsWith("uiautomator") ? tree : "", controller:{async setClipboard(message) {
     const result=serializer.setClipboard(message);
     bytes=Array.isArray(result)?result[0]:result;
   }}});
@@ -538,32 +535,27 @@ test('relay uses the gateway timeoutMs and keeps the 40-second default when omit
 
 const m2bCases = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b.json", import.meta.url), "utf8"));
 for (const scenario of m2bCases) test(`M2b shared native/WASM text: ${scenario.name}`, async () => {
-  for (const executionCore of [false, true]) {
-    let reads = 0;
-    const { adapter, calls } = fixture({ executionCore, shell: async command => {
-      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
-      if (command.startsWith("uiautomator")) return scenario.trees[Math.min(reads++, scenario.trees.length - 1)];
-      return "";
-    }});
-    const r = await adapter.execute(scenario.request, signal(), "en");
-    assert.equal(reads, executionCore ? scenario.reads : 0, JSON.stringify(r));
-    assert.equal(calls.filter(c => c[0] === "clipboard").length, executionCore ? scenario.writes : Number(scenario.request.text.length > 0), JSON.stringify(r));
-    if (executionCore) {
-      if (scenario.code) assert.equal(r.error?.code, scenario.code, JSON.stringify(r));
-      else {
-        assert.equal(r.kind, "text", JSON.stringify(r));
-        assert.equal(r.outcome.field_verified, scenario.verified);
-      }
-      assert.equal(calls.filter(c => c[0] === "key" && c[1] === 66).length,
-        !scenario.code && scenario.request.submit ? 2 : 0, JSON.stringify(r));
-    } else assert.equal(r.kind, "text", JSON.stringify(r));
+  let reads = 0;
+  const { adapter, calls } = fixture({ shell: async command => {
+    if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+    if (command.startsWith("uiautomator")) return scenario.trees[Math.min(reads++, scenario.trees.length - 1)];
+    return "";
+  }});
+  const r = await adapter.execute(scenario.request, signal(), "en");
+  assert.equal(reads, scenario.reads, JSON.stringify(r));
+  assert.equal(calls.filter(c => c[0] === "clipboard").length, scenario.writes, JSON.stringify(r));
+  if (scenario.code) assert.equal(r.error?.code, scenario.code, JSON.stringify(r));
+  else {
+    assert.equal(r.kind, "text", JSON.stringify(r));
+    assert.equal(r.outcome.field_verified, scenario.verified);
   }
+  assert.equal(calls.filter(c => c[0] === "key" && c[1] === 66).length,
+    !scenario.code && scenario.request.submit ? 2 : 0, JSON.stringify(r));
 });
 
 test("M2b Unknown paste never falls back/replays, including after a later call", async () => {
   let pastes = 0, input = 0;
-  const { adapter } = fixture({ executionCore: true,
-    controller: { setClipboard: async () => { pastes++; throw Error("sdk-secret-canary"); } },
+  const { adapter } = fixture({ controller: { setClipboard: async () => { pastes++; throw Error("sdk-secret-canary"); } },
     shell: async command => {
       if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
       if (command.startsWith("uiautomator")) return m2bCases[0].trees[0];
@@ -583,8 +575,7 @@ test("M2b Unknown paste never falls back/replays, including after a later call",
 test("M2b cancellation during submit Down awaits its Up before finishing", async () => {
   const abort = new AbortController(), keys = [];
   let reads = 0, released = false;
-  const { adapter } = fixture({executionCore:true,
-    controller: { setClipboard: async () => {}, injectKeyCode: async key => {
+  const { adapter } = fixture({controller: { setClipboard: async () => {}, injectKeyCode: async key => {
       keys.push([key.keyCode, key.action]);
       if (key.action === 0) abort.abort();
       else { await turn(); released = true; }
@@ -605,8 +596,7 @@ test("M2b failed Down or missing Up receipt still releases or quarantines", asyn
   for (const failure of ["down", "up", "up-timeout"]) {
     let reads = 0;
     const keys = [];
-    const { adapter } = fixture({executionCore:true,
-      controller: { setClipboard: async () => {}, injectKeyCode: async key => {
+    const { adapter } = fixture({controller: { setClipboard: async () => {}, injectKeyCode: async key => {
         keys.push(key.action);
         if (failure === "down" && key.action === 0) throw Error("sdk-secret-canary");
         if (failure === "up" && key.action === 1) throw Error("sdk-secret-canary");
@@ -631,7 +621,7 @@ test("M2b failed Down or missing Up receipt still releases or quarantines", asyn
 test("M2b replace readback supplies the next elements without another dump", async () => {
   const c = m2bCases.find(c => c.name === "replace without submit 3R");
   let reads = 0;
-  const { adapter } = fixture({executionCore:true, shell: async command => {
+  const { adapter } = fixture({shell: async command => {
     if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
     if (command.startsWith("uiautomator")) return c.trees[Math.min(reads++,2)];
     return "";
@@ -646,8 +636,7 @@ test("M2b acknowledged paste cancellation retains Sent rather than quarantining 
   const abort = new AbortController();
   let pastes = 0, reads = 0;
   const keys = [];
-  const {adapter} = fixture({executionCore:true,
-    controller: {setClipboard: async () => {pastes++; abort.abort();},injectKeyCode: async key => {keys.push(key.keyCode);}},
+  const {adapter} = fixture({controller: {setClipboard: async () => {pastes++; abort.abort();},injectKeyCode: async key => {keys.push(key.keyCode);}},
     shell: async command => {
       if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
       if (command.startsWith("uiautomator")) {reads++; return m2bCases[0].trees[0];}
@@ -663,31 +652,26 @@ test("M2b acknowledged paste cancellation retains Sent rather than quarantining 
 
 const m2bGestureCases=JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b-gesture.json",import.meta.url),"utf8"));
 for(const c of m2bGestureCases)test(`M2b gesture native/WASM: ${c.name}`,async()=>{
-  for(const executionCore of [false,true]){
-    if(!executionCore&&!c.parity&&!c.legacyTap)continue;
-    let reads=0;const commands=[];
-    const {adapter}=fixture({executionCore,shell:async(command)=>{
-      commands.push(command);
-      if(command.startsWith("dumpsys input"))return viewport();
-      if(command.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
-      if(command.startsWith("uiautomator")){
-        if(command.includes("--windows"))return "";
-        return c.trees[Math.min(reads++,c.trees.length-1)];
-      }
-      return "";
-    }});
-    const r=await adapter.execute(c.request,signal(),"en");
-    const expected=!executionCore&&c.legacyTap?c.legacyTap:c.tap;
-    assert.deepEqual(commands.filter(s=>s.startsWith("input tap")),expected?[`${expected} 2>&1`]:[],JSON.stringify(r));
-    if(executionCore){
-      assert.equal(commands.filter(s=>s.startsWith("input swipe")).length,c.scrolls,JSON.stringify(r));
-      if(c.code){assert.equal(r.error.code,c.code);assert.equal(r.failure.delivery,"not_sent");assert.equal(r.error.sideEffectDelivery,"sent");}
-      else assert.equal(r.kind,"text",JSON.stringify(r));
-      if(c.stop){assert.equal(r.data.stop_reason,c.stop);assert.deepEqual(r.data.rows.map(r=>r.label),c.rows);}
-      if(c.miss)assert.equal(r.outcome.tapped_nothing,true);
-      assert.ok(commands.filter(s=>s.startsWith("input swipe")).every(s=>s.endsWith("1000 2>&1")));
+  let reads=0;const commands=[];
+  const {adapter}=fixture({shell:async(command)=>{
+    commands.push(command);
+    if(command.startsWith("dumpsys input"))return viewport();
+    if(command.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+    if(command.startsWith("uiautomator")){
+      if(command.includes("--windows"))return "";
+      return c.trees[Math.min(reads++,c.trees.length-1)];
     }
-  }
+    return "";
+  }});
+  const r=await adapter.execute(c.request,signal(),"en");
+  const expected=c.tap;
+  assert.deepEqual(commands.filter(s=>s.startsWith("input tap")),expected?[`${expected} 2>&1`]:[],JSON.stringify(r));
+  assert.equal(commands.filter(s=>s.startsWith("input swipe")).length,c.scrolls,JSON.stringify(r));
+  if(c.code){assert.equal(r.error.code,c.code);assert.equal(r.failure.delivery,"not_sent");assert.equal(r.error.sideEffectDelivery,"sent");}
+  else assert.equal(r.kind,"text",JSON.stringify(r));
+  if(c.stop){assert.equal(r.data.stop_reason,c.stop);assert.deepEqual(r.data.rows.map(r=>r.label),c.rows);}
+  if(c.miss)assert.equal(r.outcome.tapped_nothing,true);
+  assert.ok(commands.filter(s=>s.startsWith("input swipe")).every(s=>s.endsWith("1000 2>&1")));
 });
 
 function evidenceVideo(mode="stable"){
@@ -699,7 +683,7 @@ function evidenceVideo(mode="stable"){
 test("M2b automatic settle hashes new mailbox frames with zero dumps; old frames do not prove stability",async()=>{
   for(const mode of ["stable","old","changing"]){
     const stream=evidenceVideo(mode);const commands=[];
-    const {adapter}=fixture({executionCore:true,video:stream,shell:async c=>{commands.push(c);throw Error("settle must not run shell");}});
+    const {adapter}=fixture({video:stream,shell:async c=>{commands.push(c);throw Error("settle must not run shell");}});
     const at=performance.now();
     const r=await adapter.execute({op:"settle",max_ms:1500,automatic:true},signal(),"en");
     assert.equal(r.outcome.settle.status,mode==="stable"?"stable":"unverified",JSON.stringify(r));
@@ -709,13 +693,13 @@ test("M2b automatic settle hashes new mailbox frames with zero dumps; old frames
   }
 });
 test("M2b automatic settle without cheap evidence returns immediately with no shell",async()=>{
-  const {adapter,shell}=fixture({executionCore:true,video:null});
+  const {adapter,shell}=fixture({video:null});
   const r=await adapter.execute({op:"settle",max_ms:1500,automatic:true},signal(),"en");
   assert.equal(r.outcome.settle.reason,"no_cheap_evidence");assert.equal(shell().length,0);
 });
 test("M2b swipe then automatic settle reuses its proof without a second probe budget",async()=>{
   const stream=evidenceVideo();const commands=[];
-  const {adapter}=fixture({executionCore:true,video:stream,shell:async c=>{
+  const {adapter}=fixture({video:stream,shell:async c=>{
     commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
     if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";return "";
   }});
@@ -727,7 +711,7 @@ test("M2b swipe then automatic settle reuses its proof without a second probe bu
 });
 test("M2b long press cancellation awaits isolated UP before allowing another request",async()=>{
   const abort=new AbortController();const commands=[];let complete=false,release;const gate=new Promise(resolve=>release=resolve);
-  const {adapter,calls}=fixture({executionCore:true,shell:async(c,s)=>{
+  const {adapter,calls}=fixture({shell:async(c,s)=>{
     commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
     if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
     if(c.startsWith("input swipe")){abort.abort();await turn();complete=true;assert.equal(s.aborted,false);}
@@ -745,7 +729,7 @@ test("M2b long press cancellation awaits isolated UP before allowing another req
 test("M2b unknown gesture and release never replay or open the next input",async()=>{
   for(const failure of ["gesture","up","up-timeout"]){
     const abort=new AbortController();const commands=[];let releaseSignal;
-    const {adapter}=fixture({executionCore:true,shell:async(c,s)=>{
+    const {adapter}=fixture({shell:async(c,s)=>{
       commands.push(c);if(c.startsWith("dumpsys input"))return viewport();
       if(c.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
       if(c.startsWith("input swipe")){
@@ -770,67 +754,61 @@ test("M2b unknown gesture and release never replay or open the next input",async
   }
 });
 
-test('M6a task observation crosses the relay with a read-only grant on both Android policy paths', async () => {
-  for (const executionCore of [false, true]) {
-    const { adapter, shell } = fixture({ executionCore });
-    const { socket, relay } = relayFixture((request, signal, lang) => adapter.execute(request, signal, lang));
-    await relay.ready;
-    try {
-      for (const [index, limit] of [0, 80].entries()) {
-        socket.receive(14, index + 1, {
-          deviceId: 'android:ABC', request: { op: 'observe', limit, snapshot_timeout_ms: 0 },
-          control: { generation: null, owner: null, inputBlocked: true }, lang: 'en',
-        });
-        await relay.chain;
-        const response = socket.sent.at(-1).value.result;
-        assert.equal(response.kind, 'text', JSON.stringify(response));
-        const observed = JSON.parse(response.text);
-        assert.equal(observed.deviceId, 'android:ABC');
-        assert.equal(observed.imageBase64, 'AQID');
-        assert.equal(observed.elementsText === '', limit === 0);
-      }
-      socket.receive(14, 3, {
-        deviceId: 'android:ABC', request: { op: 'tap', x: 10, y: 10, count: 1 },
+test('M6a task observation crosses the relay with a read-only grant on Android', async () => {
+  const { adapter, shell } = fixture();
+  const { socket, relay } = relayFixture((request, signal, lang) => adapter.execute(request, signal, lang));
+  await relay.ready;
+  try {
+    for (const [index, limit] of [0, 80].entries()) {
+      socket.receive(14, index + 1, {
+        deviceId: 'android:ABC', request: { op: 'observe', limit, snapshot_timeout_ms: 0 },
         control: { generation: null, owner: null, inputBlocked: true }, lang: 'en',
       });
       await relay.chain;
-      assert.equal(socket.sent.at(-1).value.result.kind, 'error');
-      assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
-    } finally { relay.close(); }
-  }
+      const response = socket.sent.at(-1).value.result;
+      assert.equal(response.kind, 'text', JSON.stringify(response));
+      const observed = JSON.parse(response.text);
+      assert.equal(observed.deviceId, 'android:ABC');
+      assert.equal(observed.imageBase64, 'AQID');
+      assert.equal(observed.elementsText === '', limit === 0);
+    }
+    socket.receive(14, 3, {
+      deviceId: 'android:ABC', request: { op: 'tap', x: 10, y: 10, count: 1 },
+      control: { generation: null, owner: null, inputBlocked: true }, lang: 'en',
+    });
+    await relay.chain;
+    assert.equal(socket.sent.at(-1).value.result.kind, 'error');
+    assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
+  } finally { relay.close(); }
 });
 
-test('M6a a read-only grant cannot send input with either Android policy path', async () => {
-  for (const executionCore of [false, true]) {
-    const { adapter, shell } = fixture({ executionCore });
-    const readOnly = signal();
-    readOnly.inputBlocked = true;
-    const response = await adapter.execute({ op: 'tap', x: 10, y: 10, count: 1 }, readOnly, 'en');
-    assert.equal(response.kind, 'error');
-    assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
-  }
+test('M6a a read-only grant cannot send input on Android', async () => {
+  const { adapter, shell } = fixture();
+  const readOnly = signal();
+  readOnly.inputBlocked = true;
+  const response = await adapter.execute({ op: 'tap', x: 10, y: 10, count: 1 }, readOnly, 'en');
+  assert.equal(response.kind, 'error');
+  assert.equal(shell().filter(c => c.startsWith('input ')).length, 0);
 });
 
 test('M6a read-only screenshot rendering still respects cancellation after capture', async () => {
-  for (const executionCore of [false, true]) {
-    const abort = new AbortController();
-    abort.signal.inputBlocked = true;
-    const frames = video();
-    const { adapter } = fixture({ executionCore, video: {
-      snapshot: async () => { const frame = await frames.snapshot(); abort.abort(); return frame; },
-    } });
-    const before = draws.length;
-    const r = await adapter.execute({ op: 'observe', limit: 0, snapshot_timeout_ms: 0 }, abort.signal, 'en');
-    assert.equal(r.kind, 'error');
-    assert.equal(draws.length, before, 'cancelled reads must stop before JPEG rendering');
-  }
+  const abort = new AbortController();
+  abort.signal.inputBlocked = true;
+  const frames = video();
+  const { adapter } = fixture({ video: {
+    snapshot: async () => { const frame = await frames.snapshot(); abort.abort(); return frame; },
+  } });
+  const before = draws.length;
+  const r = await adapter.execute({ op: 'observe', limit: 0, snapshot_timeout_ms: 0 }, abort.signal, 'en');
+  assert.equal(r.kind, 'error');
+  assert.equal(draws.length, before, 'cancelled reads must stop before JPEG rendering');
 });
 
 const x1Fixture = JSON.parse(readFileSync(new URL('../../crates/ictl-execution-core/tests/fixtures/x1.json', import.meta.url), 'utf8'));
 for (const c of x1Fixture.cancellation) test(`X1 Android/WASM cancellation: ${c.name}`, async () => {
   const abort = new AbortController(), commands = [];
   let downStopped = false, upSignal, lateResolve;
-  const { adapter, calls } = fixture({ executionCore: true, shell: async (cmd, signal) => {
+  const { adapter, calls } = fixture({ shell: async (cmd, signal) => {
     commands.push(cmd);
     if (cmd.startsWith('dumpsys input')) return viewport();
     if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
@@ -871,7 +849,7 @@ for (const c of x1Fixture.cancellation) test(`X1 Android/WASM cancellation: ${c.
 for (const c of x1Fixture.identity) test(`X1 Android/WASM identity: ${c.name}`, async () => {
   const xml = rows => '<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">' + rows.map(([id,text],i) => `<node resource-id="${id}" text="${text}" class="android.widget.Button" enabled="true" bounds="[20,${300+100*i}][220,${350+100*i}]"/>`).join('') + '</node></hierarchy>';
   const trees = [xml(c.before), xml(c.after), xml(c.after)]; let reads = 0;
-  const { adapter } = fixture({ executionCore: true, shell: async cmd => {
+  const { adapter } = fixture({ shell: async cmd => {
     if (cmd.startsWith('dumpsys input')) return viewport();
     if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
     if (cmd.startsWith('uiautomator')) {
@@ -887,7 +865,7 @@ for (const c of x1Fixture.identity) test(`X1 Android/WASM identity: ${c.name}`, 
 
 for (const fault of ['before-input', 'release-timeout']) test(`P0B WASM relay retains structured cancellation: ${fault}`, async () => {
   let socket; const commands = [];
-  const { adapter } = fixture({ executionCore: true, shell: async (c, signal) => {
+  const { adapter } = fixture({ shell: async (c, signal) => {
     commands.push(c);
     if (c.startsWith('dumpsys input')) {
       if (fault === 'before-input') socket.receive(16, 91, null);

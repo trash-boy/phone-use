@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- **BREAKING:** Android and HarmonyOS now use the execution core exclusively. Remove `PHONE_USE_ANDROID_EXECUTION_CORE`, `PHONE_USE_HDC_EXECUTION_CORE`, their localStorage keys and the `executionCore` constructor option; delete legacy execution with no fallback. Maintainers accept incomplete device baselines; iOS is unchanged.
+
 - Fix iOS core settle wording to distinguish tree from pixel evidence; reuse source foreground/cover evidence to remove redundant wait requests. Keep one request-owned MJPEG stream with distinct arrival sequences for automatic and explicit settle, bounded by cancellation and remaining time; retain the 250 ms evidence window and PNG fallback when no cheap stream is available.
 
 - Recognize usable, compatible CoreDevice DDIs on macOS/iOS 26 before querying cryptexd. Retry DDI preparation failures with 5–60 second backoff without spending WDA crash restarts or disturbing a Ready runner; retain cache invalidation after three mount failures and the three-restart limit for runner crashes.

@@ -40,16 +40,11 @@ async fn main() -> Result<()> {
 struct DeviceTask {
     handle: JoinHandle<()>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    core: bool,
 }
 impl DeviceTask {
     fn stop(&mut self) {
-        if self.core {
-            if let Some(stop) = self.stop.take() {
-                let _ = stop.send(());
-            }
-        } else {
-            self.handle.abort();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
         }
     }
 }
@@ -71,14 +66,13 @@ async fn run() -> Result<()> {
         match listed {
             Ok(devices) => {
                 // an unplugged (or no longer authorized) phone's session ends with it
-                running.retain(|serial, task| {
+                // Keep each serial reserved until cancellation cleanup finishes.
+                for (serial, task) in &mut running {
                     let here = devices.iter().any(|d| &d.serial == serial && d.ready());
                     if !here {
                         task.stop();
                     }
-                    // Keep the serial reserved until core cleanup (including unknown release) finishes.
-                    here || task.core
-                });
+                }
                 let mut note = String::new();
                 for d in &devices {
                     if !args.serials.is_empty() && !args.serials.contains(&d.serial) {
@@ -92,12 +86,10 @@ async fn run() -> Result<()> {
                         continue;
                     }
                     let (node, mut device, serial) = (node.clone(), AndroidDevice::adb(&adb, d), d.serial.clone());
-                    let core = device.execution_core_enabled();
                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                     running.insert(
                         d.serial.clone(),
                         DeviceTask {
-                            core,
                             stop: Some(stop_tx),
                             handle: tokio::task::spawn_local(async move {
                                 let mut stop_rx = stop_rx;
@@ -146,9 +138,7 @@ async fn run() -> Result<()> {
         task.stop();
     }
     for (_, task) in running {
-        if task.core {
-            let _ = task.handle.await;
-        }
+        let _ = task.handle.await;
     }
     Ok(())
 }
@@ -170,7 +160,6 @@ mod gesture_tests {
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
         let mut task = DeviceTask {
-            core: true,
             stop: Some(stop_tx),
             handle: tokio::spawn(async {
                 let _ = stop_rx.await;
@@ -183,12 +172,5 @@ mod gesture_tests {
         assert!(!task.handle.is_finished());
         release_tx.send(()).unwrap();
         task.handle.await.unwrap();
-    }
-    #[tokio::test]
-    async fn legacy_device_stop_keeps_abort_behavior() {
-        let (stop_tx, _) = tokio::sync::oneshot::channel();
-        let mut task = DeviceTask { core: false, stop: Some(stop_tx), handle: tokio::spawn(std::future::pending()) };
-        task.stop();
-        assert!(task.handle.await.unwrap_err().is_cancelled());
     }
 }

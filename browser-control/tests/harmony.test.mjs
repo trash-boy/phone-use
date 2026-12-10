@@ -194,7 +194,7 @@ test("HarmonyDevice authenticates over WebUSB and answers gateway requests in th
   assert.deepEqual([els.data.elements[0].x, els.data.elements[0].y], [47, 94]);
 
   const tapped = await harmony.execute({ op: "tap_element", text: "搜索", index: 0 }, signal);
-  assert.match(tapped.text, /搜索/);
+  assert.equal(tapped.outcome.delivery, "sent");
   assert.ok(commands.includes("uitest uiInput click 200 230"), commands.join("\n"));
   const tap = await harmony.execute({ op: "tap", x: 100, y: 200 }, signal);
   assert.equal(tap.kind, "text");
@@ -398,7 +398,7 @@ for (const c of x1Fixture.cancellation) test(`X1 HDC/WASM cancellation: ${c.name
     if (['timeout', 'late'].includes(c.fault)) { completeLate = complete; return null; }
     return 'ok';
   }});
-  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO', executionCore: true });
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO' });
   try {
     // ensure_view only needs the original JPEG dimensions; drawing errors do not invent coordinates.
     await harmony.execute({ op: 'screenshot' }, new AbortController().signal);
@@ -423,7 +423,7 @@ test('P0B HDC cancellation after dispatch preserves structured terminal receipt'
   const abort = new AbortController();
   const phone = fakeDevice({ layout, screen: jpegOf(1260, 2720), streams: false,
     onInput: async () => { abort.abort(); return 'ok'; } });
-  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO', executionCore: true });
+  const harmony = await HarmonyDevice.open(phone.device, { deviceId: 'harmony:MATE70PRO' });
   try {
     await harmony.execute({ op: 'screenshot' }, new AbortController().signal);
     const r = await harmony.execute({ op: 'tap', x: 20, y: 20, count: 3 }, abort.signal);

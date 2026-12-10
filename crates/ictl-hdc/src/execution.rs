@@ -1,4 +1,4 @@
-//! Opt-in shared policy. Unknown HDC facts are never promoted to capabilities.
+//! Shared execution policy. Unknown HDC facts are never promoted to capabilities.
 use crate::{Abort, HdcDevice, Host, Transport, parse::Layout};
 use ictl_execution_core::{
     context::{CancelHandle, Clock, ExecutionContext, ExecutionError, LocalFuture},
@@ -111,9 +111,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     /// Hosts retain the input future after signalling cancellation, until the finite CLI receipt settles.
     pub fn prepare_cancellation(&self) -> Option<CancelHandle> {
         let mut state = self.0.state.borrow_mut();
-        if !state.execution_core {
-            return None;
-        }
         let cancel = CancelHandle::default();
         state.core_cancel = Some(cancel.clone());
         Some(cancel)
@@ -125,7 +122,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         state.core_cancel = None;
         state.geometry_generation += 1;
     }
-    /// Known missing capabilities of the opt-in adapter, independent of transport readiness.
+    /// Known missing capabilities of the adapter, independent of transport readiness.
     pub fn execution_core_capabilities(&self) -> ictl_protocol::CapabilitySnapshot {
         use ictl_protocol::{Availability, CapabilitySnapshot, CapabilitySource, CapabilityState, Support};
         let mut snapshot = CapabilitySnapshot { device_epoch: self.session_id() as u64, ..Default::default() };
@@ -217,10 +214,6 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             );
         }
         snapshot
-    }
-    /// Set before requests start. Disabling never clears an unknown-input quarantine.
-    pub fn set_execution_core_enabled(&self, enabled: bool) {
-        self.0.state.borrow_mut().execution_core = enabled;
     }
 }
 struct HostClock<'a, H> {
