@@ -451,6 +451,8 @@ fn taps_an_element_by_text_id_or_description() {
 fn types_ascii_newlines_and_refuses_unicode_without_adbkeyboard() {
     run(async {
         let mut ex = AndroidExecutor::new("R5CT1", phone(), FakeImages::default());
+        ex.set_execution_core_enabled(false); // Legacy input mechanism contract; M2b runs both routes above.
+
         let r = ex.handle_json(json!({"op": "type_text", "text": "a b's\nc", "submit": true})).await;
         assert!(!matches!(r, Response::Error { .. }), "{r:?}");
         let cmds = ran(&ex);
@@ -470,6 +472,8 @@ fn types_unicode_through_adbkeyboard() {
     run(async {
         let shell = phone().on("default_input_method", "com.android.adbkeyboard/.AdbIME\n");
         let mut ex = AndroidExecutor::new("R5CT1", shell, FakeImages::default());
+        ex.set_execution_core_enabled(false); // Legacy input mechanism contract; M2b runs both routes above.
+
         let r = ex.handle_json(json!({"op": "replace_text", "text": "你好", "submit": false})).await;
         assert!(!matches!(r, Response::Error { .. }), "{r:?}");
         let cmds = ran(&ex);
@@ -571,6 +575,8 @@ fn a_host_with_video_and_scrcpy_skips_screencap_and_the_shell_for_text_and_keys(
         let images = FakeImages { video: Some(((576, 1280), display)), ..FakeImages::default() };
         let shell = FakeShell { scrcpy: true, ..phone() };
         let mut ex = AndroidExecutor::new("android:R5CT1", shell, images);
+        ex.set_execution_core_enabled(false); // Legacy input mechanism contract; M2b runs both routes above.
+
         assert_eq!(ex.serial(), "R5CT1");
         let r = ex.handle(Request::Screenshot { region: None }).await;
         let Response::Image { geometry: Some(g), .. } = r else { panic!("{r:?}") };
@@ -751,4 +757,298 @@ fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
         assert!(!ran(&ex).iter().any(|c| c.starts_with("input swipe")));
         assert!(ran(&ex).last().unwrap().starts_with("input tap"));
     });
+}
+
+#[test]
+fn m2b_shared_native_wasm_text_contracts_and_legacy() {
+    let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+    for case in cases.as_array().unwrap() {
+        run(async {
+            for enabled in [false, true] {
+                let shell = FakeShell {
+                    scrcpy: true,
+                    dumps: RefCell::new(
+                        case["trees"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_owned()).collect(),
+                    ),
+                    ..FakeShell::default().on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                };
+                let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+                ex.set_execution_core_enabled(enabled);
+                let r = serde_json::to_value(ex.handle_json(case["request"].clone()).await).unwrap();
+                let calls = ran(&ex);
+                let reads = calls.iter().filter(|s| s.contains("uiautomator dump")).count();
+                let writes = calls.iter().filter(|s| s.starts_with("paste ")).count();
+                if enabled {
+                    assert_eq!(reads, case["reads"].as_u64().unwrap() as usize, "{}: {r}", case["name"]);
+                    assert_eq!(writes, case["writes"].as_u64().unwrap() as usize, "{}: {r}", case["name"]);
+                    if case["code"].is_null() {
+                        assert_eq!(r["kind"], "text", "{}: {r}", case["name"]);
+                        assert_eq!(r["outcome"]["field_verified"], case["verified"], "{}: {r}", case["name"]);
+                    } else {
+                        assert_eq!(r["error"]["code"], case["code"], "{}: {r}", case["name"]);
+                    }
+                    let submits = calls.iter().filter(|s| s.as_str() == "key 66").count();
+                    assert_eq!(
+                        submits,
+                        usize::from(case["code"].is_null() && case["request"]["submit"] == true),
+                        "{}: {r}",
+                        case["name"]
+                    );
+                } else {
+                    assert_eq!(reads, 0);
+                    assert_eq!(writes, usize::from(!case["request"]["text"].as_str().unwrap().is_empty()));
+                    assert_eq!(r["kind"], "text");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn m2b_focus_parser_requires_explicit_safe_complete_identity() {
+    let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+    let xml = cases[0]["trees"][0].as_str().unwrap();
+    let f = crate::text::focused_node(xml).unwrap();
+    assert_eq!((f.focused, f.password, f.text_complete, f.identity_complete), (Some(true), Some(false), true, true));
+    assert!(!format!("{f:?}").contains("com.example"));
+    for bad in [
+        xml.replace("focused=\"true\"", "focusable=\"true\""),
+        xml.replace("</hierarchy>", ""),
+        xml.replace("text=\"\"", "text=\"\" text=\"secret\""),
+        xml.replace("text=\"\"", "text=\"&bad;\""),
+    ] {
+        assert!(crate::text::focused_node(&bad).is_none());
+    }
+    let hidden = xml.replace("</hierarchy>", "<node resource-id=\"com.example:id/field\" focused=\"false\" visible-to-user=\"false\" bounds=\"[0,0][1,1]\"/></hierarchy>");
+    assert!(!crate::text::focused_node(&hidden).unwrap().identity_complete);
+    let multi = format!(
+        "<displays><display id=\"0\"><window id=\"7\" type=\"TYPE_APPLICATION\" layer=\"1\">{xml}</window></display></displays>"
+    );
+    assert_eq!(crate::text::focused_node(&multi).unwrap().window.as_deref(), Some("7"));
+    assert_eq!(ui_nodes(&multi).unwrap().0.iter().find(|n| n.editable()).unwrap().window.as_deref(), Some("7"));
+    assert!(!crate::text::focused_node(&multi.replace(" id=\"7\"", "")).unwrap().identity_complete);
+}
+
+#[test]
+fn m2b_unknown_never_replays_or_falls_back_even_after_flag_rollback() {
+    struct UnknownShell {
+        phone: FakeShell,
+        pastes: std::cell::Cell<usize>,
+    }
+    impl Shell for UnknownShell {
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            self.phone.exec(command, timeout).await
+        }
+        async fn paste(&self, _: &str) -> Result<bool> {
+            self.pastes.set(self.pastes.get() + 1);
+            anyhow::bail!("sdk-secret-canary");
+        }
+    }
+    run(async {
+        let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+        let shell = UnknownShell {
+            phone: FakeShell::default()
+                .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                .on("uiautomator dump", cases[0]["trees"][0].as_str().unwrap().as_bytes().to_vec()),
+            pastes: Default::default(),
+        };
+        let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        let r = serde_json::to_value(ex.handle(Request::TypeText { text: "secret-canary".into(), submit: true }).await)
+            .unwrap();
+        assert_eq!(r["failure"]["delivery"], "unknown");
+        assert_eq!(r["error"]["code"], "DELIVERY_UNKNOWN");
+        assert!(!r.to_string().contains("canary"));
+        ex.set_execution_core_enabled(false);
+        assert!(matches!(
+            ex.handle(Request::TypeText { text: "abc".into(), submit: false }).await,
+            Response::Error { .. }
+        ));
+        assert!(matches!(ex.handle(Request::PressButton { button: "enter".into() }).await, Response::Error { .. }));
+        assert_eq!(ex.shell().pastes.get(), 1);
+        assert!(!ex.shell().phone.ran.borrow().iter().any(|s| s.starts_with("input")));
+    });
+}
+
+#[test]
+fn m2b_cancel_read_budget_and_atomic_input_prefix_facts() {
+    use ictl_execution_core::context::CancelHandle;
+    struct CancelShell {
+        phone: FakeShell,
+        cancel: CancelHandle,
+        mode: &'static str,
+    }
+    impl Shell for CancelShell {
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            if command.starts_with("uiautomator") && matches!(self.mode, "read" | "budget") {
+                self.phone.ran.borrow_mut().push(command.to_owned());
+                assert!(timeout <= Duration::from_secs(8));
+                if self.mode == "read" {
+                    self.cancel.cancel();
+                }
+                std::future::pending::<()>().await;
+            }
+            let out = self.phone.exec(command, timeout).await;
+            if command.starts_with("input text") && self.mode == "split" {
+                self.cancel.cancel();
+            }
+            out
+        }
+        async fn paste(&self, _: &str) -> Result<bool> {
+            if self.mode == "paste" {
+                self.cancel.cancel();
+                return Ok(true);
+            }
+            Ok(false)
+        }
+    }
+    for mode in ["read", "budget", "paste", "split"] {
+        run(async {
+            let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+            let cancel = CancelHandle::default();
+            let shell = CancelShell {
+                phone: FakeShell::default()
+                    .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                    .on("uiautomator dump", cases[0]["trees"][0].as_str().unwrap().as_bytes().to_vec()),
+                cancel: cancel.clone(),
+                mode,
+            };
+            let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            ex.set_wait_cancel(cancel);
+            let r =
+                serde_json::to_value(ex.handle(Request::TypeText { text: "%s".into(), submit: true }).await).unwrap();
+            assert_eq!(
+                r["error"]["code"],
+                if mode == "budget" { "DEADLINE_EXCEEDED" } else { "CANCELLED" },
+                "{mode}: {r}"
+            );
+            assert_eq!(r["failure"]["delivery"], if matches!(mode, "paste" | "split") { "sent" } else { "not_sent" });
+            let calls = ex.shell().phone.ran.borrow();
+            assert!(!calls.iter().any(|s| s.contains("input keyevent 66")));
+            assert_eq!(calls.iter().filter(|s| s.starts_with("input text")).count(), usize::from(mode == "split"));
+            assert_eq!(calls.iter().filter(|s| s.starts_with("uiautomator")).count(), 1);
+        });
+    }
+}
+
+#[test]
+fn m2b_replace_readback_is_reused_once_for_elements_and_invalidated_by_input() {
+    run(async {
+        let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+        let c = cases.as_array().unwrap().iter().find(|c| c["name"] == "replace without submit 3R").unwrap();
+        let shell = FakeShell {
+            scrcpy: true,
+            dumps: RefCell::new(c["trees"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().into()).collect()),
+            ..FakeShell::default().on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+        };
+        let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        ex.handle_json(c["request"].clone()).await;
+        let reads = || ex.shell().ran.borrow().iter().filter(|s| s.starts_with("uiautomator")).count();
+        assert_eq!(reads(), 3);
+        ex.handle(Request::Settle { max_ms: 400, automatic: true }).await;
+        let r = ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
+        assert!(matches!(r, Response::Text { .. }));
+        assert_eq!(ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count(), 3);
+        ex.handle(Request::PressButton { button: "back".into() }).await;
+        ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
+        assert!(ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count() > 3);
+    });
+}
+
+#[test]
+fn m2b_readback_failures_keep_sent_and_never_submit() {
+    struct ReadbackShell {
+        phone: FakeShell,
+        sent: std::cell::Cell<bool>,
+        mode: &'static str,
+        reads: std::cell::Cell<usize>,
+    }
+    impl Shell for ReadbackShell {
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            if command.starts_with("uiautomator") {
+                self.reads.set(self.reads.get() + 1);
+                if self.sent.get() {
+                    if self.mode == "timeout" {
+                        std::future::pending::<()>().await;
+                    }
+                    if self.mode == "error" {
+                        anyhow::bail!("sdk-secret-canary");
+                    }
+                }
+            }
+            if command.starts_with("dumpsys window") && self.sent.get() && self.mode == "window" {
+                return Ok(b"mCurrentFocus=Window{43 u0 com.example/.Main}".to_vec());
+            }
+            self.phone.exec(command, timeout).await
+        }
+        async fn paste(&self, _: &str) -> Result<bool> {
+            self.sent.set(true);
+            Ok(true)
+        }
+    }
+    for mode in ["timeout", "error", "window"] {
+        run(async {
+            let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+            let shell = ReadbackShell {
+                phone: FakeShell::default()
+                    .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                    .on("uiautomator dump", cases[0]["trees"][0].as_str().unwrap().as_bytes().to_vec()),
+                sent: Default::default(),
+                mode,
+                reads: Default::default(),
+            };
+            let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            let r =
+                serde_json::to_value(ex.handle(Request::TypeText { text: "abc".into(), submit: true }).await).unwrap();
+            assert_eq!(r["failure"]["delivery"], "sent");
+            assert_eq!(r["failure"]["stage"], "readback");
+            assert_eq!(
+                r["error"]["code"],
+                match mode {
+                    "timeout" => "DEADLINE_EXCEEDED",
+                    "window" => "CONTEXT_CHANGED",
+                    _ => "FIELD_UNREADABLE",
+                }
+            );
+            assert_eq!(ex.shell().reads.get(), 2);
+            assert!(!r.to_string().contains("canary"));
+            assert!(!ex.shell().phone.ran.borrow().iter().any(|c| c.starts_with("input")));
+        });
+    }
+}
+
+#[test]
+fn m2b_native_ascii_and_adbkeyboard_verify_before_shell_enter() {
+    for value in ["a b,%s", "你好 👋"] {
+        run(async {
+            let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+            let before = cases[0]["trees"][0].as_str().unwrap().to_owned();
+            let after = before.replace("text=\"\"", &format!("text=\"{value}\""));
+            let shell = FakeShell {
+                dumps: RefCell::new([before, after].into()),
+                ..FakeShell::default()
+                    .on("dumpsys window", "mCurrentFocus=Window{42 u0 com.example/.Main}")
+                    .on("default_input_method", "com.android.adbkeyboard/.AdbIME")
+            };
+            let mut ex = AndroidExecutor::new("m2b", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            let r =
+                serde_json::to_value(ex.handle(Request::TypeText { text: value.into(), submit: true }).await).unwrap();
+            assert_eq!(r["outcome"]["field_verified"], true, "{r}");
+            let calls = ran(&ex);
+            assert_eq!(calls.iter().filter(|c| c.starts_with("uiautomator")).count(), 2);
+            assert_eq!(calls.iter().filter(|c| c.starts_with("input keyevent 66")).count(), 1);
+            let last_read = calls.iter().rposition(|c| c.starts_with("uiautomator")).unwrap();
+            let enter = calls.iter().position(|c| c.starts_with("input keyevent 66")).unwrap();
+            assert!(last_read < enter);
+            if value.is_ascii() {
+                assert_eq!(calls.iter().filter(|c| c.starts_with("input text")).count(), 2);
+            } else {
+                assert_eq!(calls.iter().filter(|c| c.starts_with("am broadcast -a ADB_INPUT_B64")).count(), 1);
+            }
+        });
+    }
 }

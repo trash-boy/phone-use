@@ -29,7 +29,21 @@ pub struct TextField {
     pub value: Option<SensitiveValue>,
     pub unavailable: Unavailable,
 }
+#[derive(Clone, Copy)]
+pub enum ClearKey {
+    SelectAll,
+    Delete,
+}
 pub trait TextBackend {
+    /// One atomic key primitive; the shared policy sequences selection, deletion and clear readback.
+    fn clear_key<'a>(
+        &'a mut self,
+        _key: ClearKey,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+        Box::pin(async { Err(ExecutionError::Backend("Clear unsupported".into())) })
+    }
+
     fn focus<'a>(
         &'a mut self,
         cx: &'a ExecutionContext<'_>,
@@ -73,6 +87,18 @@ pub async fn type_and_verify<B: TextBackend>(
     submit: bool,
     cx: &ExecutionContext<'_>,
 ) -> TextReport {
+    type_with_policy(b, text, submit, false, true, cx).await
+}
+
+/// Android may skip append readback when submit=false; replacement always verifies clear and final value.
+pub async fn type_with_policy<B: TextBackend>(
+    b: &mut B,
+    text: &str,
+    submit: bool,
+    replace: bool,
+    readback: bool,
+    cx: &ExecutionContext<'_>,
+) -> TextReport {
     let mut r = TextReport {
         verification: Verification::Unavailable(Unavailable::Unreadable),
         delivery: Delivery::NotSent,
@@ -88,7 +114,7 @@ pub async fn type_and_verify<B: TextBackend>(
         cx.checkpoint().map_err(code)?;
         let before = b.focus(cx).await.map_err(code)?;
         cx.checkpoint().map_err(code)?;
-        let before = before.ok_or(ErrorCode::FieldUnreadable)?;
+        let mut before = before.ok_or(ErrorCode::FieldUnreadable)?;
         if before.value.is_none() || before.value.as_ref().is_some_and(|v| masked(v.expose())) {
             r.verification = Verification::Unavailable(if before.value.is_some() {
                 Unavailable::Secure
@@ -99,11 +125,53 @@ pub async fn type_and_verify<B: TextBackend>(
                 return Err(ErrorCode::SubmitNotVerified);
             }
         }
-        if !text.is_empty() {
+        if replace && (before.value.is_none() || before.value.as_ref().is_some_and(|v| masked(v.expose()))) {
+            return Err(ErrorCode::FieldUnreadable);
+        }
+        let already_equal = replace && before.value.as_ref().is_some_and(|v| v.expose() == text);
+        if replace && !already_equal {
+            for key in [ClearKey::SelectAll, ClearKey::Delete] {
+                cx.checkpoint().map_err(code)?;
+                r.stage = FailureStage::Send;
+                let sent = b.clear_key(key, cx).await;
+                let mut delivery = DeliveryTracker::default();
+                delivery.record(r.delivery);
+                delivery.record(b.input_delivery());
+                if let Ok(d) = sent {
+                    delivery.record(d);
+                }
+                r.delivery = delivery.finish();
+                if b.cleanup().await.is_err() {
+                    r.delivery = Delivery::Unknown;
+                    return Err(ErrorCode::OperationNeedsReconciliation);
+                }
+                if r.delivery == Delivery::Unknown {
+                    return Err(ErrorCode::DeliveryUnknown);
+                }
+                sent.map_err(code)?;
+            }
+            r.stage = FailureStage::Readback;
+            cx.checkpoint().map_err(code)?;
+            let cleared = b.focus(cx).await.map_err(code)?.ok_or(ErrorCode::ContextChanged)?;
+            cx.checkpoint().map_err(code)?;
+            if before.identity != cleared.identity || before.context != cleared.context {
+                return Err(ErrorCode::ContextChanged);
+            }
+            match cleared.value.as_ref().map(|v| v.expose()) {
+                Some("") => before = cleared,
+                Some(_) => {
+                    r.verification = Verification::Mismatch;
+                    return Err(ErrorCode::FieldMismatch);
+                }
+                None => return Err(ErrorCode::FieldUnreadable),
+            }
+        }
+        if !text.is_empty() && !already_equal {
             cx.checkpoint().map_err(code)?;
             r.stage = FailureStage::Send;
             let sent = b.insert(text, cx).await;
             let mut delivery = DeliveryTracker::default();
+            delivery.record(r.delivery);
             delivery.record(b.input_delivery());
             if let Ok(d) = sent {
                 delivery.record(d);
@@ -122,10 +190,37 @@ pub async fn type_and_verify<B: TextBackend>(
             r.stage = FailureStage::Readback;
             cx.checkpoint().map_err(code)?;
         }
+        if !submit && !replace && !readback {
+            if r.verification != Verification::Unavailable(Unavailable::Secure) {
+                r.verification = Verification::Unavailable(before.unavailable);
+            }
+            return Ok(());
+        }
         r.stage = FailureStage::Readback;
-        let after = if text.is_empty() { Some(before_value_copy(&before)) } else { b.focus(cx).await.map_err(code)? };
+        let after = if text.is_empty() || already_equal {
+            Some(before_value_copy(&before))
+        } else {
+            b.focus(cx).await.map_err(code)?
+        };
         cx.checkpoint().map_err(code)?;
-        r.verification = verify(&before, after.as_ref(), text);
+        r.verification = if already_equal {
+            Verification::Verified
+        } else if replace {
+            match after.as_ref() {
+                None => Verification::Unavailable(Unavailable::FocusChanged),
+                Some(f) if f.identity != before.identity || f.context != before.context => {
+                    Verification::Unavailable(Unavailable::FocusChanged)
+                }
+                Some(f) => match &f.value {
+                    None => Verification::Unavailable(f.unavailable),
+                    Some(v) if masked(v.expose()) => Verification::Unavailable(Unavailable::Secure),
+                    Some(v) if v.expose() == text => Verification::Verified,
+                    Some(_) => Verification::Mismatch,
+                },
+            }
+        } else {
+            verify(&before, after.as_ref(), text)
+        };
         match r.verification {
             Verification::Mismatch => return Err(ErrorCode::FieldMismatch),
             Verification::Unavailable(Unavailable::FocusChanged) => return Err(ErrorCode::ContextChanged),

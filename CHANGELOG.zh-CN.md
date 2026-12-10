@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增默认关闭的 M2b Android 文本切片：解析 focused/password/值完整性，native 与 WASM 共用 append/replace 核验策略。开启 `PHONE_USE_ANDROID_EXECUTION_CORE=1` 后仅可读且核验成功的字段能提交；密码／未知字段的提交请求在输入前拒绝，replace 确认清空，Unknown 禁止后续写入且不重发。普通不提交 append 只读一次焦点树并报告未核验；核验 append/replace 通常读 2/3 次树，另计窗口守卫。浏览器取消后仍等待按键 Up，独立清理期限 500ms。手势／滚动／settle 迁移及真机性能验收留待后续。
+
 - daemon iOS native/WDA 的 `type_text` 在 `PHONE_USE_IOS_EXECUTION_CORE=1` 下复用 M3 同一文本策略和 backend，保留本机自动解锁、scope 与租约。仅核验成功才提交；密码／不可读字段的 `submit=true` 在输入前拒绝。显式等待按键释放及剪贴板清理，Unknown 不重打，文字／SDK 错误脱敏。真机基线前默认关闭，旧文本实现保留。
 
 - daemon 的 iOS native/WDA wait、settle 与滚动查找/收集在 `PHONE_USE_IOS_EXECUTION_CORE=1` 下复用 M3 backend 和策略，保留本机租约、自动解锁、scope、fallback 与 MCP 事实；text 和旧路径保留，继续遵守受限截图、显式抬手清理及截图复用。真机验收前默认关闭。

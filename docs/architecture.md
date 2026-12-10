@@ -239,6 +239,8 @@ M2a 只有读取及 selector 排序，permit 是后续输入的接缝，尚未�
 新路径零预算不发 I/O，消失必须完整、原始非空且可排除覆盖；多窗口尚不能排除全屏覆盖时保持 InsufficientEvidence。
 Android 真机性能基线仍未验证，阻塞默认切换；测试和未验证矩阵见 [M2a 验收记录](design/m2a-validation.md)。
 
+M2b 的 Android 文本第一切片复用上述开关：focused/password/完整性与唯一字段绑定进入共享 append/replace 策略；可读字段核验成功才提交，密码／未知提交在输入前拒绝。普通不提交 append 只做一份焦点树，报告未核验；核验 append/replace 通常 2R/3R，窗口守卫成本另计。取消等待浏览器按键 Up，未知投递禁写且不重发。gesture/scroll/settle 尚未迁移，仍不宣布完整 v2；验收及剩余范围见 [M2b 文本验收](design/m2b-validation.md)。
+
 浏览器 iOS native/WDA 的 wait/settle/滚动查找实验使用 `PHONE_USE_IOS_EXECUTION_CORE=1`，浏览器读取同名 localStorage 项并在重连时固定选择。
 实验仍默认关闭，iOS 真机基线未测；预算内尝试截图哈希，未确认稳定时保留滚动定位/停止列表回读。验证与回切见 [M3 验收记录](design/m3-validation.md)。
 

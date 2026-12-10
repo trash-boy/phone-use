@@ -17,6 +17,8 @@ use crate::{Display, Images, Rect, Shell};
 
 #[path = "core.rs"]
 mod core;
+#[path = "text_execution.rs"]
+mod text_execution;
 
 /// Largest JPEG a host should render: base64 of it fits the relay's 1 MiB frames with room to spare
 pub const MAX_JPEG_BYTES: usize = 480 * 1024;
@@ -175,6 +177,8 @@ pub struct AndroidExecutor<S, I> {
     /// Where the current request's time went: (stage, times, ms)
     timings: std::sync::Mutex<Vec<(String, u32, u64)>>,
     core_enabled: bool,
+    core_text_unknown: bool,
+    core_text_snapshot: Option<(ictl_rt::Instant, String)>,
     core_cancel: ictl_execution_core::context::CancelHandle,
     core_trace: Option<Box<ictl_protocol::TraceContext>>,
     core_revision: u64,
@@ -200,6 +204,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             windows_dump: AtomicBool::new(true),
             timings: Default::default(),
             core_enabled,
+            core_text_unknown: false,
+            core_text_snapshot: None,
             core_cancel: Default::default(),
             core_trace: None,
             core_revision: 0,
@@ -209,12 +215,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         }
     }
 
-    /// Experimental selector/wait only. Keep disabled until the Android device baseline passes.
+    /// Experimental selector/wait/text policy. Keep disabled until the Android device baseline passes.
     pub fn set_execution_core_enabled(&mut self, enabled: bool) {
         self.core_enabled = enabled;
+        self.core_text_snapshot = None;
     }
 
-    /// Local control signal for the next/current core wait; no Send requirement or queue round trip.
+    /// Local control signal for the next/current core operation; no Send requirement or queue round trip.
     pub fn set_wait_cancel(&mut self, cancel: ictl_execution_core::context::CancelHandle) {
         self.core_cancel = cancel;
     }
@@ -302,6 +309,16 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         // pages, calls, messages and mail (an app's own scheme or an `intent:` could start anything)
         if let Err(e) = req.validate(ictl_protocol::ArgPolicy::Strict) {
             return Response::error(e.0).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        if self.core_text_unknown && req.is_device_action() {
+            return Response::error(ictl_l10n::tr!(
+                "安卓输入投递状态待核对，暂时禁止继续输入",
+                "Android input delivery requires reconciliation"
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        if !matches!(req, Request::ListElements { .. } | Request::Observe { .. } | Request::Settle { .. }) {
+            self.core_text_snapshot = None;
         }
         match self.handle_inner(req).await {
             Ok(r) => r,
@@ -630,9 +647,17 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     /// The screenshot and the hierarchy at once (each takes a while over USB)
     async fn observe(&mut self, limit: usize, budget_ms: u64) -> Result<Response> {
         let budget = if budget_ms > 0 { Duration::from_millis(budget_ms).min(LAYOUT) } else { LAYOUT };
+        let cached = self.take_text_snapshot();
         let read_tree = async {
             let t0 = ictl_rt::Instant::now();
-            let xml = if limit > 0 { Some(self.dump(budget).await) } else { None };
+            let xml = if limit > 0 {
+                Some(match cached {
+                    Some(xml) => Ok(xml),
+                    None => self.dump(budget).await,
+                })
+            } else {
+                None
+            };
             (xml, millis(t0))
         };
         let (shot, (xml, elements_ms)) = futures_util::future::join(self.render_full(), read_tree).await;
@@ -758,7 +783,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn list_elements(&mut self, filter: &str, limit: usize) -> Result<Response> {
-        let xml = self.dump(LAYOUT).await?;
+        let xml = match self.take_text_snapshot() {
+            Some(xml) => xml,
+            None => self.dump(LAYOUT).await?,
+        };
         let (lines, elements, count) = self.elements_from(&xml, filter, limit).await?;
         let truncated = elements.len() < count;
         Ok(Response::Text {
@@ -875,6 +903,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn type_text(&mut self, t: &str, replace: bool, submit: bool) -> Result<Response> {
+        if self.core_enabled {
+            return Ok(self.text_core(t, replace, submit).await);
+        }
         if replace {
             // select all (Ctrl+A, Android 12 and later) and delete; older systems: to the end, then backspaces
             let out = self.exec_text("input keycombination 113 29 2>&1", SHELL).await?;

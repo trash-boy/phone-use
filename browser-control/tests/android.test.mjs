@@ -515,3 +515,128 @@ test('relay uses the gateway timeoutMs and keeps the 40-second default when omit
   relay.close();
   assert.deepEqual(delays, [1234, 40000]);
 });
+
+const m2bCases = JSON.parse(readFileSync(new URL("../../crates/ictl-adb/tests/fixtures/m2b.json", import.meta.url), "utf8"));
+for (const scenario of m2bCases) test(`M2b shared native/WASM text: ${scenario.name}`, async () => {
+  for (const executionCore of [false, true]) {
+    let reads = 0;
+    const { adapter, calls } = fixture({ executionCore, shell: async command => {
+      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if (command.startsWith("uiautomator")) return scenario.trees[Math.min(reads++, scenario.trees.length - 1)];
+      return "";
+    }});
+    const r = await adapter.execute(scenario.request, signal(), "en");
+    assert.equal(reads, executionCore ? scenario.reads : 0, JSON.stringify(r));
+    assert.equal(calls.filter(c => c[0] === "clipboard").length, executionCore ? scenario.writes : Number(scenario.request.text.length > 0), JSON.stringify(r));
+    if (executionCore) {
+      if (scenario.code) assert.equal(r.error?.code, scenario.code, JSON.stringify(r));
+      else {
+        assert.equal(r.kind, "text", JSON.stringify(r));
+        assert.equal(r.outcome.field_verified, scenario.verified);
+      }
+      assert.equal(calls.filter(c => c[0] === "key" && c[1] === 66).length,
+        !scenario.code && scenario.request.submit ? 2 : 0, JSON.stringify(r));
+    } else assert.equal(r.kind, "text", JSON.stringify(r));
+  }
+});
+
+test("M2b Unknown paste never falls back/replays, including after a later call", async () => {
+  let pastes = 0, input = 0;
+  const { adapter } = fixture({ executionCore: true,
+    controller: { setClipboard: async () => { pastes++; throw Error("sdk-secret-canary"); } },
+    shell: async command => {
+      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if (command.startsWith("uiautomator")) return m2bCases[0].trees[0];
+      if (command.startsWith("input")) input++;
+      return "";
+    }
+  });
+  const r = await adapter.execute({op:"type_text",text:"secret-canary",submit:true}, signal(), "en");
+  assert.equal(r.failure.delivery, "unknown");
+  assert.equal(r.error.code, "DELIVERY_UNKNOWN");
+  assert.ok(!JSON.stringify(r).includes("canary"));
+  assert.equal((await adapter.execute({op:"type_text",text:"abc",submit:false}, signal(), "en")).kind,"error");
+  assert.equal(pastes, 1);
+  assert.equal(input, 0);
+});
+
+test("M2b cancellation during submit Down awaits its Up before finishing", async () => {
+  const abort = new AbortController(), keys = [];
+  let reads = 0, released = false;
+  const { adapter } = fixture({executionCore:true,
+    controller: { setClipboard: async () => {}, injectKeyCode: async key => {
+      keys.push([key.keyCode, key.action]);
+      if (key.action === 0) abort.abort();
+      else { await turn(); released = true; }
+    }},
+    shell: async command => {
+      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if (command.startsWith("uiautomator")) return m2bCases[0].trees[Math.min(reads++,1)];
+      return "";
+    }
+  });
+  await assert.rejects(adapter.execute({op:"type_text",text:"abc",submit:true}, abort.signal));
+  assert.deepEqual(keys, [[66,0],[66,1]]);
+  assert.equal(released,true);
+  assert.equal(reads,2);
+});
+
+test("M2b failed Down or missing Up receipt still releases or quarantines", async () => {
+  for (const failure of ["down", "up", "up-timeout"]) {
+    let reads = 0;
+    const keys = [];
+    const { adapter } = fixture({executionCore:true,
+      controller: { setClipboard: async () => {}, injectKeyCode: async key => {
+        keys.push(key.action);
+        if (failure === "down" && key.action === 0) throw Error("sdk-secret-canary");
+        if (failure === "up" && key.action === 1) throw Error("sdk-secret-canary");
+        if (failure === "up-timeout" && key.action === 1) await new Promise(() => {});
+      }},
+      shell: async command => {
+        if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+        if (command.startsWith("uiautomator")) return m2bCases[0].trees[Math.min(reads++,1)];
+        return "";
+      }
+    });
+    const r = await adapter.execute({op:"type_text",text:"abc",submit:true}, signal(), "en");
+    assert.equal(r.failure.delivery, "unknown", JSON.stringify(r));
+    assert.ok(!JSON.stringify(r).includes("canary"));
+    assert.deepEqual(keys,[0,1]);
+    const later = await adapter.execute({op:"press_button",button:"home"}, signal(), "en");
+    assert.equal(later.kind,"error");
+    assert.deepEqual(keys,[0,1]);
+  }
+});
+
+test("M2b replace readback supplies the next elements without another dump", async () => {
+  const c = m2bCases.find(c => c.name === "replace without submit 3R");
+  let reads = 0;
+  const { adapter } = fixture({executionCore:true, shell: async command => {
+    if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+    if (command.startsWith("uiautomator")) return c.trees[Math.min(reads++,2)];
+    return "";
+  }});
+  assert.equal((await adapter.execute(c.request,signal(),"en")).outcome.field_verified,true);
+  await adapter.execute({op:"settle",max_ms:100,automatic:true},signal(),"en");
+  assert.equal((await adapter.execute({op:"list_elements",filter:"",limit:10},signal(),"en")).kind,"text");
+  assert.equal(reads,3);
+});
+
+test("M2b acknowledged paste cancellation retains Sent rather than quarantining a known receipt", async () => {
+  const abort = new AbortController();
+  let pastes = 0, reads = 0;
+  const keys = [];
+  const {adapter} = fixture({executionCore:true,
+    controller: {setClipboard: async () => {pastes++; abort.abort();},injectKeyCode: async key => {keys.push(key.keyCode);}},
+    shell: async command => {
+      if (command.startsWith("dumpsys window")) return "mCurrentFocus=Window{42 u0 com.example/.Main}";
+      if (command.startsWith("uiautomator")) {reads++; return m2bCases[0].trees[0];}
+      return "";
+    }
+  });
+  await assert.rejects(adapter.execute({op:"type_text",text:"abc",submit:true},abort.signal));
+  assert.equal(pastes,1);
+  assert.equal(reads,1);
+  assert.equal((await adapter.execute({op:"press_button",button:"back"},signal(),"en")).kind,"text");
+  assert.deepEqual(keys,[4,4]);
+});

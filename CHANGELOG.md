@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add the opt-in M2b Android text slice: parse focused/password/value completeness and share verified append/replace policy across native and WASM. With `PHONE_USE_ANDROID_EXECUTION_CORE=1`, only verified readable fields may submit; password/unknown submit requests reject before typing, replacement confirms clearing, and Unknown delivery blocks further writes without replay. Ordinary append without submit uses one focus dump and reports unverified; verified append/replace normally use 2/3 dumps plus window guards. Await browser key Up after cancellation with a separate 500 ms deadline. The flag stays off; gesture/scroll/settle migration and device performance validation remain pending.
+
 - Route daemon iOS native/WDA `type_text` through the same M3 text policy and backend with `PHONE_USE_IOS_EXECUTION_CORE=1`, retaining local auto-unlock, scope and leases. Only verified input can submit; password/unreadable `submit=true` rejects before typing. Await key release and clipboard cleanup, never replay Unknown delivery, and redact text/SDK errors. The default remains off pending device baselines; the legacy text implementation is retained.
 
 - The daemon now routes iOS native/WDA wait, settle and scroll search/collection through the M3 backend and policies when `PHONE_USE_IOS_EXECUTION_CORE=1`, retaining local leases, automatic unlock, scope checks, fallback and MCP facts. Text and the legacy paths remain unchanged; bounded capture, awaited contact cleanup and screenshot reuse are preserved. Disabled by default pending device validation.

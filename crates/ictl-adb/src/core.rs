@@ -22,12 +22,12 @@ pub(super) struct GeometryEvidence {
 }
 
 fn map_node(n: &UiNode, i: usize) -> CoreNode {
-    let editable = n.kind.eq_ignore_ascii_case("EditText");
+    let editable = n.editable();
     CoreNode {
         key: NodeKey(i as u32),
         order: i as u32,
         role: match n.kind.as_str() {
-            "EditText" => Some("TextField".into()),
+            "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView" => Some("TextField".into()),
             "Button" | "ImageButton" => Some("Button".into()),
             "TextView" => Some("StaticText".into()),
             _ => None,
@@ -175,7 +175,7 @@ impl<S: Shell, I: Images> DeviceBackend for AndroidBackend<'_, S, I> {
 }
 
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
-    async fn core_read(
+    pub(super) async fn core_read(
         &self,
         command: &str,
         limit: Duration,

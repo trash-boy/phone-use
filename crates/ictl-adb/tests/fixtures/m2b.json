@@ -1,0 +1,528 @@
+[
+  {
+    "name": "readable submit 2R",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "append without submit one read",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 1,
+    "verified": false
+  },
+  {
+    "name": "password submit rejects",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"true\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "password input unverified",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"true\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 1,
+    "verified": false
+  },
+  {
+    "name": "missing password rejects",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\"  bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "missing text rejects",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\"  resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "focusable is not focused",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"false\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "FIELD_UNREADABLE",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "focus lost",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"false\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "CONTEXT_CHANGED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "field changed",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/other\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "CONTEXT_CHANGED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "mismatch",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"ab\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "FIELD_MISMATCH",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "truncated preflight",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "truncated readback",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abcxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "masked preflight",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"•••\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "unique insertion preserves existing prefix",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"a\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"aabc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "replace submit 3R",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"old\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 3,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "replace without submit 3R",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"old\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 3,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "replace clear fails",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"old\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"old\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "FIELD_MISMATCH",
+    "reads": 2,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "replace already equal",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "password replace rejects",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"true\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": "FIELD_UNREADABLE",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "missing resource ID",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\"  class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "missing package",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\"  enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "unknown password attribute",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"unknown\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "upstream ellipsis",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"partial…\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "explicit truncated marker",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" text-truncated=\"true\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "hidden duplicate ID",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node><node resource-id=\"com.example:id/field\" focused=\"false\" visible-to-user=\"false\" bounds=\"[0,0][1,1]\"/></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "password becomes unreadable after send",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"true\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "rotation changed",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"1\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "CONTEXT_CHANGED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "screen geometry changed",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][2400,1080]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "CONTEXT_CHANGED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "ambiguous repeated insertion",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abcabc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "SUBMIT_NOT_VERIFIED",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "punctuation mismatch",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"a b,c\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": "FIELD_MISMATCH",
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "unreadable append without submit",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\"  bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 1,
+    "verified": false
+  },
+  {
+    "name": "already equal replace can submit without retyping",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "empty append verified submit",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "",
+      "submit": true
+    },
+    "code": null,
+    "reads": 1,
+    "writes": 0,
+    "verified": true
+  },
+  {
+    "name": "newline cannot bypass submit gating",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"com.example:id/field\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc\n",
+      "submit": false
+    },
+    "code": "UNSUPPORTED_PARAMETER",
+    "reads": 0,
+    "writes": 0,
+    "verified": true
+  }
+]

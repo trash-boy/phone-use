@@ -178,6 +178,7 @@ impl InputPermit {
 }
 
 /// Stack-local delivery accumulation, returned in reports rather than hidden in cx.
+#[derive(Clone, Copy)]
 pub struct DeliveryTracker(Delivery);
 impl Default for DeliveryTracker {
     fn default() -> Self {
