@@ -43,11 +43,12 @@ impl DeviceState {
     pub fn ready(&self) -> bool {
         self.state == "ready"
     }
-    /// Whether requests are dispatched. Before the first `ready` only `ready` admits them;
+    /// Whether requests are dispatched. Before the first `ready`, `ready` or `degraded` admits them;
     /// afterwards transient states (such as `wda_starting`) are informational, the browser
     /// answers requests itself, and only `failed` or `closed` stop dispatch.
     pub fn accepting(&self) -> bool {
-        self.ready() || (self.was_ready && !matches!(self.state.as_str(), "failed" | "closed"))
+        (self.ready() || self.state == "degraded")
+            || (self.was_ready && !matches!(self.state.as_str(), "failed" | "closed"))
     }
 }
 
@@ -141,7 +142,7 @@ impl BrowserController {
         let state = self.state();
         let closed = self.0.cancel.is_cancelled();
         json!({
-            "ready": !closed && state.accepting(),
+            "ready": !closed && state.ready(),
             "daemon": if closed { json!("closed") } else { self.daemon(&state) },
             "setup": state.setup,
             "device": {"state":state.state,"message":state.message,"busy":state.busy,"busyReason":state.busy_reason,"detail":state.detail},
@@ -514,7 +515,8 @@ mod tests {
         c.handle_event(&event(json!({"type":"busy","busy":true,"reason":"local user"}))).unwrap();
         assert_eq!(c.snapshot()["device"]["busy"], true);
         c.handle_event(&event(json!({"type":"state","state":"wda_starting"}))).unwrap();
-        assert_eq!(c.snapshot()["ready"], true, "a transient state after ready keeps dispatching");
+        assert_eq!(c.snapshot()["ready"], false, "health reflects the current state");
+        assert!(c.state().accepting(), "a transient state after ready keeps dispatching");
         let daemon = c.request(json!({"op":"daemon"}), Duration::from_secs(1), CancellationToken::new()).await.unwrap();
         assert!(daemon["text"].as_str().unwrap().contains("wda_starting"));
         c.handle_event(&event(json!({"type":"future-thing","x":1}))).unwrap();

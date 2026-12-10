@@ -65,6 +65,7 @@ struct Flow {
     prompts: mpsc::UnboundedReceiver<()>,
     done: oneshot::Receiver<LoginResult>,
     expires: Instant,
+    generation: u64,
 }
 
 /// The cached package's record next to it.
@@ -104,6 +105,10 @@ pub struct Apple {
     fixture: Option<StdMutex<Option<String>>>,
     /// One sign-in request at a time.
     busy: Mutex<()>,
+    /// Invalidated before logout or a replacement login, also while a blocking worker is still running.
+    generation: Arc<StdMutex<u64>>,
+    #[cfg(test)]
+    sign_hook: StdMutex<Option<SignHook>>,
     pending: StdMutex<Option<Flow>>,
     attempts: StdMutex<VecDeque<Instant>>,
     signing: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -115,6 +120,22 @@ fn now_secs() -> u64 {
 }
 fn english<T>(f: impl FnOnce() -> T) -> T {
     ictl_l10n::with_lang(ictl_l10n::Lang::En, f)
+}
+
+#[cfg(test)]
+type SignHook = Arc<dyn Fn(&Path) + Send + Sync>;
+
+struct SigningFiles {
+    ipa: PathBuf,
+    meta: PathBuf,
+    // The files are removed before the device lock is released, including an abandoned worker result.
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+impl Drop for SigningFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.ipa);
+        let _ = std::fs::remove_file(&self.meta);
+    }
 }
 
 impl Apple {
@@ -129,6 +150,9 @@ impl Apple {
             unsigned: config.wda_unsigned,
             fixture: config.fixture.then(|| StdMutex::new(None)),
             busy: Mutex::new(()),
+            generation: Arc::new(StdMutex::new(0)),
+            #[cfg(test)]
+            sign_hook: StdMutex::new(None),
             pending: StdMutex::new(None),
             attempts: StdMutex::new(VecDeque::new()),
             signing: StdMutex::new(HashMap::new()),
@@ -198,6 +222,11 @@ impl Apple {
             }
             attempts.push_back(now);
         }
+        let generation = {
+            let mut generation = self.generation.lock().unwrap();
+            *generation += 1;
+            *generation
+        };
         // A new sign-in replaces one waiting for its code.
         self.pending.lock().unwrap().take();
         let (prompt_tx, prompts) = mpsc::unbounded_channel();
@@ -217,6 +246,7 @@ impl Apple {
             });
         } else {
             let account = self.account.clone();
+            let current = self.generation.clone();
             let (email, password) = (email.to_owned(), password.to_owned());
             tokio::task::spawn_blocking(move || {
                 let two_factor = move |_: ictl_sign::TwoFactorRequest| {
@@ -229,12 +259,15 @@ impl Apple {
                 // plume's login future isn't Send: run it on this thread (as v1's re-signing does).
                 let r = tokio::runtime::Handle::current().block_on(tokio::time::timeout(
                     CODE_WAIT + LOGIN_WAIT * 2,
-                    account.login(&email, &password, two_factor),
+                    account.login_guarded(&email, &password, two_factor, || {
+                        let current = current.lock().unwrap();
+                        (*current == generation).then_some(current)
+                    }),
                 ));
                 let _ = done_tx.send(r);
             });
         }
-        let flow = Flow { code, prompts, done, expires: Instant::now() + CODE_WAIT };
+        let flow = Flow { code, prompts, done, expires: Instant::now() + CODE_WAIT, generation };
         self.wait(flow).await
     }
 
@@ -272,6 +305,10 @@ impl Apple {
             r = &mut flow.done => Step::Done(r),
             _ = tokio::time::sleep(LOGIN_WAIT) => Step::Timeout,
         };
+        let generation = self.generation.lock().unwrap();
+        if *generation != flow.generation {
+            return Err(ApiError::new(409, ictl_l10n::tr!("登录已被取消", "Sign-in was cancelled")));
+        }
         match step {
             Step::Prompt => {
                 flow.expires = Instant::now() + CODE_WAIT;
@@ -295,16 +332,21 @@ impl Apple {
 
     /// `POST /api/apple/logout`
     pub async fn logout(&self) -> Result<Value, ApiError> {
-        self.pending.lock().unwrap().take();
-        if let Some(fixture) = &self.fixture {
-            fixture.lock().unwrap().take();
-        } else {
-            if self.shared {
-                return Err(ApiError::new(
-                    409,
-                    "This gateway uses the Apple ID configured by ICTL_APPLE_ACCOUNT_DIR; sign out where it is managed",
-                ));
+        if self.shared && self.fixture.is_none() {
+            return Err(ApiError::new(
+                409,
+                "This gateway uses the Apple ID configured by ICTL_APPLE_ACCOUNT_DIR; sign out where it is managed",
+            ));
+        }
+        {
+            let mut generation = self.generation.lock().unwrap();
+            *generation += 1;
+            self.pending.lock().unwrap().take();
+            if let Some(fixture) = &self.fixture {
+                fixture.lock().unwrap().take();
             }
+        }
+        if self.fixture.is_none() {
             self.account.logout().await.map_err(|e| ApiError::unavailable(english(|| e.to_string())))?;
         }
         let _ = tokio::fs::remove_dir_all(&self.cache).await;
@@ -371,8 +413,9 @@ impl Apple {
                 "{SIGNIN_REQUIRED} Sign in with an Apple ID on the gateway first (iPhones on iOS 26 and earlier need it)"
             ));
         };
+        let generation = *self.generation.lock().unwrap();
         let lock = self.signing.lock().unwrap().entry(udid.to_owned()).or_default().clone();
-        // Held until the signing thread is done, also when this call is dropped (the session closed).
+        // Held through publication; a detached blocking worker keeps it until its temporary files are cleaned.
         let guard = lock.lock_owned().await;
         if !force
             && let Some(meta) = self.read_meta(udid)
@@ -383,23 +426,27 @@ impl Apple {
         let (ipa, meta_path) = self.cache_paths(udid);
         std::fs::create_dir_all(&self.cache).map_err(|_| "Could not prepare the WDA cache".to_owned())?;
         let tmp = self.cache.join(format!("{}.signing.ipa", uuid::Uuid::new_v4().simple()));
+        let files = SigningFiles { meta: tmp.with_extension("json"), ipa: tmp, _guard: guard };
         let started = Instant::now();
-        let signed = if self.fixture.is_some() {
-            fixture_sign(&tmp, udid)
-        } else {
-            if !self.unsigned.is_file() {
-                return Err("The unsigned WDA package is missing on the gateway (ICTL_WDA_UNSIGNED)".into());
-            }
-            let (account, unsigned, udid, out) =
-                (self.account.clone(), self.unsigned.clone(), udid.to_owned(), tmp.clone());
-            tokio::task::spawn_blocking(move || {
-                let _guard = guard;
+        let fixture = self.fixture.is_some();
+        let (account, unsigned, udid, signing_email) =
+            (self.account.clone(), self.unsigned.clone(), udid.to_owned(), email.clone());
+        #[cfg(test)]
+        let hook = self.sign_hook.lock().unwrap().clone();
+        let (signed, files) = tokio::task::spawn_blocking(move || {
+            // Return ownership of both the lock and files to the publisher. If its future was cancelled, the
+            // unused worker result drops them; errors and panics clean up on this thread as well.
+            let signed = if fixture {
+                fixture_sign(&files.ipa, &udid)
+            } else if !unsigned.is_file() {
+                Err("The unsigned WDA package is missing on the gateway (ICTL_WDA_UNSIGNED)".into())
+            } else {
                 english(|| {
-                    tokio::runtime::Handle::current().block_on(async move {
+                    tokio::runtime::Handle::current().block_on(async {
                         let signing = async {
-                            let session = account.session().await?;
+                            let session = account.session_for(&signing_email).await?;
                             session.ensure_device(&udid, "phone-use").await?;
-                            session.sign_ipa(&unsigned, &out, &udid).await
+                            session.sign_ipa(&unsigned, &files.ipa, &udid).await
                         };
                         match tokio::time::timeout(SIGN_TIMEOUT, signing).await {
                             Ok(r) => r.map_err(|e| sign_error(&e)),
@@ -410,24 +457,39 @@ impl Apple {
                         }
                     })
                 })
-            })
-            .await
-            .map_err(|_| "The signing task stopped unexpectedly".to_owned())
-            .and_then(|r| r)
-        };
-        let signed = match signed {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                eprintln!(
-                    "{} event=wda_sign ok=false duration_ms={}",
-                    chrono::Utc::now().to_rfc3339(),
-                    started.elapsed().as_millis()
-                );
-                return Err(e);
+            }?;
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                hook(&files.ipa);
             }
-        };
-        let bytes = std::fs::read(&tmp).map_err(|_| "Could not read the signed WDA package".to_owned())?;
+            Ok::<_, String>((signed, files))
+        })
+        .await
+        .map_err(|_| "The signing task stopped unexpectedly".to_owned())
+        .and_then(|result| result)
+        .inspect_err(|_| {
+            eprintln!(
+                "{} event=wda_sign ok=false duration_ms={}",
+                chrono::Utc::now().to_rfc3339(),
+                started.elapsed().as_millis()
+            );
+        })?;
+        if self.selected().await?.as_ref().map(|(e, _)| e) != Some(&email) {
+            return Err(ictl_l10n::tr!(
+                "签名期间 Apple ID 已变化，请重试",
+                "The Apple ID changed during signing; try again"
+            )
+            .to_owned());
+        }
+        let current = self.generation.lock().unwrap();
+        if *current != generation {
+            return Err(ictl_l10n::tr!(
+                "签名期间 Apple ID 已变化，请重试",
+                "The Apple ID changed during signing; try again"
+            )
+            .to_owned());
+        }
+        let bytes = std::fs::read(&files.ipa).map_err(|_| "Could not read the signed WDA package".to_owned())?;
         let meta = Meta {
             email,
             team: signed.team_id,
@@ -443,10 +505,10 @@ impl Apple {
                 .map(hex::encode)
                 .collect(),
         };
-        let stored = std::fs::rename(&tmp, &ipa)
-            .and_then(|_| std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap_or_default()));
+        let stored = std::fs::write(&files.meta, serde_json::to_vec(&meta).unwrap_or_default())
+            .and_then(|_| std::fs::rename(&files.ipa, &ipa))
+            .and_then(|_| std::fs::rename(&files.meta, &meta_path));
         if stored.is_err() {
-            let _ = std::fs::remove_file(&tmp);
             return Err("Could not store the signed WDA package".into());
         }
         if signed.new_certificate {
@@ -527,6 +589,70 @@ mod tests {
 
     fn fixture(dir: &Path) -> Apple {
         Apple::new(dir, "scope", AppleConfig { fixture: true, ..Default::default() })
+    }
+
+    #[tokio::test]
+    async fn logout_cancels_a_login_already_waiting_for_apple() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = fixture(dir.path());
+        a.login(&json!({"email":"a@example.com","password":"pw"})).await.unwrap();
+        let flow = a.pending.lock().unwrap().take().unwrap();
+        flow.code.try_send(FIXTURE_CODE.to_owned()).unwrap();
+        // The code is already handed to the worker; dropping pending no longer cancels it.
+        a.logout().await.unwrap();
+        let e = a.wait(flow).await.unwrap_err();
+        assert_eq!(e.status, 409);
+        assert_eq!(a.status().await, json!({"signedIn": false}));
+        assert!(!a.pending_code());
+    }
+
+    #[tokio::test]
+    async fn signing_rejects_an_account_changed_before_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arc::new(fixture(dir.path()));
+        *a.fixture.as_ref().unwrap().lock().unwrap() = Some("a@example.com".into());
+        let weak = Arc::downgrade(&a);
+        *a.sign_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            let a = weak.upgrade().unwrap();
+            *a.fixture.as_ref().unwrap().lock().unwrap() = Some("b@example.com".into());
+        }));
+        let e = a.wda_sign("s1", UDID, true).await.unwrap_err();
+        assert!(e.contains("changed") || e.contains("变化"), "{e}");
+        assert!(a.read_meta(UDID).is_none());
+        assert_eq!(std::fs::read_dir(&a.cache).unwrap().count(), 0);
+        a.sign_hook.lock().unwrap().take();
+        a.wda_sign("s1", UDID, true).await.unwrap();
+        assert_eq!(a.read_meta(UDID).unwrap().email, "b@example.com");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_signing_cleans_its_temporary_files_when_the_worker_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arc::new(fixture(dir.path()));
+        *a.fixture.as_ref().unwrap().lock().unwrap() = Some("a@example.com".into());
+        let (started, ready) = oneshot::channel();
+        let started = StdMutex::new(Some(started));
+        let (release, resume) = std::sync::mpsc::sync_channel(1);
+        let resume = StdMutex::new(resume);
+        *a.sign_hook.lock().unwrap() = Some(Arc::new(move |path| {
+            started.lock().unwrap().take().unwrap().send(path.to_owned()).unwrap();
+            resume.lock().unwrap().recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let signing = {
+            let a = a.clone();
+            tokio::spawn(async move { a.wda_sign("s1", UDID, true).await })
+        };
+        let tmp = ready.await.unwrap();
+        assert!(tmp.is_file());
+        signing.abort();
+        assert!(signing.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        let lock = a.signing.lock().unwrap().get(UDID).unwrap().clone();
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock_owned()).await.unwrap();
+        assert!(!tmp.exists());
+        assert!(!a.cache_paths(UDID).0.exists());
+        assert!(a.read_meta(UDID).is_none());
+        assert_eq!(std::fs::read_dir(&a.cache).unwrap().count(), 0);
     }
 
     #[tokio::test]

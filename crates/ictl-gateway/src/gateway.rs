@@ -113,8 +113,22 @@ struct Job {
     deadline: Option<ictl_protocol::ActionDeadline>,
     admission: Option<crate::control::Admission>,
 }
+// Observations remain usable during takeover, even though they need control admission
+// because a daemon may unlock before reading. Other control operations are fenced.
+fn mcp_changes_device(req: &ictl_protocol::Request) -> bool {
+    req.requires_control()
+        && !matches!(
+            req,
+            ictl_protocol::Request::Screenshot { .. }
+                | ictl_protocol::Request::ListElements { .. }
+                | ictl_protocol::Request::Observe { .. }
+                | ictl_protocol::Request::WaitFor { .. }
+                | ictl_protocol::Request::WaitForDisappearance { .. }
+        )
+}
+
 enum JobRequest {
-    Command(Value),
+    Command(Value, bool),
     Observe { include_elements: bool },
     Preview,
 }
@@ -124,7 +138,8 @@ impl JobRequest {
     /// action budget in the queue.
     fn shared_key(&self) -> Option<String> {
         match self {
-            Self::Command(request) => match serde_json::from_value::<ictl_protocol::Request>(request.clone()) {
+            Self::Command(_, true) => None,
+            Self::Command(request, false) => match serde_json::from_value::<ictl_protocol::Request>(request.clone()) {
                 Ok(
                     ictl_protocol::Request::Screenshot { .. }
                     | ictl_protocol::Request::Observe { .. }
@@ -138,6 +153,7 @@ impl JobRequest {
     }
 }
 struct CapturedScreen {
+    revision: u64,
     at: Instant,
     fresh: bool,
     image: Value,
@@ -148,6 +164,7 @@ pub struct Session {
     pub device: Device,
     namespace: String,
     token: String,
+    approval_token: String,
     gateway: Weak<Gateway>,
     pub cancel: CancellationToken,
     hello: CancellationToken,
@@ -360,6 +377,7 @@ impl Gateway {
             device,
             namespace: namespace.clone(),
             token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            approval_token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
             gateway: Arc::downgrade(self),
             cancel: session_cancel.clone(),
             hello: CancellationToken::new(),
@@ -622,7 +640,7 @@ impl Session {
             };
             let sender = self
                 .enqueue(Job {
-                    request: JobRequest::Command(request),
+                    request: JobRequest::Command(request, false),
                     result: watch::channel(None).0,
                     cancel: cancel.clone(),
                     queued_at: entered,
@@ -652,7 +670,7 @@ impl Session {
             device_id: self.device.serial_number.clone(),
             platform: self.device.platform,
             state,
-            ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.accepting()),
+            ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.ready()),
             busy: self.control.task_owned() || device.is_some_and(|d| d.busy),
         }
     }
@@ -663,6 +681,13 @@ impl Session {
         req: &ictl_protocol::Request,
         cancel: CancellationToken,
     ) -> Result<ictl_protocol::Response> {
+        if mcp_changes_device(req)
+            && let Some(message) = self.mcp_activity.action_blocked().await
+        {
+            return Ok(ictl_protocol::Response::error(message)
+                .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight));
+        }
+        let observation_generation = self.mcp_activity.observation_generation().await;
         let entered = Instant::now();
         let deadline = req
             .requires_control()
@@ -670,10 +695,17 @@ impl Session {
             .transpose()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
         let admission = if req.requires_control() { Some(self.manual_admission()?) } else { None };
-        let request_value = serde_json::to_value(req).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
+        let mut fresh_request = req.clone();
+        if self.mcp_activity.needs_reobserve().await
+            && let ictl_protocol::Request::ListElements { max_age_ms, .. } = &mut fresh_request
+        {
+            *max_age_ms = 0;
+        }
+        let request_value =
+            serde_json::to_value(&fresh_request).map_err(|_| ApiError::new(400, "Invalid MCP request"))?;
         let receiver = self
             .enqueue(Job {
-                request: JobRequest::Command(request_value),
+                request: JobRequest::Command(request_value, true),
                 result: watch::channel(None).0,
                 cancel: cancel.clone(),
                 queued_at: entered,
@@ -685,6 +717,14 @@ impl Session {
         let output = self.wait_result(receiver, cancel).await?;
         let resp: ictl_protocol::Response = serde_json::from_value(output.value.clone())
             .map_err(|_| ApiError::unavailable("Invalid device response"))?;
+        if matches!(
+            (req, &resp),
+            (ictl_protocol::Request::Screenshot { .. }, ictl_protocol::Response::Image { .. })
+                | (ictl_protocol::Request::ListElements { .. }, ictl_protocol::Response::Text { .. })
+                | (ictl_protocol::Request::Observe { .. }, ictl_protocol::Response::Text { .. })
+        ) {
+            self.mcp_activity.observed(observation_generation).await;
+        }
         if matches!(req, ictl_protocol::Request::Screenshot { region: None })
             && let ictl_protocol::Response::Image { jpeg_base64, caption, .. } = &resp
         {
@@ -698,8 +738,7 @@ impl Session {
             });
             let jpeg = crate::model::decode_image(&preview);
             preview.as_object_mut().unwrap().remove("elementsError");
-            *self.latest_screen.lock().await =
-                Some(CapturedScreen { at: Instant::now(), fresh: true, image: preview, jpeg });
+            self.cache_screen(preview, jpeg).await;
         }
         Ok(resp)
     }
@@ -859,7 +898,20 @@ impl Session {
         self.check_deadline(deadline, entered, "gateway_ready")?;
         let controller = controller?;
         let native = |r| controller.request_with_deadline(r, Duration::from_secs(45), cancel.clone(), deadline);
-        if let JobRequest::Command(request) = request {
+        if let JobRequest::Command(request, mcp) = request {
+            if mcp
+                && serde_json::from_value::<ictl_protocol::Request>(request.clone())
+                    .is_ok_and(|r| mcp_changes_device(&r))
+                && let Some(message) = self.mcp_activity.action_blocked().await
+            {
+                return Ok(Output::value(
+                    serde_json::to_value(
+                        ictl_protocol::Response::error(message)
+                            .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight),
+                    )
+                    .unwrap(),
+                ));
+            }
             if let Some(frame) = self.latest_screen.lock().await.as_mut() {
                 frame.fresh = false;
             }
@@ -901,10 +953,15 @@ impl Session {
         let mut preview = result.clone();
         preview["elementsText"] = json!("");
         preview.as_object_mut().unwrap().remove("elementsError");
-        *self.latest_screen.lock().await =
-            Some(CapturedScreen { at: Instant::now(), fresh: true, image: preview, jpeg: jpeg.clone() });
+        self.cache_screen(preview, jpeg.clone()).await;
         Ok(Output { value: result, jpeg })
     }
+    async fn cache_screen(&self, image: Value, jpeg: Option<Arc<[u8]>>) {
+        let mut cached = self.latest_screen.lock().await;
+        let revision = cached.as_ref().map_or(1, |f| f.revision + 1);
+        *cached = Some(CapturedScreen { revision, at: Instant::now(), fresh: true, image, jpeg });
+    }
+
     /// One device for the fleet console: identity, state, the task with only its latest steps, pending MCP takeover
     /// and recent MCP calls, and whether a captured frame exists (read with `frame.jpg`, never captured for it).
     async fn fleet_card(&self) -> Value {
@@ -926,7 +983,7 @@ impl Session {
             let keep = events.len().saturating_sub(FLEET_MCP_EVENTS);
             events.drain(..keep);
         }
-        let frame = self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.as_ref().map(|_| f.at));
+        let frame = self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.as_ref().map(|_| (f.at, f.revision)));
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
@@ -937,7 +994,8 @@ impl Session {
             "busy": summary.busy,
             "task": task,
             "mcpActivity": mcp,
-            "frameAgeMs": frame.map(|at| at.elapsed().as_millis() as u64),
+            "frameAgeMs": frame.map(|(at, _)| at.elapsed().as_millis() as u64),
+            "frameRevision": frame.map(|(_, revision)| revision),
         })
     }
     /// The device's name: from its hello when that named it, else from its USB descriptor.
@@ -1352,7 +1410,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         relay.query_pairs_mut().append_pair("token", &s.token);
         return Ok(reply(
             201,
-            json!({"id":s.id,"deviceId":s.device.serial_number,"token":s.token,"relayUrl":relay.as_str(),"state":"waiting_for_relay"}),
+            json!({"id":s.id,"deviceId":s.device.serial_number,"token":s.token,"approvalToken":s.approval_token,"relayUrl":relay.as_str(),"state":"waiting_for_relay"}),
         ));
     }
     if path == "/api/apple" || path.starts_with("/api/apple/") {
@@ -1392,7 +1450,8 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return s.attachments.serve(key).await;
     }
-    // the controller token (fleet console, external agents) may also watch a device and answer or stop its task
+    // The trusted controller (fleet console) may watch a device and approve or stop its task.
+    // External MCP agents receive only the execution token, never approval_token.
     let admin_access = equal(&token, &g.config.token)
         && matches!(
             (&method, route),
@@ -1400,7 +1459,19 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
                 | (&Method::GET, ["frame.jpg"])
                 | (&Method::POST, ["tasks", _, "stop" | "confirm"])
         );
-    if s.cancel.is_cancelled() || (!admin_access && !equal(&token, &s.token)) {
+    let approval_route =
+        matches!((&method, route), (&Method::POST, ["takeover", _, "resume"] | ["tasks", _, "confirm"]));
+    let browser_approval = approval_route && equal(&token, &s.approval_token);
+    if approval_route && !admin_access && !browser_approval {
+        return Err(ApiError::new(
+            403,
+            ictl_l10n::tr!(
+                "需要人工批准凭据，MCP 执行令牌不能批准请求",
+                "Human approval credentials required; an MCP execution token cannot approve requests"
+            ),
+        ));
+    }
+    if s.cancel.is_cancelled() || (!admin_access && !browser_approval && !equal(&token, &s.token)) {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
@@ -1690,6 +1761,145 @@ mod boundary_tests {
     }
 
     #[tokio::test]
+    async fn takeover_blocks_mcp_inputs_until_human_returns_and_ai_observes() {
+        let (gateway, session, sent, _dir) = fixture().await;
+        let tap = ictl_protocol::Request::Tap { x: 5.0, y: 7.0, count: 1 };
+        let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+        let blocked = session.execute_mcp_request(&tap, CancellationToken::new()).await.unwrap();
+        assert_eq!(blocked.delivery(&tap), ictl_protocol::Delivery::NotSent);
+        assert!(matches!(blocked, ictl_protocol::Response::Error { .. }));
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        let screenshot = ictl_protocol::Request::Screenshot { region: None };
+        assert!(matches!(
+            session.execute_mcp_request(&screenshot, CancellationToken::new()).await.unwrap(),
+            ictl_protocol::Response::Image { .. }
+        ));
+        session.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+        assert!(matches!(
+            session.execute_mcp_request(&tap, CancellationToken::new()).await.unwrap(),
+            ictl_protocol::Response::Error { .. }
+        ));
+        session.execute_mcp_request(&screenshot, CancellationToken::new()).await.unwrap();
+        assert!(matches!(
+            session.execute_mcp_request(&tap, CancellationToken::new()).await.unwrap(),
+            ictl_protocol::Response::Text { .. }
+        ));
+        assert_eq!(sent.load(Ordering::SeqCst), 3);
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn queued_mcp_action_is_rechecked_at_dispatch_and_manual_input_is_allowed() {
+        let (gateway, session, sent, _dir) = fixture().await;
+        let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+        // This job represents an MCP action admitted before takeover but still waiting in the queue.
+        let value = json!({"op":"tap","x":5,"y":7,"count":1});
+        let result = session
+            .execute(JobRequest::Command(value.clone(), true), CancellationToken::new(), None, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result.value["failure"]["delivery"], "not_sent");
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+        session
+            .execute(JobRequest::Command(value, false), CancellationToken::new(), None, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+        session.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn mcp_session_token_cannot_approve_takeover_or_task() {
+        let (gateway, session, _, _dir) = fixture().await;
+        let (id, _wait) = session.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+        let route = format!("/api/sessions/{}/takeover/{id}/resume", session.id);
+        assert_eq!(call(&gateway, Method::POST, &route, &session.token, Some(json!({"approved":true}))).await.0, 403);
+        assert_eq!(
+            call(
+                &gateway,
+                Method::POST,
+                &format!("/api/sessions/{}/tasks/missing/confirm", session.id),
+                &session.token,
+                Some(json!({"approved":true}))
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            call(&gateway, Method::POST, &route, &session.approval_token, Some(json!({"approved":true}))).await.0,
+            200
+        );
+        let (id, _wait) = session.mcp_activity.request_takeover("Again".into()).await.unwrap();
+        let route = format!("/api/sessions/{}/takeover/{id}/resume", session.id);
+        assert_eq!(call(&gateway, Method::POST, &route, "fixture", Some(json!({"approved":true}))).await.0, 200);
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn degraded_device_is_dispatchable_but_not_ready_in_summary_or_fleet() {
+        let (gateway, session, _, _dir) = fixture().await;
+        session.controller.get().unwrap().handle_event(&relay::Frame::json(relay::EVENT, 0, &json!({"deviceId":session.device.serial_number,"event":{"type":"state","state":"degraded","message":"DDI unavailable","detail":{"ddi":false}}}))).unwrap();
+        assert!(session.controller.get().unwrap().state().accepting());
+        assert!(!session.summary().await.ready);
+        assert_eq!(session.fleet_card().await["ready"], false);
+        assert_eq!(session.controller.get().unwrap().snapshot()["ready"], false);
+        assert_eq!(session.controller.get().unwrap().snapshot()["device"]["message"], "DDI unavailable");
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn fleet_frame_revision_advances_only_when_a_frame_is_captured() {
+        let (gateway, session, _, _dir) = fixture().await;
+        assert!(session.fleet_card().await["frameRevision"].is_null());
+        for revision in 1..=2 {
+            session.cache_screen(Value::Null, Some(Arc::from(&b"frame"[..]))).await;
+            for _ in 0..2 {
+                assert_eq!(session.fleet_card().await["frameRevision"], revision);
+            }
+        }
+        gateway.close().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_until_gateway_close_finishes() {
+        let (gateway, session, _, _dir) = fixture().await;
+        let closing = session.close_lock.lock().await;
+        let serving = tokio::spawn(crate::server::serve_with_shutdown(std::future::pending, gateway.clone(), async {}));
+        tokio::time::timeout(Duration::from_secs(5), gateway.cancel.cancelled()).await.unwrap();
+        assert!(!serving.is_finished());
+        assert!(gateway.registry.lock().await.sessions.contains_key(&session.id));
+        drop(closing);
+        serving.await.unwrap().unwrap();
+        assert!(gateway.registry.lock().await.sessions.is_empty());
+        assert!(!session.socket_dir.exists());
+        assert!(*session.close_lock.lock().await);
+    }
+
+    #[tokio::test]
+    async fn static_index_never_intercepts_mcp_authentication() {
+        let (gateway, _, _, dir) = fixture().await;
+        std::fs::write(dir.path().join("index.html"), "<html>app</html>").unwrap();
+        assert_eq!(call(&gateway, Method::GET, "/mcp", "", None).await.0, 401);
+        let response = dispatch(
+            gateway.clone(),
+            Request::get("/mcp")
+                .header("authorization", "Bearer fixture")
+                .header("accept", "text/event-stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(!response.headers().get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"text/html")));
+        for path in ["/mcp/", "/mcp/child", "/%6dcp"] {
+            assert!(crate::static_files::serve(dir.path(), &Method::GET, path).await.is_none());
+        }
+        gateway.close().await;
+    }
+
+    #[tokio::test]
     async fn fleet_lists_devices_and_starts_tasks_only_for_the_controller_token() {
         let (gateway, session, sent, _dir) = fixture().await;
         assert_eq!(call(&gateway, Method::GET, "/api/fleet", "", None).await.0, 401);
@@ -1760,6 +1970,7 @@ mod boundary_tests {
         assert_eq!(call(&gateway, Method::GET, &format!("{base}/frame.jpg"), "fixture", None).await.0, 404);
         assert_eq!(sent.load(Ordering::SeqCst), 0);
         *session.latest_screen.lock().await = Some(CapturedScreen {
+            revision: 1,
             at: Instant::now(),
             fresh: true,
             image: Value::Null,
@@ -1816,7 +2027,7 @@ mod boundary_tests {
         let operation = tokio::spawn(async move {
             running
                 .execute(
-                    JobRequest::Command(json!({"op":"tap","x":1,"y":2})),
+                    JobRequest::Command(json!({"op":"tap","x":1,"y":2}), false),
                     running.cancel.clone(),
                     Some(deadline),
                     Instant::now(),

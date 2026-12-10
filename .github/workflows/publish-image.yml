@@ -43,6 +43,7 @@ jobs:
           file: browser-control/Dockerfile
           platforms: linux/amd64
           build-args: |
+            ICTL_BUILD_REVISION=${{ github.sha }}
             WEB_BASE=${{ inputs.web_base || '/iphone/' }}
             CARGO_BUILD_JOBS=${{ steps.cpus.outputs.jobs }}
           load: true
@@ -54,6 +55,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=web-vps-amd64
       - name: Smoke test the built image before publishing
         env:
+          EXPECTED_BUILD_REVISION: ${{ github.sha }}
           RELEASE_IMAGE: ${{ env.IMAGE }}:sha-${{ github.sha }}
         run: bash deploy/smoke-image.sh "$RELEASE_IMAGE"
       - name: Push tags to GHCR

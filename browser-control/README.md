@@ -60,7 +60,7 @@ cargo install wasm-bindgen-cli --version 0.2.130 --locked
 
 ## 本地开发
 
-需要 Rust（由 `rust-toolchain.toml` 选定）、Node 22.13+、Mac Chrome。v2 网关不再启动服务器侧 `iphone-control` 守护进程（设备协议栈在浏览器里，见 `docs/v2-browser-stack.md`）。Node 用于 SDK 打包和浏览器测试，运行中的网关为 Rust 可执行文件。当前源码基于 0.1.4，包含 Apple 登录连接复用和网页管道输入的兼容补丁。使用 Rust 1.88+ 在仓库根目录执行 `cargo build --release --locked -p ictl-gateway`。然后从仓库根目录执行：
+需要 Rust（由 `rust-toolchain.toml` 选定）、Node 22.13+、Mac Chrome。v2 网关不再启动服务器侧 `iphone-control` 守护进程（设备协议栈在浏览器里，见 `docs/v2-browser-stack.md`）。Node 用于 SDK 打包和浏览器测试，运行中的网关为 Rust 可执行文件。当前源码基于 0.1.4，包含 Apple 登录连接复用和网页管道输入的兼容补丁。使用 Rust 1.89+ 在仓库根目录执行 `cargo build --release --locked -p ictl-gateway`。然后从仓库根目录执行：
 
 ```bash
 cd browser-control
@@ -100,11 +100,11 @@ Rust 入口测试通过独立服务进程验证 HTTP/WebSocket/TCP/Unix Socket �
 
 ## 页面行为（iPhone 流程）
 
-空白设备框表示尚无真实截图。Chrome 点击事件会立即调用 SDK 的 USB chooser，再读取 IndexedDB 配对记录、创建服务端会话并配对。原始现代 USB serial 统一转成 8-16 UDID，命令使用创建接口返回的 `deviceId`。发布版 SDK 负责候选配置遍历、接口申请、usbmux 通信和配对。接入层增加两处传输适配，服务器按 USB 单包发送上限拆分 StreamData，浏览器按长度头组装完整接收包并保留后续包。原生 WebUSB getter 和方法绑定回真实 USBDevice，USB 断开监听保留原始设备引用。
+空白设备框表示尚无真实截图。Chrome 点击事件会立即调用 SDK 的 USB chooser，再读取 localStorage 配对记录、创建服务端会话并配对。原始现代 USB serial 统一转成 8-16 UDID，命令使用创建接口返回的 `deviceId`。发布版 SDK 负责候选配置遍历、接口申请、usbmux 通信和配对。接入层增加两处传输适配，服务器按 USB 单包发送上限拆分 StreamData，浏览器按长度头组装完整接收包并保留后续包。原生 WebUSB getter 和方法绑定回真实 USBDevice，USB 断开监听保留原始设备引用。
 
 `GET /api/sessions/:id` 的 `ready` 只表示原生 JSON 控制通道就绪。页面检查 `daemon.state.state === 'ready'` 后才启用 WDA 手动控制和 AI 任务。AI 未配置时仍可手动控制。手机截图的 JPEG 像素已由原生引擎换算为点击点，页面按图片实际尺寸与留白换算点按、滑动和长按，最长 10 秒。
 
-配对期间会继续读取设备准备输出。只在原生向导提示时提交单行账号、密码或验证码；输入提交前立即清空。账号和签名由所配置服务器处理，浏览器不发送模型 API key。配对记录由 SDK 存入 IndexedDB；原生账号与签名资料保留在服务器隔离的运行目录中，重连可恢复。
+配对期间会继续读取设备准备输出。只在原生向导提示时提交单行账号、密码或验证码；输入提交前立即清空。账号和签名由所配置服务器处理，浏览器不发送模型 API key。配对记录由 SDK 存入 localStorage；原生账号与签名资料保留在服务器隔离的运行目录中，重连可恢复。
 
 取消连接会立即显示离线并禁用设备控制。若 SDK 配对或 USB 释放尚未结束，页面显示「等待 USB 释放」并暂时禁用重连，避免旧配对清理关闭新连接的同一 USB 设备。请等待处理结束；长时间未结束时，可刷新页面后重试。服务端 DELETE 等待最多 5 秒，但这个时限不会解除仍在进行的 SDK 配对或 USB 释放。
 
@@ -216,7 +216,7 @@ Dockerfile 默认使用两个 Cargo 构建任务，兼顾小内存 VPS，可通�
 - [ ] 成功独占 USB 并通过发布版 SDK 建立 WebSocket；设备拔出后 UI 离线，原生进程与 session token 被撤销。
 - [ ] 在真实手机完成 Trust、开发者模式、Apple 签名与 WDA 启动；页面明确显示 WDA 就绪。
 - [ ] 截图对应真实手机，竖屏/横屏的点按、滑动、长按位置正确；Home、Lock、音量和文字输入结果可见。
-- [ ] 刷新和重连能恢复 IndexedDB 配对记录与服务器签名状态，跨设备和并发会话保持隔离。
+- [ ] 刷新和重连能恢复 localStorage 配对记录与服务器签名状态，跨设备和并发会话保持隔离。
 - [ ] 配置真实文字模型后任务观察、操作和完成正确；敏感操作确认、拒绝和停止都经过真机验收。
 - [x] 既有 Rust 镜像的 Linux 构建运行、HTTPS、REST/WebSocket 鉴权与代理日志配置已核验。
 - [ ] 新增 PaddleOCR 运行时后的 Linux 镜像构建与跨公网真机性能验收。

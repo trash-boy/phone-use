@@ -108,7 +108,7 @@ struct Fleet {
     error: RwSignal<String>,
     selected: RwSignal<HashSet<String>>,
     /// session id → object URL of its latest fetched frame
-    frames: RwSignal<HashMap<String, String>>,
+    frames: RwSignal<HashMap<String, (String, u64)>>,
     notice: RwSignal<Option<(bool, String)>>,
     sending: RwSignal<bool>,
 }
@@ -139,7 +139,7 @@ impl Fleet {
                 // forget phones that left
                 self.selected.update(|s| s.retain(|id| ids.contains(id)));
                 self.frames.update(|f| {
-                    f.retain(|id, url| {
+                    f.retain(|id, (url, _)| {
                         let keep = ids.contains(id);
                         if !keep {
                             revoke(url);
@@ -147,26 +147,29 @@ impl Fleet {
                         keep
                     })
                 });
-                // a fresh frame since the last poll (age below the poll interval, or none fetched yet)
-                let stale: Vec<String> = devices
+                // A frame missed during an outage still has a newer revision, however old it is now.
+                let stale: Vec<(String, u64)> = devices
                     .iter()
-                    .filter(|d| {
-                        let id = d["id"].as_str().unwrap_or("");
-                        d["frameAgeMs"].as_u64().is_some_and(|age| {
-                            age < POLL_MS + 500 || self.frames.with_untracked(|f| !f.contains_key(id))
-                        })
+                    .filter_map(|d| {
+                        let id = d["id"].as_str()?;
+                        let revision = d["frameRevision"].as_u64()?;
+                        let downloaded = self.frames.with_untracked(|f| f.get(id).map(|(_, r)| *r));
+                        crate::fleet::needs_frame(Some(revision), downloaded).then(|| (id.to_owned(), revision))
                     })
-                    .filter_map(|d| d["id"].as_str().map(str::to_owned))
                     .collect();
                 self.devices.set(devices);
                 self.error.set(String::new());
-                for id in stale {
+                for (id, revision) in stale {
                     let token = token.clone();
                     spawn_local(async move {
                         if let Some(url) = frame_url(&token, &id).await {
                             self.frames.update(|f| {
-                                if let Some(old) = f.insert(id, url) {
-                                    revoke(&old);
+                                if crate::fleet::needs_frame(Some(revision), f.get(&id).map(|(_, r)| *r)) {
+                                    if let Some((old, _)) = f.insert(id, (url, revision)) {
+                                        revoke(&old);
+                                    }
+                                } else {
+                                    revoke(&url);
                                 }
                             });
                         }
@@ -446,7 +449,7 @@ fn DeviceCard(f: Fleet, id: String) -> impl IntoView {
     let device = Memo::new(move |_| {
         f.devices.with(|list| list.iter().find(|d| d["id"] == id.get_value()).cloned().unwrap_or(Value::Null))
     });
-    let frame = move || f.frames.with(|m| m.get(&id.get_value()).cloned());
+    let frame = move || f.frames.with(|m| m.get(&id.get_value()).map(|(url, _)| url.clone()));
     let selected = move || f.selected.with(|s| s.contains(&id.get_value()));
     let ready = move || device.with(|d| d["ready"] == true);
     let task = move || device.with(|d| d["task"].clone());

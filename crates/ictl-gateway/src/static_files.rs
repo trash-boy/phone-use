@@ -12,6 +12,8 @@ pub async fn serve(root: &Path, method: &Method, path: &str) -> Option<Response>
     let path = percent_decode_str(path).decode_utf8().ok()?;
     if path == "/api"
         || path.starts_with("/api/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
         || path.starts_with("/ios/")
         || path.starts_with("/device/")
         || path.contains(['\0', '\\'])

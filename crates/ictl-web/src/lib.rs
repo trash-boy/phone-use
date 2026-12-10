@@ -2,6 +2,8 @@
 mod actions;
 #[cfg(target_arch = "wasm32")]
 pub mod android;
+#[cfg(any(target_arch = "wasm32", test))]
+mod fleet;
 pub use ictl_adb::text as android_text;
 #[cfg(target_arch = "wasm32")]
 mod client;

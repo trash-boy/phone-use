@@ -411,3 +411,20 @@ test('a still screen snapshots its latest video frame at once, and the live view
   assert.equal(ended, 0, 'closing the session is not the video failing');
   assert.throws(() => capture.startLive(canvas, () => {}, () => {}), /closed/);
 });
+
+test('relay uses the gateway timeoutMs and keeps the 40-second default when omitted', async t => {
+  const delays = [];
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    delays.push(ms); return original(fn, ms, ...args);
+  });
+  const { socket, relay } = relayFixture(async () => ({ kind: 'text', text: 'ok' }));
+  await relay.ready;
+  delays.length = 0;
+  socket.receive(14, 1, { deviceId: 'android:ABC', request: { op: 'first' }, timeoutMs: 1234 });
+  await relay.chain;
+  socket.receive(14, 2, { deviceId: 'android:ABC', request: { op: 'second' } });
+  await relay.chain;
+  relay.close();
+  assert.deepEqual(delays, [1234, 40000]);
+});

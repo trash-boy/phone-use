@@ -148,7 +148,7 @@ contract('model reply correction preserves confirmation and executes the correct
   const command = { requestId: 'before-confirmation', deviceId: fixture.session.deviceId, tool: 'iphone_status' };
   const before = await (await fixture.app.api(fixture.route + '/command', fixture.session.token, command)).json();
   assert.equal(JSON.parse(before.text).taps, 0);
-  await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.token, {
+  await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, {
     actionId: state.task.confirmation.actionId, approved: true,
   });
   await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed'; });

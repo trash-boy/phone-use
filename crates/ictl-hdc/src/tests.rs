@@ -212,6 +212,7 @@ where
 #[derive(Default)]
 struct FakeUi {
     layout: Value,
+    layouts: std::collections::VecDeque<Value>,
     field: String,
     digits_only: bool,
     select_all: bool,
@@ -249,6 +250,11 @@ impl FakeUi {
 
     fn answer(&mut self, cmd: &str) -> Option<Vec<u8>> {
         if cmd.contains("dumpLayout") {
+            if self.layouts.len() > 1 {
+                self.layout = self.layouts.pop_front().unwrap();
+            } else if let Some(layout) = self.layouts.front() {
+                self.layout = layout.clone();
+            }
             return Some(self.with_field(&self.layout).to_string().into_bytes());
         }
         if cmd.starts_with("bm dump -n") {
@@ -914,5 +920,133 @@ fn a_host_named_phone_takes_its_marketing_name() {
         dev.0.state.borrow_mut().dev_name = "localhost".into();
         dev.load_product_name(&Abort::new()).await;
         assert_eq!(dev.device_name(), "HUAWEI Mate 40E");
+    });
+}
+
+#[test]
+fn auto_prefers_exact_label_before_contains() {
+    local(async {
+        let (dev, seen) = connected().await;
+        script(FakeUi {
+            layout: calculator(vec![
+                json!({"attributes":{"type":"Button","text":"Cancel subscription","bounds":"[0,1800][100,1900]"}}),
+                json!({"attributes":{"type":"Button","text":"Cancel","bounds":"[0,2000][100,2100]"}}),
+            ]),
+            ..Default::default()
+        });
+        let abort = Abort::new();
+        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":0}), &abort).await;
+        assert!(clicks(&seen).last().unwrap().contains("click 50 2050"), "{r}");
+        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":1}), &abort).await;
+        assert!(r["text"].as_str().unwrap().contains("没有第 2 个"), "{r}");
+        let r = dev.execute(json!({"op":"wait_for","text":"Cancel","timeout_ms":1000}), &abort).await;
+        assert!(!r["text"].as_str().unwrap().contains("subscription"), "{r}");
+        for op in ["tap_element", "wait_for"] {
+            let r = dev.execute(json!({"op":op,"text":"subscription","index":0,"timeout_ms":1000}), &abort).await;
+            assert!(r["text"].as_str().unwrap().contains("包含"), "{r}");
+        }
+    });
+}
+
+#[test]
+fn a_turn_refuses_every_coordinate_action_until_a_new_screenshot() {
+    local(async {
+        let (dev, seen) = connected().await;
+        let abort = Abort::new();
+        let shot = dev.execute(json!({"op":"screenshot"}), &abort).await;
+        assert_eq!(shot["kind"], "image", "{shot}");
+        script(FakeUi {
+            layout: json!({"attributes":{"type":"root","bounds":"[0,0][2720,1260]"}}),
+            ..Default::default()
+        });
+        let els = dev.execute(json!({"op":"list_elements","filter":"","limit":20}), &abort).await;
+        assert_eq!(els["kind"], "text", "{els}");
+        for _ in 0..2 {
+            let r = dev.execute(json!({"op":"tap","x":50,"y":50}), &abort).await;
+            assert_eq!(r["kind"], "error", "{r}");
+        }
+        assert!(clicks(&seen).is_empty());
+        dev.execute(json!({"op":"screenshot"}), &abort).await;
+        let r = dev.execute(json!({"op":"tap","x":50,"y":50}), &abort).await;
+        assert_ne!(r["kind"], "error", "{r}");
+        assert_eq!(clicks(&seen).len(), 1);
+    });
+}
+
+#[test]
+fn scroll_search_defers_contains_until_exact_search_finishes() {
+    local(async {
+        let (dev, seen) = connected().await;
+        script(FakeUi {
+            layout: calculator(vec![
+                json!({"attributes":{"type":"Button","text":"Cancel subscription","bounds":"[0,1800][100,1900]"}}),
+            ]),
+            ..Default::default()
+        });
+        let r = dev
+            .execute(
+                json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}),
+                &Abort::new(),
+            )
+            .await;
+        let commands = seen.borrow();
+        assert_eq!(commands.iter().filter(|c| c.contains("uiInput swipe")).count(), 2, "{r}: {commands:?}");
+        assert!(commands.iter().any(|c| c.contains("uiInput click")));
+    });
+}
+
+fn search_page(label: &str, y: u32) -> Value {
+    calculator(vec![
+        json!({"attributes":{"type":"Button","clickable":true,"text":label,"bounds":format!("[100,{y}][300,{}]", y + 100)}}),
+    ])
+}
+
+#[test]
+fn scroll_search_prefers_later_exact_and_backtracks_only_without_one() {
+    local(async {
+        for (pages, expected_swipes, expected_click) in [
+            (vec![search_page("Cancel subscription", 1800), search_page("Cancel", 2000)], 1, "click 200 2050"),
+            (
+                vec![
+                    search_page("Cancel subscription", 1800),
+                    search_page("Other", 2000),
+                    search_page("Last", 2100),
+                    search_page("Other", 2000),
+                    search_page("Cancel subscription", 1800),
+                ],
+                4,
+                "click 200 1850",
+            ),
+        ] {
+            let (dev, seen) = connected().await;
+            script(FakeUi { layouts: pages.into(), ..Default::default() });
+            let r = dev
+                .execute(
+                    json!({"op":"tap_element","text":"Cancel","index":0,"scroll":{"down":true,"max":2}}),
+                    &Abort::new(),
+                )
+                .await;
+            let commands = seen.borrow();
+            let swipes: Vec<_> = commands.iter().filter(|c| c.contains("uiInput swipe")).collect();
+            assert_eq!(swipes.len(), expected_swipes, "{r}: {commands:?}");
+            assert!(commands.iter().any(|c| c.ends_with(expected_click)), "{commands:?}");
+            if expected_swipes == 4 {
+                assert_ne!(swipes[0], swipes[2], "backtracking reverses the swipe");
+                assert!(r["text"].as_str().unwrap().contains("back") || r["text"].as_str().unwrap().contains("往回"));
+            }
+        }
+    });
+}
+
+#[test]
+fn explicit_contains_scroll_search_taps_without_looking_for_exact() {
+    local(async {
+        let (dev, seen) = connected().await;
+        script(FakeUi { layout: search_page("Cancel subscription", 1800), ..Default::default() });
+        let r = dev.execute(json!({"op":"tap_element","text":"Cancel","index":0,"selector":{"mode":"contains"},"scroll":{"down":true,"max":2}}), &Abort::new()).await;
+        let commands = seen.borrow();
+        assert_eq!(r["kind"], "text", "{r}");
+        assert!(!commands.iter().any(|c| c.contains("uiInput swipe")));
+        assert!(commands.iter().any(|c| c.contains("uiInput click")));
     });
 }

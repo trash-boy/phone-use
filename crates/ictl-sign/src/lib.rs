@@ -248,6 +248,18 @@ impl AccountDir {
         password: &str,
         two_factor: impl Fn(TwoFactorRequest) -> std::result::Result<TwoFactorAction, String>,
     ) -> Result<String> {
+        self.login_guarded(email, password, two_factor, || Some(())).await
+    }
+
+    /// Like `login`, but the caller may invalidate a pending login. The returned guard is held through the
+    /// synchronous credentials commit, under the account lock; a cancelled login keeps `LoginSuperseded` semantics.
+    pub async fn login_guarded<G>(
+        &self,
+        email: &str,
+        password: &str,
+        two_factor: impl Fn(TwoFactorRequest) -> std::result::Result<TwoFactorAction, String>,
+        current: impl FnOnce() -> Option<G>,
+    ) -> Result<String> {
         restrict_dir(&self.dir)?;
         self.check_origin()?;
         // what this Apple ID's credentials are before (another login may replace them while this one waits)
@@ -265,7 +277,7 @@ impl AccountDir {
         let account =
             PlumeAccount::login_with_anisette(move || Ok((e.clone(), p.clone())), two_factor, anisette).await?;
         let gsa = plume_store::account_from_session(email.to_owned(), account).await?;
-        self.commit_login(gsa, &before, &origin).await?;
+        self.commit_login(gsa, &before, &origin, current).await?;
         Ok(email.to_owned())
     }
 
@@ -279,11 +291,12 @@ impl AccountDir {
     /// A login's result merged into the credentials as they are on disk now, under the account lock, then counted.
     /// The same Apple ID changed since the login began (signed in again elsewhere), or the anisette state it used:
     /// refused, the newer one kept. Other Apple IDs merge as they are
-    async fn commit_login(
+    async fn commit_login<G>(
         &self,
         gsa: plume_store::GsaAccount,
         before: &Option<(String, String)>,
         origin: &account::StateIdentity,
+        current: impl FnOnce() -> Option<G>,
     ) -> Result<()> {
         // the account lock, then the state's (the order everything takes them in): nothing provisions the state
         // while it is compared and the credentials written
@@ -292,6 +305,7 @@ impl AccountDir {
         if self.credentials_of(gsa.email())? != *before || self.anisette_identity()? != *origin {
             return Err(SignError::LoginSuperseded);
         }
+        let _current = current().ok_or(SignError::LoginSuperseded)?;
         let mut store = AccountStore::load_sync(&Some(self.store_path()))
             .map_err(|e| SignError::Developer(e.to_string().into()))?;
         store.accounts_add_sync(gsa).map_err(|e| SignError::Developer(e.to_string().into()))?;
@@ -365,6 +379,15 @@ impl AccountDir {
 
     /// 用保存的令牌恢复会话，取第一个团队；对 Anisette / 苹果服务的瞬断做有限次退避重试，避免单次抖动误判会话失效
     pub async fn session(&self) -> Result<Session> {
+        self.session_for_email(None).await
+    }
+
+    /// Restore only the requested account; a queued signing must not silently switch identities.
+    pub async fn session_for(&self, email: &str) -> Result<Session> {
+        self.session_for_email(Some(email)).await
+    }
+
+    async fn session_for_email(&self, email: Option<&str>) -> Result<Session> {
         restrict_dir(&self.dir)?;
         restrict_tree(&self.dir)?;
         self.check_origin()?;
@@ -372,6 +395,9 @@ impl AccountDir {
             .await
             .map_err(|e| SignError::Developer(e.to_string().into()))?;
         let acct = store.selected_account().ok_or(SignError::NotLoggedIn)?.clone();
+        if email.is_some_and(|email| acct.email() != email) {
+            return Err(SignError::LoginSuperseded);
+        }
         let adsid = acct.adsid().clone();
         let gs_token = acct.xcode_gs_token().clone();
         retry_transient(

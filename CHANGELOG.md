@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Enforce MCP human takeover and separate browser approval credentials; preserve remote action delivery/readback data, stop subsequent iOS inputs on cancellation, report degraded browser health, and search for exact Android/HarmonyOS scroll targets before contains matches.
+
+- Fix gateway MCP authentication with static hosting, graceful shutdown, Apple sign-in cancellation and signing cache publication; refresh missed fleet frames, prefer exact Android/HarmonyOS element matches, keep rotated HarmonyOS coordinates invalid until a new screenshot, stop uploading browser pairing records, and stamp release images with their source revision.
+
 ### Breaking changes and manual upgrade
 
 - **BREAKING:** the local command is renamed from `iphone-control` to `phone-use`, with no old-command alias and no automatic migration. Default config/data directories are now `~/.config/phone-use` and `~/.local/share/phone-use` (root: `/var/lib/phone-use`; runtime: `/run/phone-use` or `$XDG_RUNTIME_DIR/phone-use`). Packages, shell completions and the skill also use `phone-use`. MCP tool names remain `iphone_*`.

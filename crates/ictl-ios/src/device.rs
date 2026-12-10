@@ -405,14 +405,20 @@ impl IosExecutor {
         let opened = self.hid().await.map(|_| ());
         self.timings.add("hid_open", t0);
         opened.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
+        self.input.check()?;
+        let input = self.input.clone();
         let h = self.hid().await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?;
         h.rotation = rotation;
         let t0 = Instant::now();
+        input.before_send()?;
         let r = f(h).await;
         self.timings.add("hid", t0);
         self.hid_used = Some(Instant::now());
         match r {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.input.sent();
+                Ok(())
+            }
             Err(e @ DeviceError::InvalidInput(_)) => Err(Error::preflight(e)),
             Err(e) => {
                 self.drop_tunnel().await;

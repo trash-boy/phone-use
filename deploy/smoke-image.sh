@@ -24,7 +24,15 @@ docker run --detach --name "$container" \
 curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused \
   --retry-all-errors --max-time 5 --retry-max-time 90 --output "$config_response" \
   http://127.0.0.1:18787/api/config
-python3 -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1])),dict)' "$config_response"
+python3 - "$config_response" "${EXPECTED_BUILD_REVISION:-}" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+assert isinstance(config, dict)
+if sys.argv[2]:
+    assert config.get("build") != "dev", config
+    assert config.get("build") == sys.argv[2], config
+PYTHON
 curl --fail --silent --show-error http://127.0.0.1:18787/ > /dev/null
 status=$(curl --silent --show-error -o /dev/null -w '%{http_code}' \
   -X POST http://127.0.0.1:18787/api/sessions)

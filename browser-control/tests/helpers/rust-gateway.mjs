@@ -53,7 +53,7 @@ export async function harness(t, env = {}, fileEnv = {}) {
     const response = await api('/api/sessions', token, { device, ...extra }); assert.equal(response.status, 201, await response.clone().text());
     return { ...(await response.json()), fixtureEnv: env };
   };
-  return { api, session, base, dir, env, logs: () => errors, output: () => output };
+  return { api, session, base, dir, env, process: child, logs: () => errors, output: () => output };
 }
 
 /** Sends a frame 17 device event for `deviceId`. */
@@ -145,10 +145,17 @@ export const contract = (name, fn) => {
   });
 };
 
-/** Starts a gateway with a fake OpenAI-compatible provider and one running task. */
-export async function modelReplyTask(t, respond, env = {}) {
-  const requests = [];
-  const provider = http.createServer(async (req, res) => {
+/** Route catalog probes separately: only completion requests may consume the reply script. */
+export function modelReplyHandler(requests, respond) {
+  return async (req, res) => {
+    if (req.method === 'GET' && req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'fixture-replies' }] }));
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+      res.writeHead(404); res.end(); return;
+    }
     let body = '';
     for await (const chunk of req) body += chunk;
     requests.push(JSON.parse(body));
@@ -156,7 +163,13 @@ export async function modelReplyTask(t, respond, env = {}) {
     if (!reply) return;
     res.writeHead(reply.status || 200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(reply.body));
-  });
+  };
+}
+
+/** Starts a gateway with a fake OpenAI-compatible provider and one running task. */
+export async function modelReplyTask(t, respond, env = {}) {
+  const requests = [];
+  const provider = http.createServer(modelReplyHandler(requests, respond));
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, {
@@ -178,11 +191,7 @@ export function modelCompletion(content, finish_reason = 'stop') {
   return { body: { choices: [{ finish_reason, message: { content } }] } };
 }
 
-let countRequests = 0;
-/** Fixture daemon counters (taps, typed text, per-op counts); each call is a fresh, undeduplicated command. */
+/** Read test instrumentation outside the device queue, including while a call is hung. */
 export async function nativeCounts(fixture) {
-  const response = await fixture.app.api(fixture.route + '/command', fixture.session.token, {
-    requestId: `typing-counts-${++countRequests}`, deviceId: fixture.session.deviceId, tool: 'iphone_status',
-  });
-  return JSON.parse((await response.json()).text);
+  return fixture.usb.executor.snapshot();
 }

@@ -3,6 +3,7 @@
 // The gateway only sends ictl_protocol requests (frame 14) and receives responses (frame 15), as for Android
 // and HarmonyOS; no usbmux byte crosses the WAN.
 import wasm from "../wasm.mjs";
+import { healthPublisher } from "./health.mjs";
 
 const { IosDevice, AndroidRelay, encodeFrame, canonicalUID, iosPairRecord, iosStorePairRecord } = wasm;
 
@@ -131,8 +132,11 @@ export async function ensureDeveloperImage(session, relay, log) {
       () => log("Mounting developer disk image"),
     );
     if (version) log("Mounted developer disk image", version);
+    return { ok: true };
   } catch (error) {
-    log("Developer disk image not mounted", error?.message || String(error));
+    const reason = error?.message || String(error);
+    log("Developer disk image not mounted", reason);
+    return { ok: false, error: reason };
   }
 }
 
@@ -178,9 +182,9 @@ export const WDA_ENV = { USE_IP: "127.0.0.1" };
 
 /** iOS 17–26: developer disk image, WebDriverAgent signed by the gateway, installed when missing or older than the
  * gateway's signature, started in the background (or the running one adopted). Returns the runner's bundle id */
-export async function prepareWda({ setup, relay, registryApiUrl, token, progress, log }) {
+export async function prepareWda({ setup, relay, registryApiUrl, token, progress, log, onDdi = () => {} }) {
   progress("mounting", "正在挂载开发者镜像");
-  await ensureDeveloperImage(setup, relay, log);
+  onDdi(await ensureDeveloperImage(setup, relay, log));
   progress("signing", "正在准备 WebDriverAgent 签名（首次可能需要几分钟）");
   let runner = await signedRunner(relay, { registryApiUrl, token });
   const install = async (why) => {
@@ -266,6 +270,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       const state = step === "launching" || step === "connecting" ? "wda_starting" : step === "pin" ? "needs_automation_pin" : "setup";
       sendEvent(socket, deviceId, { type: "state", state, message });
     };
+    let ddi = { ok: false, error: "Developer disk image has not been checked" };
     if (major >= 27) {
       await setup.close();
       target.setup = null;
@@ -273,9 +278,9 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       target.session = session;
       ensureOpen(target);
       progress("mounting", "正在检查开发者镜像");
-      await ensureDeveloperImage(session, relay, log);
+      ddi = await ensureDeveloperImage(session, relay, log);
     } else {
-      const bundleId = await prepareWda({ setup, relay, registryApiUrl, token, progress, log });
+      const bundleId = await prepareWda({ setup, relay, registryApiUrl, token, progress, log, onDdi: (health) => { ddi = health; } });
       ensureOpen(target);
       await setup.close();
       target.setup = null;
@@ -284,9 +289,15 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       target.session = await openWdaSession(target.ios, { progress, log, isClosed: () => target.closed });
     }
     ensureOpen(target);
-    // The gateway holds requests until the device says it's ready (frame 17 event)
-    sendEvent(socket, deviceId, { type: "ready", detail: { name: info.name || null, productVersion: info.productVersion || null } });
-    log("iOS control ready");
+    const publish = healthPublisher((event) => {
+      if (!target.closed) sendEvent(socket, deviceId, {
+        ...event, detail: { ...event.detail, name: info.name || null, productVersion: info.productVersion || null },
+      });
+    }, ddi);
+    // Includes the current status and subsequent maintenance/request health changes.
+    await target.session.onHealth(publish);
+    const health = publish(await target.session.status());
+    log(health.type === "ready" ? "iOS control ready" : "iOS control degraded", health.message || "");
     const pairRecord = info.udid ? await getPairRecord(info.udid) : undefined;
     return { relay, pairRecord };
   } catch (error) {

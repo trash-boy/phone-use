@@ -184,29 +184,11 @@ impl McpServer {
             None
         };
         let resp = self.call_on(&req, udid.as_deref()).await;
-        let input = req.reports_delivery().then(|| InputResult {
-            delivery: resp.delivery(&req),
-            stage: resp.failure_stage(),
-            field: resp.field_readback(&req),
-            udid: udid.as_deref(),
-        });
-        if matches!(req, Request::ScrollCollect(_)) {
-            return Ok(to_result(resp).into());
-        }
-        Ok(match (resp, input) {
-            (Response::Error { mut message, .. }, Some(input)) => {
-                add_delivery_hint(&mut message, input.delivery);
-                self.finish(message, true, then, false, false, Some(input)).await
-            }
-            (Response::Text { text, outcome, .. }, input) if req.is_device_action() => {
-                // 结果里已经说了有弹窗（启动 App 被挡）就不再查
-                let check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
-                // 按名字没点到东西：界面没动过，不用等它稳定，直接给界面（按名字点击刚读过的树）
-                let settle = !tap_missed(outcome);
-                self.finish(text, false, then, check, settle, input).await
-            }
-            (resp, _) => to_result(resp),
-        }
+        let expect_udid = udid.as_deref();
+        Ok(finish_response(&req, resp, then, true, expect_udid, |read| async move {
+            self.call_on(&read, expect_udid).await
+        })
+        .await
         .into())
     }
 
@@ -237,111 +219,21 @@ impl McpServer {
     }
 
     /// 操作完成后：按 then 等界面稳定，再附上元素列表或截图（等稳定时顺带提醒弹窗）。
-    /// 不带 then 时，`alert_check` 为真就查一下有没有系统弹窗挡着。`settle` 为假（什么都没点）时不等稳定
+    /// Complete an action through the same result contract as the remote gateway.
     async fn finish(
         &self,
-        mut text: String,
+        text: String,
         failed: bool,
         opts: ThenOpts,
         alert_check: bool,
         settle: bool,
         input: Option<InputResult<'_>>,
     ) -> CallToolResult {
-        let expect_udid = input.as_ref().and_then(|i| i.udid);
-        let mut elements = None;
-        let mut readback = json!({"settle": "not_requested", "screen": "not_requested"});
-        let mut image = None;
-        if opts.then == Then::None {
-            if alert_check {
-                match self.call_on(&Request::AlertCheck, expect_udid).await {
-                    Response::Text { text: t, .. } => {
-                        text += &t;
-                        readback["alert"] = "ok".into();
-                    }
-                    Response::Error { message, .. } if input.is_some() => {
-                        text += &ictl_l10n::trf!("\n(检查弹窗失败:{message})", "\n(alert check failed: {message})");
-                        readback["alert"] = "failed".into();
-                    }
-                    _ => readback["alert"] = "failed".into(),
-                }
-            }
-        } else {
-            if settle {
-                match self.call_on(&Request::Settle { max_ms: opts.settle_ms }, expect_udid).await {
-                    Response::Text { text: t, .. } => {
-                        text += &format!("\n{t}");
-                        readback["settle"] = "ok".into();
-                    }
-                    Response::Error { message, .. } => {
-                        text += &ictl_l10n::trf!(
-                            "\n(等界面稳定失败:{message})",
-                            "\n(waiting for the screen to settle failed: {message})"
-                        );
-                        readback["settle"] = "failed".into();
-                    }
-                    _ => readback["settle"] = "failed".into(),
-                }
-            }
-            let read = match opts.then {
-                Then::Elements(filter) => {
-                    Request::ListElements { filter, limit: THEN_LIMIT, max_age_ms: THEN_SETTLE_MS, keep_locked: false }
-                }
-                Then::Screenshot(region) => Request::Screenshot { region },
-                Then::None => unreachable!(),
-            };
-            let screen = match self.call_on(&read, expect_udid).await {
-                Response::Text { text: t, data, .. } if matches!(read, Request::ListElements { .. }) => {
-                    elements = data;
-                    text += &ictl_l10n::trf!("\n--- 操作后的界面 ---\n{t}", "\n--- Screen after the action ---\n{t}");
-                    "ok"
-                }
-                Response::Image { jpeg_base64, caption, geometry } if matches!(read, Request::Screenshot { .. }) => {
-                    image = Some((jpeg_base64, caption, geometry));
-                    "ok"
-                }
-                Response::Error { message, .. } => {
-                    text += &ictl_l10n::trf!("\n(读界面失败:{message})", "\n(reading the screen failed: {message})");
-                    "failed"
-                }
-                _ => {
-                    text += ictl_l10n::tr!("\n(未收到请求的界面)", "\n(The requested screen was not returned.)");
-                    "failed"
-                }
-            };
-            readback["screen"] = screen.into();
-        }
-        let read_failed = readback.as_object().unwrap().values().any(|v| v == "failed");
-        if input.is_some() && read_failed && !failed {
-            text += ictl_l10n::tr!(
-                "\n请单独读取屏幕确认结果，避免重复之前的输入。",
-                "\nRead the screen separately before repeating any input."
-            );
-        }
-        let mut blocks = vec![ContentBlock::text(text)];
-        let mut image_geometry = None;
-        if let Some((jpeg, caption, geometry)) = image {
-            blocks.push(ContentBlock::image(jpeg, "image/jpeg"));
-            blocks.push(ContentBlock::text(caption));
-            image_geometry = geometry;
-        }
-        let mut result = if failed { CallToolResult::error(blocks) } else { CallToolResult::success(blocks) };
-        result = with_element_data(result, elements);
-        if let Some(g) = image_geometry {
-            let data = result.structured_content.get_or_insert_with(|| json!({}));
-            data["screenshot"] = json!(g);
-        }
-        if let Some(input) = input {
-            let data = result.structured_content.get_or_insert_with(|| json!({}));
-            data["delivery"] = json!(input.delivery);
-            data["readback"] = readback;
-            if let Some(field) = input.field {
-                data["readback"]["field"] = field.into();
-            }
-            if let Some(stage) = input.stage.or_else(|| (read_failed && !failed).then_some(FailureStage::Readback)) {
-                data["stage"] = json!(stage);
-            }
-        }
-        result
+        let udid = input.as_ref().and_then(|i| i.udid);
+        finish_action(text, failed, opts, alert_check, settle, input, None, |req| async move {
+            self.call_on(&req, udid).await
+        })
+        .await
     }
 
     /// The cached daemon snapshot includes device.udid on older daemons as well.
