@@ -1209,6 +1209,10 @@ async fn p1b_settle_reuses_swipe_tree_and_retains_alert_note() {
         )
         .await;
     assert!(matches!(&r,Response::Text{text,..} if text.contains("Allow access?")), "{r:?}");
+    let value = serde_json::to_value(&r).unwrap();
+    assert_eq!(value["outcome"]["settle"]["scope"], "tree");
+    assert_eq!(value["outcome"]["settle"]["samples"], 2);
+    assert!(!value["text"].as_str().unwrap().contains("picture has stopped"));
     assert_eq!(w.requests().len(), before, "cached stopped tree should avoid new probes");
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
@@ -1264,5 +1268,43 @@ async fn p1b_daemon_lock_500_rechecks_state_without_second_power_press() {
         }
         drop(g);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_hot_daemon_http_counts_match_legacy() {
+    for disappeared in [false, true] {
+        let mut sequences = Vec::new();
+        for enabled in [false, true] {
+            let (d, dir) = test_daemon(&format!("wait-count-{disappeared}-{enabled}"));
+            let mut g = d.inner.lock().await;
+            let w = scripted();
+            connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+            let client = g.wda.as_mut().unwrap();
+            client.tree().await.unwrap();
+            client.begin_polling().await.unwrap();
+            client.end_polling().await;
+            let before = w.requests().len();
+            let text = if disappeared { "absent" } else { "Wi-Fi" };
+            if enabled {
+                let req = if disappeared {
+                    Request::WaitForDisappearance { text: text.into(), timeout_ms: 1000, selector: Default::default() }
+                } else {
+                    Request::WaitFor { text: text.into(), timeout_ms: 1000, selector: Default::default() }
+                };
+                let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+                assert!(matches!(r, Response::Text { .. }), "{r:?}");
+            } else {
+                d.wait_for(&mut g, text, &Default::default(), Duration::from_millis(1000), disappeared, &mut || true)
+                    .await
+                    .unwrap();
+            }
+            sequences.push(w.requests()[before..].to_vec());
+            drop(g);
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        assert_eq!(sequences[1], sequences[0], "disappeared={disappeared}");
+        eprintln!("daemon disappeared={disappeared}: legacy={:?}, core={:?}", sequences[0], sequences[1]);
     }
 }

@@ -108,20 +108,61 @@ pub async fn read_wda_page<T: ictl_wda::http::Transport>(
     state: &mut CoreState,
     verify_cover: bool,
 ) -> std::result::Result<Page, ExecutionError> {
+    wda_page(client, state, verify_cover, false).await
+}
+/// Wait matching uses the Application in this source as an observation identity. Host scope
+/// authorization still checks the bundle ID independently; scroll identity retains bundle IDs.
+pub async fn read_wda_wait_page<T: ictl_wda::http::Transport>(
+    client: &mut ictl_wda::WdaClient<T>,
+    state: &mut CoreState,
+    verify_cover: bool,
+) -> std::result::Result<Page, ExecutionError> {
+    wda_page(client, state, verify_cover, true).await
+}
+async fn wda_page<T: ictl_wda::http::Transport>(
+    client: &mut ictl_wda::WdaClient<T>,
+    state: &mut CoreState,
+    verify_cover: bool,
+    reuse_foreground: bool,
+) -> std::result::Result<Page, ExecutionError> {
     let backend_error = |e: ictl_wda::WdaError| ExecutionError::Backend(e.to_string());
     let (tree, source, view) = client.tree_source().await.map_err(backend_error)?;
-    let foreground = client.active_app().await.map_err(backend_error)?;
-    let cover = if verify_cover {
-        match client.check_lock(None, true).await {
-            Ok(c) if c.locked => return Err(ExecutionError::Backend(observe::wait_locked())),
-            Ok(c) if !c.uncertain => Knowledge::Known(false),
-            _ => Knowledge::Unknown,
+    // WDA's Application root identifies the foreground in this very snapshot. It is an
+    // observation identity, never a bundle ID for host scope authorization (recheck owns that).
+    // Missing/ambiguous roots still require WDA's independent foreground query.
+    let mut pending: Vec<_> = source.roots.iter().collect();
+    let mut apps = Vec::new();
+    while let Some(node) = pending.pop() {
+        if node.kind == "Application" {
+            apps.push(node);
         }
+        pending.extend(&node.children);
+    }
+    let (foreground, springboard) = if reuse_foreground
+        && let [app] = apps.as_slice()
+        && !app.name.is_empty()
+    {
+        (format!("source-app:{}", app.name), app.name == "SpringBoard")
     } else {
-        match observe::cover(&source, foreground == ictl_wda::client::SPRINGBOARD, &tree) {
-            observe::Cover::None => Knowledge::Known(false),
-            _ => Knowledge::Unknown,
+        let app = client.active_app().await.map_err(backend_error)?;
+        let springboard = app == ictl_wda::client::SPRINGBOARD;
+        (app, springboard)
+    };
+    let visible_cover = observe::cover(&source, springboard, &tree);
+    let cover = match visible_cover {
+        observe::Cover::Locked => return Err(ExecutionError::Backend(observe::wait_locked())),
+        observe::Cover::Other => Knowledge::Unknown,
+        observe::Cover::None if foreground.is_empty() => Knowledge::Unknown,
+        observe::Cover::None if verify_cover => {
+            // Still ask the lightweight lock endpoint for absence. Reuse this source for
+            // stale-WDA/cover reconciliation instead of fetching activeAppInfo + source again.
+            match client.wda_reports_locked().await {
+                Ok(false) => Knowledge::Known(false),
+                Ok(true) => return Err(ExecutionError::Backend(observe::wait_locked())),
+                Err(_) => Knowledge::Unknown,
+            }
         }
+        observe::Cover::None => Knowledge::Known(false),
     };
     let mut observation = Tree::of_structural(&source, view);
     observation.incomplete |= tree.incomplete;
@@ -362,7 +403,18 @@ pub trait Host {
         &'a mut self,
         _cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>> {
-        Box::pin(async { Err(ExecutionError::Backend("No cheap frame source".into())) })
+        Box::pin(async { Err(ExecutionError::NoCheapEvidence) })
+    }
+    fn open_cheap_stream<'a>(
+        &'a mut self,
+    ) -> LocalFuture<'a, std::result::Result<Option<Box<dyn ictl_wda::mjpeg::FrameStream>>, ExecutionError>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn decode_cheap_frame<'a>(
+        &'a mut self,
+        _jpeg: &'a [u8],
+    ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>> {
+        Box::pin(async { Err(ExecutionError::NoCheapEvidence) })
     }
     fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
         vec![settle::EvidenceSource::Screenshot]
@@ -389,6 +441,13 @@ pub trait Host {
         verify_cover: bool,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>>;
+    fn read_wait_page<'a>(
+        &'a mut self,
+        verify_cover: bool,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>> {
+        self.read_page(verify_cover, cx)
+    }
     fn search_input<'a>(
         &'a mut self,
         down: bool,
@@ -411,10 +470,21 @@ pub struct Backend<'a, H> {
     verify_cover: bool,
     last: Option<Page>,
     cheap_only: bool,
+    waiting: bool,
+    stream_attempted: bool,
+    stream: Option<Box<dyn ictl_wda::mjpeg::FrameStream>>,
 }
 impl<'a, H> Backend<'a, H> {
     pub fn new(host: &'a mut H, verify_cover: bool) -> Self {
-        Self { host, verify_cover, last: None, cheap_only: false }
+        Self {
+            host,
+            verify_cover,
+            last: None,
+            cheap_only: false,
+            waiting: false,
+            stream_attempted: false,
+            stream: None,
+        }
     }
 }
 impl<H: Host> Backend<'_, H> {
@@ -454,20 +524,49 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
             })
         })
     }
+    fn stability_poll_interval(&self, source: settle::EvidenceSource) -> Duration {
+        // Continuous MJPEG reads provide their own cadence. Do not let queued frames age
+        // in the socket, or stamp a buffered frame as a fresh observation after a sleep.
+        if source == settle::EvidenceSource::Frame && self.stream.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(100)
+        }
+    }
     fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
         if self.cheap_only { self.host.cheap_stability_sources() } else { self.host.stability_sources() }
     }
     fn stability_probe<'a>(
         &'a mut self,
-        _source: settle::EvidenceSource,
+        source: settle::EvidenceSource,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Option<settle::StabilityEvidence>, ExecutionError>> {
         Box::pin(async move {
             self.authorize(cx).await?;
-            let image = if self.cheap_only {
-                self.host.probe_cheap_image(cx).await?
+            let (image, frame_metadata) = if source == settle::EvidenceSource::Frame {
+                if !self.stream_attempted {
+                    self.stream_attempted = true;
+                    self.stream = self.host.open_cheap_stream().await?;
+                }
+                // Take ownership before awaiting: a timed-out partial multipart read must
+                // close the stream, never resume mid-frame or reconnect in this settle.
+                if let Some(mut stream) = self.stream.take() {
+                    let frame = stream.next().await.map_err(|_| ExecutionError::NoCheapEvidence)?;
+                    self.stream = Some(stream);
+                    let image = self.host.decode_cheap_frame(&frame.jpeg).await?;
+                    (image, Some((frame.sequence, frame.arrived_at)))
+                } else {
+                    (self.host.probe_cheap_image(cx).await?, None)
+                }
             } else {
-                self.host.probe_image(cx).await?
+                (self.host.probe_image(cx).await?, None)
+            };
+            let captured_at = match frame_metadata {
+                Some((_, at)) => {
+                    let Some(at) = cx.now().checked_sub(at.elapsed()) else { return Ok(None) };
+                    at
+                }
+                None => cx.now(),
             };
             let fingerprint = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
                 .ok_or_else(|| ExecutionError::Backend("Invalid screenshot dimensions".into()))?;
@@ -481,8 +580,8 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
             state.probe_dimensions = Some(dimensions);
             state.probe_sequence += 1;
             Ok(Some(settle::StabilityEvidence {
-                sequence: state.probe_sequence,
-                captured_at: cx.now(),
+                sequence: frame_metadata.map_or(state.probe_sequence, |(sequence, _)| sequence),
+                captured_at,
                 stamp: state.stamp,
                 foreground: Knowledge::Unknown,
                 fingerprint,
@@ -500,7 +599,11 @@ impl<H: Host> ScrollBackend for Backend<'_, H> {
     ) -> LocalFuture<'a, std::result::Result<Page, ExecutionError>> {
         Box::pin(async move {
             self.authorize(cx).await?;
-            let page = self.host.read_page(self.verify_cover, cx).await?;
+            let page = if self.waiting {
+                self.host.read_wait_page(self.verify_cover, cx).await?
+            } else {
+                self.host.read_page(self.verify_cover, cx).await?
+            };
             self.host.recheck(cx).await?;
             Ok(page)
         })
@@ -534,6 +637,7 @@ pub async fn wait<H: Host>(
     let id = format!("{:016x}-{:016x}", host.state().stamp.device_epoch, OPERATION.fetch_add(1, Ordering::Relaxed));
     let trace = TraceContext { trace_id: id.clone(), span_id: id.clone(), operation_id: id, ..Default::default() };
     let mut backend = Backend::new(host, disappeared);
+    backend.waiting = true;
     let r = wait::wait_for(&mut backend, text, !disappeared, selector, &cx, &trace).await;
     let last = backend.last.take();
     match r.result {
@@ -585,9 +689,17 @@ pub async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<St
     let policy = if budget.is_zero() { SettlePolicy::explicit(budget) } else { SettlePolicy::automatic() };
     Ok(settle_text(settle_policy(host, budget, policy, true).await?))
 }
-fn settle_text(status: settle::SettleStatus) -> String {
-    match status {
-        settle::SettleStatus::Stable => ictl_l10n::tr!("画面已停止变化", "The picture has stopped changing").into(),
+fn settle_text(proof: ictl_protocol::SettleOutcome) -> String {
+    use ictl_protocol::{SettleScope, SettleStatus};
+    match (proof.status, proof.scope) {
+        (SettleStatus::Stable, Some(SettleScope::Pixels)) => {
+            ictl_l10n::tr!("画面已停止变化", "The picture has stopped changing").into()
+        }
+        (SettleStatus::Stable, Some(SettleScope::Tree)) => ictl_l10n::tr!(
+            "元素树已稳定（画面可能仍在播放或变化）",
+            "The element tree is stable (the picture may still be moving)"
+        )
+        .into(),
         _ => {
             ictl_l10n::tr!("未能在等待预算内确认画面稳定", "Could not confirm a stable picture within the wait budget")
                 .into()
@@ -623,7 +735,7 @@ async fn settle_policy<H: Host>(
     max: Duration,
     policy: SettlePolicy,
     automatic: bool,
-) -> Result<settle::SettleStatus> {
+) -> Result<ictl_protocol::SettleOutcome> {
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max.max(Duration::from_millis(1)));
     if !max.is_zero() {
@@ -635,13 +747,14 @@ async fn settle_policy<H: Host>(
     {
         let proof = *proof;
         host.state().settle = Some(proof);
-        return Ok(settle::SettleStatus::Stable);
+        return Ok(proof);
     }
     let mut backend = Backend::new(host, false);
     backend.cheap_only = automatic;
     let r = settle::settle(&mut backend, policy, &cx).await.map_err(|e| failure(host, e))?;
-    host.state().settle = Some(outcome(&r));
-    Ok(r.status)
+    let proof = outcome(&r);
+    host.state().settle = Some(proof);
+    Ok(proof)
 }
 
 /// Automatic pixels have a 400ms incremental budget. Preserve the old stopped-list guarantee/cache,
@@ -650,7 +763,7 @@ pub(crate) async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String>
     let status = settle_policy(host, Duration::from_millis(400), SettlePolicy::automatic(), true).await?;
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, host.input().core_cancel(), Duration::from_millis(2500));
-    if status == settle::SettleStatus::Stable {
+    if status.status == ictl_protocol::SettleStatus::Stable {
         // This is the same necessary list read the legacy swipe performed, available to then/observe.
         if let Ok(page) = host.read_page(false, &cx).await {
             let proof = host.state().settle.expect("settle recorded its evidence");

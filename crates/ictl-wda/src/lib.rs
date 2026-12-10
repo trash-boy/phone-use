@@ -17,7 +17,7 @@ pub mod client;
 pub mod diagnostics;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
-mod mjpeg;
+pub mod mjpeg;
 pub use mjpeg::MjpegStream;
 pub mod timing;
 pub use ictl_ui as elements;
