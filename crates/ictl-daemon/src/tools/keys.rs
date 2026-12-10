@@ -103,7 +103,12 @@ impl Daemon {
                             worked = Some(way);
                             break;
                         }
-                        Err(why) => failed.push(why.to_string()),
+                        Err(why) => {
+                            if !matches!(why, crate::error::Error::Action { delivery: Delivery::NotSent, .. }) {
+                                return Err(why);
+                            }
+                            failed.push(why.to_string());
+                        }
                     }
                 }
                 worked.ok_or(failed)
@@ -186,7 +191,7 @@ pub(super) async fn press_home(
         match sent {
             Ok(()) => {}
             Err(e @ WdaError::Unavailable(_)) => return Err(e),
-            Err(e) if !last => {
+            Err(e @ WdaError::BeforeInput(_)) if !last => {
                 tracing::info!(
                     "{}",
                     ictl_l10n::log_trf!(
@@ -248,11 +253,13 @@ pub(super) async fn lock_by_wda(w: &mut WdaClient<DeviceTransport>) -> crate::er
     match w.lock().await {
         Ok(()) => Ok(()),
         Err(e) => {
-            tracing::info!("{}", ictl_l10n::log_trf!("WDA 锁屏报错：{e}", "WDA lock returned an error: {e}"));
-            if w.wda_reports_locked().await.unwrap_or(false) {
-                return Ok(());
+            if !matches!(e, WdaError::BeforeInput(_) | WdaError::Unavailable(_))
+                && w.wda_reports_locked().await.unwrap_or(false)
+            {
+                Ok(())
+            } else {
+                Err(crate::error::Error::wda_input(e))
             }
-            Err(ictl_l10n::trf!("WDA 的锁屏报错：{e}", "WDA's lock returned an error: {e}").into())
         }
     }
 }
@@ -265,9 +272,7 @@ pub(super) async fn lock_by_power_hid(w: &mut WdaClient<DeviceTransport>) -> cra
             "{}",
             ictl_l10n::log_trf!("经 IOHID 按电源键报错：{e}", "Pressing the power key via IOHID failed: {e}")
         );
-        return Err(
-            ictl_l10n::trf!("经 IOHID 按电源键报错：{e}", "pressing the power key via IOHID failed: {e}").into()
-        );
+        return Err(crate::error::Error::wda_input(e));
     }
     let deadline = Instant::now() + LOCK_WAIT;
     loop {

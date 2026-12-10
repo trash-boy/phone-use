@@ -65,6 +65,10 @@ pub async fn wda_gesture<T: ictl_wda::http::Transport>(
             input.sent();
             cx.checkpoint()
         }
+        Ok(Err(ictl_wda::WdaError::BeforeInput(_) | ictl_wda::WdaError::Unavailable(_))) => {
+            input.not_sent();
+            Err(ExecutionError::BeforeSend(Box::new(ExecutionError::ContextChanged)))
+        }
         _ => {
             input.unknown();
             state.release_unknown = true;
@@ -93,6 +97,7 @@ pub fn native_page(
     let mut page = state.page(tree, cover, Some(format!("pid:{}", sample.app_pid)));
     page.observation = Tree::of_structural(source, size);
     crate::device::apply_completeness(&mut page.observation, sample);
+    page.tree = page.observation.clone();
     page
 }
 
@@ -122,6 +127,7 @@ pub async fn read_wda_page<T: ictl_wda::http::Transport>(
     observation.incomplete |= tree.incomplete;
     let mut page =
         state.page(tree, cover, Some(format!("{foreground}:wda-generation:{}", client.session_generation())));
+    page.tree = observation.clone();
     page.observation = observation;
     Ok(page)
 }
@@ -132,10 +138,11 @@ pub(crate) fn owns_budget(req: &ictl_protocol::Request) -> bool {
         req,
         ictl_protocol::Request::WaitFor { .. }
             | ictl_protocol::Request::TypeText { .. }
+            | ictl_protocol::Request::ReplaceText { .. }
             | ictl_protocol::Request::WaitForDisappearance { .. }
             | ictl_protocol::Request::Settle { .. }
             | ictl_protocol::Request::ScrollCollect(_)
-            | ictl_protocol::Request::TapElement { scroll: Some(_), .. }
+            | ictl_protocol::Request::TapElement { .. }
     )
 }
 
@@ -168,6 +175,12 @@ impl Default for CoreState {
     }
 }
 impl CoreState {
+    /// Human reconciliation or confirmed teardown of the old injection channel, never a mere observation.
+    pub fn reconcile_input(&mut self) {
+        self.release_unknown = false;
+        self.settle = None;
+        self.invalidate();
+    }
     pub fn text_epoch(&self) -> u64 {
         self.stamp.device_epoch
     }
@@ -239,12 +252,15 @@ impl ScrollPage for Page {
         Some(ViewportFingerprint(rows))
     }
     fn reachable(&self, text: &str, selector: &ElementSelector, index: usize, exact: bool) -> bool {
-        let sel = observe::ui_selector(text, selector);
-        if exact { search::reachable_exact(&self.tree, sel, index) } else { search::reachable(&self.tree, sel, index) }
+        let mut selector = selector.clone();
+        if exact && selector.mode == ictl_protocol::MatchMode::Auto {
+            selector.mode = ictl_protocol::MatchMode::Exact;
+        }
+        ranked_elements(&self.tree, text, &selector).is_ok_and(|v| v.get(index).is_some())
     }
     fn target_identity(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<String> {
         self.fingerprint()?;
-        let candidates = ictl_ui::find_matching(&self.tree.elements, observe::ui_selector(text, selector));
+        let candidates = ranked_elements(&self.tree, text, selector).ok()?;
         let e = *candidates.get(index)?;
         let identity = key(e);
         let at = self.tree.elements.iter().position(|other| std::ptr::eq(e, other))?;
@@ -284,7 +300,7 @@ impl ScrollPage for Page {
         })
     }
     fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
-        let e = *ictl_ui::find_matching(&self.tree.elements, observe::ui_selector(text, selector)).get(index)?;
+        let e = *ranked_elements(&self.tree, text, selector).ok()?.get(index)?;
         self.tree.elements.iter().position(|other| std::ptr::eq(e, other))
     }
     fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
@@ -339,6 +355,15 @@ pub(crate) fn snapshot(page: &Page, at: Duration) -> Snapshot {
 /// Futures stay local. Discovery, connection ownership and cache publication belong to the host.
 /// The default hooks preserve the browser's manual-unlock behavior in its mechanism adapter.
 pub trait Host {
+    fn cheap_stability_sources(&self) -> Vec<settle::EvidenceSource> {
+        vec![]
+    }
+    fn probe_cheap_image<'a>(
+        &'a mut self,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<crate::Bitmap, ExecutionError>> {
+        Box::pin(async { Err(ExecutionError::Backend("No cheap frame source".into())) })
+    }
     fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
         vec![settle::EvidenceSource::Screenshot]
     }
@@ -385,10 +410,11 @@ pub struct Backend<'a, H> {
     host: &'a mut H,
     verify_cover: bool,
     last: Option<Page>,
+    cheap_only: bool,
 }
 impl<'a, H> Backend<'a, H> {
     pub fn new(host: &'a mut H, verify_cover: bool) -> Self {
-        Self { host, verify_cover, last: None }
+        Self { host, verify_cover, last: None, cheap_only: false }
     }
 }
 impl<H: Host> Backend<'_, H> {
@@ -429,7 +455,7 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
         })
     }
     fn stability_sources(&self) -> Vec<settle::EvidenceSource> {
-        self.host.stability_sources()
+        if self.cheap_only { self.host.cheap_stability_sources() } else { self.host.stability_sources() }
     }
     fn stability_probe<'a>(
         &'a mut self,
@@ -438,7 +464,11 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
     ) -> LocalFuture<'a, std::result::Result<Option<settle::StabilityEvidence>, ExecutionError>> {
         Box::pin(async move {
             self.authorize(cx).await?;
-            let image = self.host.probe_image(cx).await?;
+            let image = if self.cheap_only {
+                self.host.probe_cheap_image(cx).await?
+            } else {
+                self.host.probe_image(cx).await?
+            };
             let fingerprint = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
                 .ok_or_else(|| ExecutionError::Backend("Invalid screenshot dimensions".into()))?;
             cx.checkpoint()?;
@@ -547,13 +577,13 @@ pub async fn wait<H: Host>(
     }
 }
 pub async fn settle<H: Host>(host: &mut H, max: Duration) -> Result<String> {
-    let status = settle_policy(host, max, SettlePolicy::explicit(max)).await?;
+    let status = settle_policy(host, max, SettlePolicy::explicit(max), false).await?;
     Ok(settle_text(status))
 }
 pub async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<String> {
     let budget = max.min(Duration::from_millis(400));
     let policy = if budget.is_zero() { SettlePolicy::explicit(budget) } else { SettlePolicy::automatic() };
-    Ok(settle_text(settle_policy(host, budget, policy).await?))
+    Ok(settle_text(settle_policy(host, budget, policy, true).await?))
 }
 fn settle_text(status: settle::SettleStatus) -> String {
     match status {
@@ -588,7 +618,12 @@ fn outcome(report: &settle::SettleReport) -> ictl_protocol::SettleOutcome {
         samples: report.samples,
     }
 }
-async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolicy) -> Result<settle::SettleStatus> {
+async fn settle_policy<H: Host>(
+    host: &mut H,
+    max: Duration,
+    policy: SettlePolicy,
+    automatic: bool,
+) -> Result<settle::SettleStatus> {
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max.max(Duration::from_millis(1)));
     if !max.is_zero() {
@@ -602,7 +637,9 @@ async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolic
         host.state().settle = Some(proof);
         return Ok(settle::SettleStatus::Stable);
     }
-    let r = settle::settle(&mut Backend::new(host, false), policy, &cx).await.map_err(|e| failure(host, e))?;
+    let mut backend = Backend::new(host, false);
+    backend.cheap_only = automatic;
+    let r = settle::settle(&mut backend, policy, &cx).await.map_err(|e| failure(host, e))?;
     host.state().settle = Some(outcome(&r));
     Ok(r.status)
 }
@@ -610,7 +647,7 @@ async fn settle_policy<H: Host>(host: &mut H, max: Duration, policy: SettlePolic
 /// Automatic pixels have a 400ms incremental budget. Preserve the old stopped-list guarantee/cache,
 /// using one fresh tree after visual confirmation or bounded target-at-rest checks otherwise.
 pub(crate) async fn settle_after_scroll<H: Host>(host: &mut H) -> Result<String> {
-    let status = settle_policy(host, Duration::from_millis(400), SettlePolicy::automatic()).await?;
+    let status = settle_policy(host, Duration::from_millis(400), SettlePolicy::automatic(), true).await?;
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, host.input().core_cancel(), Duration::from_millis(2500));
     if status == settle::SettleStatus::Stable {
@@ -643,6 +680,32 @@ pub(crate) fn unconfirmed_scroll_note() -> String {
         "\nThe list has not been confirmed at rest; inspect the picture before acting again"
     )
     .into()
+}
+/// One structural projection and the shared selector ranking for both traversal and the final hit.
+pub fn ranked_elements<'a>(
+    tree: &'a Tree,
+    text: &str,
+    selector: &ElementSelector,
+) -> std::result::Result<Vec<&'a Element>, ExecutionError> {
+    let page = Page {
+        tree: tree.clone(),
+        observation: tree.clone(),
+        cover: Knowledge::Known(false),
+        foreground: None,
+        stamp: Default::default(),
+    };
+    let found = ictl_execution_core::selector::rank_matches(
+        &snapshot(&page, Duration::ZERO),
+        text,
+        selector,
+        ictl_execution_core::selector::MatchPurpose::Tap,
+    )?;
+    Ok(found.indices.iter().map(|i| &tree.elements[*i]).collect())
+}
+pub async fn target_tree<H: Host>(host: &mut H) -> Result<Tree> {
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), Duration::from_secs(8));
+    Backend::new(host, true).page(&cx).await.map(|p| p.observation).map_err(|e| failure(host, e))
 }
 pub async fn find<H: Host>(
     host: &mut H,

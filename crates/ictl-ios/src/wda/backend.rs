@@ -10,6 +10,20 @@ fn error(e: impl std::fmt::Display) -> ExecutionError {
     ExecutionError::Backend(e.to_string())
 }
 impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
+    fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        if self.client.has_cheap_capture() { vec![ictl_execution_core::settle::EvidenceSource::Frame] } else { vec![] }
+    }
+    fn probe_cheap_image<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<crate::Bitmap, ExecutionError>> {
+        Box::pin(async move {
+            let jpeg = self.client.cheap_frame(cx.remaining()).await.map_err(|_| ExecutionError::NoCheapEvidence)?;
+            let image = self.images.decode_png(&jpeg).await.map_err(error)?;
+            self.look.settled_frame = Some((ictl_rt::Instant::now(), image.clone()));
+            Ok(image)
+        })
+    }
     fn input(&self) -> &InputContext {
         &self.input
     }

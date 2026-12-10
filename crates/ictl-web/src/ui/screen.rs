@@ -36,6 +36,11 @@ fn geometry(element: &Element, (width, height): (f64, f64), d: DeviceSession) ->
         _ => Value::Null,
     });
     d.bind_geometry(Geometry {
+        platform: match d.platform.get_untracked() {
+            Some(Platform::Android) => crate::interaction::safety::GesturePlatform::Android,
+            Some(Platform::Harmony) => crate::interaction::safety::GesturePlatform::Harmony,
+            _ => crate::interaction::safety::GesturePlatform::Ios,
+        },
         rect: Rect { left: rect.left(), top: rect.top(), width: rect.width(), height: rect.height() },
         width,
         height,
@@ -515,7 +520,7 @@ pub(super) fn InputControls(c: Console) -> impl IntoView {
                     on:change=move |e| { d.cancel_input("手势模式改变"); d.input_mode.set(event_target_value(&e)); }>
                     <option value="auto">"自动（需已校准设备点）"</option>
                     <option value="tap">"点击"</option><option value="long_press">"长按"</option>
-                    <option value="swipe">"滑动"</option><option value="drag">"长按后拖动"</option>
+                    <option value="swipe">"滑动"</option><option value="drag">{move || match d.platform.get() {Some(Platform::Android)=>"拖动（映射为滑动）",Some(Platform::Harmony)=>"拖动（系统默认长按）",_=>"长按后拖动"}}</option>
                 </select>
             </label>
             <Show when=move || d.platform.get() != Some(Platform::Ios)>

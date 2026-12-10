@@ -105,6 +105,13 @@ pub async fn settle<B: DeviceBackend>(
             if matches!(result, Err(ExecutionError::Cancelled)) {
                 return Err(ExecutionError::Cancelled);
             }
+            if result.as_ref().is_err_and(|e| *e == ExecutionError::NoCheapEvidence) && sources.len() == 1 {
+                return Ok(SettleReport {
+                    status: SettleStatus::Unverified(Unverified::NoCheapEvidence),
+                    samples,
+                    source: last_source,
+                });
+            }
             let Ok(Some(sample)) = result else {
                 anchor = None;
                 continue;

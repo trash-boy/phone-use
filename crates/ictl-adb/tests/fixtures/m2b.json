@@ -296,7 +296,7 @@
     "verified": true
   },
   {
-    "name": "missing resource ID",
+    "name": "no ID unchanged readback is mismatch",
     "trees": [
       "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\"  class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
     ],
@@ -305,9 +305,9 @@
       "text": "abc",
       "submit": true
     },
-    "code": "SUBMIT_NOT_VERIFIED",
-    "reads": 1,
-    "writes": 0,
+    "code": "FIELD_MISMATCH",
+    "reads": 2,
+    "writes": 1,
     "verified": true
   },
   {
@@ -570,6 +570,71 @@
     },
     "code": null,
     "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "no ID readable submit ",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "no ID readable submit Search...",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"Search...\" hint=\"Search...\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "no ID readable submit 搜索…",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"搜索…\" hint=\"搜索…\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "type_text",
+      "text": "abc",
+      "submit": true
+    },
+    "code": null,
+    "reads": 2,
+    "writes": 1,
+    "verified": true
+  },
+  {
+    "name": "no ID replace verifies clear and final value",
+    "trees": [
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"old\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>",
+      "<hierarchy rotation=\"0\"><node class=\"android.widget.FrameLayout\" bounds=\"[0,0][1080,2400]\"><node index=\"0\" text=\"abc\" resource-id=\"\" class=\"android.widget.EditText\" package=\"com.example\" enabled=\"true\" focusable=\"true\" focused=\"true\" password=\"false\" bounds=\"[10,20][800,120]\" /></node></hierarchy>"
+    ],
+    "request": {
+      "op": "replace_text",
+      "text": "abc",
+      "submit": false
+    },
+    "code": null,
+    "reads": 3,
     "writes": 1,
     "verified": true
   }

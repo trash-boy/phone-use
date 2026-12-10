@@ -273,6 +273,7 @@ pub struct UiNode {
     /// False for missing values, local truncation and explicit upstream truncation markers.
     pub text_complete: bool,
     pub identity_complete: bool,
+    pub explicitly_editable: bool,
     pub package: String,
     /// Explicit multi-window ID, when supplied by uiautomator.
     pub window: Option<String>,
@@ -402,6 +403,9 @@ fn ui_node(body: &str) -> Option<UiNode> {
     let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
     let class = get("class");
     let value = get("text");
+    let hint = get("hint");
+    let hint = if hint.is_empty() { get("android:hint") } else { hint };
+    let placeholder = !hint.is_empty() && value == hint;
     let flag = |name: &str| match get(name).as_str() {
         "true" => Some(true),
         "false" => Some(false),
@@ -412,14 +416,14 @@ fn ui_node(body: &str) -> Option<UiNode> {
             && value.chars().count() <= 1024
             && flag("text-truncated") != Some(true)
             && flag("truncated") != Some(true)
-            && !value.ends_with('…')
-            && !value.ends_with("..."),
+            && (placeholder || (!value.ends_with('…') && !value.ends_with("..."))),
+        explicitly_editable: flag("editable") == Some(true),
         identity_complete: get("resource-id").chars().count() <= 512,
         focused: flag("focused"),
         password: flag("password"),
         package: get("package"),
         window: None,
-        text: short(value, 1024),
+        text: if placeholder { String::new() } else { short(value, 1024) },
         desc: short(get("content-desc"), 1024),
         id: short(get("resource-id"), 512),
         kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
@@ -501,7 +505,18 @@ pub(crate) fn focused_node(xml: &str) -> Option<UiNode> {
         return None;
     }
     let mut field = (*field).clone();
-    if identities.iter().filter(|(id, window)| *id == field.id && *window == field.window).count() != 1
+    if (!field.id.is_empty()
+        && identities.iter().filter(|(id, window)| *id == field.id && *window == field.window).count() != 1)
+        || (field.id.is_empty()
+            && nodes
+                .iter()
+                .filter(|n| {
+                    n.window == field.window
+                        && n.raw_type == field.raw_type
+                        && (n.x, n.y, n.right, n.bottom) == (field.x, field.y, field.right, field.bottom)
+                })
+                .count()
+                != 1)
         || nodes.iter().any(|n| n.editable() && n.focused.is_none())
     {
         field.identity_complete = false;
@@ -514,13 +529,70 @@ pub(crate) fn focused_node(xml: &str) -> Option<UiNode> {
 
 impl UiNode {
     pub(crate) fn editable(&self) -> bool {
-        matches!(self.kind.as_str(), "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView")
+        self.explicitly_editable
+            || matches!(self.kind.as_str(), "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView")
     }
+}
+
+/// Full-screen windows above the application need visible, parseable content to rule out an opaque cover.
+pub(crate) fn unresolved_window_cover(xml: &str) -> bool {
+    if !xml.contains("<displays") {
+        return false;
+    }
+    let Some((_, display)) = sections(xml, "display").find(|(a, _)| attribute(a, "id") == Some("0")) else {
+        return true;
+    };
+    let windows: Vec<_> = sections(display, "window").collect();
+    let Some((app_layer, app_area)) = windows
+        .iter()
+        .filter(|(a, content)| {
+            attribute(a, "type") == Some("TYPE_APPLICATION") && node_bodies(content).any(|body| ui_node(body).is_some())
+        })
+        .filter_map(|(a, _)| Some((attribute(a, "layer")?.parse::<i32>().ok()?, bounds(attribute(a, "bounds")?)?)))
+        .min_by_key(|(layer, _)| *layer)
+    else {
+        return true;
+    };
+    windows.iter().any(|(a, content)| {
+        let layer = attribute(a, "layer").and_then(|v| v.parse::<i32>().ok());
+        if layer.is_some_and(|v| v <= app_layer) {
+            return false;
+        }
+        attribute(a, "bounds").and_then(bounds).is_none_or(|b| {
+            b[0] <= app_area[0]
+                && b[1] <= app_area[1]
+                && b[2] >= app_area[2]
+                && b[3] >= app_area[3]
+                && !node_bodies(content).any(|body| ui_node(body).is_some())
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p1b_parsed_visible_overlay_is_not_unresolved_cover() {
+        let node = r#"<hierarchy><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]" visible-to-user="true"/></hierarchy>"#;
+        for (content, area, unresolved) in [
+            (node.to_owned(), r#"bounds="[0,0][1080,2400]""#, false),
+            (String::new(), r#"bounds="[0,0][1080,2400]""#, true),
+            (node.replace("true", "false"), r#"bounds="[0,0][1080,2400]""#, true),
+            (node.replace("[1080,2400]", "[0,0]"), r#"bounds="[0,0][1080,2400]""#, true),
+            (node.to_owned(), "", true),
+            (String::new(), r#"bounds="[0,0][1080,1200]""#, false),
+        ] {
+            let xml = format!(
+                r#"<displays><display id="0"><window id="app" type="TYPE_APPLICATION" layer="0" bounds="[0,0][1080,2400]">{node}</window><window id="overlay" type="TYPE_APPLICATION" layer="9" {area}>{content}</window></display></displays>"#
+            );
+            assert_eq!(unresolved_window_cover(&xml), unresolved, "{xml}");
+        }
+        let xml = format!(
+            r#"<displays><display id="0"><window id="app" type="TYPE_APPLICATION" layer="0" bounds="[0,0][1080,2400]">{node}</window><window id="overlay" layer="9" bounds="[0,0][1080,2400]"/></display></displays>"#
+        );
+        assert!(unresolved_window_cover(&xml));
+    }
 
     #[test]
     fn entities_decode_like_the_former_pattern() {

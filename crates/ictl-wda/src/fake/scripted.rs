@@ -127,6 +127,9 @@ fn strip_session(path: &str) -> String {
 }
 
 impl Transport for ScriptedWda {
+    fn has_cheap_capture(&self) -> bool {
+        self.0.lock().unwrap().jpeg.is_some()
+    }
     async fn screenshot_jpeg(&self) -> std::io::Result<Option<Vec<u8>>> {
         let mut s = self.0.lock().unwrap();
         s.jpeg_reads += 1;

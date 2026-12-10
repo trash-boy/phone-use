@@ -28,6 +28,8 @@ tokio.workspace = true
 tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+futures-channel = "=0.3.34"
 ictl-gateway.workspace = true
 image.workspace = true
 tempfile = "=3.27.0"

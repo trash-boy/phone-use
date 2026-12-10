@@ -54,3 +54,159 @@ async fn m2b_node_cancel_stop_or_disconnect_quiesces_an_inflight_android_gesture
     assert_eq!(calls.iter().filter(|s| s.starts_with("input motionevent UP")).count(), 1);
     assert!(calls.last().unwrap().starts_with("input motionevent UP"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn p1b_legacy_cancel_keeps_heartbeat_live_and_suppresses_result() {
+    struct Slow;
+    impl Device for Slow {
+        fn identity(&self) -> Value {
+            json!({})
+        }
+        async fn handle(&mut self, _: Value) -> Response {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Response::text("cancelled normal result")
+        }
+    }
+    let node = Node::new("http://localhost", "token", None).unwrap();
+    let created =
+        Created { id: "s".into(), device_id: "d".into(), token: "t".into(), relay_url: "ws://localhost".into() };
+    let (input, rx) = futures_channel::mpsc::unbounded();
+    let (output, mut replies) = futures_channel::mpsc::unbounded();
+    let mut slow = Slow;
+    let io = node.relay_io(&mut slow, json!({}), &created, std::future::pending(), output, rx);
+    tokio::pin!(io);
+    let test = async {
+        assert_eq!(
+            Frame::decode(&match replies.next().await.unwrap() {
+                Message::Binary(b) => b,
+                _ => panic!(),
+            })
+            .unwrap()
+            .kind,
+            HELLO
+        );
+        for frame in [
+            Frame::json(REQUEST, 1, &json!({"deviceId":"d","request":{"op":"tap"}})),
+            Frame::json(CANCEL, 1, &Value::Null),
+            Frame::json(PING, 2, &Value::Null),
+        ] {
+            input.unbounded_send(Ok(Message::Binary(frame.encode().unwrap().into()))).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let at = tokio::time::Instant::now();
+        let message = replies.next().await.unwrap();
+        assert!(at.elapsed() < Duration::from_secs(1), "cancel starved heartbeat");
+        let frame = Frame::decode(&match message {
+            Message::Binary(b) => b,
+            _ => panic!(),
+        })
+        .unwrap();
+        assert_eq!(frame.kind, PONG, "cancelled request emitted RESULT");
+    };
+    tokio::pin!(test);
+    tokio::select! { r=&mut io=>panic!("relay ended: {r:?}"), _=&mut test=>{} }
+}
+
+#[tokio::test]
+async fn p1b_relay_trace_and_contact_quarantine_survive_reconnect() {
+    struct Lost(Shell);
+    impl ictl_adb::Shell for Lost {
+        async fn exec(&self, c: &str, t: Duration) -> Result<Vec<u8>> {
+            let out = self.0.exec(c, t).await?;
+            if c.starts_with("input swipe") || c.starts_with("input motionevent") {
+                bail!("lost receipt");
+            }
+            Ok(out)
+        }
+    }
+    let calls = Rc::new(RefCell::new(vec![]));
+    let mut device = AndroidDevice::new(
+        "same-device",
+        "fake",
+        Lost(Shell { calls: calls.clone(), started: RefCell::new(None) }),
+        Images,
+    );
+    device.executor.set_execution_core_enabled(true);
+    let node = Node::new("http://localhost", "token", None).unwrap();
+    for round in 0..2 {
+        let created = Created {
+            id: format!("s{round}"),
+            device_id: "d".into(),
+            token: "t".into(),
+            relay_url: "ws://localhost".into(),
+        };
+        let (input, rx) = futures_channel::mpsc::unbounded();
+        let (output, mut replies) = futures_channel::mpsc::unbounded();
+        let io = node.relay_io(&mut device, json!({}), &created, std::future::pending(), output, rx);
+        tokio::pin!(io);
+        let test = async {
+            replies.next().await.unwrap();
+            let trace = json!({"traceId":"abcd","spanId":"1234","operationId":"5678"});
+            let req = if round == 0 {
+                json!({"op":"long_press","x":50,"y":100,"seconds":2})
+            } else {
+                json!({"op":"tap","x":50,"y":100,"count":1})
+            };
+            input
+                .unbounded_send(Ok(Message::Binary(
+                    Frame::json(REQUEST, 1, &json!({"deviceId":"d","trace":trace,"request":req}))
+                        .encode()
+                        .unwrap()
+                        .into(),
+                )))
+                .unwrap();
+            let Message::Binary(bytes) = replies.next().await.unwrap() else { panic!() };
+            let frame = Frame::decode(&bytes).unwrap();
+            assert_eq!(frame.kind, RESULT);
+            let result = frame.value().unwrap();
+            if round == 0 {
+                assert_eq!(result["result"]["error"]["traceId"], "abcd", "{result}");
+            } else {
+                assert_eq!(result["result"]["failure"]["delivery"], "not_sent", "{result}");
+            }
+            input.unbounded_send(Ok(Message::Close(None))).unwrap();
+        };
+        tokio::pin!(test);
+        tokio::select! {r=&mut io=>panic!("relay ended early: {r:?}"),_=&mut test=>{}}
+        assert!(io.await.is_err());
+    }
+    assert_eq!(calls.borrow().iter().filter(|c| c.starts_with("input swipe")).count(), 1);
+    assert!(!calls.borrow().iter().any(|c| c.starts_with("input tap")));
+}
+
+#[tokio::test]
+async fn p1b_outer_trace_does_not_panic_on_malformed_request() {
+    struct Invalid;
+    impl Device for Invalid {
+        fn identity(&self) -> Value {
+            json!({})
+        }
+        async fn handle(&mut self, request: Value) -> Response {
+            assert!(request.is_array());
+            Response::error("Invalid request")
+        }
+    }
+    let node = Node::new("http://localhost", "token", None).unwrap();
+    let created =
+        Created { id: "s".into(), device_id: "d".into(), token: "t".into(), relay_url: "ws://localhost".into() };
+    let (input, rx) = futures_channel::mpsc::unbounded();
+    let (output, mut replies) = futures_channel::mpsc::unbounded();
+    let mut device = Invalid;
+    let io = node.relay_io(&mut device, json!({}), &created, std::future::pending(), output, rx);
+    tokio::pin!(io);
+    let test = async {
+        replies.next().await.unwrap();
+        input
+            .unbounded_send(Ok(Message::Binary(
+                Frame::json(REQUEST, 1, &json!({"deviceId":"d","trace":{"traceId":"abcd"},"request":[]}))
+                    .encode()
+                    .unwrap()
+                    .into(),
+            )))
+            .unwrap();
+        let Message::Binary(bytes) = replies.next().await.unwrap() else { panic!() };
+        assert_eq!(Frame::decode(&bytes).unwrap().value().unwrap()["result"]["kind"], "error");
+    };
+    tokio::pin!(test);
+    tokio::select! {r=&mut io=>panic!("relay ended: {r:?}"),_=&mut test=>{}}
+}

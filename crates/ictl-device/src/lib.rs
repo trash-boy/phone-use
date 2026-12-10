@@ -144,6 +144,8 @@ pub enum DeviceError {
     /// Preparing the pasteboard failed before the paste shortcut was sent.
     #[error("{0}")]
     PasteNotSent(ictl_l10n::Text),
+    #[error("Phone clipboard is not restorable; no text was pasted")]
+    PasteboardNotRestorable,
     /// 手机拒绝启动 App（[`Tunnel::launch_in_background`] 回了 NSError）。签名证书被吊销时就是这样：
     /// 手机日志里 amfid 报 `The identity used to sign the executable is no longer valid`
     #[error("{}", ictl_l10n::trf!("手机拒绝启动（NSError code {0}）", "The phone refused to launch it (NSError code {0})", .0))]
@@ -868,7 +870,7 @@ impl Tunnel {
             pasteboard::read(&mut self.adapter, &mut self.handshake),
         )
         .await?;
-        let items = saved.items.ok_or_else(|| DeviceError::PasteNotSent("Pasteboard cannot be restored".into()))?;
+        let items = saved.restore_items()?;
         Ok(PendingRestore { items, text: text.into(), change_count: None })
     }
 

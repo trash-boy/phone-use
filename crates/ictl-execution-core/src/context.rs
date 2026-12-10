@@ -75,6 +75,7 @@ pub enum ExecutionError {
     InvalidSelector,
     ContextChanged,
     AmbiguousIdentity,
+    NoCheapEvidence,
     Backend(String),
     /// Backend proves no bytes for this primitive reached the transport.
     BeforeSend(Box<ExecutionError>),
@@ -84,6 +85,7 @@ impl fmt::Display for ExecutionError {
         match self {
             Self::Cancelled => f.write_str("Execution cancelled"),
             Self::BudgetExhausted => f.write_str("Execution budget exhausted"),
+            Self::NoCheapEvidence => f.write_str("No cheap evidence source"),
             Self::InvalidSelector => f.write_str("Give text, kind or id"),
             Self::ContextChanged => f.write_str("Execution context changed"),
             Self::AmbiguousIdentity => f.write_str("Element identity is ambiguous; take a fresh observation"),

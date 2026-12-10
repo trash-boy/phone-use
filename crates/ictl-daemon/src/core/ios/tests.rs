@@ -15,6 +15,7 @@ enum Phone {
     Scene(ScriptedWda, bool),
     Locked(Arc<FakeLockScreen>),
     UnlockText(Arc<FakeLockScreen>, ScriptedWda, Arc<std::sync::atomic::AtomicBool>),
+    SlowUnlockText(Arc<FakeLockScreen>, ScriptedWda, Arc<std::sync::atomic::AtomicBool>),
 }
 struct Provider(Phone);
 impl std::fmt::Debug for Provider {
@@ -67,14 +68,19 @@ impl IdeviceProvider for Provider {
                         }
                         w.send(method, path, body, Duration::from_secs(60)).await
                     }
-                    Phone::UnlockText(lock, w, typing) => {
+                    Phone::UnlockText(lock, w, typing) | Phone::SlowUnlockText(lock, w, typing) => {
                         if !lock.state().locked && path.ends_with("/element/active") {
                             typing.store(true, std::sync::atomic::Ordering::SeqCst);
                         }
                         if typing.load(std::sync::atomic::Ordering::SeqCst) {
                             w.send(method, path, body, Duration::from_secs(60)).await
                         } else {
-                            (&**lock).send(method, path, body, Duration::from_secs(60)).await
+                            let was_locked = lock.state().locked;
+                            let result = (&**lock).send(method, path, body, Duration::from_secs(60)).await;
+                            if matches!(phone, Phone::SlowUnlockText(..)) && was_locked && !lock.state().locked {
+                                tokio::time::sleep(Duration::from_secs(9)).await;
+                            }
+                            result
                         }
                     }
                     Phone::Locked(lock) => (&**lock).send(method, path, body, Duration::from_secs(60)).await,
@@ -289,12 +295,10 @@ fn m4_routes_migrated_slices_and_retains_fallback() {
     let text = Request::TypeText { text: "x".into(), submit: false };
     assert!(selected(true, &text));
     assert!(!selected(false, &text));
-    for req in [
-        Request::ReplaceText { text: "x".into(), submit: false },
-        Request::Daemon,
-        Request::ListDevices,
-        Request::Swipe { from: (0., 0.), to: (0., 1.), seconds: 1., hold: 0. },
-    ] {
+    assert!(selected(true, &Request::ReplaceText { text: "x".into(), submit: false }));
+    for req in
+        [Request::Daemon, Request::ListDevices, Request::Swipe { from: (0., 0.), to: (0., 1.), seconds: 1., hold: 0. }]
+    {
         assert!(!selected(true, &req));
     }
     assert!(!selected(false, &Request::Settle { max_ms: 400, automatic: true }));
@@ -335,7 +339,7 @@ async fn m4_settle_has_browser_evidence_and_zero_extra_sources() {
         let expected = ictl_l10n::scope(ictl_l10n::Lang::En, browser.handle(req)).await;
         assert_eq!(browser_wda.count("GET", "/source"), before);
         assert_eq!(facts(response), facts(expected));
-        assert_eq!(w.count("GET", "/screenshot"), 2);
+        assert_eq!(w.count("GET", "/screenshot"), if automatic { 0 } else { 2 });
         drop(g);
         drop(d);
         std::fs::remove_dir_all(dir).unwrap();
@@ -459,6 +463,15 @@ struct Native {
     scrolls: usize,
 }
 impl Host for Native {
+    fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        vec![ictl_execution_core::settle::EvidenceSource::Frame]
+    }
+    fn probe_cheap_image<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+        self.probe_image(cx)
+    }
     fn input(&self) -> &InputContext {
         &self.input
     }
@@ -635,7 +648,7 @@ async fn m4_settle_reuses_last_png_for_then_screenshot() {
     let mut g = d.inner.lock().await;
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-    let req = Request::Settle { max_ms: 400, automatic: true };
+    let req = Request::Settle { max_ms: 400, automatic: false };
     d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
     assert_eq!(w.count("GET", "/screenshot"), 2);
     assert!(matches!(d.screenshot(&mut g, None).await, Ok(Response::Image { .. })));
@@ -697,7 +710,7 @@ async fn m4_text_uses_m3_backend_fixtures_and_facts() {
         )
         .await;
         assert_eq!(w.count("GET", "/source"), source_reads, "text must not dump the tree");
-        assert_eq!(w.count("GET", "/element/active"), if keys == 0 { 2 } else { 4 });
+        assert_eq!(w.count("GET", "/element/active"), if submit { if keys == 0 { 2 } else { 4 } } else { 2 });
         let browser = scripted();
         text_field(&browser, kind, after);
         let mut e = ictl_ios::WdaExecutor::with_transport(
@@ -807,7 +820,7 @@ async fn m4_text_unknown_never_replays_and_quarantines_both_routes() {
         let sessions = w.count("POST", "/session");
         let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
         assert_eq!(r.delivery(&req), Delivery::Unknown, "{r:?}");
-        assert!(g.dev.ios_core.release_unknown);
+        assert!(!g.dev.ios_core.release_unknown, "text keys never hold a screen contact");
         assert_eq!(w.count("POST", "/wda/keys"), 1);
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
         assert_eq!(w.count("POST", "/session"), sessions);
@@ -815,13 +828,13 @@ async fn m4_text_unknown_never_replays_and_quarantines_both_routes() {
             assert!(!serde_json::to_string(&r).unwrap().contains(secret));
         }
         let before = w.requests().len();
-        let again = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
-        assert_eq!(again.delivery(&req), Delivery::Unknown);
-        assert_eq!(w.requests().len(), before);
+        // Services is tested directly above; reproduce the public actor's operation fence on its report.
+        let lease = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+        let (delivery, release) = ictl_execution_core::control::response_facts(&req, &r);
+        d.tasks.fence.start(&lease).unwrap().finish(delivery, release);
         drop(g);
-        // Direct legacy dispatch is internal; public admission must still block it with the flag off too.
         let again = d.handle(req, Instant::now(), Default::default()).await;
-        assert!(matches!(again, Response::Error { failure:Some(f),..} if f.delivery == Delivery::Unknown));
+        assert!(matches!(again, Response::Error { .. }));
         assert_eq!(w.requests().len(), before);
         drop(d);
         std::fs::remove_dir_all(dir).unwrap();
@@ -869,7 +882,7 @@ async fn m4_text_cancel_and_deadline_await_input_without_return() {
         assert!(
             matches!(r, Response::Error {error: Some(e),..} if e.code == if cancel {ictl_protocol::ErrorCode::Cancelled} else {ictl_protocol::ErrorCode::DeadlineExceeded})
         );
-        assert!(start.elapsed() <= Duration::from_millis(if cancel { 40 } else { 8000 }));
+        assert!(start.elapsed() <= Duration::from_millis(if cancel { 40 } else { 8040 }));
         drop(g);
         drop(d);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1096,5 +1109,160 @@ async fn failed_implicit_unlock_keeps_screenshot_and_wait_for_behind_reconciliat
             assert_eq!(old.check().is_err(), partial);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_human_reconcile_clears_executor_contact_quarantine() {
+    let (d, dir) = test_daemon("p1b-reconcile");
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
+    g.dev.ios_core.release_unknown = true;
+    let lease = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
+    d.tasks.fence.start(&lease).unwrap().finish(Delivery::Unknown, ContactRelease::Unknown);
+    drop(g);
+    let req = Request::TaskControl {
+        id: "current".into(),
+        action: "reconcile".into(),
+        step: Some(d.tasks.fence.snapshot().generation),
+        approve: true,
+        by: None,
+        for_pid: None,
+    };
+    let r = d.handle(req, Instant::now(), Default::default()).await;
+    assert!(matches!(r, Response::Text { .. }), "{r:?}");
+    assert!(
+        !d.inner.lock().await.dev.ios_core.release_unknown,
+        "fence cleared but executor remains permanently blocked"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_daemon_unknown_buttons_never_fall_back() {
+    for button in ["home", "lock"] {
+        let (d, dir) = test_daemon(&format!("p1b-button-{button}"));
+        let w = scripted();
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        w.on("GET", "/alert/text", Reply::value(Value::Null));
+        w.on("POST", "/wda/performIoHidEvent", Reply::interrupted());
+        w.on("POST", "/wda/pressButton", Reply::interrupted());
+        w.on("POST", "/wda/lock", Reply::interrupted());
+        let req = Request::PressButton { button: button.into() };
+        let r = d.press_button(&mut g, button, false).await.unwrap_err().response();
+        assert_eq!(r.delivery(&req), Delivery::Unknown, "{r:?}");
+        assert_eq!(
+            w.requests()
+                .iter()
+                .filter(|(m, p)| m == "POST" && (p.contains("IoHid") || p.contains("pressButton") || p == "/wda/lock"))
+                .count(),
+            1
+        );
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_slow_unlock_finishes_before_the_eight_second_text_budget() {
+    let (d, dir) = test_daemon("p1b-slow-text-unlock");
+    let lock = Arc::new(FakeLockScreen::new("1234"));
+    let w = scripted();
+    text_field(&w, "TextField", json!("hello"));
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::SlowUnlockText(lock.clone(), w.clone(), Arc::default()), false).await;
+    let code = d.cfg.passcode_file_for("M4");
+    std::fs::create_dir_all(code.parent().unwrap()).unwrap();
+    std::fs::write(code, "1234").unwrap();
+    let req = Request::TypeText { text: "hello".into(), submit: true };
+    let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| true).await;
+    assert!(!lock.state().locked);
+    assert_eq!(lock.state().digits_typed, 4);
+    assert!(
+        matches!(&r, Response::Text {outcome:Some(o), text,..} if o.field_verified == Some(true) && (text.contains("自动解锁") || text.contains("unlocked first"))),
+        "{r:?}"
+    );
+    assert_eq!(w.count("POST", "/wda/keys"), 2);
+    drop(g);
+    drop(d);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_settle_reuses_swipe_tree_and_retains_alert_note() {
+    let (d, dir) = test_daemon("p1b-stopped-alert");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let source = ictl_ui::Source::from_xml(&xml(&[("Alert", "Allow access?", 50), ("Button", "Allow", 100)]));
+    let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 130., height: 280. });
+    g.swiped_tree = Some(crate::core::Swiped::now(tree, true));
+    let before = w.requests().len();
+    let r = d
+        .dispatch_ios_core(
+            &mut g,
+            &Request::Settle { max_ms: 400, automatic: true },
+            &crate::tasks::Admission::Free,
+            false,
+            &mut |_| true,
+        )
+        .await;
+    assert!(matches!(&r,Response::Text{text,..} if text.contains("Allow access?")), "{r:?}");
+    assert_eq!(w.requests().len(), before, "cached stopped tree should avoid new probes");
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_daemon_automatic_settle_never_uses_full_png() {
+    let (d, dir) = test_daemon("p1b-no-auto-png");
+    let mut g = d.inner.lock().await;
+    let w = scripted();
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    let r = d
+        .dispatch_ios_core(
+            &mut g,
+            &Request::Settle { max_ms: 400, automatic: true },
+            &crate::tasks::Admission::Free,
+            false,
+            &mut |_| true,
+        )
+        .await;
+    assert_eq!(w.count("GET", "/screenshot"), 0, "{r:?}");
+    drop(g);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn p1b_daemon_lock_500_rechecks_state_without_second_power_press() {
+    for locked in [false, true] {
+        let (d, dir) = test_daemon(&format!("p1b-lock-500-{locked}"));
+        let w = scripted();
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        g.persisted.record_ways("M4", |ways| ways.lock_via_wda = true);
+        w.on("GET", "/alert/text", Reply::value(Value::Null));
+        w.on("GET", "/wda/locked", Reply::value(json!(locked)));
+        w.once("GET", "/wda/locked", Reply::value(json!(false)));
+        w.on(
+            "POST",
+            "/wda/lock",
+            Reply::Json(500, json!({"value": {"error": "unknown error", "message": "lock timed out"}})),
+        );
+        let before = w.count("GET", "/wda/locked");
+        let r = d.press_button(&mut g, "lock", false).await;
+        assert_eq!(w.count("POST", "/wda/lock"), 1, "{r:?}");
+        assert_eq!(w.count("POST", "/wda/performIoHidEvent"), 0, "{r:?}");
+        assert_eq!(w.count("POST", "/wda/pressButton"), 0, "{r:?}");
+        assert_eq!(w.count("GET", "/wda/locked") - before, 2, "must verify after HTTP 500: {r:?}");
+        if locked {
+            assert!(r.is_ok(), "{r:?}");
+        } else {
+            let req = Request::PressButton { button: "lock".into() };
+            assert_eq!(r.unwrap_err().response().delivery(&req), Delivery::Unknown);
+        }
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

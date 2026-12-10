@@ -47,6 +47,9 @@ pub(crate) struct Contents {
 }
 
 impl Contents {
+    pub(crate) fn restore_items(self) -> Result<Vec<Item>> {
+        self.items.ok_or(crate::DeviceError::PasteboardNotRestorable)
+    }
     fn from_snapshot(s: &PasteboardSnapshot) -> Self {
         Self { change_count: s.change_count, text: s.text(), items: restorable(s) }
     }
@@ -189,6 +192,18 @@ mod tests {
         PasteboardEntry { uti: uti.into(), payload }
     }
 
+    #[test]
+    fn p1b_promised_clipboard_reports_restoration_failure_without_content() {
+        let c = Contents::from_snapshot(&snapshot(vec![PasteboardItem {
+            index: 0,
+            types: vec!["public.jpeg".into()],
+            data: vec![entry("public.jpeg", PasteboardPayload::Promised { size: Some(123456) })],
+        }]));
+        let e = c.restore_items().unwrap_err();
+        let text = e.to_string();
+        assert!(text.contains("clipboard") && text.contains("not restorable"), "{text}");
+        assert!(!text.contains("123456"));
+    }
     #[test]
     fn inline_items_can_be_written_back_as_they_were() {
         let s = snapshot(vec![

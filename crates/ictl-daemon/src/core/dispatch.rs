@@ -105,7 +105,19 @@ impl Daemon {
             {
                 let mut g = self.inner.lock().await;
                 g.elements_cache = None;
-                g.dev.ios_core.invalidate();
+                if matches!(&req,Request::TaskControl{action,..} if action=="reconcile") {
+                    g.dev.ios_core.reconcile_input();
+                    if let Some(actor) =
+                        g.foreign_selected.as_ref().and_then(|id| g.foreign.get(id)).and_then(|d| d.actor.clone())
+                    {
+                        let reset = actor.reconcile_input().await;
+                        if matches!(reset, Response::Error { .. }) {
+                            return reset;
+                        }
+                    }
+                } else {
+                    g.dev.ios_core.invalidate();
+                }
             }
             return r;
         }

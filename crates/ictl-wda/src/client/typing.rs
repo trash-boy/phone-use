@@ -76,6 +76,20 @@ impl<T: Transport> WdaClient<T> {
 
     /// Bound execution-core input to the observed session. No session recovery or input replay;
     /// no follow-up health request may extend the operation budget after unknown delivery.
+    pub async fn text_clear_once(&mut self, field: &str, generation: u64, budget: Duration) -> Result<()> {
+        self.check_input_generation()?;
+        let sid = self
+            .session
+            .as_ref()
+            .filter(|_| self.session_generation == generation)
+            .ok_or_else(|| WdaError::BeforeInput(Box::new(WdaError::Unavailable("Text session changed".into()))))?;
+        let r = self.send("POST", &format!("/session/{sid}/element/{field}/clear"), Some(json!({})), budget).await;
+        if r.is_err() {
+            self.forget_session();
+        }
+        r.map(drop)
+    }
+
     pub async fn text_keys_once(&mut self, text: &str, generation: u64, budget: Duration) -> Result<()> {
         self.check_input_generation()?;
         let sid = self

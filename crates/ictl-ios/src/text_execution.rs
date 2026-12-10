@@ -3,7 +3,7 @@ use crate::{IosExecutor, abort::InputContext, execution::Host};
 use ictl_execution_core::{
     context::{ExecutionContext, ExecutionError, LocalFuture, RuntimeClock},
     model::SensitiveValue,
-    text::{self, TextBackend, TextField, Unavailable, Verification},
+    text::{self, ClearKey, TextBackend, TextField, Unavailable, Verification},
 };
 use ictl_protocol::{Delivery, Outcome, Response};
 use std::time::Duration;
@@ -17,9 +17,18 @@ pub(crate) async fn execute<B: TextBackend>(
     text: &str,
     submit: bool,
 ) -> Response {
+    execute_policy(backend, input, text, submit, false).await
+}
+pub(crate) async fn execute_policy<B: TextBackend>(
+    backend: &mut B,
+    input: InputContext,
+    text: &str,
+    submit: bool,
+    replace: bool,
+) -> Response {
     let clock = RuntimeClock::default();
     let cx = ExecutionContext::new(&clock, input.core_cancel(), Duration::from_secs(8));
-    let r = text::type_and_verify(backend, text, submit, &cx).await;
+    let r = text::type_with_policy(backend, text, submit, replace, true, &cx).await;
     if let Some(code) = r.failure {
         static OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = format!("{:016x}", OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -43,7 +52,18 @@ pub(crate) async fn execute<B: TextBackend>(
             }
             .into(),
         );
-        let message = if code == ictl_protocol::ErrorCode::FieldUnreadable && r.delivery == Delivery::NotSent {
+        if backend.clipboard_not_restorable() {
+            error.reason = Some("clipboard_not_restorable".into());
+        }
+        let message = if backend.clipboard_not_restorable() {
+            ictl_l10n::tr!(
+                "手机剪贴板含有无法原样还原的富媒体内容，未粘贴文字；请在手机上处理剪贴板后再操作",
+                "The phone clipboard contains rich media that cannot be restored; no text was pasted. Resolve the clipboard on the phone before continuing"
+            )
+        } else if code == ictl_protocol::ErrorCode::FieldUnreadable
+            && r.delivery == Delivery::NotSent
+            && r.stage == ictl_protocol::FailureStage::Preflight
+        {
             ictl_l10n::tr!(
                 "没有键盘或无法确认手机字段焦点，未输入文字",
                 "No keyboard or usable phone field focus; no text was typed"
@@ -138,12 +158,30 @@ pub trait NativeHost: Host {
 }
 pub async fn native<H: NativeHost>(host: &mut H, text: &str, submit: bool) -> Response {
     let input = host.input().clone();
-    execute(&mut NativeText { host, pending: None, before: None }, input, text, submit).await
+    execute(&mut NativeText { host, pending: None, before: None, clipboard_not_restorable: false }, input, text, submit)
+        .await
+}
+pub async fn native_replace<H: NativeHost>(host: &mut H, text: &str, submit: bool) -> Response {
+    let input = host.input().clone();
+    execute_policy(
+        &mut NativeText { host, pending: None, before: None, clipboard_not_restorable: false },
+        input,
+        text,
+        submit,
+        true,
+    )
+    .await
+}
+enum NativeKey {
+    Paste,
+    Return,
+    Clear(ClearKey),
 }
 struct NativeText<'a, H: NativeHost> {
     host: &'a mut H,
     pending: Option<ictl_device::PendingRestore>,
     before: Option<ictl_device::ax::AxScreen>,
+    clipboard_not_restorable: bool,
 }
 impl<H: NativeHost> NativeText<'_, H> {
     async fn check_focus(&mut self, cx: &ExecutionContext<'_>) -> Result<(), ExecutionError> {
@@ -179,7 +217,7 @@ impl<H: NativeHost> NativeText<'_, H> {
         }
         result
     }
-    async fn key(&mut self, paste: bool, cx: &ExecutionContext<'_>) -> Result<Delivery, ExecutionError> {
+    async fn key(&mut self, key: NativeKey, cx: &ExecutionContext<'_>) -> Result<Delivery, ExecutionError> {
         cx.checkpoint()?;
         self.check_focus(cx).await?;
         self.host.recheck(cx).await?;
@@ -188,12 +226,17 @@ impl<H: NativeHost> NativeText<'_, H> {
             self.host.open_text_tunnel().and_then(|t| t.open_hid()).ok_or_else(|| unreadable("HID unavailable"))?;
         input.before_send().map_err(unreadable)?;
         // Never race this future against cancellation: it explicitly awaits both key releases.
-        let result = hid
-            .text_key(paste, cx.remaining(), || {
-                cx.checkpoint().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))?;
-                input.check().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))
-            })
-            .await;
+        let check = || {
+            cx.checkpoint().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))?;
+            input.check().map_err(|_| ictl_device::DeviceError::PasteNotSent("Text input stopped".into()))
+        };
+        let result = match key {
+            NativeKey::Paste => hid.text_key(true, cx.remaining(), check).await,
+            NativeKey::Return => hid.text_key(false, cx.remaining(), check).await,
+            NativeKey::Clear(key) => {
+                hid.text_clear_key(matches!(key, ClearKey::SelectAll), cx.remaining(), check).await
+            }
+        };
         self.host.text_hid_used();
         if result.is_err() {
             input.unknown();
@@ -274,6 +317,24 @@ impl<H: NativeHost> NativeText<'_, H> {
     }
 }
 impl<H: NativeHost> TextBackend for NativeText<'_, H> {
+    fn clipboard_not_restorable(&self) -> bool {
+        self.clipboard_not_restorable
+    }
+    fn begin_input(&mut self) {
+        self.host.input().not_sent();
+    }
+    fn clear_key<'a>(
+        &'a mut self,
+        key: ClearKey,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Delivery, ExecutionError>> {
+        Box::pin(async move {
+            self.host.text_hid(cx).await?;
+            self.host.recheck(cx).await?;
+            self.host.state().text_readback = None;
+            self.key(NativeKey::Clear(key), cx).await
+        })
+    }
     fn literal_controls(&self) -> bool {
         true
     }
@@ -329,7 +390,10 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
                     .ok_or_else(|| unreadable("Tunnel closed"))?
                     .prepare_text_paste(text, cx.remaining())
                     .await
-                    .map_err(unreadable)?,
+                    .map_err(|e| {
+                        self.clipboard_not_restorable = matches!(e, ictl_device::DeviceError::PasteboardNotRestorable);
+                        unreadable(e)
+                    })?,
             );
             self.host.recheck(cx).await?;
             cx.checkpoint()?;
@@ -340,7 +404,7 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
                 .await
                 .map_err(unreadable)?;
             cx.checkpoint()?;
-            let delivery = self.key(true, cx).await?;
+            let delivery = self.key(NativeKey::Paste, cx).await?;
             if delivery == Delivery::Sent {
                 self.paste_prompt(cx).await?;
             }
@@ -369,7 +433,7 @@ impl<H: NativeHost> TextBackend for NativeText<'_, H> {
             self.host.text_hid(cx).await?;
             self.host.recheck(cx).await?;
             self.host.state().text_readback = None;
-            self.key(false, cx).await
+            self.key(NativeKey::Return, cx).await
         })
     }
 }

@@ -36,6 +36,10 @@ pub enum ClearKey {
     Delete,
 }
 pub trait TextBackend {
+    /// A fixed mechanism reason, never SDK messages or device content.
+    fn clipboard_not_restorable(&self) -> bool {
+        false
+    }
     /// One atomic key primitive; the shared policy sequences selection, deletion and clear readback.
     fn clear_key<'a>(
         &'a mut self,
@@ -191,6 +195,9 @@ pub async fn type_with_policy<B: TextBackend>(
             }
             if r.delivery == Delivery::Unknown {
                 return Err(ErrorCode::DeliveryUnknown);
+            }
+            if let Err(ExecutionError::BeforeSend(_)) = &sent {
+                r.stage = FailureStage::Connect;
             }
             sent.map_err(code)?;
             r.stage = FailureStage::Readback;

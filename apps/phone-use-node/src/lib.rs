@@ -168,10 +168,11 @@ impl Node {
     /// One session for `device`, until the gateway or the device ends it (an error) or `stop` resolves (`Ok`)
     pub async fn serve<D: Device>(&self, device: &mut D, stop: impl Future<Output = ()>) -> Result<()> {
         let identity = device.identity();
-        let created = self.create(&identity).await?;
+        tokio::pin!(stop);
+        let created = tokio::select! {r=self.create(&identity)=>r?,_= &mut stop=>return Ok(())};
         eprintln!("phone-use-node: {} → session {}", created.device_id, created.id);
-        let served = self.relay(device, identity, &created, stop).await;
-        if served.is_err() {
+        let served = self.relay(device, identity, &created, &mut stop).await;
+        {
             // the gateway keeps a session without its device for minutes, refusing the next one: end it now
             self.close(&created).await;
         }
@@ -180,7 +181,11 @@ impl Node {
 
     async fn close(&self, created: &Created) {
         if let Ok(url) = self.base.join(&format!("api/sessions/{}", created.id)) {
-            let _ = self.http.delete(url).bearer_auth(&created.token).header("origin", &self.origin).send().await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                self.http.delete(url).bearer_auth(&created.token).header("origin", &self.origin).send(),
+            )
+            .await;
         }
     }
 
@@ -194,10 +199,31 @@ impl Node {
         let mut request = created.relay_url.as_str().into_client_request()?;
         request.headers_mut().insert("authorization", format!("Bearer {}", created.token).parse()?);
         request.headers_mut().insert("origin", self.origin.parse()?);
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
+        tokio::pin!(stop);
+        let (ws, _) = tokio::select! {
+            _=&mut stop=>return Ok(()),
+            r=tokio::time::timeout(std::time::Duration::from_secs(10),tokio_tungstenite::connect_async(request))=>r.context("Relay connection timed out")?,
+        }
             .with_context(|| format!("can't open the relay {}", created.relay_url.split('?').next().unwrap_or("")))?;
-        let (mut sink, mut stream) = ws.split();
+        let (sink, stream) = ws.split();
+        self.relay_io(device, identity, created, &mut stop, sink, stream).await
+    }
+
+    async fn relay_io<D, S, R>(
+        &self,
+        device: &mut D,
+        identity: Value,
+        created: &Created,
+        stop: impl Future<Output = ()>,
+        mut sink: S,
+        mut stream: R,
+    ) -> Result<()>
+    where
+        D: Device,
+        S: futures_util::Sink<Message> + Unpin,
+        S::Error: std::error::Error + Send + Sync + 'static,
+        R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+    {
         let send = |f: Frame| -> Result<Message> { Ok(Message::Binary(f.encode()?.into())) };
 
         let mut hello = identity.clone();
@@ -234,43 +260,43 @@ impl Node {
                 continue;
             }
             let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
-            let request = payload["request"].clone();
-            let mut pongs = Vec::new();
+            let mut request = payload["request"].clone();
+            if let (Some(trace), Some(request)) = (payload.get("trace"), request.as_object_mut()) {
+                request.insert("trace".into(), trace.clone());
+            }
             let response = {
-                let cancellation = Some(device.prepare_cancellation().unwrap_or_default());
+                let cancellation = device.prepare_cancellation();
                 let scope = ictl_adb::execution_core::control::InputScope::remote(
-                    cancellation.clone().unwrap(),
+                    cancellation.clone().unwrap_or_default(),
                     payload["control"]["inputBlocked"] != true,
                 );
                 let work = scope.run(ictl_l10n::scope(lang, device.handle(request)));
                 tokio::pin!(work);
+                let mut cancelled = false;
                 loop {
                     tokio::select! {
                         _ = &mut stop => {
-                            quiesce(cancellation.as_ref(), &mut work).await;
+                            if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
                             return Ok(());
                         },
-                        response = &mut work => break Some(response),
+                        response = &mut work => break if cancelled {None}else{Some(response)},
                         message = stream.next() => match incoming(message, &mut last_id) {
                             Err(error)=>{
-                                quiesce(cancellation.as_ref(), &mut work).await;
+                                if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
                                 return Err(error);
                             }
                             Ok(Incoming::Request(id, payload)) => queue.push_back((id, payload)),
                             Ok(Incoming::Cancel(c)) if c == id => {
-                                if let Some(cancel) = &cancellation { cancel.cancel(); }
-                                break Some(work.await);
+                                if let Some(cancel) = &cancellation { cancel.cancel(); cancelled=true; }
+                                else {break None;}
                             },
                             Ok(Incoming::Cancel(c)) => queue.retain(|(q, _)| *q != c),
-                            Ok(Incoming::Ping(p)) => pongs.push(p),
+                            Ok(Incoming::Ping(p)) => sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?,
                             Ok(Incoming::Ready | Incoming::Nothing) => {}
                         },
                     }
                 }
             };
-            for p in pongs {
-                sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?;
-            }
             let Some(response) = response else { continue };
             let mut response = serde_json::to_value(&response)?;
             let timing = device.take_timing();

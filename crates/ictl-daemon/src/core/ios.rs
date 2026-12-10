@@ -57,11 +57,12 @@ pub(super) fn selected(enabled: bool, req: &Request) -> bool {
         && matches!(
             req,
             Request::TypeText { .. }
+                | Request::ReplaceText { .. }
                 | Request::WaitFor { .. }
                 | Request::WaitForDisappearance { .. }
                 | Request::Settle { .. }
                 | Request::ScrollCollect(_)
-                | Request::TapElement { scroll: Some(_), .. }
+                | Request::TapElement { .. }
         )
 }
 
@@ -203,9 +204,21 @@ impl Services<'_> {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
         }
-        if let Request::TypeText { text, submit } = req {
+        if let Request::TypeText { text, submit } | Request::ReplaceText { text, submit } = req {
             self.core.text_readback = None;
+            if let Err(e) = self.scope.recheck(self.g).await {
+                return Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight);
+            }
+            // Unlock and flush the previous clipboard transaction before starting the eight-second text budget.
+            if let Err(e) = self.scope.d.ensure_unlocked(self.g).await {
+                return e.response();
+            }
+            self.unlocked = true;
+            self.scope.d.restore_pasteboard(self.g, false).await;
+            let replace = matches!(req, Request::ReplaceText { .. });
             return match self.scope.d.route(self.g) {
+                Route::Wda(_) if replace => ictl_ios::wda_text::replace(self, text, *submit).await,
+                Route::Native if replace => ictl_ios::text_execution::native_replace(self, text, *submit).await,
                 Route::Wda(_) => ictl_ios::wda_text::execute(self, text, *submit).await,
                 Route::Native => ictl_ios::text_execution::native(self, text, *submit).await,
                 Route::Hid | Route::Unavailable => {
@@ -223,25 +236,54 @@ impl Services<'_> {
                 execution::wait(self, text, selector, Duration::from_millis(*timeout_ms), true).await
             }
             Request::Settle { max_ms, automatic } => {
-                if *automatic {
+                if *max_ms > 0
+                    && self.core.stopped.is_none()
+                    && let Some(tree) = self.scope.d.swiped(self.g).await
+                {
+                    self.core.stopped = Some((
+                        Instant::now(),
+                        tree,
+                        ictl_protocol::SettleOutcome {
+                            status: ictl_protocol::SettleStatus::Stable,
+                            scope: Some(ictl_protocol::SettleScope::Tree),
+                            reason: None,
+                            samples: 2,
+                        },
+                    ));
+                }
+                let note = self
+                    .core
+                    .stopped
+                    .as_ref()
+                    .map(|(_, tree, _)| ictl_look::observe::alert_note(tree))
+                    .unwrap_or_default();
+                let result = if *automatic {
                     execution::settle_automatic(self, Duration::from_millis(*max_ms)).await
                 } else {
                     execution::settle(self, Duration::from_millis(*max_ms)).await
-                }
+                };
+                result.map(|text| text + &note)
             }
             Request::ScrollCollect(scan) => execution::collect(self, scan).await.map(|(text, rows)| {
                 data = Some(rows);
                 text
             }),
-            Request::TapElement { text, index, max_age_ms, scroll: Some(search), selector } => {
-                match execution::find(self, text, selector, *index, *search).await {
+            Request::TapElement { text, index, max_age_ms, scroll, selector } => {
+                let found = if let Some(search) = scroll {
+                    execution::find(self, text, selector, *index, *search)
+                        .await
+                        .map(|r| (r.page.tree, r.scrolls, r.back, r.at_end))
+                } else {
+                    execution::target_tree(self).await.map(|tree| (tree, 0, 0, false))
+                };
+                match found {
                     Err(e) => Err(e),
-                    Ok(report) => {
+                    Ok((tree, scrolls, back, at_end)) => {
                         let target = crate::tools::TapTarget {
                             text,
                             index: *index,
                             max_age: Duration::from_millis(*max_age_ms),
-                            scroll: Some(*search),
+                            scroll: *scroll,
                             selector,
                         };
                         let input = self.input.clone();
@@ -253,12 +295,7 @@ impl Services<'_> {
                             .tap_resolved(
                                 self.g,
                                 target,
-                                crate::tools::TapResolution {
-                                    tree: report.page.tree,
-                                    scrolls: report.scrolls,
-                                    back: report.back,
-                                    at_end: report.at_end,
-                                },
+                                crate::tools::TapResolution { tree, scrolls, back, at_end },
                                 &mut || !input.cancelled(),
                                 Some(self.scope),
                             )
@@ -283,6 +320,29 @@ impl Services<'_> {
 }
 
 impl Host for Services<'_> {
+    fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        if self.g.wda.as_ref().is_some_and(|w| w.has_cheap_capture()) {
+            vec![ictl_execution_core::settle::EvidenceSource::Frame]
+        } else {
+            vec![]
+        }
+    }
+    fn probe_cheap_image<'a>(
+        &'a mut self,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+        Box::pin(async move {
+            match self.scope.d.route(self.g) {
+                Route::Wda(w) => {
+                    let jpeg = w.cheap_frame(cx.remaining()).await.map_err(|_| ExecutionError::NoCheapEvidence)?;
+                    let image = NativeCodec.decode_png(&jpeg).await.map_err(error)?;
+                    self.g.dev.ios_settled_frame = Some((Instant::now(), jpeg, "WDA"));
+                    Ok(image)
+                }
+                _ => Err(error("No cheap frame decoder")),
+            }
+        })
+    }
     fn stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
         let wda = self.g.wda.is_some()
             && self.g.runner.as_ref().is_some_and(|r| r.alive())
@@ -433,42 +493,33 @@ impl Host for Services<'_> {
     fn probe_image<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
         Box::pin(async move {
             let native = matches!(self.scope.d.route(self.g), Route::Native);
-            let result = cx
-                .run(async {
-                    let png = match self.scope.d.route(self.g) {
-                        Route::Wda(w) => {
-                            w.capture_policy(
-                                self.scope.d.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
-                                self.scope.d.cfg.low_latency,
-                            );
-                            w.screenshot_probe(cx.remaining()).await.map_err(error)?
-                        }
-                        Route::Native => {
-                            let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
-                            self.scope
-                                .d
-                                .ensure_tunnel(self.g, &device)
-                                .await
-                                .map_err(error)?
-                                .screenshot_png()
-                                .await
-                                .map_err(error)?
-                        }
-                        Route::Hid | Route::Unavailable => return Err(error(super::wda_unavailable(self.g))),
-                    };
-                    let image = NativeCodec.decode_png(&png).await.map_err(error)?;
-                    self.g.dev.ios_settled_frame =
-                        Some((Instant::now(), png, if native { "CoreDevice" } else { "WDA" }));
-                    Ok(image)
-                })
-                .await;
-            if native
-                && result.is_err()
-                && let Some(t) = self.g.tunnel.as_mut()
-            {
-                t.discard_screenshot();
-            }
-            result
+            cx.run(async {
+                let png = match self.scope.d.route(self.g) {
+                    Route::Wda(w) => {
+                        w.capture_policy(
+                            self.scope.d.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
+                            self.scope.d.cfg.low_latency,
+                        );
+                        w.screenshot_probe(cx.remaining()).await.map_err(error)?
+                    }
+                    Route::Native => {
+                        let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
+                        self.scope
+                            .d
+                            .ensure_tunnel(self.g, &device)
+                            .await
+                            .map_err(error)?
+                            .screenshot_png()
+                            .await
+                            .map_err(error)?
+                    }
+                    Route::Hid | Route::Unavailable => return Err(error(super::wda_unavailable(self.g))),
+                };
+                let image = NativeCodec.decode_png(&png).await.map_err(error)?;
+                self.g.dev.ios_settled_frame = Some((Instant::now(), png, if native { "CoreDevice" } else { "WDA" }));
+                Ok(image)
+            })
+            .await
         })
     }
     fn keep_stopped(&mut self, tree: ictl_ui::Tree, proof: ictl_protocol::SettleOutcome) {

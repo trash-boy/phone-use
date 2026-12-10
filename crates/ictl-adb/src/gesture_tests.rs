@@ -513,3 +513,100 @@ fn p1a_android_foreign_cleanup_permit_never_reaches_shell() {
         assert_eq!(calls.get(), 0);
     });
 }
+
+#[test]
+fn p1b_tap_uses_one_geometry_and_window_read_with_hyperos_and_cached_view() {
+    for focus in [
+        "mCurrentFocus=Window{42 u0 com.example/.Main}",
+        "mCurrentFocus=null\nmFocusedApp=ActivityRecord{42 u0 com.example/.Main t42}",
+        "",
+    ] {
+        run(async {
+            let shell = FakeShell::default()
+                .on("dumpsys window", focus)
+                .on("dumpsys input", if focus.is_empty() { "" } else { PORTRAIT });
+            let mut ex = AndroidExecutor::new("tap", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            if focus.is_empty() {
+                ex.view = Some(View::for_native(1080., 2400.));
+            }
+            let r = ex.handle(Request::Tap { x: 100., y: 100., count: 1 }).await;
+            assert!(matches!(r, Response::Text { .. }), "{focus}: {r:?}");
+            let calls = ran(&ex);
+            assert_eq!(calls.iter().filter(|c| c.contains("dumpsys window")).count(), 1);
+            assert_eq!(calls.iter().filter(|c| c.contains("dumpsys input")).count(), 1);
+            assert!(!calls.iter().any(|c| c.contains("screencap")));
+        });
+    }
+}
+
+#[test]
+fn p1b_before_send_gesture_does_not_quarantine() {
+    struct BeforeShell(FakeShell);
+    impl Shell for BeforeShell {
+        async fn exec(&self, c: &str, t: Duration) -> Result<Vec<u8>> {
+            if c.starts_with("input tap") {
+                return Err(ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::ContextChanged,
+                ))
+                .into());
+            }
+            self.0.exec(c, t).await
+        }
+    }
+    run(async {
+        let mut ex = AndroidExecutor::new("before", BeforeShell(phone()), FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        let r = serde_json::to_value(ex.handle(Request::Tap { x: 100., y: 100., count: 1 }).await).unwrap();
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        assert!(matches!(ex.handle(Request::PressButton { button: "home".into() }).await, Response::Text { .. }));
+        assert!(!ex.shell().0.ran.borrow().iter().any(|c| c.contains("motionevent")));
+    });
+}
+
+#[test]
+fn p1b_explicit_reconciliation_restores_legacy_input_after_unknown() {
+    run(async {
+        let cancel = CancelHandle::default();
+        let mut ex = AndroidExecutor::new(
+            "reconcile",
+            GestureShell { phone: phone(), cancel: cancel.clone(), unknown: true, up_fails: true },
+            FakeImages::default(),
+        );
+        ex.set_execution_core_enabled(true);
+        ex.set_wait_cancel(cancel);
+        ex.handle(Request::LongPress { x: 100., y: 100., seconds: 1. }).await;
+        ex.set_execution_core_enabled(false);
+        assert!(matches!(ex.handle(Request::PressButton { button: "home".into() }).await, Response::Error { .. }));
+        ex.reconcile_input();
+        assert!(matches!(ex.handle(Request::PressButton { button: "home".into() }).await, Response::Text { .. }));
+    });
+}
+
+#[test]
+fn p1b_text_connect_failure_is_not_sent_and_does_not_quarantine() {
+    struct BeforeText(FakeShell);
+    impl Shell for BeforeText {
+        async fn exec(&self, c: &str, t: Duration) -> Result<Vec<u8>> {
+            if c.starts_with("input text") {
+                return Err(ictl_execution_core::context::ExecutionError::BeforeSend(Box::new(
+                    ictl_execution_core::context::ExecutionError::ContextChanged,
+                ))
+                .into());
+            }
+            self.0.exec(c, t).await
+        }
+    }
+    run(async {
+        let cases: Value = serde_json::from_str(include_str!("../tests/fixtures/m2b.json")).unwrap();
+        let shell = BeforeText(FakeShell {
+            dumps: RefCell::new(vec![cases[0]["trees"][0].as_str().unwrap().into()].into()),
+            ..phone()
+        });
+        let mut ex = AndroidExecutor::new("beforetext", shell, FakeImages::default());
+        ex.set_execution_core_enabled(true);
+        let r = serde_json::to_value(ex.handle(Request::TypeText { text: "abc".into(), submit: true }).await).unwrap();
+        assert_eq!(r["failure"]["delivery"], "not_sent", "{r}");
+        assert!(matches!(ex.handle(Request::PressButton { button: "home".into() }).await, Response::Text { .. }));
+    });
+}

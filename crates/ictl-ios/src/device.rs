@@ -29,7 +29,7 @@ impl IosExecutor {
     pub(crate) async fn tunnel(&mut self) -> Result<&mut Tunnel> {
         if self.tunnel.is_none() {
             let t0 = Instant::now();
-            let t = self.device.open_tunnel().await.map_err(|e| match e {
+            let t = Box::pin(self.device.open_tunnel()).await.map_err(|e| match e {
                 DeviceError::PasswordProtected => Error::from(ictl_l10n::tr!(
                     "手机锁着,隧道建不起来:请解锁手机",
                     "The phone is locked and the tunnel can't be opened: unlock the phone"
@@ -48,6 +48,7 @@ impl IosExecutor {
         if let Some(t) = self.tunnel.take() {
             t.close().await;
         }
+        self.core.reconcile_input();
         self.touch_rotation = None;
         // a phone that went away may come back locked or turned
         self.unlocked_at = None;
