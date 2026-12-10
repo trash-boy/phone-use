@@ -2,6 +2,7 @@
 //! Backends and their futures may be !Send; the owning actor awaits them without spawning.
 pub mod context;
 pub mod gesture;
+pub mod identity;
 pub mod model;
 pub mod scroll;
 pub mod selector;
@@ -18,6 +19,8 @@ mod m3_tests;
 mod tests;
 #[cfg(test)]
 mod text_tests;
+#[cfg(test)]
+mod x1_tests;
 
 pub mod control;
 

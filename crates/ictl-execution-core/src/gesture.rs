@@ -1,22 +1,61 @@
 //! A single owned search contact. Callers await this future through cancellation, never race/drop it.
 use crate::context::{DeliveryTracker, ExecutionContext, ExecutionError, LocalFuture};
 use ictl_protocol::Delivery;
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 /// Constructible only by ContactGuard, never from a request or an ordinary input permit.
 pub struct CleanupPermit {
-    _private: (),
+    contact: ContactGuard,
 }
-struct ContactGuard;
+/// The actor keeps the exclusive backend borrow through explicit awaited cleanup, never async Drop.
+struct ContactGuard {
+    gesture: u64,
+    sequence: u64,
+    point: (f64, f64),
+    scope: Option<crate::control::InputScope>,
+}
 impl ContactGuard {
+    fn new(point: (f64, f64)) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            gesture: NEXT.fetch_add(1, Ordering::Relaxed),
+            sequence: 0,
+            point,
+            scope: crate::control::InputScope::current(),
+        }
+    }
+    fn sample(&mut self, point: (f64, f64)) {
+        self.sequence += 1;
+        self.point = point;
+    }
     fn cleanup(self) -> CleanupPermit {
-        CleanupPermit { _private: () }
+        CleanupPermit { contact: self }
+    }
+}
+impl CleanupPermit {
+    pub fn gesture(&self) -> u64 {
+        self.contact.gesture
+    }
+    pub fn sequence(&self) -> u64 {
+        self.contact.sequence
+    }
+    pub fn point(&self) -> (f64, f64) {
+        self.contact.point
+    }
+    pub fn generation(&self) -> Option<u64> {
+        self.contact.scope.as_ref().and_then(crate::control::InputScope::generation)
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContactRelease {
     NotNeeded,
     Released,
+    /// Legacy finite executor supplied no separate contact fact. Preserve its observation policy,
+    /// without claiming release or clearing an already-held contact.
+    Unreported,
     /// A live streaming contact, awaiting its explicit cleanup.
     Held,
     Unknown,
@@ -59,7 +98,7 @@ pub async fn search_drag<B: ContactBackend>(
             last = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
             // Backend bounds each send. Await its receipt before checking cancellation so an acknowledged
             // Down is not reclassified as Unknown just because cancellation arrived with the reply.
-            guard = Some(ContactGuard);
+            guard.get_or_insert_with(|| ContactGuard::new(last)).sample(last);
             let sent = backend.contact(i == 0, last, cx).await;
             match sent {
                 Ok(d) => {
@@ -97,7 +136,14 @@ pub async fn search_drag<B: ContactBackend>(
         }
         None => ContactRelease::NotNeeded,
     };
-    GestureReport { result: result.and_then(|()| cx.checkpoint()), delivery: delivery.finish(), release }
+    let mut result = result.and_then(|()| cx.checkpoint());
+    if release == ContactRelease::Unknown {
+        delivery.record(Delivery::Unknown);
+        if result.is_ok() {
+            result = Err(ExecutionError::Backend("Contact release unknown; reconcile before input".into()));
+        }
+    }
+    GestureReport { result, delivery: delivery.finish(), release }
 }
 
 /// One bounded OS gesture, including its normal Up. No realtime shell Move stream is implied.
@@ -137,6 +183,9 @@ pub async fn atomic_gesture<B: AtomicGestureBackend>(
     if let Err(e) = cx.checkpoint() {
         return GestureReport { result: Err(e), delivery: Delivery::NotSent, release: ContactRelease::NotNeeded };
     }
+    // Register before the first possible write, rather than after a successful receipt.
+    let mut guard = ContactGuard::new(gesture.end());
+    guard.sample(gesture.end());
     let sent = b.execute(gesture, cx).await;
     let mut tracker = DeliveryTracker::default();
     tracker.record(b.input_delivery());
@@ -150,7 +199,7 @@ pub async fn atomic_gesture<B: AtomicGestureBackend>(
     }
     let release = if delivery != Delivery::NotSent && result.is_err() {
         let cleanup = cx.cleanup();
-        if cleanup.run(b.release(ContactGuard.cleanup(), gesture.end())).await.is_ok() {
+        if cleanup.run(b.release(guard.cleanup(), gesture.end())).await.is_ok() {
             ContactRelease::Released
         } else {
             delivery = Delivery::Unknown;

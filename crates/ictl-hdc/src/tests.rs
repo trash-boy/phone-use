@@ -172,6 +172,10 @@ pub(crate) fn spawn_fake_daemon<F, Fut>(
                             continue;
                         }
                         let scripted = UI.with(|ui| ui.borrow_mut().as_mut().and_then(|ui| ui.answer(&cmd)));
+                        if cmd.starts_with("uitest uiInput") {
+                            let delay = UI.with(|ui| ui.borrow().as_ref().map_or(0, |ui| ui.input_delay_ms));
+                            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        }
                         let body: Vec<u8> = if let Some(body) = scripted {
                             body
                         } else if cmd.contains("snapshot_display") {
@@ -216,6 +220,7 @@ struct FakeUi {
     field: String,
     input_abort: Option<Abort>,
     input_error: bool,
+    input_delay_ms: u64,
     digits_only: bool,
     select_all: bool,
     selected: bool,
@@ -1588,4 +1593,75 @@ fn m5_execution_messages_follow_request_language() {
             }
         }
     });
+}
+
+#[test]
+fn x1_shared_hdc_cancellation_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, async {
+        for case in fixture["cancellation"].as_array().unwrap() {
+            let (dev, seen) = connected().await;
+            dev.set_execution_core_enabled(true);
+            dev.execute(json!({"op":"screenshot"}), &Abort::new()).await;
+            let abort = Abort::new();
+            let fault = case["fault"].as_str().unwrap();
+            if fault == "before" {
+                abort.abort();
+            }
+            script(FakeUi {
+                input_abort: Some(abort.clone()),
+                input_error: fault == "lost",
+                input_delay_ms: if matches!(fault, "timeout" | "late") { 20_000 } else { 0 },
+                ..Default::default()
+            });
+            let r = dev.execute(json!({"op":"tap","x":20,"y":20,"count":3}), &abort).await;
+            if fault == "duplicate" {
+                abort.abort();
+            }
+            // HDC's external Abort can reject before producing a Response; no delivery occurred.
+            if fault != "before" {
+                assert_eq!(r["failure"]["delivery"], case["delivery"], "{case}: {r}");
+            }
+            assert_eq!(clicks(&seen).len() as u64, case["writes"].as_u64().unwrap(), "{case}: {r}");
+            if case["blocked"] == true {
+                // Retired-channel completion must never authorize the next command.
+                tokio::time::advance(std::time::Duration::from_secs(30)).await;
+                tokio::task::yield_now().await;
+                dev.set_execution_core_enabled(false);
+                let next = dev.execute(json!({"op":"tap","x":20,"y":20}), &Abort::new()).await;
+                assert_eq!(next["error"]["code"], "OPERATION_NEEDS_RECONCILIATION", "{next}");
+                assert_eq!(clicks(&seen).len(), 1);
+            }
+        }
+    });
+}
+
+#[test]
+fn x1_shared_hdc_collection_identity_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    for c in fixture["identity"].as_array().unwrap() {
+        local(async {
+            let make = |name: &str| json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":c[name].as_array().unwrap().iter().enumerate().map(|(i,row)| json!({"attributes":{"type":"Button","id":row[0],"text":row[1],"bounds":format!("[20,{}][220,{}]",300+100*i,350+100*i)}})).collect::<Vec<_>>()});
+            let old = make("before");
+            let new = make("after");
+            script(FakeUi { layouts: vec![old, new.clone(), new].into(), ..Default::default() });
+            let (dev, _) = connected().await;
+            dev.set_execution_core_enabled(true);
+            let r = dev
+                .execute(
+                    json!({"op":"scroll_collect","down":true,"max_scrolls":1,"limit":50,"filter":"","until":""}),
+                    &Abort::new(),
+                )
+                .await;
+            assert_eq!(r["kind"] == "error", c["ambiguous"] == true, "{c}: {r}");
+            if let Some(overlap) = c["overlap"].as_u64() {
+                let expected =
+                    c["before"].as_array().unwrap().len() + c["after"].as_array().unwrap().len() - overlap as usize;
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), expected, "{c}: {r}");
+            }
+        });
+    }
 }

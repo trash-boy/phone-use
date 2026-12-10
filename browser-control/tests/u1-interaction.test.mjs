@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import wasm from '../web/wasm.mjs';
@@ -117,4 +118,41 @@ test('Unknown reconciliation requires an explicit new frame and never replays th
   assert.equal(m.state.blocked, true);
   m.step('reconcile'); assert.equal(m.state.blocked, false);
   assert.equal(m.state.queue.length, 0); assert.equal(m.state.flight, null);
+});
+
+const x1Fixture = JSON.parse(readFileSync(new URL('../../crates/ictl-execution-core/tests/fixtures/x1.json', import.meta.url), 'utf8'));
+for (const reason of x1Fixture.lifecycle) test(`X1 lifecycle matrix: ${reason}`, () => {
+  for (const phase of ['pressed', 'queued', 'in_flight']) {
+    const m = machine(); begin(m);
+    if (phase !== 'pressed') end(m);
+    if (phase === 'in_flight') m.step('dispatch');
+    m.step('cancel', { reason }); m.step('cancel', { reason });
+    assert.equal(m.state.active, null); assert.equal(m.state.queue.length, 0);
+    assert.equal(m.state.blocked, phase === 'in_flight');
+    for (const id of [99, 1, 1]) m.step('reply', { id, status: 'sent' });
+    m.step('dispatch');
+    assert.equal(m.state.flight, null); assert.equal(m.state.overlays.length, 1);
+    assert.equal(m.state.overlays[0].status, phase === 'in_flight' ? 'unknown' : 'not_sent');
+  }
+});
+
+for (const c of x1Fixture.cancellation) test(`X1 A-side terminal receipt: ${c.name}`, () => {
+  const m = machine(); begin(m);
+  if (c.fault === 'before') {
+    m.step('cancel', { reason: c.name }); end(m);
+    assert.equal(m.state.queue.length, c.writes);
+    assert.equal(m.state.overlays[0].status, c.delivery);
+    return;
+  }
+  end(m); m.step('dispatch');
+  assert.equal(Number(m.state.flight !== null), c.writes);
+  if (['cancel', 'duplicate'].includes(c.fault)) m.step('cancel', { reason: c.name });
+  if (c.fault === 'duplicate') m.step('cancel', { reason: c.name });
+  // The B-side receipt is the shared fixture fact. A-side cancellation still retains its review marker.
+  m.step('reply', { id: 1, status: c.delivery });
+  for (const id of [99, 1, 1]) m.step('reply', { id, status: 'sent' });
+  m.step('dispatch');
+  assert.equal(m.state.flight, null); assert.equal(m.state.queue.length, 0);
+  assert.equal(m.state.overlays.length, 1); assert.equal(m.state.overlays[0].status, 'unknown');
+  assert.equal(m.state.blocked, true);
 });

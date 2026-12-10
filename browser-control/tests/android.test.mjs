@@ -823,3 +823,62 @@ test('M6a read-only screenshot rendering still respects cancellation after captu
     assert.equal(draws.length, before, 'cancelled reads must stop before JPEG rendering');
   }
 });
+
+const x1Fixture = JSON.parse(readFileSync(new URL('../../crates/ictl-execution-core/tests/fixtures/x1.json', import.meta.url), 'utf8'));
+for (const c of x1Fixture.cancellation) test(`X1 Android/WASM cancellation: ${c.name}`, async () => {
+  const abort = new AbortController(), commands = [];
+  let downStopped = false, upSignal, lateResolve;
+  const { adapter, calls } = fixture({ executionCore: true, shell: async (cmd, signal) => {
+    commands.push(cmd);
+    if (cmd.startsWith('dumpsys input')) return viewport();
+    if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+    if (cmd.startsWith('input swipe')) {
+      assert.equal(signal.aborted, false);
+      await turn(); downStopped = true;
+      if (['lost', 'late'].includes(c.fault)) throw Error('receipt lost');
+      if (['cancel', 'duplicate', 'timeout'].includes(c.fault)) abort.abort();
+      if (c.fault === 'duplicate') abort.abort();
+    }
+    if (cmd.startsWith('input motionevent UP')) {
+      assert.equal(downStopped, true, 'cleanup must follow the stopped write');
+      assert.equal(signal.aborted, false, 'cleanup has its own cancellation scope');
+      upSignal = signal;
+      if (['timeout', 'late'].includes(c.fault)) await new Promise(resolve => lateResolve = resolve);
+    }
+    return '';
+  }});
+  if (c.fault === 'before') abort.abort();
+  const request = adapter.execute({ op: 'long_press', x: 50, y: 100, seconds: 1 }, abort.signal, 'en');
+  if (['before', 'cancel', 'duplicate', 'timeout'].includes(c.fault)) await assert.rejects(request);
+  else {
+    const r = await request;
+    assert.equal(r.failure.delivery, c.delivery);
+  }
+  assert.equal(commands.filter(s => s.startsWith('input swipe')).length, c.writes);
+  assert.equal(commands.filter(s => s.startsWith('input motionevent UP')).length, c.writes);
+  if (['timeout', 'late'].includes(c.fault)) {
+    assert.equal(upSignal.aborted, true);
+    lateResolve('late success'); await turn();
+  }
+  const next = await adapter.execute({ op: 'press_button', button: 'home' }, signal(), 'en');
+  assert.equal(next.kind === 'error', c.blocked);
+  assert.equal(commands.filter(s => s.startsWith('input swipe')).length, c.writes);
+  if (c.blocked) assert.equal(calls.filter(c => c[0] === 'key').length, 0);
+});
+
+for (const c of x1Fixture.identity) test(`X1 Android/WASM identity: ${c.name}`, async () => {
+  const xml = rows => '<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">' + rows.map(([id,text],i) => `<node resource-id="${id}" text="${text}" class="android.widget.Button" enabled="true" bounds="[20,${300+100*i}][220,${350+100*i}]"/>`).join('') + '</node></hierarchy>';
+  const trees = [xml(c.before), xml(c.after), xml(c.after)]; let reads = 0;
+  const { adapter } = fixture({ executionCore: true, shell: async cmd => {
+    if (cmd.startsWith('dumpsys input')) return viewport();
+    if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+    if (cmd.startsWith('uiautomator')) {
+      if (cmd.includes('--windows')) return ''; // Same unsupported multi-window probe as native FakeShell.
+      return trees[Math.min(reads++, 2)];
+    }
+    return '';
+  }});
+  const r = await adapter.execute({ op:'scroll_collect', down:true, max_scrolls:1, limit:50, filter:'', until:'' }, signal(), 'en');
+  assert.equal(r.kind === 'error', c.ambiguous, JSON.stringify(r));
+  if (!c.ambiguous) assert.equal(r.data.rows.length, c.before.length + c.after.length - c.overlap);
+});

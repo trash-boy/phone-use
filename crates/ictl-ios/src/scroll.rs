@@ -97,6 +97,32 @@ pub fn new_rows<'a>(before: &[&Element], page: &[&'a Element]) -> Vec<&'a Elemen
         .collect()
 }
 
+/// Opt-in identity policy; legacy collection keeps its historical overlap behavior.
+pub fn new_rows_core<'a>(
+    before: &[&Element],
+    page: &[&'a Element],
+) -> Result<Vec<&'a Element>, ictl_execution_core::context::ExecutionError> {
+    use ictl_execution_core::identity::{TrackNode, overlap};
+    let nodes = |rows: &[&Element]| {
+        rows.iter()
+            .map(|e| TrackNode {
+                identifier: if e.name == e.label { String::new() } else { e.name.clone() },
+                key: format!("{:?}", key(e)),
+            })
+            .collect::<Vec<_>>()
+    };
+    // Check before removing fixed edges: identical recycled rows can occupy the very same slots.
+    overlap(&nodes(before), &nodes(page))?;
+    let (old, new) = without_still_column(before, page);
+    let fixed = |(a, b): (&&Element, &&Element)| key(a) == key(b) && a.center == b.center;
+    let head = old.iter().zip(&new).take_while(|pair| fixed(*pair)).count();
+    let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|pair| fixed(*pair)).count();
+    let old = &old[head..old.len() - tail];
+    let new = &new[head..new.len() - tail];
+    let shared = overlap(&nodes(old), &nodes(new))?;
+    Ok(new[shared..].to_vec())
+}
+
 /// Fixed headers and footers recur at the same location. After removing those, consecutive viewports
 /// share a suffix/prefix in travel order. Comparing sequences preserves identical labels in distinct rows.
 fn overlap_rows<'a>(before: &[&Element], page: &[&'a Element]) -> Vec<&'a Element> {

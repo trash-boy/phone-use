@@ -124,6 +124,11 @@ impl Daemon {
             host.core.invalidate();
         }
         let response = host.input.finish(result);
+        let response = if host.core.release_unknown {
+            ictl_execution_core::control::release_unknown_response(response)
+        } else {
+            response
+        };
         host.g.dev.ios_core = host.core;
         with_unlock_note(response, host.g.dev.unlocked.take())
     }

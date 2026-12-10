@@ -74,6 +74,7 @@ pub enum ExecutionError {
     BudgetExhausted,
     InvalidSelector,
     ContextChanged,
+    AmbiguousIdentity,
     Backend(String),
 }
 impl fmt::Display for ExecutionError {
@@ -83,6 +84,7 @@ impl fmt::Display for ExecutionError {
             Self::BudgetExhausted => f.write_str("Execution budget exhausted"),
             Self::InvalidSelector => f.write_str("Give text, kind or id"),
             Self::ContextChanged => f.write_str("Execution context changed"),
+            Self::AmbiguousIdentity => f.write_str("Element identity is ambiguous; take a fresh observation"),
             Self::Backend(message) => f.write_str(message),
         }
     }

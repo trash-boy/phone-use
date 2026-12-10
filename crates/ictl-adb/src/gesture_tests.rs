@@ -76,6 +76,69 @@ struct Pixels {
     mode: &'static str,
     calls: std::cell::Cell<u64>,
 }
+
+#[test]
+fn x1_shared_android_cancellation_fixture() {
+    struct X1Shell {
+        phone: FakeShell,
+        cancel: CancelHandle,
+        fault: String,
+    }
+    impl Shell for X1Shell {
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            let out = self.phone.exec(command, timeout).await?;
+            if command.starts_with("input swipe") {
+                self.cancel.cancel();
+                if self.fault == "duplicate" {
+                    self.cancel.cancel();
+                }
+                if matches!(self.fault.as_str(), "lost" | "late") {
+                    anyhow::bail!("lost receipt");
+                }
+            }
+            if command.starts_with("input motionevent UP") && matches!(self.fault.as_str(), "timeout" | "late") {
+                std::future::pending::<()>().await;
+            }
+            Ok(out)
+        }
+    }
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    for case in fixture["cancellation"].as_array().unwrap() {
+        run(async {
+            let cancel = CancelHandle::default();
+            let fault = case["fault"].as_str().unwrap();
+            if fault == "before" {
+                cancel.cancel();
+            }
+            let mut ex = AndroidExecutor::new(
+                "x1",
+                X1Shell { phone: phone(), cancel: cancel.clone(), fault: fault.into() },
+                FakeImages::default(),
+            );
+            ex.set_execution_core_enabled(true);
+            ex.set_wait_cancel(cancel);
+            let req = Request::LongPress { x: 100., y: 100., seconds: 2. };
+            let r = ex.handle(req.clone()).await;
+            assert_eq!(serde_json::to_value(r.delivery(&req)).unwrap(), case["delivery"], "{case}: {r:?}");
+            let writes = || ex.shell().phone.ran.borrow().iter().filter(|c| c.starts_with("input swipe")).count();
+            assert_eq!(writes() as u64, case["writes"].as_u64().unwrap());
+            assert_eq!(
+                ex.shell().phone.ran.borrow().iter().filter(|c| c.starts_with("input motionevent UP")).count(),
+                if fault == "before" { 0 } else { 1 }
+            );
+            if case["blocked"] == true {
+                ex.set_execution_core_enabled(false);
+                ex.set_wait_cancel(CancelHandle::default());
+                assert!(matches!(
+                    ex.handle(Request::PressButton { button: "home".into() }).await,
+                    Response::Error { .. }
+                ));
+                assert_eq!(ex.shell().phone.ran.borrow().iter().filter(|c| c.starts_with("input swipe")).count(), 1);
+            }
+        });
+    }
+}
 impl Images for Pixels {
     type Bitmap = (u32, u32);
     async fn decode(&self, _: Vec<u8>) -> Result<Self::Bitmap> {
@@ -299,4 +362,38 @@ fn an_embedding_host_that_drops_inflight_input_cannot_start_another_gesture() {
         assert_eq!(ex.shell().0.ran.borrow().iter().filter(|s| s.starts_with("input swipe")).count(), 1);
         assert!(!ex.shell().0.ran.borrow().iter().any(|s| s.starts_with("input keyevent")));
     });
+}
+
+#[test]
+fn x1_shared_android_collection_identity_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    for c in fixture["identity"].as_array().unwrap() {
+        run(async {
+            let xml = |name: &str| {
+                let nodes: String = c[name].as_array().unwrap().iter().enumerate().map(|(i, row)| format!(r#"<node resource-id="{}" text="{}" class="android.widget.Button" enabled="true" bounds="[20,{}][220,{}]"/>"#, row[0].as_str().unwrap(), row[1].as_str().unwrap(), 300+100*i, 350+100*i)).collect();
+                format!(
+                    r#"<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">{nodes}</node></hierarchy>"#
+                )
+            };
+            let old = xml("before");
+            let new = xml("after");
+            let shell = FakeShell { dumps: RefCell::new(vec![old, new.clone(), new].into()), ..phone() };
+            let mut ex = AndroidExecutor::new("x1-identity", shell, FakeImages::default());
+            ex.set_execution_core_enabled(true);
+            let r = serde_json::to_value(
+                ex.handle_json(
+                    json!({"op":"scroll_collect","down":true,"max_scrolls":1,"limit":50,"filter":"","until":""}),
+                )
+                .await,
+            )
+            .unwrap();
+            assert_eq!(r["kind"] == "error", c["ambiguous"] == true, "{c}: {r}");
+            if let Some(overlap) = c["overlap"].as_u64() {
+                let expected =
+                    c["before"].as_array().unwrap().len() + c["after"].as_array().unwrap().len() - overlap as usize;
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), expected, "{c}: {r}");
+            }
+        });
+    }
 }

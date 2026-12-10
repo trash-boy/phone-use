@@ -1,0 +1,231 @@
+{
+  "cancellation": [
+    {
+      "name": "cancel_before_send",
+      "fault": "before",
+      "delivery": "not_sent",
+      "writes": 0,
+      "blocked": false
+    },
+    {
+      "name": "cancel_during_write",
+      "fault": "cancel",
+      "delivery": "sent",
+      "writes": 1,
+      "blocked": false
+    },
+    {
+      "name": "write_without_receipt",
+      "fault": "lost",
+      "delivery": "unknown",
+      "writes": 1,
+      "blocked": true
+    },
+    {
+      "name": "release_deadline",
+      "fault": "timeout",
+      "delivery": "unknown",
+      "writes": 1,
+      "blocked": true
+    },
+    {
+      "name": "duplicate_cancel",
+      "fault": "duplicate",
+      "delivery": "sent",
+      "writes": 1,
+      "blocked": false
+    },
+    {
+      "name": "late_success_after_unknown",
+      "fault": "late",
+      "delivery": "unknown",
+      "writes": 1,
+      "blocked": true
+    }
+  ],
+  "lifecycle": [
+    "pointercancel",
+    "lostpointercapture",
+    "blur",
+    "hidden",
+    "pagehide",
+    "unmount",
+    "usb_ws_close",
+    "owner_fence_revoke",
+    "geometry_change",
+    "source_timeout"
+  ],
+  "identity": [
+    {
+      "name": "unique_id_overlap",
+      "before": [
+        [
+          "a",
+          "A"
+        ],
+        [
+          "b",
+          "Repeat"
+        ]
+      ],
+      "after": [
+        [
+          "b",
+          "Repeat"
+        ],
+        [
+          "c",
+          "Repeat"
+        ]
+      ],
+      "ambiguous": false,
+      "overlap": 1
+    },
+    {
+      "name": "same_label_different_ids",
+      "before": [
+        [
+          "a",
+          "Repeat"
+        ],
+        [
+          "b",
+          "Repeat"
+        ]
+      ],
+      "after": [
+        [
+          "b",
+          "Repeat"
+        ],
+        [
+          "c",
+          "Repeat"
+        ]
+      ],
+      "ambiguous": false,
+      "overlap": 1
+    },
+    {
+      "name": "anonymous_repeats",
+      "before": [
+        [
+          "",
+          "Repeat"
+        ],
+        [
+          "",
+          "Repeat"
+        ]
+      ],
+      "after": [
+        [
+          "",
+          "Repeat"
+        ],
+        [
+          "",
+          "Repeat"
+        ]
+      ],
+      "ambiguous": true
+    },
+    {
+      "name": "recycled_id_different_text",
+      "before": [
+        [
+          "a",
+          "A"
+        ],
+        [
+          "b",
+          "B"
+        ]
+      ],
+      "after": [
+        [
+          "b",
+          "B"
+        ],
+        [
+          "b",
+          "C"
+        ]
+      ],
+      "ambiguous": true
+    },
+    {
+      "name": "neighbour_pair",
+      "before": [
+        [
+          "",
+          "A"
+        ],
+        [
+          "",
+          "B"
+        ],
+        [
+          "",
+          "C"
+        ]
+      ],
+      "after": [
+        [
+          "",
+          "B"
+        ],
+        [
+          "",
+          "C"
+        ],
+        [
+          "",
+          "D"
+        ]
+      ],
+      "ambiguous": false,
+      "overlap": 2
+    },
+    {
+      "name": "single_label_is_not_identity",
+      "before": [
+        [
+          "",
+          "A"
+        ],
+        [
+          "",
+          "B"
+        ]
+      ],
+      "after": [
+        [
+          "",
+          "B"
+        ],
+        [
+          "",
+          "C"
+        ]
+      ],
+      "ambiguous": true
+    },
+    {
+      "name": "anonymous_fixed_slot_is_not_identity",
+      "before": [
+        [
+          "",
+          "Repeat"
+        ]
+      ],
+      "after": [
+        [
+          "",
+          "Repeat"
+        ]
+      ],
+      "ambiguous": true
+    }
+  ]
+}

@@ -9,7 +9,8 @@ fn fresh_observation_reconciles_returned_unknown_without_reviving_queued_grants(
     let input = fence.start(&old).unwrap();
     let stale_observation = fence.observation();
     assert!(!fence.observed(generation));
-    input.finish(Delivery::Unknown, ContactRelease::Unknown);
+    // Legacy finite executor did not report contact state: preserve its observation-only recovery.
+    input.finish(Delivery::Unknown, ContactRelease::Unreported);
     assert!(!stale_observation.observed());
     assert!(old.current(), "the holder identity survives its own uncertain action");
     assert!(fence.start(&old).is_err());

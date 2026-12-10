@@ -418,6 +418,50 @@ pub fn interaction_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn x1_lifecycle_matrix_clears_only_unsent_work_and_rejects_late_receipts() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+        for reason in fixture["lifecycle"].as_array().unwrap() {
+            for phase in ["pressed", "queued", "in_flight"] {
+                let mut state = Interaction::default();
+                let g = geometry();
+                state.apply(Event::Begin {
+                    now: 0.,
+                    id: 1,
+                    primary: true,
+                    x: 100.,
+                    y: 100.,
+                    geometry: g,
+                    mode: "auto".into(),
+                });
+                if phase != "pressed" {
+                    state.apply(Event::End { now: 1., id: 1, x: 100., y: 100., geometry: g });
+                }
+                if phase == "in_flight" {
+                    state.apply(Event::Dispatch { now: 2. });
+                }
+                for _ in 0..2 {
+                    state.apply(Event::Cancel { now: 3., reason: reason.as_str().unwrap().into() });
+                }
+                assert!(state.active.is_none());
+                assert!(state.queue.is_empty());
+                assert_eq!(state.blocked, phase == "in_flight");
+                // Out-of-order and duplicate callbacks may not invent a new operation or clear Unknown.
+                for id in [99, 1, 1] {
+                    state.apply(Event::Reply { now: 4., id, status: Status::Sent });
+                }
+                state.apply(Event::Dispatch { now: 5. });
+                assert!(state.flight.is_none());
+                assert_eq!(state.overlays.len(), 1);
+                assert_eq!(
+                    state.overlays[0].status,
+                    if phase == "in_flight" { Status::Unknown } else { Status::NotSent }
+                );
+                assert!(state.queue.is_empty());
+            }
+        }
+    }
     fn geometry() -> Geometry {
         Geometry {
             rect: Rect { left: 20.0, top: 10.0, width: 200.0, height: 200.0 },

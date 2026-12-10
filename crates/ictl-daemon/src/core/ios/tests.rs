@@ -94,7 +94,7 @@ impl IdeviceProvider for Provider {
     }
 }
 fn xml(rows: &[(&str, &str, i64)]) -> String {
-    let rows: String = rows.iter().map(|(kind, label, y)| format!(r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#)).collect();
+    let rows: String = rows.iter().map(|(kind, label, y)| format!(r#"<XCUIElementType{kind} type="XCUIElementType{kind}" label="{label}" name="fixture-id:{label}" enabled="true" x="10" y="{y}" width="110" height="30"/>"#)).collect();
     format!(
         r#"<XCUIElementTypeApplication type="XCUIElementTypeApplication" name="Settings" label="Settings" x="0" y="0" width="130" height="280"><XCUIElementTypeWindow type="XCUIElementTypeWindow" x="0" y="0" width="130" height="280">{rows}</XCUIElementTypeWindow></XCUIElementTypeApplication>"#
     )
@@ -401,6 +401,52 @@ async fn m4_unknown_release_blocks_legacy_text_and_touch_too() {
 }
 
 include!("../../../../ictl-ios/tests/fixtures/m3-native.rs");
+
+#[tokio::test(start_paused = true)]
+async fn x1_shared_daemon_wda_cancellation_fixture() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../../ictl-execution-core/tests/fixtures/x1.json")).unwrap();
+    for case in fixture["cancellation"].as_array().unwrap() {
+        let (d, dir) = test_daemon(case["name"].as_str().unwrap());
+        let mut g = d.inner.lock().await;
+        let w = scripted();
+        connect(&d, &mut g, Phone::Scene(w.clone(), true), true).await;
+        let fault = case["fault"].as_str().unwrap();
+        if matches!(fault, "lost" | "late" | "timeout") {
+            w.on("POST", "/actions", if fault == "lost" { Reply::interrupted() } else { Reply::Hang });
+        }
+        let req = Request::TapElement {
+            text: "Absent".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: Some(ictl_protocol::ScrollSearch { down: true, max: 3 }),
+            selector: Default::default(),
+        };
+        let r = d
+            .dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, false, &mut |_| {
+                fault != "before" && w.count("POST", "/actions") == 0
+            })
+            .await;
+        assert_eq!(serde_json::to_value(r.delivery(&req)).unwrap(), case["delivery"], "{case}: {r:?}");
+        assert_eq!(w.count("POST", "/actions") as u64, case["writes"].as_u64().unwrap());
+        assert_eq!(g.dev.ios_core.release_unknown, case["blocked"] == true, "{case}");
+        if case["blocked"] == true {
+            w.on("POST", "/actions", Reply::value(json!({})));
+            g.dev.ios_core.enabled = false;
+            drop(g);
+            assert!(matches!(
+                d.handle(Request::Tap { x: 1., y: 1., count: 1 }, Instant::now(), Default::default()).await,
+                Response::Error { .. }
+            ));
+            assert_eq!(w.count("POST", "/actions"), 1);
+        } else {
+            drop(g);
+        }
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 struct Native {
     core: CoreState,
     input: InputContext,
