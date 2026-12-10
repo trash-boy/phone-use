@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 pub mod safety;
+pub mod view;
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Point {
     pub x: f64,

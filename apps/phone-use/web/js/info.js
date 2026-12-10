@@ -11,6 +11,8 @@ function applyInfo(v) {
   if (changed || S.display?.id !== display?.id) {
     cancelGestures();  // queue a release for the original device and view
     T.fails = 0;
+    // The new device/view has a new contact lifecycle; late replies from the old one cannot fence it.
+    T.releaseUnknown = false; T.contact = null; T.lifecycle = (T.lifecycle || 0) + 1;
     S.rtt = null; S.elements = []; S.elState = 'idle';
     highlight(null); marks.replaceChildren(); hoverDot = null;
     if (changed) {

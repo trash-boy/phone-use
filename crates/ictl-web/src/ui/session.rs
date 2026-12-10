@@ -114,7 +114,7 @@ impl LinkState {
             LinkState::Setup(label) => (*label).into(),
             LinkState::Ready => "可以控制".into(),
             LinkState::Offline => "设备离线".into(),
-            LinkState::Error(_) => "连接失败".into(),
+            LinkState::Error(reason) => reason.clone(),
         }
     }
     /// CSS tone for status pills.
@@ -288,13 +288,23 @@ impl DeviceSession {
                     }
                     _ if s["state"] != "connected" => LinkState::Offline,
                     _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "failed" => {
-                        LinkState::Error("WDA 恢复失败，需要人工重试".into())
+                        LinkState::Error(
+                            s["health"]["capabilities"]["entries"]["wda"]["reason"]
+                                .as_str()
+                                .unwrap_or("WDA 恢复失败，需要人工重试")
+                                .into(),
+                        )
                     }
                     _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "recovering" => {
                         LinkState::Setup("WDA 恢复中")
                     }
                     _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "needs_human" => {
-                        LinkState::Setup("WDA 等待人工处理")
+                        LinkState::Error(
+                            s["health"]["capabilities"]["entries"]["wda"]["reason"]
+                                .as_str()
+                                .unwrap_or("WDA 等待人工处理")
+                                .into(),
+                        )
                     }
                     _ if s["ready"] != true => LinkState::Setup("原生服务启动中"),
                     _ if s["daemon"]["state"]["state"] != "ready" => LinkState::Setup(match platform.get() {
@@ -376,17 +386,15 @@ impl DeviceSession {
                 if current.0 != old.0 {
                     device.input_geometry.set_value(None);
                     device.geometry_revision.update_value(|revision| *revision += 1);
-                    device.input.update(|s| {
-                        s.active = None;
-                        s.queue.clear();
-                        s.flight = None;
-                        s.overlays.clear();
-                        s.stale = true;
-                    });
+                    device.input.set(Interaction { stale: true, ..Interaction::default() });
                 }
                 if current.0 != old.0 || current.1 != old.1 || !current.2 {
                     device.frame_at.set(None);
-                    device.input.update(|s| s.stale = true);
+                    device.input.update(|s| {
+                        s.stale = true;
+                        s.frame_current = false;
+                        s.frame_stamp = None;
+                    });
                     device.frame_cutoff.set(now());
                 }
                 previous.set_value(current);
@@ -437,13 +445,17 @@ impl DeviceSession {
     }
     pub fn bind_geometry(self, mut geometry: Geometry) -> Geometry {
         geometry.generation = 0;
-        if self.input_geometry.get_value() != Some(geometry) {
+        if self
+            .input_geometry
+            .get_value()
+            .is_none_or(|old| old.changed(geometry, self.input.with_untracked(|s| s.active.is_some())))
+        {
             if self.input_geometry.get_value().is_some() {
                 self.cancel_input("画面几何改变");
             }
             self.geometry_revision.update_value(|revision| *revision += 1);
-            self.input_geometry.set_value(Some(geometry));
         }
+        self.input_geometry.set_value(Some(geometry));
         geometry.generation = self.geometry_generation();
         geometry
     }
@@ -501,6 +513,9 @@ impl DeviceSession {
                 human
             )
         })
+    }
+    pub fn stream_is_local(self) -> bool {
+        self.stream.with_untracked(|u| u == LOCAL_LIVE)
     }
     pub fn live(self) -> bool {
         matches!(self.frame.get(), Frame::Stream(_))
@@ -661,6 +676,23 @@ impl DeviceSession {
             .await;
         });
     }
+    pub fn wda_retry_available(self) -> bool {
+        self.platform.get() == Some(Platform::Ios)
+            && (self.state.with(|s| matches!(s, LinkState::Error(_)))
+                || self.session.with(|s| {
+                    matches!(
+                        s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(),
+                        Some("failed" | "needs_human")
+                    )
+                }))
+    }
+    pub fn retry_wda(self) {
+        spawn_local(self.run(|client| {
+            crate::js::call(&client.local_session(), "retryWda", &[])
+                .map(|value| Promise::resolve(&value))
+                .unwrap_or_else(|error| Promise::reject(&error))
+        }));
+    }
     pub async fn press(self, button: Button) -> Result<(), String> {
         self.command("iphone_press_button", value!({"button": button.id()})).await
     }
@@ -694,6 +726,10 @@ impl DeviceSession {
 
     /// One manual device operation, then a fresh screen.
     async fn command(self, tool: &'static str, args: Value) -> Result<(), String> {
+        if self.input.with_untracked(|s| s.blocked) {
+            self.input.update(|s| s.notice = "操作结果未知，先核对并刷新画面后再输入".into());
+            return Err("Unknown · 先核对".into());
+        }
         if !untrack(|| self.can_control()) || self.busy.get_untracked() {
             return Err("设备当前不可操作".into());
         }
@@ -708,7 +744,20 @@ impl DeviceSession {
             let pending = client.command(tool.into(), json(args));
             future_to_promise(async move {
                 let result = async {
-                    let result = resolved(pending.into()).await?;
+                    let reply = resolved(pending.into()).await;
+                    if !self.is_current(&session_id) {
+                        return Ok(());
+                    }
+                    let status = match &reply {
+                        Ok(v) => crate::interaction::safety::receipt(&value_from_js(v.clone())),
+                        Err(e) => match text(e, "delivery").as_str() {
+                            "not_sent" => Status::NotSent,
+                            "sent" => Status::Sent,
+                            _ => Status::Unknown,
+                        },
+                    };
+                    self.input_event(InputEvent::CommandReply { now: now(), status });
+                    let result = reply?;
                     if !self.is_current(&session_id) {
                         return Ok(());
                     }
@@ -746,11 +795,13 @@ impl DeviceSession {
         if local.is_null() {
             return Err("实时画面需要手机直接连在这个浏览器上".into());
         }
+        self.invalidate_frame();
         self.stream.set(LOCAL_LIVE.into());
         Ok(())
     }
     pub fn stop_live(self) {
         let was_live = self.stream.with_untracked(|u| u == LOCAL_LIVE);
+        self.invalidate_frame();
         self.stream.set(String::new());
         self.live_rate.set(String::new());
         // the shown screenshot is from before the live view (commands skip theirs meanwhile): take a fresh one
@@ -773,9 +824,20 @@ impl DeviceSession {
         self.client().local_session()
     }
 
+    fn invalidate_frame(self) {
+        self.cancel_input("画面来源改变");
+        self.frame_at.set(None);
+        self.frame_cutoff.set(now());
+        self.input.update(|s| {
+            s.stale = true;
+            s.frame_current = false;
+            s.frame_stamp = None;
+        });
+    }
     /// Drop the shown frame and any image load still in flight.
     fn clear_frame(self) {
         self.cancel_input("连接或画面已清除");
+        self.input.set(Interaction { stale: true, ..Interaction::default() });
         self.frame_at.set(None);
         self.frame_generation.update_value(|g| *g += 1);
         self.stream.set(String::new());
@@ -804,13 +866,18 @@ impl DeviceSession {
         self.frame_generation.update_value(|g| *g += 1);
         let generation = self.frame_generation.get_value();
         let old_stamp = self.still.with_untracked(|s| s.as_ref().map(|s| s.meta["capturedAt"].clone()));
-        let received_at = if meta["frameFresh"] == false {
-            -1.0e12
-        } else if old_stamp.as_ref().is_some_and(|stamp| !stamp.is_null() && stamp == &meta["capturedAt"]) {
-            self.frame_at.get_untracked().unwrap_or(-1.0e12)
-        } else {
-            meta["localRequestedAt"].as_f64().unwrap_or_else(now) - meta["frameAgeMs"].as_f64().unwrap_or(0.0)
-        };
+        let previous = old_stamp
+            .as_ref()
+            .filter(|stamp| !stamp.is_null() && *stamp == &meta["capturedAt"])
+            .and(self.frame_at.get_untracked());
+        let received_at = crate::interaction::safety::observation_stamp(
+            now(),
+            meta["localRequestedAt"].as_f64().unwrap_or_else(now),
+            self.frame_cutoff.get_untracked(),
+            meta["frameFresh"] != false,
+            meta["frameAgeMs"].as_f64().unwrap_or(0.0),
+            previous,
+        );
         let session_id = session_id.to_string();
         let blob = self.lean_screen(&session_id).then(|| self.client().screen_image());
         spawn_local(async move {
@@ -874,6 +941,7 @@ impl DeviceSession {
             }
             auto_live.set_value(id);
             if untrack(|| self.stream.get().is_empty()) {
+                self.invalidate_frame();
                 self.stream.set(LOCAL_LIVE.into());
             }
         });

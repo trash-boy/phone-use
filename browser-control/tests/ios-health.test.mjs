@@ -114,5 +114,37 @@ test('browser explicitly announces first Ready once, and recovery uses revisione
   publish(status('recovering', 3));
   publish(status('ready', 4));
   assert.equal(events.filter(event => event.type === 'ready').length, 1);
-  assert.deepEqual(events.filter(event => event.type === 'health_updated').map(event => event.snapshot.revision), [1, 2, 2, 3, 4]);
+  assert.deepEqual(events.filter(event => event.type === 'health_updated').map(event => event.snapshot.revision), [1, 2, 3, 4]);
+});
+
+test('P0B unchanged health publishes only a two second heartbeat', () => {
+  const events = []; let now = 0;
+  const publish = healthPublisher(e => events.push(e), { ok: true }, { now: () => now });
+  const status = { state: 'error', native: false, supervisor: { phase: 'failed', revision: 1 }, health: { revision: 1 } };
+  publish(status);
+  for (now = 50; now < 2000; now += 50) publish(status);
+  assert.equal(events.length, 1);
+  publish(status); assert.equal(events.length, 2);
+  status.health.revision = 2; publish(status); assert.equal(events.length, 3);
+});
+
+test('P0B DDI retry remounts before retrying the WDA supervisor and republishes health', async () => {
+  const { installDeveloperImageRetry } = await import('../web/ios/bridge.mjs');
+  const calls = [], ddi = { ok: false, error: 'mount failed' };
+  const session = { retryWda: async () => { calls.push('retry'); return true; }, status: async () => ({ state: 'ready' }) };
+  installDeveloperImageRetry(session, ddi, async () => { calls.push('mount'); return { ok: true }; }, () => calls.push('publish'));
+  await session.retryWda();
+  assert.deepEqual(calls, ['mount', 'retry', 'publish']);
+  assert.equal(ddi.ok, true);
+});
+
+test('P0B DDI overlays keep health revisions monotonic across remount and producer updates', () => {
+  const events = [], ddi = { ok: false, error: 'mount' };
+  const publish = healthPublisher(e => events.push(e), ddi);
+  const status = { state: 'ready', native: false, health: { revision: 4, capabilities: { revision: 4, entries: { wda: { availability: 'available' } } } } };
+  publish(status);
+  ddi.ok = true; publish(status);
+  status.health.revision++; status.health.capabilities.revision++; publish(status);
+  assert.deepEqual(events.map(e => e.snapshot.revision), [4, 5, 6]);
+  assert.deepEqual(events.map(e => e.snapshot.capabilities.revision), [4, 5, 6]);
 });

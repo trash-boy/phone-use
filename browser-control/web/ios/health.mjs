@@ -6,7 +6,7 @@ export function iosHealth(status, ddi) {
   const reason = !ddi.ok ? ddi.error : supervisor?.reason || status?.error || "iOS executor is not ready";
   return {
     type: healthy ? "ready" : "state",
-    ...(healthy ? {} : { state: supervisor?.phase === "failed" ? "failed" : "degraded", message: reason }),
+    ...(healthy ? {} : { state: ["failed", "needs_human"].includes(supervisor?.phase) ? supervisor.phase : "degraded", message: reason }),
     detail: {
       ...(supervisor ? { supervisor } : {}),
       ddi: ddi.ok,
@@ -17,8 +17,9 @@ export function iosHealth(status, ddi) {
   };
 }
 
-export function healthPublisher(send, ddi, { announceReady = false } = {}) {
+export function healthPublisher(send, ddi, { announceReady = false, now = () => performance.now() } = {}) {
   let previous = "";
+  let previousHealth = "", previousProducer = "", publishedAt = -Infinity, revision = 0;
   let reportedReady = false;
   return (status) => {
     const event = iosHealth(status, ddi);
@@ -34,7 +35,21 @@ export function healthPublisher(send, ddi, { announceReady = false } = {}) {
           }]),
         ) },
       };
-      send({ type: "health_updated", snapshot });
+      // DDI is a host capability overlay. Its recovery must advance the wire revision even if
+      // the Rust supervisor has not changed; subsequent producer revisions must remain monotonic.
+      const producer = JSON.stringify(snapshot);
+      if (producer !== previousProducer) {
+        revision = Math.max(snapshot.revision || 0, previousProducer ? revision + 1 : 0);
+        previousProducer = producer;
+      }
+      const wire = { ...snapshot, revision,
+        ...(snapshot.capabilities ? { capabilities: { ...snapshot.capabilities, revision } } : {}) };
+      const key = JSON.stringify([wire, event.type, event.state, event.message]);
+      const at = now();
+      if (key !== previousHealth || at - publishedAt >= 2000) {
+        send({ type: "health_updated", snapshot: wire });
+        previousHealth = key; publishedAt = at;
+      }
       // Establish browser readiness explicitly once; later readiness follows revisioned health.
       if (announceReady && !reportedReady && event.type === "ready") {
         reportedReady = true;

@@ -34,7 +34,7 @@ test("M2a cancellation stops a pending read and the plain-dump fallback", async 
     controller.abort();
     return new Promise(() => {});
   } });
-  await assert.rejects(adapter.execute({ op: "wait_for", text: "Target", timeout_ms: 1000 }, controller.signal));
+  assert.equal((await adapter.execute({ op: "wait_for", text: "Target", timeout_ms: 1000 }, controller.signal)).failure.delivery, "not_sent");
   assert.equal(calls.length, 1);
 });
 test("M2a total budget bounds a shell that ignores its timeout", async () => {
@@ -408,7 +408,7 @@ test("Android hardware buttons use the persistent control channel and release a 
   assert.equal(calls.length, 0, 'no Java shell process for a scrcpy-backed hardware key');
   const cancel = new AbortController(); keys.length = 0;
   controller.injectKeyCode = async key => { keys.push(key); if (key.action === 0) cancel.abort(); };
-  await assert.rejects(adapter.execute({ op: 'press_button', button: 'back' }, cancel.signal));
+  assert.equal((await adapter.execute({ op: 'press_button', button: 'back' }, cancel.signal)).kind, 'error');
   assert.deepEqual(keys.map(key => [key.action, key.keyCode]), [[0, 4], [1, 4]]);
 });
 
@@ -502,7 +502,8 @@ test('a still screen snapshots its latest video frame at once, and the live view
 
   const drawn = []; const sizes = [];
   const canvas = {width: 0, height: 0, getContext: () => ({drawImage: source => drawn.push(source)})};
-  capture.startLive(canvas, (width, height) => sizes.push([width, height]));
+  capture.startLive(canvas, (width, height) => { sizes.push([width, height]); canvas.__ictlFrameAt = -1e12; });
+  assert.ok(canvas.__ictlFrameAt >= 0, 'P0B first valid frame stamp survives the geometry callback');
   assert.deepEqual([canvas.width, canvas.height, drawn.length], [100, 200, 1], 'the latest frame shows at once');
   assert.deepEqual(sizes, [[100, 200]]);
   frame();
@@ -594,7 +595,7 @@ test("M2b cancellation during submit Down awaits its Up before finishing", async
       return "";
     }
   });
-  await assert.rejects(adapter.execute({op:"type_text",text:"abc",submit:true}, abort.signal));
+  assert.equal((await adapter.execute({op:"type_text",text:"abc",submit:true}, abort.signal)).failure.delivery, "sent");
   assert.deepEqual(keys, [[66,0],[66,1]]);
   assert.equal(released,true);
   assert.equal(reads,2);
@@ -653,7 +654,7 @@ test("M2b acknowledged paste cancellation retains Sent rather than quarantining 
       return "";
     }
   });
-  await assert.rejects(adapter.execute({op:"type_text",text:"abc",submit:true},abort.signal));
+  assert.equal((await adapter.execute({op:"type_text",text:"abc",submit:true},abort.signal)).failure.delivery, "sent");
   assert.equal(pastes,1);
   assert.equal(reads,1);
   assert.equal((await adapter.execute({op:"press_button",button:"back"},signal(),"en")).kind,"text");
@@ -734,7 +735,7 @@ test("M2b long press cancellation awaits isolated UP before allowing another req
     return "";
   }});
   let ended=false;const first=adapter.execute({op:"long_press",x:50,y:100,seconds:2},abort.signal).finally(()=>ended=true);
-  const rejected=assert.rejects(first);await turn();await turn();
+  const rejected=first.then(r => assert.equal(r.failure.delivery, "sent"));await turn();await turn();
   const next=adapter.execute({op:"press_button",button:"back"},signal(),"en");await turn();
   assert.equal(ended,false);assert.equal(calls.filter(c=>c[0]==="key").length,0);release();
   await rejected;assert.equal((await next).kind,"text");
@@ -761,7 +762,7 @@ test("M2b unknown gesture and release never replay or open the next input",async
     if(failure==="gesture"){
       const r=await adapter.execute({op:"long_press",x:50,y:100,seconds:1},abort.signal,"en");
       assert.equal(r.failure.delivery,"unknown");assert.ok(!JSON.stringify(r).includes("canary"));
-    }else await assert.rejects(adapter.execute({op:"long_press",x:50,y:100,seconds:1},abort.signal));
+    }else { const r = await adapter.execute({op:"long_press",x:50,y:100,seconds:1},abort.signal); assert.equal(r.error.reason, "contact_release_unknown"); }
     if(failure==="up-timeout")assert.equal(releaseSignal.aborted,true);
     assert.equal((await adapter.execute({op:"press_button",button:"home"},signal(),"en")).kind,"error");
     assert.equal(commands.filter(c=>c.startsWith("input swipe")).length,1);
@@ -819,7 +820,8 @@ test('M6a read-only screenshot rendering still respects cancellation after captu
       snapshot: async () => { const frame = await frames.snapshot(); abort.abort(); return frame; },
     } });
     const before = draws.length;
-    await assert.rejects(adapter.execute({ op: 'observe', limit: 0, snapshot_timeout_ms: 0 }, abort.signal, 'en'));
+    const r = await adapter.execute({ op: 'observe', limit: 0, snapshot_timeout_ms: 0 }, abort.signal, 'en');
+    assert.equal(r.kind, 'error');
     assert.equal(draws.length, before, 'cancelled reads must stop before JPEG rendering');
   }
 });
@@ -849,7 +851,7 @@ for (const c of x1Fixture.cancellation) test(`X1 Android/WASM cancellation: ${c.
   }});
   if (c.fault === 'before') abort.abort();
   const request = adapter.execute({ op: 'long_press', x: 50, y: 100, seconds: 1 }, abort.signal, 'en');
-  if (['before', 'cancel', 'duplicate', 'timeout'].includes(c.fault)) await assert.rejects(request);
+  if (c.fault === 'before') await assert.rejects(request);
   else {
     const r = await request;
     assert.equal(r.failure.delivery, c.delivery);
@@ -881,4 +883,28 @@ for (const c of x1Fixture.identity) test(`X1 Android/WASM identity: ${c.name}`, 
   const r = await adapter.execute({ op:'scroll_collect', down:true, max_scrolls:1, limit:50, filter:'', until:'' }, signal(), 'en');
   assert.equal(r.kind === 'error', c.ambiguous, JSON.stringify(r));
   if (!c.ambiguous) assert.equal(r.data.rows.length, c.before.length + c.after.length - c.overlap);
+});
+
+for (const fault of ['before-input', 'release-timeout']) test(`P0B WASM relay retains structured cancellation: ${fault}`, async () => {
+  let socket; const commands = [];
+  const { adapter } = fixture({ executionCore: true, shell: async (c, signal) => {
+    commands.push(c);
+    if (c.startsWith('dumpsys input')) {
+      if (fault === 'before-input') socket.receive(16, 91, null);
+      return viewport();
+    }
+    if (c.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+    if (c.startsWith('input swipe')) socket.receive(16, 91, null);
+    if (c.startsWith('input motionevent UP')) { assert.equal(signal.aborted, false); await new Promise(() => {}); }
+    return '';
+  } });
+  const f = relayFixture((r, signal) => adapter.execute(r, signal, 'en')); socket = f.socket;
+  await f.relay.ready;
+  socket.receive(14, 91, { deviceId: 'android:ABC', request: { op: 'long_press', x: 50, y: 100, seconds: 1 } });
+  await f.relay.chain;
+  const result = socket.sent.find(f => f.requestId === 91).value.result;
+  assert.equal(result.failure?.delivery, fault === 'before-input' ? 'not_sent' : 'unknown');
+  if (fault === 'release-timeout') assert.equal(result.error?.reason, 'contact_release_unknown');
+  else assert.equal(commands.some(c => c.startsWith('input ')), false);
+  f.relay.close();
 });

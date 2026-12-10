@@ -58,7 +58,25 @@ const sdk = {
   },
   getPairRecord: async () => undefined,
   putPairRecord: async () => {},
-  async pairDevice() {
+  async pairDevice({ target }) {
+    fixture.target = target;
+    if (fixture.localLive) {
+      target.session = {
+        get view() { return fixture.liveView ?? null; },
+        startLive(canvas, onSize) {
+          fixture.liveCanvas = canvas;
+          fixture.drawLive = (width, height) => {
+            canvas.width = width; canvas.height = height;
+            canvas.getContext('2d').fillRect(0, 0, width, height);
+            onSize(width, height);
+            canvas.__ictlFrameAt = performance.now();
+          };
+          fixture.drawLive(...fixture.livePixels);
+        },
+        stopLive() {},
+        async retryWda() { fixture.calls.push({ retryWda: true }); return true; },
+      };
+    }
     fixture.pairStarted = true;
     if (fixture.holdPair)
       await new Promise((resolve) => (releasePair = resolve));
@@ -122,6 +140,7 @@ const fetchImpl = async (url, options = {}) => {
     return new Response(bytes, { headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
   }
   if (/\/preview(\?image=0)?$/.test(url)) {
+    if (fixture.liveCanvas) fixture.liveCanvas.__ictlFrameAt = performance.now();
     if (fixture.holdNextPreview) {
       fixture.holdNextPreview = false;
       const stale = document.createElement("canvas");

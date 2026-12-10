@@ -369,7 +369,8 @@ impl AndroidCommands {
     }
 
     /// Answers one `ictl_protocol::Request` (JSON) in `lang` (`zh`/`en`, the gateway's); failures are `{"kind":"error"}` answers, a cancel through
-    /// `signal` rejects. Requests run one after another: one still finishing after a cancel holds the next back
+    /// `signal` rejects before dispatch; after dispatch the executor's structured receipt is preserved.
+    /// Requests run one after another: one still finishing after a cancel holds the next back
     pub fn execute(&self, request: JsValue, signal: JsValue, lang: Option<String>) -> Promise {
         let this = self.clone();
         let lang = lang.as_deref().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
@@ -398,7 +399,6 @@ impl AndroidCommands {
             let timing = executor.take_timing();
             this.view.set(executor.view());
             drop(executor);
-            abort_check(&signal)?;
             let response = json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?);
             // where the time went, for the gateway's log (stage names and milliseconds only)
             if !timing.is_empty() {

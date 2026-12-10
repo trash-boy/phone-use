@@ -297,6 +297,12 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       });
     }, ddi, { announceReady: true });
     // Includes the current status and subsequent maintenance/request health changes.
+    installDeveloperImageRetry(target.session, ddi, async () => {
+      ensureOpen(target);
+      const retrySetup = await target.ios.openSetup();
+      try { return await ensureDeveloperImage(retrySetup, relay, log); }
+      finally { await retrySetup.close(); }
+    }, publish);
     await target.session.onHealth(publish);
     const health = publish(await target.session.status());
     log(health.type === "ready" ? "iOS control ready" : "iOS control degraded", health.message || "");
@@ -309,6 +315,22 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     await closeDeviceRelayTarget(target);
     throw error;
   }
+}
+
+/** Human Retry owns the DDI prerequisite too. Keep the health publisher's DDI object current. */
+export function installDeveloperImageRetry(session, ddi, mount, publish) {
+  const retry = session.retryWda.bind(session);
+  let pending;
+  session.retryWda = () => pending ??= (async () => {
+    if (!ddi.ok) {
+      Object.assign(ddi, await mount());
+      if (!ddi.ok) { publish(await session.status()); throw new Error(ddi.error); }
+      delete ddi.error;
+    }
+    const result = await retry();
+    publish(await session.status());
+    return result;
+  })().finally(() => { pending = null; });
 }
 
 /** The WDA control session (iOS 17–26), once WDA answers. While it doesn't, `progress` tells why (after a restart

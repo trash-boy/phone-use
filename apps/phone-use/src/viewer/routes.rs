@@ -143,11 +143,7 @@ pub(super) async fn route(
                 Err(answered) => return *answered,
             };
             // controlling a task: who, for its log, and which local process (the daemon refuses the task's agent)
-            let caller = if p.starts_with("/api/agent/tasks/") {
-                Caller::of(&conn, pass.who.as_ref()).await
-            } else {
-                Caller::default()
-            };
+            let caller = if caller_needed(p) { Caller::of(&conn, pass.who.as_ref()).await } else { Caller::default() };
             let (code, v) = post(&ctx, &p[5..], &b, head.device.as_deref(), caller).await;
             json_reply(code, &v)
         }
@@ -192,4 +188,9 @@ impl Caller {
         }
         Self { by, pid }
     }
+}
+
+/// Routes whose daemon admission depends on the process behind the HTTP connection.
+pub(super) fn caller_needed(path: &str) -> bool {
+    path.starts_with("/api/agent/tasks/") || matches!(path, "/api/wda-retry" | "/api/reconcile")
 }

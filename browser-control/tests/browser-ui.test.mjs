@@ -143,8 +143,8 @@ async function pausedScreen(t) {
   const page = await pageFor(t, true, { clock: true, reducedMotion: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await connect(page);
-  // Freeze wall time independently of test runner speed. This jump intentionally expires
-  // the initial screenshot; capture/decoding and one input tick establish a fresh baseline.
+  // Freeze wall time independently of runner speed, then capture a current observation.
+  // Connected on-demand observations stay valid; cached/unrefreshed stamps are tested separately.
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
   const stamp = await page.locator('.phone-frame').getAttribute('data-frame-stamp');
   const source = await page.locator('img.phone-screen').getAttribute('src');
@@ -1033,8 +1033,16 @@ test('U1 expired screenshot remains visible, marked stale and cannot authorize a
   const remaining = await page.evaluate(() => Number(document.querySelector('.phone-frame').dataset.frameStamp) + 5000 - performance.now());
   assert.ok(remaining > 0 && remaining <= 5000, 'start with a decoded, fresh screenshot');
   await page.clock.runFor(Math.ceil(remaining) + 20);
+  assert.equal(await page.locator('.phone-frame').getAttribute('data-frame-state'), 'fresh', 'current on-demand observation does not expire');
+  // Identical src updates do not emit load again; only metadata/freshness changes.
+  await image.evaluate(node => { window.sameSourceLoads = 0; node.addEventListener('load', () => window.sameSourceLoads++); });
+  // Explicitly simulate an over-age cached response, not a current observation of a static screen.
+  await page.evaluate(() => { fixture.freezeImage = true; fixture.image.frameAgeMs = 6000; fixture.image.capturedAt = 'unchanged-cached-capture'; });
+  await page.getByRole('button', { name: '刷新屏幕', exact: true }).click();
+  await page.clock.runFor(40);
   await page.locator('.phone-frame[data-frame-state="stale"][data-input-state="stale"]').waitFor();
   await page.locator('.frame-stale').filter({ hasText: '过期' }).waitFor();
+  assert.equal(await page.evaluate(() => window.sameSourceLoads), 0, 'metadata-only refresh must not depend on a second load');
   assert.equal(await image.evaluate(node => node === window.retainedScreen), true);
   assert.equal(await image.getAttribute('src'), source);
   await assertNoHorizontalOverflow(page);
@@ -1237,4 +1245,124 @@ test('U1 continuity: storage contains only UI context and inline takeover keeps 
   await page.getByRole('button',{name:'退出登录',exact:true}).click();
   await page.locator('#access-token').waitFor();
   await page.waitForFunction(() => !Object.keys(sessionStorage).some(k=>k.startsWith('phone-use.ui.v1.')));
+});
+
+
+test('P0B notice changes preserve screen placement and repeated clicks survive cancellation', async t => {
+  const page = await pausedScreen(t);
+  const image = page.locator('img.phone-screen');
+  const original = await image.boundingBox();
+  const point = await screenPoint(page);
+  await page.mouse.move(point.x, point.y); await page.mouse.down();
+  await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+  await page.mouse.up();
+  assert.match(await page.locator('.input-notice').textContent(), /取消/);
+  assert.equal((await image.boundingBox()).y, original.y);
+  for (let i = 0; i < 3; i++) {
+    await page.mouse.click(point.x, point.y);
+    await page.clock.runFor(40);
+    await page.locator('.phone-frame[data-dispatch-state="idle"]').waitFor();
+  }
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 3);
+  await assertNoHorizontalOverflow(page);
+});
+
+for (const command of ['hardware', 'text']) test(`P0B ${command} Unknown blocks all input and preserves failed text draft`, async t => {
+  const page = await pausedScreen(t);
+  await page.evaluate(() => { fixture.commandReply = { kind: 'error', message: 'lost', failure: { delivery: 'unknown', stage: 'reply' } }; });
+  if (command === 'text') {
+    await page.locator('#phone-text').fill('keep this draft');
+    await page.locator('.text-control button').click();
+  } else await page.locator('.hardware-buttons button').first().click();
+  await page.locator('.phone-frame[data-input-state="blocked"][data-dispatch-state="idle"]').waitFor();
+  assert.equal(await page.locator('.hardware-buttons button:enabled').count(), 0);
+  assert.equal(await page.locator('.text-control button').isDisabled(), true);
+  if (command === 'text') assert.equal(await page.locator('#phone-text').inputValue(), 'keep this draft');
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 1);
+});
+
+test('P0B initial WDA failure exposes its reason and Retry on the main stage', async t => {
+  const page = await pausedScreen(t);
+  await page.evaluate(() => {
+    fixture.state.ready = false;
+    fixture.target.session = { async retryWda() { fixture.calls.push({ retryWda: true }); return true; } };
+    fixture.state.health = { capabilities: { entries: { wda: { reason: 'runner signature expired', constraints: { phase: 'failed' } } } } };
+  });
+  await page.clock.runFor(2000);
+  await page.locator('.stage').getByRole('button', { name: '重试 WDA', exact: true }).waitFor();
+  assert.match(await page.locator('.stage').textContent(), /runner signature expired/);
+  await page.locator('.stage').getByRole('button', { name: '重试 WDA', exact: true }).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.retryWda));
+  await assertNoHorizontalOverflow(page);
+});
+
+
+for (const platform of ['ios', 'android']) test(`P0B ${platform} LOCAL_LIVE maps its first frame and rotated frame`, async t => {
+  const page = await pageFor(t, true, { clock: true, reducedMotion: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(platform => {
+    fixture.localLive = true;
+    fixture.liveView = platform === 'ios' ? { width: 390, height: 844 } : null;
+    fixture.livePixels = platform === 'ios' ? [1170, 2532] : [100, 200];
+  }, platform);
+  await connect(page, platform, false);
+  const canvas = page.locator('canvas.phone-screen');
+  await canvas.waitFor();
+  await page.clock.runFor(100);
+  await page.locator('.phone-frame[data-frame-state="fresh"]').waitFor();
+  await page.getByRole('combobox', { name: '手势模式' }).selectOption('tap');
+  const expected = platform === 'ios' ? [390, 844] : [100, 200];
+  assert.equal(await page.locator('svg.touch-overlay').getAttribute('viewBox'), `0 0 ${expected.join(' ')}`);
+  let box = await canvas.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await page.clock.runFor(100);
+  let args = await page.evaluate(() => fixture.calls.find(c => c.url?.endsWith('/command')).body.args);
+  const tolX = Math.ceil(expected[0] / box.width) + 1, tolY = Math.ceil(expected[1] / box.height) + 1;
+  assert.ok(Math.abs(args.x - expected[0] / 2) <= tolX && Math.abs(args.y - expected[1] / 2) <= tolY);
+  await page.evaluate(() => fixture.drawLive(fixture.livePixels[1], fixture.livePixels[0]));
+  await page.clock.runFor(100);
+  assert.equal(await page.locator('svg.touch-overlay').getAttribute('viewBox'), `0 0 ${expected[1]} ${expected[0]}`);
+  if (platform === 'android') {
+    await page.clock.runFor(60_000); // Healthy scrcpy need not encode an unchanged screen.
+    assert.equal(await page.locator('.phone-frame').getAttribute('data-frame-state'), 'fresh');
+  }
+  box = await canvas.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await page.clock.runFor(100);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 2);
+  await assertNoHorizontalOverflow(page);
+});
+
+
+test('P0B an arriving screenshot stays admissible after a delayed image load', async t => {
+  const page = await pageFor(t, true, { clock: true, reducedMotion: true });
+  await page.evaluate(() => {
+    fixture.holdImageLoad = true;
+    fixture.delayedImageLoads = 0;
+    // Keep the DOM decode facts pending even when Chrome decodes this tiny data URL from cache.
+    for (const key of ['complete', 'naturalWidth', 'naturalHeight']) {
+      const descriptor = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, key);
+      Object.defineProperty(HTMLImageElement.prototype, key, { ...descriptor, get() {
+        if (fixture.holdImageLoad && this.matches('img.phone-screen')) return key === 'complete' ? false : 0;
+        return descriptor.get.call(this);
+      } });
+    }
+    document.addEventListener('load', event => {
+      if (fixture.holdImageLoad && event.target.matches?.('img.phone-screen')) {
+        fixture.delayedImageLoads++;
+        event.stopImmediatePropagation();
+      }
+    }, true);
+  });
+  await connect(page, 'ios', false);
+  await page.getByRole('button', { name: '刷新屏幕', exact: true }).click();
+  await page.waitForFunction(() => fixture.delayedImageLoads > 0);
+  await page.clock.runFor(100); // Several input ticks see the timestamp before DOM load is published.
+  assert.equal(await page.locator('.phone-frame').getAttribute('data-frame-state'), 'loading');
+  await page.evaluate(() => {
+    fixture.holdImageLoad = false;
+    document.querySelector('img.phone-screen').dispatchEvent(new Event('load'));
+  });
+  await page.clock.runFor(40);
+  await page.locator('.phone-frame[data-frame-state="fresh"][data-input-state="ready"]').waitFor();
 });

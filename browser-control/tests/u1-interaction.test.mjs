@@ -156,3 +156,11 @@ for (const c of x1Fixture.cancellation) test(`X1 A-side terminal receipt: ${c.na
   assert.equal(m.state.overlays.length, 1); assert.equal(m.state.overlays[0].status, 'unknown');
   assert.equal(m.state.blocked, true);
 });
+
+test('P0B hardware and text receipts share the Unknown review gate', () => {
+  const m = machine();
+  m.step('command_reply', { status: 'not_sent' }); assert.equal(m.state.blocked, false);
+  m.step('command_reply', { status: 'unknown' }); assert.equal(m.state.blocked, true);
+  begin(m); end(m); assert.equal(m.state.queue.length, 0);
+  assert.match(m.state.notice, /核对/);
+});

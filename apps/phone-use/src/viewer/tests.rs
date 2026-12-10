@@ -1024,17 +1024,7 @@ fn reads_from_other_sites_are_refused() {
 fn page_actions_map_to_daemon_requests() {
     assert_eq!(action("wda-retry", &json!({})), None);
     assert_eq!(action("wda-retry", &json!({"generation":-1})), None);
-    assert_eq!(
-        action("wda-retry", &json!({"generation":7})),
-        Some(Request::TaskControl {
-            id: "current".into(),
-            action: "retry_wda".into(),
-            step: Some(7),
-            approve: true,
-            by: None,
-            for_pid: None,
-        })
-    );
+    assert_eq!(action("wda-retry", &json!({"generation":7})), None);
     assert_eq!(action("tap", &json!({"x": 10.0, "y": 20.5})), Some(Request::Tap { x: 10.0, y: 20.5, count: 1 }));
     assert_eq!(
         action("swipe", &json!({"x1": 1, "y1": 2, "x2": 3, "y2": 4, "seconds": 9})),
@@ -1367,4 +1357,47 @@ async fn state_events_stream_lifecycle_and_permissions() {
     })
     .await
     .expect("sampler stops when no subscribers remain");
+}
+
+#[test]
+fn p0b_maintenance_preserves_local_caller_pid() {
+    for name in ["wda-retry", "reconcile"] {
+        let req = maintenance_request(
+            name,
+            &json!({"generation":7}),
+            routes::Caller { by: "local-agent".into(), pid: Some(12345) },
+        )
+        .unwrap();
+        let req = serde_json::to_value(req).unwrap();
+        assert_eq!(req["by"], "local-agent");
+        assert_eq!(req["for_pid"], 12345);
+        assert_eq!(req["step"], 7);
+        assert!(maintenance_request(name, &json!({}), routes::Caller::default()).is_none());
+    }
+}
+#[test]
+fn p0b_touch_failure_keeps_delivery_and_release_reason() {
+    let req = Request::Touch { phase: TouchPhase::Down, x: 1., y: 2. };
+    let response = Response::error("No finger is down")
+        .with_failure(crate::protocol::Delivery::NotSent, crate::protocol::FailureStage::Preflight);
+    let result = action_result(&req, Ok::<_, String>(response));
+    assert_eq!(result["failure"]["delivery"], "not_sent");
+    let mut error = crate::protocol::ExecutionError::new(
+        crate::protocol::ErrorCode::Cancelled,
+        crate::protocol::Delivery::Unknown,
+        crate::protocol::FailureStage::Reply,
+        crate::protocol::TraceContext::default(),
+    );
+    error.reason = Some("contact_release_unknown".into());
+    let result = action_result(&req, Ok::<_, String>(Response::execution_error(error)));
+    assert_eq!(result["failure"]["delivery"], "unknown");
+    assert_eq!(result["error"]["reason"], "contact_release_unknown");
+}
+
+#[test]
+fn p0b_maintenance_routes_resolve_http_caller_identity() {
+    for path in ["/api/wda-retry", "/api/reconcile", "/api/agent/tasks/abc/stop"] {
+        assert!(routes::caller_needed(path), "{path}");
+    }
+    assert!(!routes::caller_needed("/api/tap"));
 }
