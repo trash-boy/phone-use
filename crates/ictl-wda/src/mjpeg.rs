@@ -1,6 +1,19 @@
 //! WDA's MJPEG stream: one bounded frame ([`capture`], then the connection is released) or every frame as it comes
 //! ([`MjpegStream`], the live view).
 use std::io::{Error, ErrorKind, Result};
+use std::{future::Future, pin::Pin};
+
+/// Arrival metadata belongs to the stream, not to a caller's repeated use of a frame.
+pub struct Frame {
+    pub jpeg: Vec<u8>,
+    pub sequence: u64,
+    pub arrived_at: ictl_rt::time::Instant,
+}
+/// Owned by one settle request. Dropping it closes the socket, including on cancellation.
+pub trait FrameStream: Send {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Frame>> + Send + '_>>;
+}
+
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const MAX_HEADER: usize = 16 * 1024;
@@ -33,6 +46,7 @@ pub(crate) async fn capture<S: idevice::ReadWrite + ?Sized>(socket: &mut S) -> R
 /// WDA's MJPEG stream, its frames read one after another (JPEGs, each checked and bounded)
 pub struct MjpegStream<S> {
     input: BufReader<S>,
+    sequence: u64,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> MjpegStream<S> {
@@ -64,7 +78,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MjpegStream<S> {
         if !multipart {
             return Err(invalid_because("not multipart"));
         }
-        Ok(Self { input })
+        Ok(Self { input, sequence: 0 })
     }
 }
 
@@ -98,6 +112,16 @@ impl<S: AsyncRead + Unpin> MjpegStream<S> {
             return Err(invalid_because("not a JPEG"));
         }
         Ok(jpeg)
+    }
+}
+
+impl<S: AsyncRead + Unpin + Send> FrameStream for MjpegStream<S> {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Result<Frame>> + Send + '_>> {
+        Box::pin(async move {
+            let jpeg = self.next_frame().await?;
+            self.sequence += 1;
+            Ok(Frame { jpeg, sequence: self.sequence, arrived_at: ictl_rt::time::Instant::now() })
+        })
     }
 }
 

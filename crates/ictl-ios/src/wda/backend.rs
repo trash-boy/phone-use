@@ -13,13 +13,19 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
     fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
         if self.client.has_cheap_capture() { vec![ictl_execution_core::settle::EvidenceSource::Frame] } else { vec![] }
     }
-    fn probe_cheap_image<'a>(
+    fn stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
+        let mut sources = self.cheap_stability_sources();
+        sources.push(ictl_execution_core::settle::EvidenceSource::Screenshot);
+        sources
+    }
+    fn open_cheap_stream<'a>(
         &'a mut self,
-        cx: &'a ExecutionContext<'_>,
-    ) -> LocalFuture<'a, Result<crate::Bitmap, ExecutionError>> {
+    ) -> LocalFuture<'a, Result<Option<Box<dyn ictl_wda::mjpeg::FrameStream>>, ExecutionError>> {
+        Box::pin(async move { self.client.open_mjpeg().await.map_err(|_| ExecutionError::NoCheapEvidence) })
+    }
+    fn decode_cheap_frame<'a>(&'a mut self, jpeg: &'a [u8]) -> LocalFuture<'a, Result<crate::Bitmap, ExecutionError>> {
         Box::pin(async move {
-            let jpeg = self.client.cheap_frame(cx.remaining()).await.map_err(|_| ExecutionError::NoCheapEvidence)?;
-            let image = self.images.decode_png(&jpeg).await.map_err(error)?;
+            let image = self.images.decode_png(jpeg).await.map_err(error)?;
             self.look.settled_frame = Some((ictl_rt::Instant::now(), image.clone()));
             Ok(image)
         })
@@ -67,24 +73,14 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
         verify_cover: bool,
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, Result<Page, ExecutionError>> {
-        Box::pin(async move {
-            self.core.stopped = None;
-            self.input.bound(cx.remaining());
-            let result = cx
-                .run(async {
-                    self.ensure_unlocked().await.map_err(error)?;
-                    let page = crate::execution::read_wda_page(&mut self.client, &mut self.core, verify_cover).await?;
-                    if let Some(s) = page.tree.screen {
-                        self.screen = Some(s);
-                    }
-                    self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
-                    self.look.seen.saw_tree(&page.tree);
-                    Ok(page)
-                })
-                .await;
-            self.input.unbound();
-            result
-        })
+        Box::pin(self.core_page(verify_cover, false, cx))
+    }
+    fn read_wait_page<'a>(
+        &'a mut self,
+        verify_cover: bool,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<Page, ExecutionError>> {
+        Box::pin(self.core_page(verify_cover, true, cx))
     }
     fn search_input<'a>(
         &'a mut self,
@@ -120,5 +116,35 @@ impl<T: Transport + Clone + 'static> Host for WdaExecutor<T> {
             self.input.unbound();
             result
         })
+    }
+}
+
+impl<T: Transport + Clone + 'static> WdaExecutor<T> {
+    async fn core_page(
+        &mut self,
+        verify_cover: bool,
+        waiting: bool,
+        cx: &ExecutionContext<'_>,
+    ) -> Result<Page, ExecutionError> {
+        self.core.stopped = None;
+        self.input.bound(cx.remaining());
+        let result = cx
+            .run(async {
+                self.ensure_unlocked().await.map_err(error)?;
+                let page = if waiting {
+                    crate::execution::read_wda_wait_page(&mut self.client, &mut self.core, verify_cover).await?
+                } else {
+                    crate::execution::read_wda_page(&mut self.client, &mut self.core, verify_cover).await?
+                };
+                if let Some(s) = page.tree.screen {
+                    self.screen = Some(s);
+                }
+                self.cache = Some((ictl_rt::Instant::now(), page.tree.clone()));
+                self.look.seen.saw_tree(&page.tree);
+                Ok(page)
+            })
+            .await;
+        self.input.unbound();
+        result
     }
 }

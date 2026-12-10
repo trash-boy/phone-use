@@ -148,6 +148,9 @@ impl<T: ictl_wda::http::Transport> ictl_wda::http::Transport for CancellableTran
     async fn health(&self) -> std::io::Result<(u16, Vec<u8>)> {
         self.transport.health().await
     }
+    async fn open_mjpeg(&self) -> std::io::Result<Option<Box<dyn ictl_wda::mjpeg::FrameStream>>> {
+        self.transport.open_mjpeg().await
+    }
     async fn screenshot_jpeg(&self) -> std::io::Result<Option<Vec<u8>>> {
         self.transport.screenshot_jpeg().await
     }

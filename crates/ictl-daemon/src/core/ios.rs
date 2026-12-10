@@ -327,20 +327,21 @@ impl Host for Services<'_> {
             vec![]
         }
     }
-    fn probe_cheap_image<'a>(
+    fn open_cheap_stream<'a>(
         &'a mut self,
-        cx: &'a ExecutionContext<'_>,
-    ) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+    ) -> LocalFuture<'a, Result<Option<Box<dyn ictl_wda::mjpeg::FrameStream>>, ExecutionError>> {
         Box::pin(async move {
             match self.scope.d.route(self.g) {
-                Route::Wda(w) => {
-                    let jpeg = w.cheap_frame(cx.remaining()).await.map_err(|_| ExecutionError::NoCheapEvidence)?;
-                    let image = NativeCodec.decode_png(&jpeg).await.map_err(error)?;
-                    self.g.dev.ios_settled_frame = Some((Instant::now(), jpeg, "WDA"));
-                    Ok(image)
-                }
-                _ => Err(error("No cheap frame decoder")),
+                Route::Wda(w) => w.open_mjpeg().await.map_err(|_| ExecutionError::NoCheapEvidence),
+                _ => Ok(None),
             }
+        })
+    }
+    fn decode_cheap_frame<'a>(&'a mut self, jpeg: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
+        Box::pin(async move {
+            let image = NativeCodec.decode_png(jpeg).await.map_err(error)?;
+            self.g.dev.ios_settled_frame = Some((Instant::now(), jpeg.to_vec(), "WDA"));
+            Ok(image)
         })
     }
     fn stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
@@ -348,9 +349,11 @@ impl Host for Services<'_> {
             && self.g.runner.as_ref().is_some_and(|r| r.alive())
             && !self.g.wda_unreachable_until.is_some_and(|until| Instant::now() < until);
         if wda && self.scope.d.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote {
-            Vec::new()
+            self.cheap_stability_sources()
         } else {
-            vec![ictl_execution_core::settle::EvidenceSource::Screenshot]
+            let mut sources = self.cheap_stability_sources();
+            sources.push(ictl_execution_core::settle::EvidenceSource::Screenshot);
+            sources
         }
     }
 
@@ -397,7 +400,14 @@ impl Host for Services<'_> {
                         Route::Wda(w) => {
                             self.polling = true;
                             w.begin_polling().await.map_err(error)?;
-                            execution::read_wda_page(w, &mut self.core, verify).await?
+                            if matches!(
+                                self.scope.request,
+                                Request::WaitFor { .. } | Request::WaitForDisappearance { .. }
+                            ) {
+                                execution::read_wda_wait_page(w, &mut self.core, verify).await?
+                            } else {
+                                execution::read_wda_page(w, &mut self.core, verify).await?
+                            }
                         }
                         Route::Native => {
                             let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;

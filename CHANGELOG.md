@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Fix iOS core settle wording to distinguish tree from pixel evidence; reuse source foreground/cover evidence to remove redundant wait requests. Keep one request-owned MJPEG stream with distinct arrival sequences for automatic and explicit settle, bounded by cancellation and remaining time; retain the 250 ms evidence window and PNG fallback when no cheap stream is available.
+
 - Recognize usable, compatible CoreDevice DDIs on macOS/iOS 26 before querying cryptexd. Retry DDI preparation failures with 5–60 second backoff without spending WDA crash restarts or disturbing a Ready runner; retain cache invalidation after three mount failures and the three-restart limit for runner crashes.
 
 - Fix P2 log/error/URL redaction: log only stable Apple/service error codes, hide upstream secrets from frontend errors and node session parsing, and strip relay query tokens before dialing. Revoke timed-out Apple login commits and fence WDA publication against disk credential generations.

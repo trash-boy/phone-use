@@ -98,7 +98,7 @@ pub async fn settle<B: DeviceBackend>(
     let mut samples = 0;
     let mut last_source = None;
     while cx.checkpoint().is_ok() {
-        let mut visual = false;
+        let mut pause = Duration::from_millis(100);
         for &source in &sources {
             let probe = cx.child(Duration::from_millis(200));
             let result = probe.run(backend.stability_probe(source, &probe)).await;
@@ -147,12 +147,16 @@ pub async fn settle<B: DeviceBackend>(
             } else {
                 anchor = Some((source, sample));
             }
-            visual = source == EvidenceSource::Screenshot;
+            pause = if source == EvidenceSource::Screenshot {
+                Duration::from_millis(250)
+            } else {
+                backend.stability_poll_interval(source)
+            };
             // A usable cheap source wins; do not read a tree as extra confirmation.
             break;
         }
         // Two consecutive screenshot acquisitions straddle the movement window; no four-PNG polling loop.
-        if let Err(e) = cx.sleep(Duration::from_millis(if visual { 250 } else { 100 })).await {
+        if let Err(e) = cx.sleep(pause).await {
             if e == ExecutionError::Cancelled {
                 return Err(e);
             }

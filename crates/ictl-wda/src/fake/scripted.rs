@@ -126,7 +126,34 @@ fn strip_session(path: &str) -> String {
     path.to_owned()
 }
 
+struct ScriptedFrames {
+    frame: Result<Vec<u8>, ErrorKind>,
+    sequence: u64,
+}
+impl crate::mjpeg::FrameStream for ScriptedFrames {
+    fn next(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<crate::mjpeg::Frame>> + Send + '_>> {
+        Box::pin(async move {
+            ictl_rt::time::sleep(Duration::from_millis(33)).await;
+            let jpeg = self.frame.clone().map_err(|kind| std::io::Error::new(kind, "fake MJPEG failure"))?;
+            self.sequence += 1;
+            Ok(crate::mjpeg::Frame { jpeg, sequence: self.sequence, arrived_at: ictl_rt::time::Instant::now() })
+        })
+    }
+}
+
 impl Transport for ScriptedWda {
+    async fn open_mjpeg(&self) -> std::io::Result<Option<Box<dyn crate::mjpeg::FrameStream>>> {
+        let mut s = self.0.lock().unwrap();
+        let Some(frame) = s.jpeg.clone() else { return Ok(None) };
+        s.jpeg_reads += 1;
+        if let Err(kind) = frame {
+            return Err(std::io::Error::new(kind, "fake MJPEG failure"));
+        }
+        Ok(Some(Box::new(ScriptedFrames { frame, sequence: 0 })))
+    }
+
     fn has_cheap_capture(&self) -> bool {
         self.0.lock().unwrap().jpeg.is_some()
     }

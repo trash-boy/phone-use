@@ -93,8 +93,12 @@ pub trait DeviceBackend {
     ) -> LocalFuture<'a, Result<CapturedImage, ExecutionError>> {
         Box::pin(async { Err(ExecutionError::Backend("Screenshot unavailable".into())) })
     }
-    /// Acquisitions must be cancellable and bounded to 200ms. Experimental screenshot candidates may time out;
-    /// advertising a source does not assert that its device p95 has been measured or met.
+    /// Streams can provide their own cadence; ordinary evidence keeps the bounded poll interval.
+    fn stability_poll_interval(&self, _source: crate::settle::EvidenceSource) -> Duration {
+        Duration::from_millis(100)
+    }
+    /// Acquisitions must be cancellable and bounded to 200ms. Advertising a source does not
+    /// assert that its device p95 has been measured or met.
     fn stability_sources(&self) -> Vec<crate::settle::EvidenceSource> {
         vec![]
     }

@@ -1436,3 +1436,283 @@ async fn p1b_wda_lock_500_rechecks_state_without_second_power_press() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn settle_cached_text_matches_evidence_scope() {
+    for (lang, scope, expected) in [
+        ("en", ictl_protocol::SettleScope::Tree, "The element tree is stable (the picture may still be moving)"),
+        ("zh", ictl_protocol::SettleScope::Tree, "元素树已稳定（画面可能仍在播放或变化）"),
+        ("en", ictl_protocol::SettleScope::Pixels, "The picture has stopped changing"),
+        ("zh", ictl_protocol::SettleScope::Pixels, "画面已停止变化"),
+    ] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        let tree = e.client.tree().await.unwrap();
+        e.core.stopped = Some((
+            ictl_rt::Instant::now(),
+            tree,
+            ictl_protocol::SettleOutcome {
+                status: ictl_protocol::SettleStatus::Stable,
+                scope: Some(scope),
+                reason: None,
+                samples: 2,
+            },
+        ));
+        let r = e.handle_json(json!({"op":"settle", "max_ms":400, "lang":lang})).await;
+        let value = serde_json::to_value(&r).unwrap();
+        assert_eq!(value["outcome"]["settle"], json!({"status":"stable", "scope":scope, "samples":2}));
+        assert_eq!(text(&r), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_http_sequences_do_not_repeat_foreground_or_cover_reads() {
+    for disappeared in [false, true] {
+        let mut sequences = Vec::new();
+        for enabled in [false, true] {
+            let w = wda();
+            let mut e = ready(&w).await;
+            e.set_execution_core_enabled(enabled);
+            // Real /source uses AppiumAUT around its Application, not a bare app root.
+            w.on(
+                "GET",
+                "/source",
+                Reply::value(json!(format!(
+                    "<AppiumAUT>{}</AppiumAUT>",
+                    xml(&[("Button", "Wi-Fi", 50), ("Button", "Bluetooth", 100)])
+                        .replace("<?xml version=\"1.0\" encoding=\"UTF-8\"?>", "")
+                ))),
+            );
+            // Warm geometry, detection point and lock trust, as in the hot-device baseline.
+            run(&mut e, Request::ListElements { filter: String::new(), limit: 50, max_age_ms: 0, keep_locked: false })
+                .await;
+            e.client.begin_polling().await.unwrap();
+            e.client.end_polling().await;
+            let before = w.requests().len();
+            let req = if disappeared {
+                Request::WaitForDisappearance { text: "absent".into(), timeout_ms: 1000, selector: Default::default() }
+            } else {
+                Request::WaitFor { text: "Wi-Fi".into(), timeout_ms: 1000, selector: Default::default() }
+            };
+            let r = run(&mut e, req).await;
+            assert!(matches!(r, Response::Text { .. }), "{r:?}");
+            sequences.push(w.requests()[before..].to_vec());
+        }
+        eprintln!("disappeared={disappeared}: legacy={:?}, core={:?}", sequences[0], sequences[1]);
+        // Disappearance may add at most one lightweight lock request; Complete/nonempty/cover checks remain.
+        assert!(sequences[1].len() <= sequences[0].len() + usize::from(disappeared));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn explicit_settle_prefers_one_mjpeg_connection_over_png() {
+    let w = wda();
+    w.set_jpeg(Some(Ok(base64::engine::general_purpose::STANDARD.decode(png(2, 2)).unwrap())));
+    let mut e = ready(&w).await;
+    e.set_execution_core_enabled(true);
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["scope"], "pixels");
+    assert_eq!(w.count("GET", "/screenshot"), 0);
+    assert_eq!(w.jpeg_reads(), 1, "one MJPEG connection per settle, reading successive frames");
+}
+
+#[derive(Clone)]
+struct TimedMjpeg {
+    wda: ScriptedWda,
+    first_ms: u64,
+    changing: bool,
+    metadata: &'static str,
+    connects: Arc<std::sync::atomic::AtomicUsize>,
+    closed: Arc<std::sync::atomic::AtomicUsize>,
+}
+struct TrackedFrames {
+    inner: ictl_wda::MjpegStream<tokio::io::DuplexStream>,
+    metadata: &'static str,
+    closed: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Drop for TrackedFrames {
+    fn drop(&mut self) {
+        self.closed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl ictl_wda::mjpeg::FrameStream for TrackedFrames {
+    fn next(
+        &mut self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<ictl_wda::mjpeg::Frame>> + Send + '_>> {
+        Box::pin(async move {
+            let mut frame = self.inner.next().await?;
+            if self.metadata == "duplicate" {
+                frame.sequence = 1;
+            }
+            if self.metadata == "old" {
+                frame.arrived_at -= Duration::from_secs(10);
+            }
+            Ok(frame)
+        })
+    }
+}
+impl Transport for TimedMjpeg {
+    fn has_cheap_capture(&self) -> bool {
+        true
+    }
+    async fn open_mjpeg(&self) -> std::io::Result<Option<Box<dyn ictl_wda::mjpeg::FrameStream>>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        self.connects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (client, mut server) = tokio::io::duplex(65536);
+        let first_ms = self.first_ms;
+        let changing = self.changing;
+        tokio::spawn(async move {
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(server.read_u8().await.unwrap());
+            }
+            server
+                .write_all(b"HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(first_ms)).await;
+            for i in 0..100u8 {
+                let shade = if changing { i.wrapping_mul(30) } else { 40 };
+                let image = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                    2,
+                    2,
+                    image::Rgb([shade, shade, shade]),
+                ));
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                image.write_to(&mut bytes, image::ImageFormat::Jpeg).unwrap();
+                let bytes = bytes.into_inner();
+                let header = format!("\r\n--frame\r\nContent-Length: {}\r\n\r\n", bytes.len());
+                if server.write_all(header.as_bytes()).await.is_err() || server.write_all(&bytes).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+        let inner = ictl_wda::MjpegStream::open(client).await?;
+        Ok(Some(Box::new(TrackedFrames { inner, metadata: self.metadata, closed: self.closed.clone() })))
+    }
+    async fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        self.wda.send(method, path, body, timeout).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mjpeg_settle_uses_one_stream_and_real_arrival_window() {
+    use std::sync::atomic::Ordering::SeqCst;
+    // 180+250 > 400: retain the evidence window and deadline, never invent an early capture.
+    for (first_ms, max_ms, automatic, changing, expected) in [
+        (180, 400, true, false, "unverified"),
+        (66, 400, true, false, "stable"),
+        (66, 400, true, true, "unverified"),
+        (180, 500, false, false, "stable"),
+        (180, 400, false, false, "timed_out"),
+        (180, 500, false, true, "timed_out"),
+    ] {
+        let transport = TimedMjpeg {
+            wda: wda(),
+            first_ms,
+            changing,
+            metadata: "fresh",
+            connects: Arc::default(),
+            closed: Arc::default(),
+        };
+        let mut e =
+            WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+        assert!(e.prepare().await);
+        e.set_execution_core_enabled(true);
+        let start = ictl_rt::Instant::now();
+        let r = run(&mut e, Request::Settle { max_ms, automatic }).await;
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["outcome"]["settle"]["status"], expected, "{v}");
+        assert_eq!(v["outcome"]["settle"]["scope"], "pixels", "{v}");
+        assert!(v["outcome"]["settle"]["samples"].as_u64().unwrap() >= 2, "{v}");
+        assert!(start.elapsed() <= Duration::from_millis(max_ms));
+        assert_eq!(transport.connects.load(SeqCst), 1);
+        assert_eq!(transport.closed.load(SeqCst), 1, "settle must drop its stream on every result");
+        assert_eq!(transport.wda.count("GET", "/screenshot"), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mjpeg_settle_cancellation_closes_stream_without_reconnect() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let transport = TimedMjpeg {
+        wda: wda(),
+        first_ms: 180,
+        changing: false,
+        metadata: "fresh",
+        connects: Arc::default(),
+        closed: Arc::default(),
+    };
+    let mut e =
+        WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await);
+    e.set_execution_core_enabled(true);
+    let abort = crate::Abort::new();
+    let signal = abort.clone();
+    let (r, ()) = tokio::join!(
+        e.handle_with_abort(Request::Settle { max_ms: 400, automatic: true }, crate::Meta::default(), abort),
+        async move {
+            tokio::time::sleep(Duration::from_millis(190)).await;
+            signal.cancel();
+        }
+    );
+    assert!(matches!(r, Response::Error { .. }), "{r:?}");
+    assert_eq!(transport.connects.load(SeqCst), 1);
+    assert_eq!(transport.closed.load(SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_absence_keeps_complete_nonempty_and_cover_evidence() {
+    for source in [
+        String::new(),
+        xml(&[("Button", "other", 50)]).replace("</XCUIElementTypeApplication>", ""),
+        xml(&[("Other", "lockscreen-date-view", 50)]).replace("name=\"Settings\"", "name=\"SpringBoard\""),
+        xml(&[("Button", "flashlight-orb-button", 50)])
+            .replace("fixture-id:flashlight-orb-button", "flashlight-orb-button"),
+    ] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        e.set_execution_core_enabled(true);
+        w.on("GET", "/source", Reply::value(json!(source)));
+        let r = run(
+            &mut e,
+            Request::WaitForDisappearance { text: "absent".into(), timeout_ms: 400, selector: Default::default() },
+        )
+        .await;
+        assert!(matches!(r, Response::Error { .. }), "absence needs Complete/nonempty/no cover: {r:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mjpeg_settle_rejects_pre_action_frames_and_repeated_collection_sequence() {
+    for metadata in ["old", "duplicate"] {
+        let transport = TimedMjpeg {
+            wda: wda(),
+            first_ms: 33,
+            changing: false,
+            metadata,
+            connects: Arc::default(),
+            closed: Arc::default(),
+        };
+        let mut e =
+            WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
+        assert!(e.prepare().await);
+        e.set_execution_core_enabled(true);
+        let r = run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await;
+        let v = serde_json::to_value(r).unwrap();
+        assert_eq!(v["outcome"]["settle"]["status"], "unverified", "{v}");
+        if metadata == "old" {
+            assert_eq!(v["outcome"]["settle"]["samples"], 0);
+        }
+        assert_eq!(transport.connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(transport.closed.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}

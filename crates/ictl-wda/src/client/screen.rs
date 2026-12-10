@@ -259,6 +259,11 @@ impl<T: Transport> WdaClient<T> {
         Self::decode_screenshot(self.get("/screenshot").await?)
     }
 
+    /// Caller owns the stream for exactly one settle and bounds opening/reads with its context.
+    pub async fn open_mjpeg(&self) -> Result<Option<Box<dyn crate::mjpeg::FrameStream>>> {
+        self.transport.open_mjpeg().await.map_err(|e| WdaError::Unavailable(format!("MJPEG stream failed: {e}").into()))
+    }
+
     pub fn has_cheap_capture(&self) -> bool {
         self.transport.has_cheap_capture()
     }

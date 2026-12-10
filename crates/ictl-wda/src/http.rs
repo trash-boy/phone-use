@@ -122,6 +122,11 @@ pub trait Transport: Send + Sync {
         async { Ok(None) }
     }
 
+    /// A request-owned continuous stream; never shared with screenshots or a later action.
+    fn open_mjpeg(&self) -> impl Future<Output = std::io::Result<Option<Box<dyn crate::mjpeg::FrameStream>>>> + Send {
+        async { Ok(None) }
+    }
+
     /// Read-only liveness probe. Device transports reserve a separate connection
     /// and give the response its own budget after connecting.
     fn health(&self) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send {
@@ -204,6 +209,10 @@ fn after_sent(e: std::io::Error) -> std::io::Error {
 }
 
 impl Transport for DeviceTransport {
+    async fn open_mjpeg(&self) -> std::io::Result<Option<Box<dyn crate::mjpeg::FrameStream>>> {
+        Ok(Some(Box::new(self.mjpeg_stream().await?)))
+    }
+
     fn has_cheap_capture(&self) -> bool {
         true
     }
@@ -743,6 +752,33 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_mjpeg_stream_retains_one_connection_and_arrival_sequences() {
+        let (transport, provider, mut peers) = transport(1);
+        let mut peer = peers.remove(0);
+        let server = tokio::spawn(async move {
+            request(&mut peer).await;
+            peer.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            for _ in 0..2 {
+                peer.write_all(b"\r\n--frame\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9").await.unwrap();
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+            let mut byte = [0];
+            assert_eq!(peer.read(&mut byte).await.unwrap(), 0, "request completion closes the stream");
+        });
+        let mut stream = transport.open_mjpeg().await.unwrap().unwrap();
+        let a = stream.next().await.unwrap();
+        let b = stream.next().await.unwrap();
+        assert_eq!((a.sequence, b.sequence), (1, 2));
+        assert_eq!(b.arrived_at.duration_since(a.arrived_at), Duration::from_millis(33));
+        assert_eq!(provider.connects.load(Ordering::SeqCst), 1);
+        drop(stream);
+        server.await.unwrap();
     }
 
     #[tokio::test]
