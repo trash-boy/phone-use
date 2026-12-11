@@ -30,6 +30,7 @@ mod envfile;
 mod guide;
 mod instance_cmd;
 mod mcp_bridge;
+mod node;
 mod phone_logs;
 mod procgroup;
 mod remote;
@@ -97,6 +98,17 @@ enum Command {
     },
     #[command(about = ictl_l10n::tr!("打印把 MCP 注册到 Claude Code 的命令", "Print the command that registers the MCP server with Claude Code"))]
     McpConfig,
+    #[command(about = ictl_l10n::tr!("把守护进程当前控制的设备连接到网关", "Connect the daemon's currently controlled device to a gateway"))]
+    Node {
+        /// Gateway URL (HTTPS, or HTTP on loopback)
+        #[arg(long, value_name = "URL")]
+        gateway: String,
+        /// One of the gateway's ALLOWED_ORIGINS (defaults to the gateway's origin)
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long, help = ictl_l10n::tr!("允许网关调用应用安装/卸载、Web Inspector、应用日志及崩溃报告工具", "Allow gateway app install/uninstall, Web Inspector, app logs and crash reports"))]
+        allow_dev_tools: bool,
+    },
     #[command(about = ictl_l10n::tr!("守护进程和设备状态、最近的日志", "Daemon and device state, recent log"))]
     Status {
         #[arg(long, help = ictl_l10n::tr!("所有实例，各一行", "Every instance, one line each"))]
@@ -470,6 +482,7 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
             | Command::Update { .. }
             | Command::McpConfig
             | Command::Mcp { .. }
+            | Command::Node { .. }
             | Command::Status { .. }
             | Command::Instance { action: instance_cmd::InstanceAction::Check { .. } }
             | Command::Completions { .. },
@@ -502,6 +515,9 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Mcp { url: None, task_token_file, .. } => {
             let token = task_token_file.as_deref().map(read_task_token).transpose()?;
             ictl_mcp::serve_stdio(cli.socket, Some(ictl_daemon::maintenance::shared), token).await
+        }
+        Command::Node { gateway, origin, allow_dev_tools } => {
+            node::run(&cli.socket, &gateway, origin.as_deref(), allow_dev_tools).await
         }
         Command::McpConfig => {
             println!("{}", mcp_config(&cli.socket, named.as_deref())?);

@@ -43,6 +43,9 @@ fn run(root: &Path, args: &[&str], language: &str) -> Output {
 
 fn check_shell_candidates(shell: &str, script: &Path) {
     for (line, expected, present) in [
+        ("phone-use node --", "--gateway", true),
+        ("phone-use node --", "--origin", true),
+        ("phone-use node --", "--allow-dev-tools", true),
         ("phone-use setup --rec", "--reconfigure", true),
         ("phone-use update po", "policy", true),
         ("phone-use update --", "--yes", true),

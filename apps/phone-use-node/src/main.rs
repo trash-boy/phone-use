@@ -18,7 +18,7 @@ struct Args {
     #[arg(long, env = "PHONE_USE_GATEWAY")]
     gateway: String,
     /// The gateway's access token (its CONTROL_ACCESS_TOKEN)
-    #[arg(long, env = "PHONE_USE_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "CONTROL_ACCESS_TOKEN", hide_env_values = true, default_value = "")]
     token: String,
     /// One of the gateway's ALLOWED_ORIGINS, when it isn't the gateway's own URL
     #[arg(long)]
@@ -50,7 +50,12 @@ impl DeviceTask {
 }
 
 async fn run() -> Result<()> {
-    let args = Args::parse();
+    // Keep the original environment name as a compatibility fallback.
+    let mut args = Args::parse();
+    if args.token.is_empty() {
+        args.token = std::env::var("PHONE_USE_TOKEN").unwrap_or_default();
+    }
+    anyhow::ensure!(!args.token.is_empty(), "Set CONTROL_ACCESS_TOKEN (or --token)");
     let node = Node::new(&args.gateway, &args.token, args.origin.as_deref())?;
     let adb = AdbServer::at("127.0.0.1", args.adb_port);
     let mut running: HashMap<String, DeviceTask> = HashMap::new();

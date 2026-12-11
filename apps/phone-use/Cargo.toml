@@ -10,6 +10,7 @@ homepage.workspace = true
 description = "phone-use 命令行入口"
 
 [dependencies]
+phone-use-node = { path = "../phone-use-node" }
 ictl-l10n.workspace = true
 ictl-daemon.workspace = true
 ictl-device.workspace = true
@@ -82,3 +83,7 @@ assets = [
   ["../../README.zh-CN.md", "usr/share/doc/phone-use/", "644"],
   ["../../THIRD_PARTY.md", "usr/share/doc/phone-use/", "644"],
 ]
+
+[dev-dependencies]
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }

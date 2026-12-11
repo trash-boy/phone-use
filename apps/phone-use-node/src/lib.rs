@@ -19,13 +19,21 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use ictl_protocol::relay::{CANCEL, ERROR, EVENT, Frame, HELLO, PING, PONG, REQUEST, RESULT};
 
-/// A device a node serves: who it is, and the answer to each request
-pub trait Device {
+/// A backend for one relay session. Futures need not be `Send` and run on the caller's executor.
+///
+/// A cancelled `handle` future is dropped, then `cancel` runs. Backends with asynchronous input
+/// cleanup may return a cancellation handle from `prepare_cancellation`: the relay signals it and
+/// drives the request to completion before releasing the device, keeping heartbeats live.
+pub trait RelayBackend {
     /// The identity in `POST /api/sessions` and in the hello: `platform`, `serialNumber`, `vendorId`,
     /// `productId`, `productName`
     fn identity(&self) -> Value;
     /// The answer to one request (a request frame's `request`: JSON tagged by `op`)
     fn handle(&mut self, request: Value) -> impl Future<Output = Response>;
+    /// Called after a cancelled request future has been dropped (and when a session ends).
+    /// Backends that own their connection in `handle` can rely on future drop to close it.
+    fn cancel(&mut self) {}
+
     /// Core inputs must quiesce before another request or relay session can own the device.
     fn prepare_cancellation(&mut self) -> Option<ictl_adb::execution_core::context::CancelHandle> {
         None
@@ -36,6 +44,9 @@ pub trait Device {
         String::new()
     }
 }
+
+/// Backwards-compatible name for the Android-direct node's original backend API.
+pub use RelayBackend as Device;
 
 /// adb doesn't say which USB device a serial is, and the gateway only checks these aren't zero: Google's vendor id
 /// and the product id of its ADB interface
@@ -60,7 +71,7 @@ impl<S: ictl_adb::Shell, I: ictl_adb::Images> AndroidDevice<S, I> {
     }
 }
 
-impl<S: ictl_adb::Shell, I: ictl_adb::Images> Device for AndroidDevice<S, I> {
+impl<S: ictl_adb::Shell, I: ictl_adb::Images> RelayBackend for AndroidDevice<S, I> {
     fn identity(&self) -> Value {
         let mut identity = json!({
             "platform": "android",
@@ -106,6 +117,7 @@ pub struct Node {
     token: String,
     origin: String,
     http: reqwest::Client,
+    secure: bool,
 }
 
 /// A session the gateway created for a device
@@ -132,8 +144,14 @@ impl Created {
             relay_url: field("relayUrl")?,
         })
     }
-    fn relay_request(&self) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
+    fn relay_request(&self, secure: bool) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
         let mut url = reqwest::Url::parse(&self.relay_url).context("invalid relay URL")?;
+        if secure && (!url.has_host() || !(url.scheme() == "wss" || (url.scheme() == "ws" && loopback(&url)))) {
+            bail!("the relay must use WSS unless its host is loopback");
+        }
+        if secure && (!url.username().is_empty() || url.password().is_some()) {
+            bail!("the relay URL must not contain credentials");
+        }
         let pairs: Vec<(String, String)> = url
             .query_pairs()
             .filter(|(key, _)| !key.eq_ignore_ascii_case("token") && !key.eq_ignore_ascii_case("approvalToken"))
@@ -147,21 +165,46 @@ impl Created {
     }
 }
 
+fn loopback(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback())
+}
+
 impl Node {
     /// `gateway`: its base URL (`https://host`); `origin`: one of its `ALLOWED_ORIGINS`, by default the
     /// gateway's own
     pub fn new(gateway: &str, token: &str, origin: Option<&str>) -> Result<Self> {
+        Self::build(gateway, token, origin, false)
+    }
+
+    /// A credential-bearing daemon bridge: require HTTPS/WSS except on loopback, refuse URL
+    /// credentials and redirects, and don't send requests through environment proxies.
+    /// `new` retains the Android-direct node's existing transport configuration.
+    pub fn new_secure(gateway: &str, token: &str, origin: Option<&str>) -> Result<Self> {
+        Self::build(gateway, token, origin, true)
+    }
+
+    fn build(gateway: &str, token: &str, origin: Option<&str>, secure: bool) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut base = reqwest::Url::parse(gateway).with_context(|| format!("invalid gateway URL {gateway}"))?;
-        if !["http", "https"].contains(&base.scheme()) {
-            bail!("the gateway URL must be http(s): {gateway}");
+        if !["http", "https"].contains(&base.scheme()) || !base.has_host() {
+            bail!("the gateway URL must be http(s)");
+        }
+        if secure && base.scheme() != "https" && !loopback(&base) {
+            bail!("the gateway must use HTTPS unless its host is loopback");
+        }
+        if secure && (!base.username().is_empty() || base.password().is_some()) {
+            bail!("the gateway URL must not contain credentials");
         }
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
         let origin = origin.map_or_else(|| base.origin().ascii_serialization(), str::to_owned);
-        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
-        Ok(Self { base, token: token.to_owned(), origin, http })
+        let mut http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
+        if secure {
+            http = http.no_proxy().redirect(reqwest::redirect::Policy::none());
+        }
+        Ok(Self { base, token: token.to_owned(), origin, http: http.build()?, secure })
     }
 
     async fn create(&self, identity: &Value) -> Result<Created> {
@@ -185,12 +228,25 @@ impl Node {
     }
 
     /// One session for `device`, until the gateway or the device ends it (an error) or `stop` resolves (`Ok`)
-    pub async fn serve<D: Device>(&self, device: &mut D, stop: impl Future<Output = ()>) -> Result<()> {
+    pub async fn serve<D: RelayBackend>(&self, device: &mut D, stop: impl Future<Output = ()>) -> Result<()> {
         let identity = device.identity();
         tokio::pin!(stop);
-        let created = tokio::select! {r=self.create(&identity)=>r?,_= &mut stop=>return Ok(())};
+        let created = {
+            let creating = self.create(&identity);
+            tokio::pin!(creating);
+            tokio::select! {
+            r = &mut creating => r?,
+            _ = &mut stop => {
+                // A POST already sent may have created a session. Read its reply so it can be
+                // deleted even if selection changes while registration is in flight.
+                if let Ok(created) = creating.await { self.close(&created).await; }
+                return Ok(());
+            }
+            }
+        };
         eprintln!("phone-use-node: {} → session {}", created.device_id, created.id);
         let served = self.relay(device, identity, &created, &mut stop).await;
+        device.cancel();
         {
             // the gateway keeps a session without its device for minutes, refusing the next one: end it now
             self.close(&created).await;
@@ -208,14 +264,14 @@ impl Node {
         }
     }
 
-    async fn relay<D: Device>(
+    async fn relay<D: RelayBackend>(
         &self,
         device: &mut D,
         identity: Value,
         created: &Created,
         stop: impl Future<Output = ()>,
     ) -> Result<()> {
-        let mut request = created.relay_request()?;
+        let mut request = created.relay_request(self.secure)?;
         request.headers_mut().insert("authorization", format!("Bearer {}", created.token).parse()?);
         request.headers_mut().insert("origin", self.origin.parse()?);
         tokio::pin!(stop);
@@ -238,7 +294,7 @@ impl Node {
         mut stream: R,
     ) -> Result<()>
     where
-        D: Device,
+        D: RelayBackend,
         S: futures_util::Sink<Message> + Unpin,
         S::Error: std::error::Error + Send + Sync + 'static,
         R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -316,7 +372,10 @@ impl Node {
                     }
                 }
             };
-            let Some(response) = response else { continue };
+            let Some(response) = response else {
+                device.cancel();
+                continue;
+            };
             let mut response = serde_json::to_value(&response)?;
             let timing = device.take_timing();
             if !timing.is_empty() {
@@ -397,6 +456,24 @@ mod p2_tests {
         }
     }
     #[test]
+    fn daemon_bridge_refuses_insecure_relay_without_changing_android_direct_transport() {
+        assert!(Node::new("http://gateway.example", "secret", None).is_ok());
+        assert!(Node::new_secure("http://gateway.example", "secret", None).is_err());
+        let mut created = Created {
+            id: "s".into(),
+            device_id: "d".into(),
+            token: "SECRET".into(),
+            relay_url: "ws://gateway.example/relay/s".into(),
+        };
+        assert!(created.relay_request(false).is_ok());
+        assert!(created.relay_request(true).is_err());
+        for url in ["wss://gateway.example/relay/s", "ws://[::1]/relay/s"] {
+            created.relay_url = url.into();
+            assert!(created.relay_request(true).is_ok());
+        }
+    }
+
+    #[test]
     fn p2_relay_dial_url_never_contains_query_token() {
         let created = Created {
             id: "s".into(),
@@ -404,7 +481,7 @@ mod p2_tests {
             token: "SECRET".into(),
             relay_url: "ws://localhost/relay/s?token=SECRET&role=device".into(),
         };
-        let request = created.relay_request().unwrap();
+        let request = created.relay_request(true).unwrap();
         assert!(!request.uri().to_string().contains("SECRET"));
         assert!(request.uri().to_string().contains("role=device"));
     }
