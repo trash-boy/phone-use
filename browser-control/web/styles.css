@@ -585,3 +585,13 @@ a.button { color: inherit; text-decoration: none; }
 /* Reorders are immediate: no delayed callback can block or mutate a later card state. */
 .fleet-card, .step-list li, .mcp-item { transition-property: color, background-color, border-color; }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
+
+/* Host agent tasks use the console's conversation, composer and confirmation controls. */
+.local-tasks .composer-bar { flex-wrap: wrap; padding: 4px 12px; }
+.local-tasks .composer .composer-bar { padding: 0; }
+.local-tasks .composer > .operation-card { overflow: auto; max-height: 180px; flex-shrink: 1; }
+.local-tasks .checkbox-row { display: flex; align-items: center; gap: 6px; padding: 4px 12px; font-size: .75rem; overflow-wrap: anywhere; }
+.local-tasks .chat-message { max-width: 100%; overflow-wrap: anywhere; }
+.local-tasks .step-list li { grid-template-columns: minmax(0, 1fr); }
+.local-tasks .ai-notice { white-space: normal; }
+.local-tasks > .ai-notice { padding: 4px 16px; }

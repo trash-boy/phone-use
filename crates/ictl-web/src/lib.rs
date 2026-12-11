@@ -53,3 +53,6 @@ mod mount;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod viewer_panels;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod local_tasks;

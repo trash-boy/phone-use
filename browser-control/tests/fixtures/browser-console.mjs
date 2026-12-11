@@ -103,13 +103,69 @@ function recordTask() {
       text: task.error || task.message || (task.state === 'stopped' ? '任务已停止' : task.state), taskId: task.id, task});
   }
 }
+// Local agent fixture deliberately uses a different model and routes from gateway tasks.
+fixture.localRecords = window.fixtureLocalTasks || [];
+fixture.localLogs = {};
+fixture.localStreams = new Map();
+fixture.emitLocal = (id, event, data) => {
+  const task = fixture.localRecords.find(t => t.id === id);
+  if (event === 'state') task.state = data.state;
+  if (event === 'confirm' && task.state !== 'takeover') task.state = 'waiting';
+  if (event === 'done') task.state = data.ok ? 'completed' : data.stopped ? 'cancelled' : 'failed';
+  (fixture.localLogs[id] ||= []).push({ event, data });
+  for (const controller of fixture.localStreams.get(id) || []) {
+    controller.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+    if (event === 'done') controller.close();
+  }
+  if (event === 'done') fixture.localStreams.delete(id);
+};
 const fetchImpl = async (url, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : null;
-  fixture.calls.push({ url, method: options.method, body, headers: options.headers });
+  fixture.calls.push({ url, method: options.method, body, headers: options.headers, credentials: options.credentials, redirect: options.redirect });
   const reply = (data) =>
     new Response(JSON.stringify(data), {
       headers: { "Content-Type": "application/json" },
     });
+  if (url === '/api/daemon') return reply(fixture.localDaemon || {control:{phase:'ActorOwned',generation:7,inFlight:0,contactHeld:false}});
+  if (url === '/api/agent/backends') return reply({backends:[{id:'claude',name:'Claude Code',available:true},{id:'codex',name:'Codex',available:true},{id:'future',name:'Future agent',available:true}]});
+  if (url === '/api/agent/tasks') {
+    if (options.method === 'POST') {
+      const task = {id:`local-${fixture.localRecords.length + 1}`,title:body.prompt,owner:body.agent,apps:body.apps,udid:fixture.state.deviceId,state:'running',started:Date.now()};
+      fixture.localRecords.push(task);
+      return reply({ok:true,id:task.id});
+    }
+    return reply({tasks:fixture.localRecords});
+  }
+  if (/^\/api\/agent\/tasks\/[^/]+\/events$/.test(url)) {
+    const id = url.split('/')[4];
+    const task = fixture.localRecords.find(t => t.id === id);
+    let controller;
+    const body = new ReadableStream({start(c) {
+      controller = c;
+      c.enqueue(new TextEncoder().encode(`event: task\ndata: ${JSON.stringify(task)}\n\n`));
+      for (const {event,data} of fixture.localLogs[id] || []) c.enqueue(new TextEncoder().encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      if (['running','paused','waiting','takeover'].includes(task.state)) {
+        if (!fixture.localStreams.has(id)) fixture.localStreams.set(id,new Set());
+        fixture.localStreams.get(id).add(c);
+      } else c.close();
+    }});
+    options.signal?.addEventListener('abort', () => { fixture.localStreams.get(id)?.delete(controller); try { controller.error(new DOMException('Aborted','AbortError')); } catch {} }, {once:true});
+    return new Response(body,{headers:{'Content-Type':'text/event-stream'}});
+  }
+  if (url.startsWith('/api/agent/tasks/')) {
+    if (fixture.rejectLocalControl) return new Response(JSON.stringify({message:'Fixture process fence refused'}),{status:409});
+    const [, , , , id, action] = url.split('/');
+    const task = fixture.localRecords.find(t => t.id === id);
+    if (action === 'stop') fixture.emitLocal(id,'done',{ok:false,stopped:true,summary:'Stopped by fixture'});
+    else if (action !== 'confirm') fixture.emitLocal(id,'state',{state:({pause:'paused',resume:'running',takeover:'takeover',handback:'running'})[action]});
+    else fixture.emitLocal(id,'step',{id:body.step,status:body.approve?'ok':'rejected'});
+    return reply({ok:true});
+  }
+  if (url === '/api/reconcile') {
+    if (body.generation !== fixture.localDaemon?.control.generation) return new Response(JSON.stringify({message:'generation mismatch'}),{status:409});
+    fixture.localDaemon.control.phase='HumanOwned';
+    return reply({ok:true});
+  }
   if (url.startsWith('/api/updates')) {
     if (options.method === 'POST') fixture.updateChecks = (fixture.updateChecks || 0) + 1;
     return reply({publisher:'fixture', running_version:'0.5.0', installed_version:'0.5.0', daemon_version:'0.5.0',

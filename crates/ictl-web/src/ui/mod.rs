@@ -20,6 +20,7 @@ mod device;
 mod fleet;
 mod icons;
 mod local_panels;
+mod local_tasks;
 mod login;
 mod mcp;
 mod progress;
@@ -238,7 +239,11 @@ fn Workspace(c: Console) -> impl IntoView {
                     </nav>
                     <div class="tab-panel" role="tabpanel" id="panel-task" aria-labelledby="tab-task"
                         hidden=move || c.tab.get() != Tab::Task>
-                        <chat::ChatPanel c />
+                        <Show when=move || d.viewer_attached() fallback=move || view! { <chat::ChatPanel c /> }>
+                            <For each=move || d.info.with(|i| vec![(i.session_id.clone(), i.device_id.clone())])
+                                key=|identity| identity.clone()
+                                children=move |_| view! { <local_tasks::LocalTasks c /> } />
+                        </Show>
                     </div>
                     <div class="tab-panel" role="tabpanel" id="panel-mcp" aria-labelledby="tab-mcp"
                         hidden=move || c.tab.get() != Tab::Mcp>

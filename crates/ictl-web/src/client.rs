@@ -513,6 +513,49 @@ impl BrowserClient {
             Ok(value)
         })
     }
+    /// Host agent API: same-origin cookie only, with the attachment's device fence.
+    pub(crate) fn viewer_task(&self, route: &str, body: Option<JsValue>) -> Promise {
+        let pending = self.viewer_task_fetch(route, body, JsValue::UNDEFINED);
+        future_to_promise(async move {
+            let response = resolved(pending?).await?;
+            let value = invoke(&response, "json", &[]).await?;
+            if !truth(&get(&response, "ok")) || get(&value, "ok") == JsValue::FALSE {
+                return Err(error(text(&value, "message")));
+            }
+            Ok(value)
+        })
+    }
+    pub(crate) fn viewer_task_fetch(&self, route: &str, body: Option<JsValue>, signal: JsValue) -> PendingFetch {
+        let session = get(&self.snapshot(), "session");
+        if !embedded()
+            || !truth(&get(&session, "localAttached"))
+            || text(&session, "deviceId").is_empty()
+            || !crate::local_tasks::route_allowed(route, body.is_some())
+        {
+            return Err(error("Local task API unavailable"));
+        }
+        if body.is_some() && get(&session, "canOperate") == JsValue::FALSE {
+            return Err(error("只读登录：只能查看本机任务"));
+        }
+        let headers = obj(&[("X-Ictl-Device", get(&session, "deviceId"))]);
+        let options = obj(&[
+            ("method", if body.is_some() { "POST" } else { "GET" }.into()),
+            ("credentials", "same-origin".into()),
+            ("cache", "no-store".into()),
+            ("redirect", "error".into()),
+            ("headers", headers.clone()),
+        ]);
+        if let Some(body) = body {
+            set(&headers, "Content-Type", &"application/json".into());
+            set(&options, "body", &js_sys::JSON::stringify(&body)?.into());
+        }
+        if !signal.is_undefined() {
+            set(&options, "signal", &signal);
+        } else if let Ok(timeout) = call(&get(&global(), "AbortSignal"), "timeout", &[9000.into()]) {
+            set(&options, "signal", &timeout);
+        }
+        apply(&self.fetch_impl(), &global(), &[format!("/api/{route}").into(), options])
+    }
     /// The page's own control session for the connected phone (iOS: `IosSession`, which can show the live
     /// screen locally), or `null`
     #[wasm_bindgen(js_name=localSession)]

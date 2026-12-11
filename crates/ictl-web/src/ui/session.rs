@@ -216,6 +216,7 @@ pub struct DeviceSession {
     /// `view.session`, memoised so reads borrow instead of cloning every poll.
     pub session: Memo<Value>,
     pub task: Memo<Value>,
+    pub local_task_guard: RwSignal<bool>,
     pub platform: Memo<Option<Platform>>,
     pub state: Memo<LinkState>,
     pub info: Memo<DeviceInfo>,
@@ -342,6 +343,7 @@ impl DeviceSession {
             actions: StoredValue::new_local(actions),
             view,
             session,
+            local_task_guard: RwSignal::new(false),
             task: Memo::new(move |_| session.with(|s| s["task"].clone())),
             platform,
             state,
@@ -489,6 +491,7 @@ impl DeviceSession {
         self.ready()
             && self.session.with(|s| s["canOperate"] != false)
             && !self.task_running()
+            && !self.local_task_guard.get()
             && self.session.with(|s| {
                 s["mcpActivity"]["control"]["phase"]
                     .as_str()

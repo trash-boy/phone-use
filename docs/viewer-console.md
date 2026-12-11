@@ -96,7 +96,8 @@ The console entry points and flows are:
 | Fleet | `/console/` | view and above; lists the daemon attachment and provides its “open device” link |
 | Local session / live screen | `/console/session/:id` | view and above; viewer video → MJPEG → screenshot polling, without WebUSB or a capability token |
 | Command / tap / type | Same session workbench | operate and above; uses `/console/api/sessions/:id/command` and the daemon allowlist |
-| Gateway model task start | Fleet or session workbench | operate and above; needs a configured, available model backend; `autoConfirm` requires owner |
+| Local agent task start/history | Embedded local session task tab | view reads; operate creates and controls using the unchanged `/api/agent/*` model and installed host backends |
+| Gateway model task start | Fleet or non-local session workbench | existing gateway model and grants; `autoConfirm` requires owner |
 | Browser WebUSB connect | `/console/connect` | owner registers a browser-owned session; iOS/Android/HarmonyOS relays use the mounted API base and retain their own capability |
 | Task/chat, MCP activity and device tabs | Same workbench | Reads follow session grants; mutations follow operate/owner grants |
 | Apple account/setup | Device tab in `/console/connect` | owner; normal signing configuration and feature requirements apply |
@@ -157,6 +158,21 @@ are hidden for daemon attachments: they do not administer the daemon's local set
 F3c must finish the remaining parity items below before F4 removes the old UI. The local agent
 model and routes remain unchanged; gateway model tasks do not replace them.
 
+F3c-1 makes the embedded local session's **任务** tab a **本机 Agent 任务** panel.
+It uses installed host backends (including Claude Code, Codex and any future advertised backend)
+and the viewer's existing `/api/agent/*` routes. It does not require a configured gateway model.
+The gateway task model and its UI remain in fleet and standalone/non-local workbenches.
+Local task confirmation, takeover and handback use the viewer's operate grant, rather than
+the gateway model's owner approval grant; the server continues to enforce caller/process admission.
+
+The local task list is polled every two seconds; task events use fetch SSE so cookies, device
+headers, same-origin credentials, redirect refusal and cancellation share the embedded client.
+Closing the workbench cancels subscriptions without stopping a task. Reloading reattaches from
+the daemon list, including tasks started by `phone-use task run`. History is bounded to 50 browser
+records per device, with deletion tombstones so daemon history does not immediately reappear.
+Clear/delete affect only this browser's records. Reconciliation is an explicit human action that
+reads a fresh daemon generation before POSTing `/api/reconcile`; it never runs on a timer.
+
 ## Viewer feature inventory (F3b)
 
 Audited all `apps/phone-use/web/js/*.js`, `index.html` and the handlers in
@@ -180,11 +196,11 @@ UI paths below are relative to `apps/phone-use/web/`; viewer routes are origin-r
 | Wait for text | `device.js`, `index.html`; POST `/api/wait_for` (`actions.rs`) | **Ported in this PR** — five-second `phone_wait_for` session command; command failures use existing console toasts. |
 | System alert text and accept/dismiss/button actions | `alert.js`, `index.html`; GET `/api/alert`, POST `/api/tap` (`api.rs`, `actions.rs`) | **Ported in this PR** — foreground polling with background daemon admission, text/buttons, pinned session tap; view can read but buttons stay disabled. |
 | Host update availability/check, versions, guidance, upgrade command and release link | `info.js`, `index.html`; GET `/api/updates`, POST `/api/updates/check` (`actions.rs`) | **Ported in this PR** — embedded local banner/details and checking poll; existing operate policy, no standalone host requests. Extra release-note excerpts, update-policy/outcome details and copy shortcut are **deferred to F3c** as update-details parity. |
-| Local Claude/Codex task creation and backend selection | `tasks.js`, `layout.js`, `index.html`; GET `/api/agent/backends`, GET/POST `/api/agent/tasks` (`routes.rs`, `actions.rs`) | **Deferred to F3c** — explicitly out of F3b; preserve local agent model alongside existing gateway tasks. |
-| Local task events/history, summaries, rerun, clear/delete local records | `tasks.js`, `state.js`, `ui.js`; GET `/api/agent/tasks/:id/events`, GET `/api/agent/tasks`, `/api/info?tasks=1`, SSE `/api/events`; browser storage | **Deferred to F3c** — task lifecycle and persisted history belong to the unchanged local-agent flow. |
-| Local task pause/resume/stop/confirm/takeover/handback and control reconciliation | `tasks.js`, `screen.js`; POST `/api/agent/tasks/:id/{pause,resume,stop,confirm,takeover,handback}`, `/api/reconcile`; agent `/api/agent/tasks/{open,finish}` (`actions.rs`, `routes.rs`, `stream.rs`) | **Deferred to F3c** — console gateway control/approval UI exists, but uses a different task model and cannot stand in for local task admission or process/generation fences. |
-| Local task allowed-app scope picker | `scope.js`, `tasks.js`; GET `/api/apps?system=1`, POST `/api/agent/tasks` with `apps` (`actions.rs`) | **Deferred to F3c** — part of local task creation and daemon-enforced app limits. |
-| External MCP client access/activity | `tasks.js`, `screen.js`; `/mcp` (`mcp.rs`) | **Exists** — console MCP connection dialog/activity, mounted `/console/mcp`; local task event projection is deferred with local tasks. |
+| Local Claude/Codex task creation and backend selection | `tasks.js`, `layout.js`, `index.html`; GET `/api/agent/backends`, GET/POST `/api/agent/tasks` (`routes.rs`, `actions.rs`) | **Ported in F3c-1** — embedded `localAttached` task tab selects any advertised host backend and creates through the unchanged local agent API; standalone/non-local task UI stays on the gateway model. |
+| Local task events/history, summaries, rerun, clear/delete local records | `tasks.js`, `state.js`, `ui.js`; GET `/api/agent/tasks/:id/events`, GET `/api/agent/tasks`, `/api/info?tasks=1`, SSE `/api/events`; browser storage | **Ported in F3c-1** — daemon list polling discovers tasks started elsewhere; device-pinned fetch SSE replays steps/confirmations/summaries. Device-scoped browser history supports rerun and confirmed clear/delete of browser records only; external owners remain visible without rerun. |
+| Local task pause/resume/stop/confirm/takeover/handback and control reconciliation | `tasks.js`, `screen.js`; POST `/api/agent/tasks/:id/{pause,resume,stop,confirm,takeover,handback}`, `/api/reconcile`; agent `/api/agent/tasks/{open,finish}` (`actions.rs`, `routes.rs`, `stream.rs`) | **Ported in F3c-1** — unchanged viewer controls and caller/process checks, confirmation step IDs, device headers and fresh generation reconciliation; view is read-only and operate controls local approvals. Controls follow server events without optimistic success. |
+| Local task allowed-app scope picker | `scope.js`, `tasks.js`; GET `/api/apps?system=1`, POST `/api/agent/tasks` with `apps` (`actions.rs`) | **Ported in F3c-1** — searchable installed/system App picker sends bundle IDs in `apps`; the daemon continues to enforce scope. Rerun restores the original scope and backend. |
+| External MCP client access/activity | `tasks.js`, `screen.js`; `/mcp` (`mcp.rs`) | **Exists** — console MCP connection dialog/activity, mounted `/console/mcp`; local task event projection is **ported in F3c-1** in the local task tab; the MCP activity model stays separate. |
 | LAN/HTTPS setup and trust | No setup panel in `index.html` / JS; host CLI and viewer transport (`lan.rs`, `tls.rs`, `server.rs`) | **Deferred to F3c** — requested host setup UI; current console already shares viewer LAN HTTPS transport, but does not configure it. |
 | Token management | No token-admin panel or route in old UI; local viewer token CLI and shared auth (`auth.rs`, `head.rs`) | **Deferred to F3c** — explicitly out of F3b; login exists, management remains CLI-only. |
 | Theme/language/text size, weak-network mode, responsive drawers, offline demo | `ui.js`, `i18n.js`, `layout.js`, `state.js`, `demo.js`, `index.html`; client-side preferences/demo; low-bandwidth GET `/api/events` | **Exists** — console responsive layout and polling. Viewer-specific preferences, explicit low-bandwidth switch and offline demo are **deferred to F3c**: presentational parity, no new device routes. |
