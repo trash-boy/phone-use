@@ -135,7 +135,7 @@ pub(super) fn ImagePicker(c: Console, images: TaskImages) -> impl IntoView {
     view! {
         <label class="image-picker icon-button" title="添加图片（也可粘贴或拖入）">
             <Icon name="image" />
-            <span class="sr-only">"添加图片"</span>
+            <span class="sr-only">{move || tr("添加图片")}</span>
             <input
                 type="file"
                 accept="image/jpeg,image/png"
@@ -179,7 +179,7 @@ pub(super) fn Thumbnails(c: Console, images: TaskImages) -> impl IntoView {
                     }
                 }).collect_view()}
                 <Show when=move || images.uploading.get()>
-                    <span class="hint">"图片上传中…"</span>
+                    <span class="hint">{move || tr("图片上传中…")}</span>
                 </Show>
             </div>
         </Show>

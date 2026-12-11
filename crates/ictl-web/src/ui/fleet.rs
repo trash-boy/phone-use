@@ -77,14 +77,14 @@ fn task_label(state: &str) -> &'static str {
     match state {
         "observing" => "观察屏幕",
         "thinking" => "思考中",
-        "executing" => "执行中",
-        "awaiting_confirmation" => "等待确认",
+        "executing" => tr("执行中"),
+        "awaiting_confirmation" => tr("等待确认"),
         "awaiting_reply" => "等待回复",
         "recovering" => "恢复中",
-        "completed" => "已完成",
-        "failed" => "失败",
-        "stopped" => "已停止",
-        _ => "进行中",
+        "completed" => tr("已完成"),
+        "failed" => tr("失败"),
+        "stopped" => tr("已停止"),
+        _ => tr("进行中"),
     }
 }
 
@@ -249,7 +249,7 @@ impl Fleet {
                             format!(
                                 "{}：{}",
                                 self.device_name(r["session"].as_str().unwrap_or("")),
-                                r["error"].as_str().unwrap_or("失败")
+                                r["error"].as_str().unwrap_or(tr("失败"))
                             )
                         })
                         .collect();
@@ -368,12 +368,12 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
                 submit();
             }>
                 <span class="brand-mark large"><Icon name="grid" /></span>
-                <h1 id="fleet-login-title">"总控台"</h1>
-                <p class="muted">"同时查看所有已连接的手机，一句话下达给多台。"</p>
-                <label class="field-label" for="fleet-token">"访问令牌"</label>
+                <h1 id="fleet-login-title">{move || tr("总控台")}</h1>
+                <p class="muted">{move || tr("同时查看所有已连接的手机，一句话下达给多台。")}</p>
+                <label class="field-label" for="fleet-token">{move || tr("访问令牌")}</label>
                 <input id="fleet-token" type="password" placeholder="CONTROL_ACCESS_TOKEN" autocomplete="current-password"
                     spellcheck="false" prop:value=move || token.get() on:input=move |e| token.set(event_target_value(&e)) />
-                <label class="check"><input type="checkbox" prop:checked=move || remember.get() on:change=move |e| remember.set(event_target_checked(&e)) />"记住令牌"</label>
+                <label class="check"><input type="checkbox" prop:checked=move || remember.get() on:change=move |e| remember.set(event_target_checked(&e)) />{move || tr("记住令牌")}</label>
                 <Show when=move || !f.error.get().is_empty()>
                     <p class="inline-error" role="alert">{move || f.error.get()}</p>
                 </Show>
@@ -381,7 +381,7 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
                     disabled=move || checking.get() || token.get().trim().is_empty()>
                     {move || if checking.get() { "正在验证…" } else { "进入" }}
                 </button>
-                <p class="hint">"令牌默认只保存在本页内存中；勾选「记住令牌」后最多保留 30 天。"</p>
+                <p class="hint">{move || tr("令牌默认只保存在本页内存中；勾选「记住令牌」后最多保留 30 天。")}</p>
             </form>
         </main>
     }
@@ -423,20 +423,20 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
             <header class="topbar">
                 <div class="brand">
                     <span class="brand-mark"><Icon name="grid" /></span>
-                    <h1>"总控台"</h1>
+                    <h1>{move || tr("总控台")}</h1>
                     <span class="build-tag">{crate::BUILD}</span>
                 </div>
                 <span class="status-pill ok" role="status">
                     <span class="dot" aria-hidden="true" />
                     <span class="status-text">{move || format!("{} 台在线 · {} 个任务进行中", count.get(), running.get())}</span>
                 </span>
-                <div class="topbar-actions">
-                    <a class="button ghost" href=move || crate::mount::page_url(if embedded_console() { "/connect" } else { "/" })><Icon name="phone" /><span class="hide-narrow">"设备工作台"</span></a>
+                <div class="topbar-actions"><preferences::Preferences />
+                    <a class="button ghost" href=move || crate::mount::page_url(if embedded_console() { "/connect" } else { "/" })><Icon name="phone" /><span class="hide-narrow">{move || tr("设备工作台")}</span></a>
                     <Show when=move || !embedded_console()>
                     <button class="button ghost" on:click=move |_| {
                         clear_access_token();
                         f.token.set(String::new());
-                    }>"退出"</button>
+                    }>{move || tr("退出")}</button>
                     </Show>
                 </div>
             </header>
@@ -448,7 +448,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     e.prevent_default();
                     send();
                 }>
-                    <label class="sr-only" for="fleet-instruction">"任务"</label>
+                    <label class="sr-only" for="fleet-instruction">{move || tr("任务")}</label>
                     <textarea id="fleet-instruction" rows="2"
                         placeholder="一句话描述任务，下达给选中的手机，例如：打开设置，查看系统版本"
                         prop:value=move || instruction.get()
@@ -473,12 +473,12 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                         <label class="check" title="敏感操作（付款、删除、发送）不再逐个等待确认">
                             <input type="checkbox" prop:checked=move || auto_confirm.get()
                                 on:change=move |e| auto_confirm.set(event_target_checked(&e)) />
-                            "自动确认敏感操作"
+                            {move || tr("自动确认敏感操作")}
                         </label>
                         <span class="spacer" />
                         <button type="button" class="button danger small" disabled=move || running.get() == 0
                             on:click=move |_| stop_all()>
-                            <Icon name="stop" />"全部停止"
+                            <Icon name="stop" />{move || tr("全部停止")}
                         </button>
                         <button type="submit" class="button primary"
                             disabled=move || f.sending.get() || !f.error.with(String::is_empty) || instruction.get().trim().is_empty()
@@ -494,11 +494,11 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                 })}
             </section>
             <main class="fleet-body" id="workspace">
-                <section class="fleet-wall" aria-label="设备">
+                <section class="fleet-wall" aria-label=move || tr("设备")>
                     <Show when=move || { count.get() == 0 }>
                         <div class="fleet-empty">
                             <Icon name="phone" />
-                            <p>"还没有手机连接。在设备工作台用 USB 连上手机后，它会出现在这里。"</p>
+                            <p>{move || tr("还没有手机连接。在设备工作台用 USB 连上手机后，它会出现在这里。")}</p>
                         </div>
                     </Show>
                     <For each=move || f.devices.get() key=crate::fleet::device_key let:device>
@@ -569,19 +569,19 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                     d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
                         || f.frames.with(|frames| frames.get(&key.get_value()).filter(|(_,session,_)| d["id"] == *session).map(|(_,_,revision)|*revision)) != d["frameRevision"].as_u64()
                 })>
-                    <span class="frame-stale" role="status">"过期 · 缓存画面"</span>
+                    <span class="frame-stale" role="status">{move || tr("过期 · 缓存画面")}</span>
                 </Show>
                 <img alt="手机画面" hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_,_)|url.clone())) />
-                <Show when=move || !f.frames.with(|m| m.contains_key(&key.get_value()))><div class="fleet-noframe"><Icon name="image" /><span>"暂无画面"</span></div></Show>
-                <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">"请求人工接管"</span></Show>
+                <Show when=move || !f.frames.with(|m| m.contains_key(&key.get_value()))><div class="fleet-noframe"><Icon name="image" /><span>{move || tr("暂无画面")}</span></div></Show>
+                <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">{move || tr("请求人工接管")}</span></Show>
             </div>
             <div class="fleet-info">
                 <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
                     f.selected.update(|s| { if event_target_checked(&e) {s.insert(key.get_value());} else {s.remove(&key.get_value());} });
                 } /><strong>{move || f.device_name(&id())}</strong></label><Show when=move || device.with(|d| d["localAttached"] == true)>
-                    <a class="button ghost small" href=move || crate::mount::page_url(&format!("/session/{}", id()))>"打开设备"</a>
+                    <a class="button ghost small" href=move || crate::mount::page_url(&format!("/session/{}", id()))>{move || tr("打开设备")}</a>
                 </Show>
-                <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){"就绪"}else{"未就绪"}))}</p>
+                <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){tr("就绪")}else{tr("未就绪")}))}</p>
                 <div class="fleet-task" hidden=move || !task.with(Value::is_object)>
                     <p class="fleet-instruction"><span class=move || task.with(|t| format!("fleet-state {}", if task_running(t) { "busy" } else if t["state"]=="failed" { "error" } else { "done" }))>{move || task.with(|t| task_label(t["state"].as_str().unwrap_or("")))}</span>{move || task.with(|t| string(t,"instruction"))}</p>
                     <ol class="fleet-steps" data-reading-key=move || format!("{}/steps/{}",key.get_value(),task.with(|t|string(t,"id"))) data-reading-direction="newest">
@@ -594,9 +594,9 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                     <p class="fleet-outcome">{move || task.with(|t|t["message"].as_str().or(t["error"].as_str()).or(t["question"].as_str()).unwrap_or("").to_owned())}</p>
                     <div class="fleet-confirm" role="status" aria-live="polite" hidden=move || !task.with(|t|t["confirmation"].is_object())>
                         <p>{move || task.with(|t|format!("确认执行 {}？{}",tool_name(&t["confirmation"]["tool"]),string(&t["confirmation"],"reason")))}</p>
-                        <div class="button-row"><button class="button primary small" disabled=move || !ready() on:click=move |_|confirm(true)>"允许"</button><button class="button secondary small" disabled=move || !ready() on:click=move |_|confirm(false)>"拒绝"</button></div>
+                        <div class="button-row"><button class="button primary small" disabled=move || !ready() on:click=move |_|confirm(true)>{move || tr("允许")}</button><button class="button secondary small" disabled=move || !ready() on:click=move |_|confirm(false)>{move || tr("拒绝")}</button></div>
                     </div>
-                    <Show when=move || task.with(task_running)><button class="button danger small" on:click=move |_|f.task_action(id(),format!("tasks/{}/stop",task.with_untracked(|t|string(t,"id"))),value!({}))><Icon name="stop" />"停止"</button></Show>
+                    <Show when=move || task.with(task_running)><button class="button danger small" on:click=move |_|f.task_action(id(),format!("tasks/{}/stop",task.with_untracked(|t|string(t,"id"))),value!({}))><Icon name="stop" />{move || tr("停止")}</button></Show>
                 </div>
                 <details class="fleet-mcp" hidden=move || events.with(Vec::is_empty)>
                     <summary>{move ||format!("外部 MCP 调用 {} 条",events.with(Vec::len))}</summary>
@@ -631,8 +631,8 @@ fn ActivityFeed(f: Fleet) -> impl IntoView {
         items.truncate(FEED);
         items
     });
-    view! { <aside class="fleet-feed panel" aria-label="活动"><h2>"活动"</h2>
-        <Show when=move ||items.with(Vec::is_empty)><p class="muted">"任务步骤和外部 MCP 调用会显示在这里。"</p></Show>
+    view! { <aside class="fleet-feed panel" aria-label=move || tr("活动")><h2>{move || tr("活动")}</h2>
+        <Show when=move ||items.with(Vec::is_empty)><p class="muted">{move || tr("任务步骤和外部 MCP 调用会显示在这里。")}</p></Show>
         <ul class="fleet-feed-list" role="log" aria-live="polite" data-reading-key="fleet/feed" data-reading-direction="newest">
             <For each={move ||items.get().into_iter().map(|e|string(&e,"_key")).collect::<Vec<_>>()} key=|id|id.clone() children=move |id| {
                 let row_id=id.clone(); let item=Memo::new(move |_|items.with(|es|es.iter().find(|e|e["_key"]==row_id).cloned().unwrap_or(Value::Null)));

@@ -198,7 +198,7 @@ const fetchImpl = async (url, options = {}) => {
   if (url.startsWith('/api/updates')) {
     if (options.method === 'POST') fixture.updateChecks = (fixture.updateChecks || 0) + 1;
     return reply({publisher:'fixture', running_version:'0.5.0', installed_version:'0.5.0', daemon_version:'0.5.0',
-      availability:'available', available_version:'0.5.1', upgrade_command:'phone-use update', release_url:'https://example.com/release', checking:false});
+      availability:'available', available_version:'0.5.1', upgrade_command:'phone-use update', release_url:'https://example.com/release', checking:false, ...fixture.updateReport});
   }
   if (url === '/api/alert') return reply(fixture.alertReply ?? {alert:{text:'Fixture permission prompt', buttons:[
     {label:'允许',x:25,y:60,width:50},{label:'不允许',x:25,y:80,width:50}]}});

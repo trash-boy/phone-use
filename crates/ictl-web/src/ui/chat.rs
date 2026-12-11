@@ -82,7 +82,7 @@ fn ChatMessage(c: Console, id: String) -> impl IntoView {
                         }));
                     }
                 >
-                    "继续任务"
+                    {move || tr("继续任务")}
                 </button>
             </Show>
         </article>
@@ -96,13 +96,13 @@ fn Confirmation(c: Console) -> impl IntoView {
         <Show when=move || !confirmation.with(Value::is_null)>
             <article class="chat-message assistant">
                 <div class="confirmation" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">
-                    <strong>"这一步需要你的确认"</strong>
+                    <strong>{move || tr("这一步需要你的确认")}</strong>
                     <p>{move || confirmation.with(|c| string(c, "reason"))}</p>
                     <code>{move || tool_label(&confirmation.with(|c| string(c, "tool")))}</code>
                     <pre>{move || confirmation.with(|c| serde_json::to_string_pretty(&c["args"]).unwrap_or_default())}</pre>
                     <div class="button-row">
-                        <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(false)>"拒绝并停止"</button>
-                        <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(true)>"确认这一步"</button>
+                        <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(false)>{move || tr("拒绝并停止")}</button>
+                        <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(true)>{move || tr("确认这一步")}</button>
                     </div>
                 </div>
             </article>
@@ -168,7 +168,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
     view! {
         <section class="chat-panel" aria-labelledby="chat-heading">
             <header class="panel-header">
-                <h2 id="chat-heading">"与手机对话"</h2>
+                <h2 id="chat-heading">{move || tr("与手机对话")}</h2>
                 <span class="ai-notice">{move || format!("{} · {}", c.backend_name(), selected())}</span>
             </header>
             <div
@@ -181,10 +181,10 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             >
                 <Show when=move || groups(c).is_empty()>
                     <div class="empty-progress">
-                        <h3>"把想做的事交给手机"</h3>
+                        <h3>{move || tr("把想做的事交给手机")}</h3>
                         <p>{move || format!("描述一个目标，{} 会查看屏幕并一步步完成。", c.backend_name())}</p>
                         <div class="suggestions">
-                            {["打开设置，查看系统版本", "打开时钟，查看已有闹钟", "回到主屏幕"].into_iter().map(move |text| view! {
+                            {["打开设置，查看系统版本", "打开时钟，查看已有闹钟", tr("回到主屏幕")].into_iter().map(move |text| view! {
                                 <button type="button" on:click=move |_| instruction.set(text.into())>{text}</button>
                             }).collect_view()}
                         </div>
@@ -209,7 +209,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             </div>
             <form
                 class="composer"
-                aria-label="发送消息"
+                aria-label=move || tr("发送消息")
                 on:submit=move |e| {
                     e.prevent_default();
                     send();
@@ -234,7 +234,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     </p>
                 </Show>
                 <attachments::Thumbnails c images />
-                <label class="sr-only" for="task-instruction">"消息"</label>
+                <label class="sr-only" for="task-instruction">{move || tr("消息")}</label>
                 <textarea
                     id="task-instruction"
                     maxlength="4000"
@@ -270,18 +270,18 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                                     disabled=move || c.running()
                                     on:change=move |e| auto_confirm.set(event_target_checked(&e))
                                 />
-                                "本次任务自动确认（付款、购买仍会询问）"
+                                {move || tr("本次任务自动确认（付款、购买仍会询问）")}
                             </label>
                             <Show when=move || c.ai.with(|ai| ai["backend"] == "openai")>
                                 <button type="button" class="button secondary small" on:click=move |_| c.config_revision.update(|v| *v += 1)>
-                                    "刷新列表"
+                                    {move || tr("刷新列表")}
                                 </button>
-                                <p class="hint">"模型需要支持图片输入"</p>
+                                <p class="hint">{move || tr("模型需要支持图片输入")}</p>
                             </Show>
                         </div>
                     </details>
                     <span class="spacer" />
-                    <label for="task-model" class="sr-only">"任务模型"</label>
+                    <label for="task-model" class="sr-only">{move || tr("任务模型")}</label>
                     <select
                         id="task-model"
                         class="model-picker"
@@ -295,12 +295,12 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         }).collect_view()}
                     </select>
                     <Show when=move || c.running()>
-                        <button type="button" class="button danger" aria-label="停止任务" disabled=move || c.stop_pending() on:click=move |_| c.stop()>
+                        <button type="button" class="button danger" aria-label=move || tr("停止任务") disabled=move || c.stop_pending() on:click=move |_| c.stop()>
                             <Icon name="stop" />
-                            <span class="hide-narrow">"停止"</span>
+                            <span class="hide-narrow">{move || tr("停止")}</span>
                         </button>
                     </Show>
-                    <button type="submit" class="send-button" aria-label="发送" title="发送（Enter）" disabled=move || !can_send()>
+                    <button type="submit" class="send-button" aria-label=move || tr("发送") title="发送（Enter）" disabled=move || !can_send()>
                         <Icon name="send" />
                     </button>
                 </div>

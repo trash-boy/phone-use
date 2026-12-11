@@ -51,14 +51,23 @@ fn DeviceView(c: Console) -> impl IntoView {
             live_pending.set(false);
         });
     };
-    let send_text = move || {
-        let value = text.get_untracked();
-        if disabled.get_untracked() || value.trim().is_empty() {
+    let send_text = move |submit: bool, enter_only: bool| {
+        let value = if enter_only { String::new() } else { text.get_untracked() };
+        if disabled.get_untracked()
+            || (!submit && if d.viewer_attached() { value.is_empty() } else { value.trim().is_empty() })
+        {
             return;
         }
-        text.set(String::new());
+        if !enter_only {
+            text.set(String::new());
+        }
         spawn_local(async move {
-            if d.type_text(value.clone()).await.is_err() && text.get_untracked().is_empty() {
+            let result = if d.viewer_attached() {
+                d.type_text_submit(value.clone(), submit).await
+            } else {
+                d.type_text(value.clone()).await
+            };
+            if result.is_err() && !enter_only && text.get_untracked().is_empty() {
                 text.set(value);
             }
         });
@@ -74,7 +83,7 @@ fn DeviceView(c: Console) -> impl IntoView {
     view! {
         <div class="stage-toolbar">
             <div class="stage-title">
-                <h2 id="stage-heading">{move || if d.live() { "实时画面" } else { "设备截图" }}</h2>
+                <h2 id="stage-heading">{move || if d.live() { tr("实时画面") } else { tr("设备截图") }}</h2>
                 <span class="muted device-name">
                     {move || {
                         let name = d.info.with(|i| i.name.clone());
@@ -92,10 +101,10 @@ fn DeviceView(c: Console) -> impl IntoView {
                         on:click=toggle_live
                     >
                         <span class="live-dot" class:on=move || d.live() aria-hidden="true" />
-                        {move || if d.live() { "停止实时" } else { "实时画面" }}
+                        {move || if d.live() { tr("停止实时") } else { tr("实时画面") }}
                     </button>
                 </Show>
-                <button class="icon-button" aria-label="刷新屏幕" title="刷新屏幕" disabled=move || !d.ready() || d.busy.get() on:click=refresh>
+                <button class="icon-button" aria-label=move || tr("刷新屏幕") title=move || tr("刷新屏幕") disabled=move || !d.ready() || d.busy.get() on:click=refresh>
                     <Icon name="refresh" />
                 </button>
             </div>
@@ -103,12 +112,13 @@ fn DeviceView(c: Console) -> impl IntoView {
         <Show when=move || d.wda_retry_available()>
             <div class="notice warn" role="status">
                 <p>{move || d.state.with(|s| s.label())}</p>
-                <button class="button secondary small" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>"重试 WDA"</button>
+                <button class="button secondary small" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>{move || tr("重试 WDA")}</button>
             </div>
         </Show>
         <screen::InputControls c />
+        <Show when=move || d.viewer_attached()><screen::ZoomControls c /><preferences::LowBandwidth c /></Show>
         <div class="stage-body">
-        <div class="screen-area">
+        <div class="screen-area" class:viewer-zoom-area=move || d.viewer_attached()>
             <screen::LiveScreen c position />
             <Show when=move || matches!(d.state.get(), LinkState::Setup(_) | LinkState::Offline)>
                 <div class="screen-overlay" role="status">
@@ -116,20 +126,20 @@ fn DeviceView(c: Console) -> impl IntoView {
                     <strong>{move || d.state.with(|s| s.label())}</strong>
                     <Show when=ios>
                         <button class="button secondary small" on:click=move |_| c.tab.set(Tab::Device)>
-                            "查看准备向导"
+                            {move || tr("查看准备向导")}
                         </button>
                     </Show>
                 </div>
             </Show>
         </div>
-        <div class="hardware-buttons" role="group" aria-label="设备按键">
+        <div class="hardware-buttons" role="group" aria-label=move || tr("设备按键")>
             {move || {
                 buttons()
                     .into_iter()
                     .map(|button| view! {
                         <button
-                            aria-label=button.label()
-                            title=button.label()
+                            aria-label=move || tr(button.label())
+                            title=move || tr(button.label())
                             disabled=disabled
                             on:click=move |_| {
                                 spawn_local(async move {
@@ -138,7 +148,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                             }
                         >
                             <Icon name=button.icon() />
-                            <span>{button.label()}</span>
+                            <span>{move || tr(button.label())}</span>
                         </button>
                     })
                     .collect_view()
@@ -152,18 +162,18 @@ fn DeviceView(c: Console) -> impl IntoView {
                     if d.live() {
                         let rate = d.live_rate.get();
                         if !d.live_fresh() {
-                            "实时画面连接中".to_string()
+                            tr("实时画面连接中").to_string()
                         } else if rate.is_empty() {
-                            "实时画面".to_string()
+                            tr("实时画面").to_string()
                         } else {
                             format!("实时画面 · {rate}")
                         }
                     } else if c.running() {
-                        "任务最近一次观察".into()
+                        tr("任务最近一次观察").into()
                     } else if matches!(d.frame.get(), Frame::Empty) {
-                        "按需截图".into()
+                        tr("按需截图").into()
                     } else {
-                        "最近一次截图（非实时）".into()
+                        tr("最近一次截图（非实时）").into()
                     }
                 }}
                 {move || {
@@ -173,34 +183,44 @@ fn DeviceView(c: Console) -> impl IntoView {
                         .map(|ms| view! { <span title="采集设备画面的耗时，不含模型推理">{format!(" · 采图 {ms:.0} ms")}</span> })
                 }}
             </span>
-            <code>{move || if position.get().is_empty() { "坐标随指针显示".into() } else { position.get() }}</code>
+            <code>{move || if position.get().is_empty() { tr("坐标随指针显示").into() } else { position.get() }}</code>
         </div>
         <Show when=move || !string(&meta(), "elementsError").is_empty()>
-            <p class="hint elements-hint">"画面可用，界面元素暂时不可用。"</p>
+            <p class="hint elements-hint">{move || tr("画面可用，界面元素暂时不可用。")}</p>
         </Show>
         <form
             class="text-control"
             on:submit=move |e| {
                 e.prevent_default();
-                send_text();
+                send_text(false, false);
             }
         >
-            <label class="sr-only" for="phone-text">"输入文字到手机"</label>
+            <label class="sr-only" for="phone-text">{move || tr("输入文字到手机")}</label>
             <input
                 id="phone-text"
-                placeholder="输入文字到手机…"
+                placeholder=move || tr("输入文字到手机…")
                 autocomplete="off"
                 maxlength="10000"
                 disabled=disabled
                 prop:value=move || text.get()
                 on:input=move |e| text.set(event_target_value(&e))
+                on:keydown=move |e| {
+                    if d.viewer_attached() && e.key() == "Enter" && !e.is_composing() && e.key_code() != 229 {
+                        e.prevent_default();
+                        send_text(e.ctrl_key() || e.meta_key(), false);
+                    }
+                }
             />
-            <button class="button secondary" type="submit" disabled=move || disabled.get() || text.get().trim().is_empty()>
-                "输入"
+            <button class="button secondary" type="submit" disabled=move || disabled.get() || text.with(|v| if d.viewer_attached() {v.is_empty()} else {v.trim().is_empty()})>
+                {move || tr("输入")}
             </button>
+            <Show when=move || d.viewer_attached()>
+                <button class="button secondary" type="button" disabled=disabled on:click=move |_| send_text(true, true)>{move || tr("回车")}</button>
+                <button class="button secondary" type="button" title="Ctrl/⌘ + Enter" disabled=disabled on:click=move |_| send_text(true, false)>{move || tr("输入并回车")}</button>
+            </Show>
         </form>
         <Show when=move || d.platform.get() == Some(Platform::Android)>
-            <p class="hint">"请先点选手机上的输入框。中文通过粘贴输入，会覆盖手机剪贴板。"</p>
+            <p class="hint">{move || tr("请先点选手机上的输入框。中文通过粘贴输入，会覆盖手机剪贴板。")}</p>
         </Show>
     }
 }

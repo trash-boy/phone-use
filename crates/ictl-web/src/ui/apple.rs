@@ -61,8 +61,8 @@ pub(super) fn ApplePanel(c: Console) -> impl IntoView {
     view! {
         <Show when=shown>
             <section class="apple-panel" aria-labelledby="apple-heading">
-                <h3 id="apple-heading">"Apple ID（iOS 26 及以下需要）"</h3>
-                <p class="muted">"服务器用它给 WebDriverAgent 签名。密码只用于这次登录，不会保存。"</p>
+                <h3 id="apple-heading">{move || tr("Apple ID（iOS 26 及以下需要）")}</h3>
+                <p class="muted">{move || tr("服务器用它给 WebDriverAgent 签名。密码只用于这次登录，不会保存。")}</p>
                 <Show
                     when=signed_in
                     fallback=move || {
@@ -81,7 +81,7 @@ pub(super) fn ApplePanel(c: Console) -> impl IntoView {
                                                 );
                                             }
                                         >
-                                            <label class="field-label" for="apple-email">"Apple ID 邮箱"</label>
+                                            <label class="field-label" for="apple-email">{move || tr("Apple ID 邮箱")}</label>
                                             <input
                                                 id="apple-email"
                                                 type="email"
@@ -90,7 +90,7 @@ pub(super) fn ApplePanel(c: Console) -> impl IntoView {
                                                 prop:value=move || email.get()
                                                 on:input=move |e| email.set(event_target_value(&e))
                                             />
-                                            <label class="field-label" for="apple-password">"密码"</label>
+                                            <label class="field-label" for="apple-password">{move || tr("密码")}</label>
                                             <input
                                                 id="apple-password"
                                                 type="password"
@@ -118,8 +118,8 @@ pub(super) fn ApplePanel(c: Console) -> impl IntoView {
                                         run("code", json(value!({"code": code.get_untracked().trim()})));
                                     }
                                 >
-                                    <label class="field-label" for="apple-code">"验证码"</label>
-                                    <p class="muted">"输入受信任设备上显示的 6 位验证码。"</p>
+                                    <label class="field-label" for="apple-code">{move || tr("验证码")}</label>
+                                    <p class="muted">{move || tr("输入受信任设备上显示的 6 位验证码。")}</p>
                                     <input
                                         id="apple-code"
                                         inputmode="numeric"
@@ -142,13 +142,13 @@ pub(super) fn ApplePanel(c: Console) -> impl IntoView {
                 >
                     <dl class="info-list">
                         <div class="info-row">
-                            <dt>"已登录"</dt>
+                            <dt>{move || tr("已登录")}</dt>
                             <dd>{move || status.with(|s| string(s, "email"))}</dd>
                         </div>
                     </dl>
                     <div class="button-row">
                         <button class="button ghost" disabled=move || busy.get() on:click=move |_| run("logout", JsValue::UNDEFINED)>
-                            "退出 Apple ID"
+                            {move || tr("退出 Apple ID")}
                         </button>
                     </div>
                 </Show>

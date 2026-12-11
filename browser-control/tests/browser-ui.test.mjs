@@ -1610,6 +1610,9 @@ test('F3b standalone browser-owned sessions do not request or show host panels',
   assert.equal(await page.getByRole('region',{name:'应用',exact:true}).count(),0);
   assert.equal(await page.getByLabel('版本更新').count(),0);
   assert.equal(await page.getByRole('alertdialog',{name:'系统弹窗'}).count(),0);
+  assert.equal(await page.locator('#viewer-zoom').count(),0);
+  assert.equal(await page.getByRole('button',{name:'回车',exact:true}).count(),0);
+  assert.equal(await page.getByRole('checkbox',{name:'弱网模式'}).count(),0);
   assert.equal(await page.evaluate(() => fixture.calls.filter(c => /^\/api\/(updates|alert|apps|elements)/.test(c.url || '')).length),0);
 });
 
@@ -1835,4 +1838,157 @@ test('F3c-2 fixed host selection and delayed setup reads do not leak across devi
   await page.evaluate(()=>{fixture.localDaemon={device:{udid:fixture.state.deviceId},fixed:true,devices:[],control:{generation:8}};});
   await page.getByText('设备已由主机配置固定，不能切换。',{exact:true}).waitFor();
   assert.equal(await page.locator('#local-device-select').isDisabled(),true);
+});
+
+test('F3c-3 text, Enter-only and submit shortcuts keep the pinned command and role fences', async t => {
+  const page = await attachedPanelPage(t);
+  const input = page.locator('#phone-text');
+  await input.fill('Draft retained');
+  await page.evaluate(() => {fixture.holdNextCommand=true;});
+  await page.getByRole('button', {name:'回车',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_type_text'));
+  await page.waitForFunction(() => fixture.heldCommand && document.querySelector('#phone-text')?.disabled === true);
+  assert.equal(await input.inputValue(), 'Draft retained');
+  // Request admission precedes completion. A real user cannot focus this disabled
+  // input; locator.press() does not wait for editability like fill()/click() do.
+  await input.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true})));
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length),1);
+  await page.evaluate(() => fixture.releaseCommand());
+  await page.waitForFunction(() => document.querySelector('#phone-text')?.disabled === false);
+  await input.press('Enter');
+  await page.waitForFunction(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length === 2);
+  await input.fill('Submit this');
+  await input.press('Control+Enter');
+  await page.waitForFunction(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length === 3);
+  await input.fill('IME draft');
+  await input.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true,cancelable:true})));
+  assert.equal(await input.inputValue(),'IME draft');
+  await page.getByRole('button', {name:'输入并回车',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length === 4);
+  const calls = await page.evaluate(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text'));
+  assert.deepEqual(calls.map(c=>c.body.args),[
+    {text:'',submit:true}, {text:'Draft retained',submit:false}, {text:'Submit this',submit:true}, {text:'IME draft',submit:true},
+  ]);
+  assert.ok(calls.every(c=>c.url==='/console/api/sessions/fixture-local/command' && c.body.deviceId==='00008140-001234567890ABCD' && !c.headers.Authorization));
+  // Finish the last command so the next disabled state proves role revocation.
+  await page.waitForFunction(() => document.querySelector('#phone-text')?.disabled === false);
+  await page.evaluate(() => {fixture.state.canOperate=false;});
+  await page.waitForFunction(() => document.querySelector('#phone-text').disabled);
+  assert.equal(await page.getByRole('button',{name:'回车',exact:true}).isDisabled(),true);
+  assert.equal(await page.getByRole('button',{name:'输入并回车',exact:true}).isDisabled(),true);
+});
+
+test('F3c-3 viewer canvas taps stay exact at every zoom, actual size and fit; low bandwidth reconnects', async t => {
+  const page = await pageFor(t,true,{login:false,clock:true,reducedMotion:true});
+  const jpeg = Buffer.from(await page.evaluate(()=>fixture.image.imageBase64),'base64');
+  const feeds=[];
+  await page.route('**/api/info*',route=>route.fulfill({json:{
+    udid:'00008140-001234567890ABCD',width:50,height:100,feed_open:true,
+    display:{id:'zoom-display',width:50,height:100,rotation:0},
+  }}));
+  await page.route('**/stream?*',route=>{feeds.push(route.request().url());return route.fulfill({contentType:'image/jpeg',body:jpeg});});
+  await page.goto(base+'/console/session/fixture-local');
+  const canvas=page.locator('canvas.phone-screen');
+  await canvas.waitFor();
+  await page.waitForFunction(()=>document.querySelector('canvas.phone-screen')?.width===100);
+  await page.clock.runFor(100);
+  await page.getByRole('combobox',{name:'手势模式'}).selectOption('tap');
+  const values=['0.5','0.67','0.75','0.9','1','1.1','1.25','1.5','1.75','2','fit'];
+  for (const zoom of values) {
+    await page.locator('#viewer-zoom').selectOption(zoom);
+    await page.clock.runFor(100);
+    const b=await canvas.boundingBox();
+    if(zoom!=='fit') assert.ok(Math.abs(b.width-50*Number(zoom))<0.1,`zoom ${zoom}: measured point width`);
+    await page.mouse.click(b.x+b.width*.4,b.y+b.height*.6);
+    await page.clock.runFor(100);
+    const calls=await page.evaluate(()=>fixture.calls.filter(c=>c.body?.tool==='phone_tap'));
+    assert.equal(calls.length,values.indexOf(zoom)+1,`zoom ${zoom}: one tap`);
+    assert.deepEqual(calls.at(-1).body.args,{x:20,y:60},`zoom ${zoom}: exact phone points`);
+  }
+  await page.getByRole('button',{name:'实际大小',exact:true}).click();
+  assert.equal(await page.locator('#viewer-zoom').inputValue(),'1');
+  await page.getByRole('button',{name:'适应',exact:true}).click();
+  assert.equal(await page.locator('#viewer-zoom').inputValue(),'fit');
+  const low=page.getByRole('checkbox',{name:'弱网模式'});
+  await low.check();
+  await page.clock.runFor(100);
+  await page.waitForFunction(()=>localStorage.getItem('ictl.lowBandwidth')==='1');
+  await page.waitForFunction(()=>document.querySelector('canvas.phone-screen')?.width===100);
+  assert.equal(new URL(feeds.at(-1)).searchParams.get('low'),'1');
+  assert.ok(feeds.every(f=>new URL(f).searchParams.get('udid')==='00008140-001234567890ABCD'));
+  await low.uncheck();
+  await page.clock.runFor(100);
+  await page.waitForFunction(()=>localStorage.getItem('ictl.lowBandwidth')==='0');
+  await page.waitForFunction(()=>document.querySelector('canvas.phone-screen')?.width===100);
+  assert.equal(new URL(feeds.at(-1)).searchParams.get('low'),null);
+});
+
+test('F3c-3 read-only element rows outline device points on hover and keyboard focus', async t => {
+  const page=await attachedPanelPage(t,'view');
+  await openTab(page,'设备');
+  const panel=page.getByRole('region',{name:'元素',exact:true});
+  await panel.getByRole('button',{name:'读取元素',exact:true}).click();
+  await panel.getByText('2 个元素',{exact:true}).waitFor();
+  const rows=panel.locator('li');
+  await rows.first().hover();
+  const outline=page.locator('.element-highlight');
+  await outline.waitFor();
+  assert.deepEqual(await outline.evaluate(el=>['x','y','width','height'].map(k=>el.getAttribute(k))),['1','2','20','10']);
+  await page.mouse.move(0,0);
+  await outline.waitFor({state:'detached'});
+  await rows.last().focus();
+  await outline.waitFor();
+  assert.equal(await outline.getAttribute('y'),'20');
+  assert.equal(await outline.evaluate(el=>getComputedStyle(el.closest('svg')).pointerEvents),'none');
+  await page.locator('#local-element-query').fill('Button');
+  await outline.waitFor({state:'detached'});
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/command')).length),0);
+});
+
+test('F3c-3 update details, copy fallback and persistent appearance/language do not reconnect a session', async t => {
+  const page=await attachedPanelPage(t);
+  await page.evaluate(()=>{fixture.updateReport={
+    release_notes:'# Release\n\n- **Fix** [`tap`](https://example.com)', policy:'auto-patch', install_method:'managed',pinned:false,
+    last_success_at:1700000000,published_at:'2026-12-11',retry_after:Date.now()/1000+3600,
+    installed_version:'0.5.1',last_update:{target_version:'0.5.1',status:'restored',detail:'fixture restored'},
+  };});
+  const updates=page.getByLabel('版本更新');
+  await updates.locator('summary').click();
+  await updates.getByRole('button',{name:'检查更新',exact:true}).click();
+  await updates.getByText('Fix tap',{exact:true}).waitFor();
+  // Update metadata must not precede/shadow the device's session info-list.
+  assert.equal(await page.locator('.info-list').first().evaluate(el => el.matches('.device-panel > .info-list')),true);
+  assert.match(await page.locator('.device-panel > .info-list').textContent(),/fixture-local/);
+  assert.equal(await updates.locator('dl.update-facts').count(),1);
+  assert.match(await updates.textContent(),/空闲时自动安装补丁版/);
+  assert.match(await updates.textContent(),/升级失败，已恢复旧版本.*fixture restored/);
+  assert.match(await updates.textContent(),/版本不一致/);
+  assert.match(await updates.textContent(),/phone-use update policy manual/);
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedCommand=text;}}}));
+  await updates.getByRole('button',{name:'复制升级命令',exact:true}).click();
+  await updates.getByText('已复制',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.copiedCommand),'phone-use update');
+  await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('denied');}}}));
+  await updates.getByRole('button',{name:'复制升级命令',exact:true}).click();
+  await updates.getByText('请选中命令并手动复制。',{exact:true}).waitFor();
+  await updates.locator('summary').click();
+  await page.locator('#phone-text').fill('preserve my draft');
+  await page.locator('.console-preferences summary').click();
+  await page.locator('#console-theme').selectOption('dark');
+  await page.locator('#console-text-size').selectOption('xlarge');
+  await page.locator('#console-language').selectOption('en');
+  await page.getByRole('button',{name:'Enter',exact:true}).waitFor();
+  assert.equal(await page.locator('html').getAttribute('lang'),'en');
+  assert.equal(await page.locator('html').getAttribute('data-scheme'),'dark');
+  assert.equal(await page.locator('html').evaluate(el=>getComputedStyle(el).fontSize),'20px');
+  assert.equal(await page.locator('#phone-text').inputValue(),'preserve my draft');
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/api/sessions')&&c.method==='POST').length),0);
+  await page.reload();
+  await page.locator('#phone-text').waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-scheme'),'dark');
+  assert.equal(await page.locator('html').getAttribute('data-text-size'),'xlarge');
+  await page.getByRole('button',{name:'Enter',exact:true}).waitFor();
+  await page.locator('.console-preferences summary').click();
+  await page.locator('#console-language').selectOption('zh');
+  await page.getByRole('button',{name:'回车',exact:true}).waitFor();
 });

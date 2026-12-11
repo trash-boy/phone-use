@@ -164,3 +164,16 @@ test('P0B hardware and text receipts share the Unknown review gate', () => {
   begin(m); end(m); assert.equal(m.state.queue.length, 0);
   assert.match(m.state.notice, /核对/);
 });
+
+test('F3c-3 every viewer zoom step and fit preserve exact tap points in scrolled client rectangles', () => {
+  for (const zoom of [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 0.823]) {
+    for (const [left,top] of [[30,20],[-120,-240]]) {
+      const m=machine();
+      const g={...geometry(zoom),rect:{left,top,width:390*zoom,height:844*zoom}};
+      const event={id:1,x:left+130*zoom,y:top+200*zoom,geometry:g};
+      m.step('begin',{...event,primary:true,mode:'tap'});
+      m.step('end',event);
+      assert.deepEqual(m.state.queue[0].command,{tool:'phone_tap',args:{x:130,y:200}},`zoom ${zoom}, origin ${left},${top}`);
+    }
+  }
+});

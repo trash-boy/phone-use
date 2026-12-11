@@ -34,8 +34,8 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
     };
     view! {
         <section class="connect" aria-labelledby="connect-title">
-            <h2 id="connect-title">"连接设备"</h2>
-            <p class="muted">"用 USB 数据线把手机接到这台设备，选择系统后在浏览器弹窗中选中它。"</p>
+            <h2 id="connect-title">{move || tr("连接设备")}</h2>
+            <p class="muted">{move || tr("用 USB 数据线把手机接到这台设备，选择系统后在浏览器弹窗中选中它。")}</p>
             {blocker.map(|reason| view! { <p class="notice warn" role="alert"><Icon name="info" />{reason}</p> })}
             <Show when=move || failure().is_some()>
                 <div class="notice error" role="alert">
@@ -47,7 +47,7 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
                             e.contains("claim") || e.contains("exclusive usb")
                         }>
                             <p>
-                                "请保持手机解锁，关闭占用设备的其他浏览器标签页，然后重新连接。USB 接口访问成功后，请按对应系统完成手机授权。"
+                                {move || tr("请保持手机解锁，关闭占用设备的其他浏览器标签页，然后重新连接。USB 接口访问成功后，请按对应系统完成手机授权。")}
                             </p>
                         </Show>
                     </div>
@@ -72,7 +72,7 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
                                     on:click=move |_| c.connect(platform)
                                 >
                                     <Icon name="plug" />
-                                    {move || if releasing() { "等待 USB 释放" } else { platform.connect_label() }}
+                                    {move || if releasing() { tr("等待 USB 释放") } else { platform.connect_label() }}
                                 </button>
                             </li>
                         }
@@ -81,7 +81,7 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
             </ul>
             <p class="hint">
                 <Icon name="shield" />
-                "USB 数据只经过此浏览器。关闭页面会断开设备。"
+                {move || tr("USB 数据只经过此浏览器。关闭页面会断开设备。")}
             </p>
         </section>
     }
@@ -125,7 +125,7 @@ pub(super) fn ConnectProgress(c: Console) -> impl IntoView {
                 <p class="notice warn">{move || d.info.with(|i| i.warning.clone())}</p>
             </Show>
             <Show when=move || d.state.with(LinkState::connecting)>
-                <button class="button secondary" on:click=move |_| d.disconnect()>"取消连接"</button>
+                <button class="button secondary" on:click=move |_| d.disconnect()>{move || tr("取消连接")}</button>
             </Show>
         </div>
     }

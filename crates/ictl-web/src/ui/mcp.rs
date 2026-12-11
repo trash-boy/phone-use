@@ -41,9 +41,9 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
         <Show when=move || !takeover.with(Value::is_null)>
             <section class="takeover" role="status" aria-live="polite" aria-atomic="true" tabindex="-1" aria-labelledby="takeover-title">
                 <div class="takeover-text">
-                    <span class="badge warn">"外部 AI 请求人工接管"</span>
+                    <span class="badge warn">{move || tr("外部 AI 请求人工接管")}</span>
                     <h2 id="takeover-title">{move || takeover.with(|t| string(t, "reason"))}</h2>
-                    <p>"现在可以直接点按、滑动或输入手机屏幕；完成后点「已完成，交回给 AI」。"</p>
+                    <p>{move || tr("现在可以直接点按、滑动或输入手机屏幕；完成后点「已完成，交回给 AI」。")}</p>
                 </div>
                 <form
                     class="takeover-controls"
@@ -52,7 +52,7 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
                         respond(true);
                     }
                 >
-                    <label class="sr-only" for="takeover-note">"给 AI 的附言"</label>
+                    <label class="sr-only" for="takeover-note">{move || tr("给 AI 的附言")}</label>
                     <input
                         id="takeover-note"
                         type="text"
@@ -63,10 +63,10 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
                         on:input=move |e| note.set(event_target_value(&e))
                     />
                     <button class="button primary" type="submit" disabled=move || submitting.get() || c.device.recovery_review.get() || !c.device.ready()>
-                        "已完成，交回给 AI"
+                        {move || tr("已完成，交回给 AI")}
                     </button>
                     <button class="button secondary" type="button" disabled=move || submitting.get() on:click=move |_| respond(false)>
-                        "取消接管"
+                        {move || tr("取消接管")}
                     </button>
                 </form>
             </section>
@@ -76,10 +76,10 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
 
 fn status_label(status: &str) -> String {
     match status {
-        "running" => "执行中",
-        "waiting_human" => "等待人工",
-        "ok" => "完成",
-        "error" => "失败",
+        "running" => tr("执行中"),
+        "waiting_human" => tr("等待人工"),
+        "ok" => tr("完成"),
+        "error" => tr("失败"),
         other => other,
     }
     .to_string()
@@ -102,7 +102,7 @@ pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> imp
     view! {
         <section class="mcp-panel" aria-labelledby="mcp-heading">
             <header class="panel-header">
-                <h2 id="mcp-heading">"外部 AI 实时调用"</h2>
+                <h2 id="mcp-heading">{move || tr("外部 AI 实时调用")}</h2>
                 <button
                     class="button secondary small"
                     on:click=move |_| {
@@ -112,15 +112,15 @@ pub(super) fn McpPanel(c: Console, dialog: NodeRef<leptos::html::Dialog>) -> imp
                     }
                 >
                     <Icon name="plug" />
-                    "连接外部 AI"
+                    {move || tr("连接外部 AI")}
                 </button>
             </header>
             <Show
                 when=move || !events.with(Vec::is_empty)
                 fallback=|| view! {
                     <div class="empty-progress">
-                        <h3>"还没有外部调用"</h3>
-                        <p>"Claude Code、Codex 等通过 MCP 操作手机时，每次调用会出现在这里，屏幕上会用红点标出触点。"</p>
+                        <h3>{move || tr("还没有外部调用")}</h3>
+                        <p>{move || tr("Claude Code、Codex 等通过 MCP 操作手机时，每次调用会出现在这里，屏幕上会用红点标出触点。")}</p>
                     </div>
                 }
             >
@@ -172,7 +172,7 @@ fn CommandBlock(
                         });
                     }
                 >
-                    {move || if copied.get() { "已复制" } else { "复制命令" }}
+                    {move || if copied.get() { tr("已复制") } else { "复制命令" }}
                 </button>
             </div>
             <pre class="command"><code>{move || display.get().unwrap_or_else(|| "连接设备后可用".into())}</code></pre>
@@ -186,16 +186,16 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
     view! {
         <dialog node_ref=node class="dialog" aria-labelledby="connect-ai-title">
             <header class="dialog-header">
-                <h2 id="connect-ai-title">"连接外部 AI"</h2>
+                <h2 id="connect-ai-title">{move || tr("连接外部 AI")}</h2>
                 <form method="dialog">
-                    <button class="icon-button" aria-label="关闭" autofocus type="submit"><Icon name="close" /></button>
+                    <button class="icon-button" aria-label=move || tr("关闭") autofocus type="submit"><Icon name="close" /></button>
                 </form>
             </header>
             <p class="muted">
-                "在 Claude Code、Codex 等支持 MCP 的工具中运行下面的命令，即可让它们远程操作此页面连接的手机。命令中的令牌已隐藏，复制时会带上完整令牌。"
+                {move || tr("在 Claude Code、Codex 等支持 MCP 的工具中运行下面的命令，即可让它们远程操作此页面连接的手机。命令中的令牌已隐藏，复制时会带上完整令牌。")}
             </p>
             <Show when=move || crate::mount::embedded()>
-                <p class="hint">"当前页面使用 HttpOnly 登录 Cookie。外部 MCP 客户端请用 phone-use viewer token 获取登录令牌；全局端点："{move || api_endpoint(c)}</p>
+                <p class="hint">{move || tr("当前页面使用 HttpOnly 登录 Cookie。外部 MCP 客户端请用 phone-use viewer token 获取登录令牌；全局端点：")}{move || api_endpoint(c)}</p>
             </Show>
             <Show when=move || !crate::mount::embedded()>
             <CommandBlock
