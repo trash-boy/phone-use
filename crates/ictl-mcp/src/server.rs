@@ -232,13 +232,7 @@ impl McpServer {
         } else {
             None
         };
-        let resp = self.call_on(&req, udid.as_deref()).await;
-        let expect_udid = udid.as_deref();
-        Ok(finish_response(&req, resp, then, true, expect_udid, |read| async move {
-            self.call_on(&read, expect_udid).await
-        })
-        .await
-        .into())
+        Ok(execute_request(self, &req, then, &CallCx { udid: udid.as_deref(), alert_checks: true }).await.into())
     }
 
     async fn call(&self, req: &Request) -> Response {
@@ -267,24 +261,6 @@ impl McpServer {
         })
     }
 
-    /// 操作完成后：按 then 等界面稳定，再附上元素列表或截图（等稳定时顺带提醒弹窗）。
-    /// Complete an action through the same result contract as the remote gateway.
-    async fn finish(
-        &self,
-        text: String,
-        failed: bool,
-        opts: ThenOpts,
-        alert_check: bool,
-        settle: bool,
-        input: Option<InputResult<'_>>,
-    ) -> CallToolResult {
-        let udid = input.as_ref().and_then(|i| i.udid);
-        finish_action(text, failed, opts, alert_check, settle, input, None, |req| async move {
-            self.call_on(&req, udid).await
-        })
-        .await
-    }
-
     /// The cached daemon snapshot includes device.udid on older daemons as well.
     async fn controlled_udid(&self) -> Result<String, (String, FailureStage)> {
         match self.call(&Request::Daemon).await {
@@ -310,66 +286,21 @@ impl McpServer {
         ))
     }
 
-    /// 按顺序执行；某一步出错就停，说明是第几步、后面几步没执行。出错时也按 then 附上当前界面，方便看停在哪
     async fn batch(&self, args: &Map<String, Value>, then: ThenOpts) -> CallToolResult {
         let steps = match batch_steps(args) {
             Ok(s) => s,
             Err(e) => return to_result(Response::error(e)),
         };
-        let total = steps.len();
-        // 每一步都要求还是开始时控制的那台：自动选设备时拔掉它会改控另一台，剩下的步骤不能落到那台上
+        // Missing identity fails closed in the shared local batch policy; pin inputs and final readbacks alike.
         let udid = self.controlled_udid().await.ok();
-        let mut delivery = BatchDelivery::default();
-        let mut lines = Vec::new();
-        // 最后一步是不是需要查弹窗的操作
-        let mut check = false;
-        for (i, step) in steps.into_iter().enumerate() {
-            let n = i + 1;
-            match step {
-                Step::Wait(d) => {
-                    tokio::time::sleep(d).await;
-                    lines.push(ictl_l10n::trf!("{n}. wait → 等了 {} 秒", "{n}. wait → waited {} s", d.as_secs_f64()));
-                }
-                Step::Request { tool, req } => {
-                    let response = self.call_on(&req, udid.as_deref()).await;
-                    delivery.record(&req, &response);
-                    match response {
-                        // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
-                        Response::Text { text, outcome, .. } if tool == "phone_tap_element" && tap_missed(outcome) => {
-                            lines.push(format!("{n}. {tool} → {text}"));
-                            if n < total {
-                                lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步没点到,后面 {} 步没有执行",
-                                    "Step {n} tapped nothing, the remaining {} step(s) didn't run",
-                                    total - n
-                                ));
-                            }
-                            return delivery.finish(self.finish(lines.join("\n"), true, then, false, true, None).await);
-                        }
-                        Response::Text { text, outcome, .. } => {
-                            check = wants_alert_check(&req) && !outcome.is_some_and(|o| o.alert_reported);
-                            lines.push(format!("{n}. {tool} → {text}"));
-                        }
-                        Response::Image { caption, .. } => lines.push(format!("{n}. {tool} → {caption}")),
-                        Response::Error { message, .. } => {
-                            lines.push(ictl_l10n::trf!(
-                                "{n}. {tool} → 出错:{message}",
-                                "{n}. {tool} → error: {message}"
-                            ));
-                            if n < total {
-                                lines.push(ictl_l10n::trf!(
-                                    "第 {n} 步出错,后面 {} 步没有执行",
-                                    "Step {n} failed, the remaining {} step(s) didn't run",
-                                    total - n
-                                ));
-                            }
-                            return delivery.finish(self.finish(lines.join("\n"), true, then, true, true, None).await);
-                        }
-                    }
-                }
-            }
-        }
-        delivery.finish(self.finish(lines.join("\n"), false, then, check, true, None).await)
+        execute_batch(self, steps, then, BatchOptions::LOCAL, &CallCx { udid: udid.as_deref(), alert_checks: true })
+            .await
+    }
+}
+
+impl ToolBackend for McpServer {
+    async fn execute(&self, req: Request, cx: &CallCx<'_>) -> Response {
+        self.call_on(&req, cx.udid).await
     }
 }
 

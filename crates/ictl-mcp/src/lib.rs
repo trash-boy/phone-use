@@ -47,12 +47,16 @@ pub use names::*;
 mod args;
 mod batch;
 #[cfg(feature = "server")]
+mod execution;
+#[cfg(feature = "server")]
 mod result;
 mod schema;
 #[cfg(feature = "server")]
 mod server;
 pub use args::*;
 pub use batch::*;
+#[cfg(feature = "server")]
+pub use execution::*;
 #[cfg(feature = "server")]
 pub use result::*;
 pub use schema::*;
