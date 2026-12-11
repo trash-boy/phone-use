@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+- 修复 iOS 26.3.1 真机回归（#56）：`scroll_collect` 过滤无文本行，以内容锚点判断重叠，避免重复结构子节点提前终止扫描；滚动后回读失败仍保留 `CONTACT_RELEASED`。`then=elements` 仅等待树落定，像素锚点允许 `VISUAL_STILL` 容差；按阶段本地化控制栅栏提示，并在错误及 `phone-use status` 中显示协调代次。
+- 修复 Android 14 / MIUI 与 HDC 真机回归（#57）：新增可配置的 `ScrollBackend::landing_budget()`（Android 为 10 秒），让 `UiNode.window_key` 不受 Android 14 递增 `<window id>` 影响，瞬时错误后继续使用 `--windows`。Android/HDC 共用 `ictl_execution_core::collection` 重叠处理并过滤分屏静止窗格；Android 文本预算增至 20 秒，归一化 `*EditText` 子类身份（`ClearableEditText` ↔ `EditText`）。ADBKeyBoard 预检失败保留 `NotSent` 并给出可操作提示，Android Tree/Pixels 落定限定作用范围。
+- 重写中英文 README，让安装、能力与用法更清晰易读（#55、#59）。
+
 - **BREAKING:** iOS daemon 与浏览器 native/WDA 统一使用唯一执行内核；移除 `PHONE_USE_IOS_EXECUTION_CORE`、同名 localStorage 与会话 setter，以及 `PHONE_USE_LEGACY_TOOL_PARSER` 和旧工具解析器。M1 契约为唯一解析路径，保留 Compatible 输入；旧执行策略和解析器均无回退。
 
 - **BREAKING：** Android／鸿蒙执行内核成为唯一路径，移除 `PHONE_USE_ANDROID_EXECUTION_CORE`、`PHONE_USE_HDC_EXECUTION_CORE`、同名 localStorage 项及 `executionCore` 构造选项；删除旧实现，无回退。维护者接受完整真机基线未完成的风险；iOS 不变。
@@ -617,7 +623,8 @@ chmod 600 ~/.config/phone-use/env
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Derrors/iphone-control/compare/v0.3.0...v0.3.1
