@@ -854,3 +854,16 @@ async fn p0a_wda_barrier_preserves_ios27_hid_fallback_and_up_on_every_ios() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+/// Run in both feature configurations: a signing-free build must retain signing state verbatim.
+#[test]
+fn signing_state_round_trips_in_every_build() {
+    let fixture = serde_json::json!({
+        "team_id": "TEAM1", "wda_bundle": "com.example.WDA", "profile_expires": 2_000_000_000u64,
+        "screen": null, "screen_udid": null, "selected_udid": "fixture-device",
+        "last_resign": "legacy signing result", "resign_result": {"at": 1_800_000_000u64, "error": "saved error"},
+        "detached_wda": {"udid": "fixture-device", "pid": 42},
+        "detached_wdas": {"fixture-device": 42}, "loopback_wdas": {"fixture-device": 42}
+    });
+    let state: Persisted = serde_json::from_value(fixture.clone()).unwrap();
+    assert_eq!(serde_json::to_value(state).unwrap(), fixture);
+}

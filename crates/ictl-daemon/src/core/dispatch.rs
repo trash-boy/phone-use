@@ -463,6 +463,14 @@ impl Daemon {
             r.map(|t| Response::text_with(t, crate::protocol::Outcome::default()))
                 .unwrap_or_else(crate::error::Error::response)
         };
+        #[cfg(not(feature = "ios-signing"))]
+        if let Request::Resign { force } = &req {
+            return self
+                .resign_now(*force, ctx.expect_udid.as_deref())
+                .await
+                .map(Response::text)
+                .unwrap_or_else(crate::error::Error::response);
+        }
         // Platform-specific lanes also take the common admission path before they are refused.
         if !matches!(lane(&req), Lane::Device | Lane::Select | Lane::Doctor | Lane::Task)
             && (self.controlled_udid().is_some_and(|id| id.contains(':'))

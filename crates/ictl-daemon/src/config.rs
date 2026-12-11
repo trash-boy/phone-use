@@ -244,6 +244,7 @@ impl Config {
     }
     /// The Apple ID account as this installation uses it ([`ictl_sign::account`]). With other instances an anisette
     /// state of unknown origin isn't used (docs/dev/multi-instance-plan.md 4.2)
+    #[cfg(feature = "ios-signing")]
     pub fn account(&self) -> ictl_sign::AccountDir {
         ictl_sign::AccountDir {
             dir: self.account_dir(),

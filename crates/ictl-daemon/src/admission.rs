@@ -18,6 +18,7 @@ use std::time::Duration;
 /// Work that takes long enough not to be waited for by a switch
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Long {
+    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
     Resign,
     Install,
 }

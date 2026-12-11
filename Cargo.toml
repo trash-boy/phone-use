@@ -123,7 +123,7 @@ ictl-l10n = { path = "crates/ictl-l10n" }
 ictl-webinspector = { path = "crates/ictl-webinspector" }
 ictl-sign = { path = "crates/ictl-sign" }
 ictl-unlock = { path = "crates/ictl-unlock" }
-ictl-daemon = { path = "crates/ictl-daemon" }
+ictl-daemon = { path = "crates/ictl-daemon", default-features = false }
 ictl-mcp = { path = "crates/ictl-mcp", default-features = false }
 ictl-hdc = { path = "crates/ictl-hdc" }
 ictl-adb = { path = "crates/ictl-adb" }

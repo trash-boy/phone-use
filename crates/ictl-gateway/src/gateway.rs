@@ -1814,6 +1814,11 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             Ok(reply(200, json!({"deleted":true})))
         }
         (Method::GET, []) => Ok(reply(200, s.snapshot().await)),
+        #[cfg(not(feature = "ios-signing"))]
+        (Method::GET, ["wda.ipa"]) if s.device.platform == Platform::Ios => {
+            Err(ApiError::unavailable(ictl_l10n::ios_signing_unavailable()))
+        }
+        #[cfg(feature = "ios-signing")]
         (Method::GET, ["wda.ipa"]) if s.device.platform == Platform::Ios => {
             let (path, size) = g
                 .apple

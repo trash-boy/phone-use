@@ -98,6 +98,27 @@ returns `phone_*`; tests cover alias resolution for direct calls, batch steps, a
 Acceptance: `cargo tree -p phone-use --no-default-features -e normal | rg "plume|omnisette|apple-codesign"` empty;
 default build unchanged.
 
+#### Building without iOS signing
+
+`ios-signing` is enabled by default in `phone-use`, `ictl-daemon`, and `ictl-gateway`. To omit `ictl-sign` and its
+plume/omnisette/apple-codesign dependencies, build the desired package on its own:
+
+```sh
+cargo build --locked -p phone-use --no-default-features
+cargo build --locked -p ictl-gateway --no-default-features
+```
+
+Android and HarmonyOS control and iOS 27 native control remain available. iOS WDA control works with the bundle
+already recorded in `state.json`, a shared installed-WDA record, or one unambiguous installed app whose executable
+is `WebDriverAgentRunner-Runner`. Install a pre-signed WDA separately before setup; the guide can reuse an installed
+bundle with a valid profile. Signing-free builds never log in to Apple, sign WDA, heal certificates, or run signing
+upkeep. Explicit signing/login requests return a localized missing-feature error (`NotSent` / `Preflight` for daemon
+responses), and `doctor` reports signing support as informational. Persisted signing fields and account files are
+retained so switching back to a default build preserves the existing configuration.
+
+Build individual packages with the commands above: workspace builds also select the standalone `ictl-sign` package.
+To opt back in explicitly, add `--features ios-signing`.
+
 ### Phase D — extract `IosState` from `Inner`
 
 Move iOS-only fields of `Inner` / `PerDevice` (usbmuxd, mux, health_*, wda*, runner, tunnel, `dev.ios_*`, …) into

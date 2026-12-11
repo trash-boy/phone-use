@@ -249,6 +249,14 @@ macro_rules! textf {
     };
 }
 
+/// The shared caller-facing error for builds without the optional iOS signing stack.
+pub fn ios_signing_unavailable() -> &'static str {
+    crate::tr!(
+        "这个版本没有编译 iOS 签名功能（ios-signing）",
+        "This build has no iOS signing support (ios-signing feature)"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

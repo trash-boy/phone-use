@@ -92,7 +92,7 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
-        "signed_in": crate::client::account_dir(&ctx.data_dir).selected_email().await.is_ok(),
+        "signed_in": crate::account::signed_in(&ctx.data_dir).await,
         // whose viewer this is (`instance add` checks it reaches its own daemon)
         "instance": s.instance.as_ref().map(|i| json!({ "name": i.name, "id": i.id })),
     });

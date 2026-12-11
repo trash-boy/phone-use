@@ -7,8 +7,11 @@ use anyhow::bail;
 use ictl_daemon::protocol::Request;
 
 use crate::Cli;
+#[cfg(feature = "ios-signing")]
 use crate::account::login;
-use crate::client::{account_dir, ask, devices_dir, print_text, snapshot, target_device};
+#[cfg(feature = "ios-signing")]
+use crate::client::{account_dir, print_text};
+use crate::client::{ask, devices_dir, snapshot, target_device};
 use ictl_daemon::protocol::{Response, SetupStepKind};
 
 /// 每隔 `every` 检查一次，直到 `check` 返回 true 或超时
@@ -150,56 +153,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
             )
         );
     } else {
-        println!("{}", ictl_l10n::tr!("[4/6] 登录 Apple ID", "[4/6] Apple ID sign-in"));
-        match account_dir(&cli.data_dir).selected_email().await {
-            Ok(e) => println!("{}", ictl_l10n::trf!("  已登录 {e}", "  Signed in as {e}")),
-            Err(_) => login(&cli.data_dir, None).await?,
-        }
-
-        println!(
-            "{}",
-            ictl_l10n::tr!(
-                "[5/6] 注册设备、签名 WDA 并安装到手机（手机要保持解锁）",
-                "[5/6] Registering the device, signing WDA and installing it on the phone (keep the phone unlocked)"
-            )
-        );
-        // 前几步直接问 usbmuxd，重签却由守护进程做：它每 10 秒巡检一次才认到手机。手机刚重启完、usbmuxd 刚重启时
-        // 这里会先看到手机，马上请求重签就报「手机未连接」，所以先等守护进程认到同一台
-        let target = device.udid.clone();
-        let seen = wait_until(Duration::from_secs(60), Duration::from_secs(2), || async {
-            snapshot(socket).await.is_ok_and(|s| {
-                s.state != ictl_daemon::machine::DeviceState::Absent
-                    && s.device.as_ref().is_none_or(|d| d.udid == target)
-            })
-        })
-        .await;
-        if !seen {
-            bail!(
-                "{}",
-                ictl_l10n::trf!(
-                    "守护进程 1 分钟内没认到手机 {}，运行 phone-use doctor 看看卡在哪",
-                    "The daemon didn't pick up the phone {} within a minute; run phone-use doctor to see where it is stuck",
-                    device.udid
-                )
-            );
-        }
-        // already on the phone, signed by this Apple ID, and not about to expire: running the guide again doesn't re-sign
-        // (the daemon re-signs by itself before it expires)
-        let left = snapshot(socket).await.ok().and_then(|s| match s.device_profile {
-            ictl_daemon::core::DeviceProfile::Expires(_) => s.device_profile.left(&s.persisted),
-            _ => None,
-        });
-        match left.filter(|l| *l > Duration::from_secs(2 * 86400)) {
-            Some(l) => println!(
-                "{}",
-                ictl_l10n::trf!(
-                    "  已签名安装，描述文件还剩 {} 天，到期前会自动重签",
-                    "  Already signed and installed, the profile has {} days left and is re-signed automatically before it expires",
-                    l.as_secs() / 86400
-                )
-            ),
-            None => print_text(socket, Request::Resign { force: true }).await?,
-        }
+        sign_wda(cli, socket, &device).await?;
     }
 
     println!("{}", ictl_l10n::tr!("[6/6] 等待 WDA 启动", "[6/6] Waiting for WDA to start"));
@@ -236,6 +190,65 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
         }
     );
     Ok(())
+}
+
+#[cfg(feature = "ios-signing")]
+async fn sign_wda(cli: &crate::Cli, socket: &Path, device: &ictl_device::Device) -> anyhow::Result<()> {
+    println!("{}", ictl_l10n::tr!("[4/6] 登录 Apple ID", "[4/6] Apple ID sign-in"));
+    match account_dir(&cli.data_dir).selected_email().await {
+        Ok(e) => println!("{}", ictl_l10n::trf!("  已登录 {e}", "  Signed in as {e}")),
+        Err(_) => login(&cli.data_dir, None).await?,
+    }
+
+    println!(
+        "{}",
+        ictl_l10n::tr!(
+            "[5/6] 注册设备、签名 WDA 并安装到手机（手机要保持解锁）",
+            "[5/6] Registering the device, signing WDA and installing it on the phone (keep the phone unlocked)"
+        )
+    );
+    // 前几步直接问 usbmuxd，重签却由守护进程做：它每 10 秒巡检一次才认到手机。手机刚重启完、usbmuxd 刚重启时
+    // 这里会先看到手机，马上请求重签就报「手机未连接」，所以先等守护进程认到同一台
+    let target = device.udid.clone();
+    let seen = wait_until(Duration::from_secs(60), Duration::from_secs(2), || async {
+        snapshot(socket).await.is_ok_and(|s| {
+            s.state != ictl_daemon::machine::DeviceState::Absent && s.device.as_ref().is_none_or(|d| d.udid == target)
+        })
+    })
+    .await;
+    if !seen {
+        bail!(
+            "{}",
+            ictl_l10n::trf!(
+                "守护进程 1 分钟内没认到手机 {}，运行 phone-use doctor 看看卡在哪",
+                "The daemon didn't pick up the phone {} within a minute; run phone-use doctor to see where it is stuck",
+                device.udid
+            )
+        );
+    }
+    // already on the phone, signed by this Apple ID, and not about to expire: running the guide again doesn't re-sign
+    // (the daemon re-signs by itself before it expires)
+    let left = snapshot(socket).await.ok().and_then(|s| match s.device_profile {
+        ictl_daemon::core::DeviceProfile::Expires(_) => s.device_profile.left(&s.persisted),
+        _ => None,
+    });
+    match left.filter(|l| *l > Duration::from_secs(2 * 86400)) {
+        Some(l) => println!(
+            "{}",
+            ictl_l10n::trf!(
+                "  已签名安装，描述文件还剩 {} 天，到期前会自动重签",
+                "  Already signed and installed, the profile has {} days left and is re-signed automatically before it expires",
+                l.as_secs() / 86400
+            )
+        ),
+        None => print_text(socket, Request::Resign { force: true }).await?,
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "ios-signing"))]
+async fn sign_wda(_cli: &crate::Cli, _socket: &Path, _device: &ictl_device::Device) -> anyhow::Result<()> {
+    bail!("{}", ictl_l10n::ios_signing_unavailable())
 }
 
 /// A step of the phone's setup, done by the instance that holds the phone (docs/dev/multi-instance-plan.md 4.5): the

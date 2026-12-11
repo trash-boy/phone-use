@@ -43,7 +43,9 @@ pub(crate) mod tests;
 mod unlock;
 
 pub(crate) use dispatch::in_background;
-pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile, wda_profile_expiry};
+#[cfg(feature = "ios-signing")]
+pub use persist::wda_profile;
+pub use persist::{ButtonWays, DetachedWda, DeviceProfile, Persisted, ResignRecord, wda_profile_expiry};
 
 /// 一次请求的附带条件（来自请求里的 [`ictl_protocol::CANCEL_ON_CLOSE`]、[`ictl_protocol::EXPECT_UDID`]）
 #[derive(Default)]
@@ -341,6 +343,7 @@ pub(crate) struct Inner {
     pub wda: Option<WdaClient<DeviceTransport>>,
     /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
     pub starting: Option<JoinHandle<StartOutcome>>,
+    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
     pub resigning: bool,
     pub wda_misses: Misses,
     pub backoff: Backoff,
@@ -371,8 +374,10 @@ pub(crate) struct Inner {
     pub dedup: Dedup,
     /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
     /// 不再自动重签同一台，免得重签也治不好时反复签
+    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
     pub cert_heals: HashMap<String, Instant>,
     /// 本机的签名证书还在不在团队里，和查的时间（会话检查、自动重签前联网查；doctor 显示它，不在持锁时联网）
+    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
     pub own_cert: Option<(Instant, bool)>,
     pub next_resign: Instant,
 }
@@ -744,6 +749,7 @@ impl Daemon {
     }
 
     /// 重读这台手机上的 WDA 描述文件（misagent，一次约几十毫秒）
+    #[cfg(feature = "ios-signing")]
     pub(crate) async fn refresh_device_profile(&self, g: &mut Inner) {
         let Some(d) = g.device.clone() else {
             g.dev.device_profile = DeviceProfile::NotChecked;
@@ -852,6 +858,7 @@ impl Daemon {
         }
     }
 
+    #[cfg(feature = "ios-signing")]
     pub(crate) fn account(&self) -> ictl_sign::AccountDir {
         self.cfg.account()
     }

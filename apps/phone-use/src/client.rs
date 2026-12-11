@@ -9,6 +9,11 @@ use ictl_daemon::config::env as env_nonempty;
 use ictl_daemon::protocol::{self, Request, Response};
 
 pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
+    #[cfg(not(feature = "ios-signing"))]
+    if matches!(req, Request::Resign { .. }) {
+        return Ok(Response::error(ictl_l10n::ios_signing_unavailable())
+            .with_failure(protocol::Delivery::NotSent, protocol::FailureStage::Preflight));
+    }
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
     let timeout = match req {
         Request::Resign { .. } => None,
@@ -61,6 +66,7 @@ pub async fn snapshot(socket: &Path) -> anyhow::Result<ictl_daemon::Snapshot> {
 }
 
 /// 账号目录和 anisette 地址：与守护进程同一份配置（路径、环境变量的读法都在 Config 里）
+#[cfg(feature = "ios-signing")]
 pub fn account_dir(data_dir: &Path) -> ictl_sign::AccountDir {
     let cfg = ictl_daemon::Config::from_env(data_dir);
     cfg.account()

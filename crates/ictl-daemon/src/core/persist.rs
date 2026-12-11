@@ -299,6 +299,7 @@ impl DeviceProfile {
 
 /// 从手机上的描述文件（原始内容）里挑 WDA 的：app-id 是「团队 ID.WDA Bundle ID」（不知道团队 ID 时只看 Bundle ID）、
 /// 设备列表里有这台手机，取最晚到期的那份。装过几次会留下几份，旧的过期了也还在
+#[cfg(feature = "ios-signing")]
 pub fn wda_profile(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid: &str) -> Option<ictl_sign::Profile> {
     profiles
         .iter()
@@ -312,6 +313,14 @@ pub fn wda_profile(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid:
         .max_by_key(|p| p.expires)
 }
 
+#[cfg(feature = "ios-signing")]
 pub fn wda_profile_expiry(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid: &str) -> Option<SystemTime> {
     wda_profile(profiles, team, bundle, udid).map(|p| p.expires)
+}
+
+// Reading installed profiles needs no signing stack. Default builds retain the original parser above.
+#[cfg(not(feature = "ios-signing"))]
+pub fn wda_profile_expiry(profiles: &[Vec<u8>], team: Option<&str>, bundle: &str, udid: &str) -> Option<SystemTime> {
+    ictl_device::install::app_profile(profiles, bundle, udid, team)
+        .map(|p| UNIX_EPOCH + Duration::from_millis(p.expires_ms))
 }

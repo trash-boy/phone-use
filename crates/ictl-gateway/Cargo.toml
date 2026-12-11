@@ -10,6 +10,10 @@ publish.workspace = true
 name = "iphone-control-gateway"
 path = "src/main.rs"
 
+[features]
+default = ["ios-signing"]
+ios-signing = ["dep:ictl-sign"]
+
 [dependencies]
 anyhow.workspace = true
 tokio.workspace = true
@@ -25,7 +29,7 @@ regex.workspace = true
 rustls.workspace = true
 ictl-protocol.workspace = true
 ictl-execution-core.workspace = true
-ictl-sign.workspace = true
+ictl-sign = { workspace = true, optional = true }
 ictl-mcp = { workspace = true, features = ["server"] }
 ictl-l10n.workspace = true
 rmcp.workspace = true
