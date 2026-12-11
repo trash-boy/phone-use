@@ -55,7 +55,7 @@ before(async () => {
               res.end(fixtureScript);
               return;
             }
-            const attached = req.url === "/console/session/fixture-local";
+            const attached = req.url === "/console/session/fixture-local" || req.url === "/console/connect";
             if (req.url !== "/__test__/console.html" && !attached) return next();
             res.setHeader("Content-Type", "text/html");
             res.end(attached
@@ -1627,4 +1627,127 @@ test('F3b owner can dismiss alerts and use URL/name/wait tools through pinned co
   assert.deepEqual(commands[2].body.args,{text:'Save'});
   assert.deepEqual(commands[3].body.args,{text:'Save',timeout:5});
   assert.ok(commands.every(c=>c.body.deviceId === '00008140-001234567890ABCD'));
+});
+
+test('F3c local task backend/scope creation, live controls, confirmation and rerun stay on the local model', async t => {
+  const page = await attachedPanelPage(t);
+  await page.getByRole('region',{name:'本机 Agent 任务',exact:true}).waitFor();
+  const panel = page.getByRole('region',{name:'本机 Agent 任务',exact:true});
+  assert.equal(await panel.locator('#task-model').count(),0);
+  await page.locator('#local-task-backend').selectOption('codex');
+  await panel.getByText('允许操作的 App：',{exact:false}).click();
+  await panel.getByRole('button',{name:'读取范围 App',exact:true}).click();
+  await panel.getByRole('checkbox',{name:'Settings · com.apple.Preferences',exact:true}).check();
+  await page.locator('#local-scope-query').fill('test.fixture');
+  await panel.getByRole('checkbox',{name:'Fixture App · test.fixture',exact:true}).check();
+  await page.locator('#local-task-instruction').fill('Inspect scoped settings');
+  await page.locator('#local-task-instruction').press('Enter');
+  const task = panel.locator('[data-local-task="local-1"]');
+  await task.waitFor();
+  await page.waitForFunction(() => fixture.localStreams.has('local-1'));
+  const created = await page.evaluate(() => fixture.calls.find(c => c.url === '/api/agent/tasks' && c.method === 'POST'));
+  assert.deepEqual(created.body,{prompt:'Inspect scoped settings',agent:'codex',apps:['com.apple.Preferences','test.fixture']});
+  await page.evaluate(() => fixture.emitLocal('local-1','step',{id:41,thought:'Reading scoped screen',status:'running'}));
+  await task.getByText('Reading scoped screen',{exact:true}).waitFor();
+  await task.getByRole('button',{name:'暂停',exact:true}).click();
+  await task.getByRole('button',{name:'继续',exact:true}).click();
+  await page.evaluate(() => {fixture.rejectLocalControl=true;});
+  await task.getByRole('button',{name:'接管',exact:true}).click();
+  await panel.getByRole('alert').filter({hasText:'Fixture process fence refused'}).waitFor();
+  assert.equal(await task.getByRole('button',{name:'交还 AI',exact:true}).count(),0,'rejected control must not optimistically change state');
+  await page.evaluate(() => {fixture.rejectLocalControl=false; fixture.emitLocal('local-1','confirm',{step:42,action:'Send fixture message',detail:'Check before sending'});});
+  await task.getByText('Check before sending',{exact:true}).waitFor();
+  await task.getByRole('button',{name:'接管',exact:true}).click();
+  await task.getByRole('button',{name:'交还 AI',exact:true}).waitFor();
+  await task.getByRole('button',{name:'批准并执行',exact:true}).click();
+  await task.getByRole('button',{name:'交还 AI',exact:true}).click();
+  await task.getByRole('button',{name:'停止本机任务',exact:true}).click();
+  await task.getByText('Stopped by fixture',{exact:true}).waitFor();
+  const writes = await page.evaluate(() => fixture.calls.filter(c => c.url?.startsWith('/api/agent/tasks/') && c.method==='POST'));
+  assert.deepEqual(writes.map(c => c.url.split('/').at(-1)),['pause','resume','takeover','takeover','confirm','handback','stop']);
+  assert.deepEqual(writes.find(c=>c.url.endsWith('/confirm')).body,{step:42,approve:true});
+  assert.ok(writes.every(c=>c.headers['X-Ictl-Device']==='00008140-001234567890ABCD' && c.credentials==='same-origin' && c.redirect==='error' && !c.headers.Authorization));
+  assert.equal(await page.evaluate(() => fixture.calls.some(c => /\/console\/api\/sessions\/.*\/(tasks|messages)/.test(c.url))),false);
+  await task.getByRole('button',{name:'重新执行',exact:true}).click();
+  const rerunTask = panel.locator('[data-local-task="local-2"]');
+  await rerunTask.waitFor();
+  const rerunRequest = await page.evaluate(() => fixture.calls.filter(c => c.url==='/api/agent/tasks' && c.method==='POST').at(-1));
+  assert.deepEqual(rerunRequest.body,created.body,'rerun starts a new local task with its backend and scope');
+  await rerunTask.getByRole('button',{name:'停止本机任务',exact:true}).click();
+  await rerunTask.getByText('Stopped by fixture',{exact:true}).waitFor();
+  // Every advertised backend uses the same creation path, including new backend IDs.
+  await page.locator('#local-task-backend').selectOption('future');
+  await page.locator('#local-task-instruction').fill('Future backend task');
+  await panel.getByRole('button',{name:'发送本机任务',exact:true}).click();
+  const future = panel.locator('[data-local-task="local-3"]');
+  await future.waitFor();
+  await future.getByRole('button',{name:'停止本机任务',exact:true}).click();
+  await future.getByText('Stopped by fixture',{exact:true}).waitFor();
+  await task.getByRole('button',{name:'删除记录',exact:true}).click();
+  await task.getByRole('button',{name:'确认删除',exact:true}).click();
+  await task.waitFor({state:'detached'});
+  await page.reload();
+  await panel.waitFor();
+  await future.waitFor();
+  assert.equal(await task.count(),0,'deleted browser record is not re-imported from daemon history');
+  await panel.getByRole('button',{name:'清空本机记录',exact:true}).click();
+  await panel.getByRole('button',{name:'确认清空',exact:true}).click();
+  await future.waitFor({state:'detached'});
+  assert.equal(await page.evaluate(() => fixture.calls.some(c => c.method==='DELETE' && c.url.startsWith('/api/agent/'))),false);
+});
+
+test('F3c adopts tasks started elsewhere, read-only role cannot create/control, and reconciles current generation', async t => {
+  const page = await attachedPanelPage(t,'view');
+  await page.evaluate(() => fixture.localRecords.push({id:'external-1',owner:'phone-use task run',title:'External local task',udid:fixture.state.deviceId,state:'running',started:Date.now(),apps:[]}));
+  const panel = page.getByRole('region',{name:'本机 Agent 任务',exact:true});
+  const task = panel.locator('[data-local-task="external-1"]');
+  await task.waitFor();
+  await page.waitForFunction(() => fixture.localStreams.has('external-1'));
+  await page.evaluate(() => fixture.emitLocal('external-1','confirm',{step:9,action:'External confirmation',detail:'Read only question'}));
+  await task.getByText('Read only question',{exact:true}).waitFor();
+  for (const name of ['批准并执行','拒绝','接管','停止本机任务']) assert.equal(await task.getByRole('button',{name,exact:true}).isDisabled(),true);
+  assert.equal(await page.locator('#local-task-instruction').isDisabled(),true);
+  assert.equal(await page.locator('#local-task-backend').isDisabled(),true);
+  assert.equal(await panel.getByRole('button',{name:'发送本机任务',exact:true}).isDisabled(),true);
+  assert.equal(await task.getByRole('button',{name:'重新执行',exact:true}).count(),0);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.method==='POST' && c.url.startsWith('/api/agent/')).length),0);
+  await page.evaluate(() => fixture.emitLocal('external-1','state',{state:'paused'}));
+  assert.equal(await task.getByRole('button',{name:'继续',exact:true}).isDisabled(),true);
+  await page.evaluate(() => fixture.emitLocal('external-1','state',{state:'takeover'}));
+  assert.equal(await task.getByRole('button',{name:'交还 AI',exact:true}).isDisabled(),true);
+  await page.evaluate(() => fixture.emitLocal('external-1','done',{ok:true,summary:'External summary'}));
+  await task.getByText('External summary',{exact:true}).waitFor();
+  assert.equal(await task.getByRole('button',{name:'重新执行',exact:true}).count(),0);
+  const operate = await attachedPanelPage(t);
+  await operate.evaluate(() => {fixture.localDaemon={control:{phase:'NeedsReconciliation',generation:123,inFlight:0,contactHeld:false}};});
+  const reconcile=operate.getByRole('button',{name:'核对并恢复本机控制',exact:true});
+  await reconcile.waitFor();
+  // The button must read the latest generation at click time, not use its polling snapshot.
+  await operate.evaluate(() => {fixture.localDaemon.control.generation=124;});
+  await reconcile.click();
+  await operate.waitForFunction(() => fixture.calls.some(c=>c.url==='/api/reconcile'));
+  const request=await operate.evaluate(() => fixture.calls.find(c=>c.url==='/api/reconcile'));
+  assert.deepEqual(request.body,{generation:124});
+  assert.equal(request.headers['X-Ictl-Device'],'00008140-001234567890ABCD');
+  assert.equal(request.redirect,'error');
+});
+
+test('F3c ordinary gateway sessions retain gateway task UI without host task requests', async t => {
+  const page=await pageFor(t);
+  await connect(page);
+  await page.locator('#task-model').waitFor();
+  assert.equal(await page.locator('#local-task-backend').count(),0);
+  assert.equal(await page.evaluate(() => fixture.calls.some(c=>c.url?.startsWith('/api/agent/') || c.url==='/api/reconcile')),false);
+});
+
+test('F3c embedded non-local browser session keeps its gateway model and mounted messages route', async t => {
+  const page=await pageFor(t);
+  await page.goto(base + '/console/connect');
+  await connect(page);
+  await page.locator('#task-model').selectOption('fixture/other');
+  await page.locator('#task-instruction').fill('Gateway task on browser-owned session');
+  await page.getByRole('button',{name:'发送',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c=>c.url==='/console/api/sessions/session-1/messages'));
+  assert.equal(await page.locator('#local-task-backend').count(),0);
+  assert.equal(await page.evaluate(() => fixture.calls.some(c=>c.url?.startsWith('/api/agent/') || c.url==='/api/reconcile')),false);
 });
