@@ -151,11 +151,11 @@ fence, gate, lease, scope) `dispatch.rs` calls exactly one of `ios::IosDriver` (
 `before`/`handle`/`after` hooks; `core/dispatch.rs` keeps only platform-neutral admission, lanes and host requests
 (Daemon, Status assembly, ListDevices, Select, Tasks, Doctor shell). Behaviour-preserving.
 
-**E2 — the daemon can join a gateway as a node.** `phone-use node --gateway URL` (token from env) registers every
-device the local daemon can drive (iOS included) as a gateway session and serves relay REQUEST/CANCEL by forwarding
-to the daemon socket. `phone-use-node`'s relay loop becomes a library (`RelayBackend` trait: `handle_json`,
-`cancel`) shared by the Android-direct node and the daemon-backed node. Result: the remote console/MCP can drive a
-locally attached iPhone without WebUSB.
+**E2 — the daemon can join a gateway as a node.** `phone-use node --gateway URL` (token from env) registers the
+currently controlled device (iOS included) as one gateway session, follows device switches, and serves relay
+REQUEST/CANCEL by forwarding to the daemon socket. `phone-use-node`'s relay loop becomes a library (`RelayBackend`
+trait: `identity`, `handle`, `cancel`) shared by the Android-direct node and the daemon-backed node. Result: the
+remote console/MCP can drive a locally attached iPhone without WebUSB.
 
 **E3 — one MCP core.** `ictl-mcp` gains a `ToolBackend` trait (call Request → Response, list/select devices,
 takeover hook); local `McpServer` and gateway `GatewayMcp` both use one batch/dispatch/result implementation.

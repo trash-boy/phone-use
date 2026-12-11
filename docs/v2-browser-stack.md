@@ -28,6 +28,51 @@ high-level calls and compressed results. Android here already works that way (Ta
  gateway (NAS): auth, sessions, MCP (/mcp), AI tasks, OCR, model calls, signing service (Apple account, WDA)
 ```
 
+### Connect this machine's phones to a gateway
+
+Start the local daemon and select the phone it should control (`phone-use devices`, then
+`phone-use select <UDID>`). iOS, Android and HarmonyOS NEXT are supported:
+
+```sh
+export CONTROL_ACCESS_TOKEN='<gateway controller token>'
+phone-use node --gateway https://phones.example.com
+# A named daemon instance or custom socket can be selected with root options:
+phone-use --instance desk node --gateway https://phones.example.com --origin https://console.example.com
+```
+
+`--origin` defaults to the gateway's origin; it must be in the gateway's `ALLOWED_ORIGINS`.
+HTTP is accepted only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`). The token is read from
+`CONTROL_ACCESS_TOKEN`, never from a CLI argument. Keep this command running; Ctrl-C deletes its session.
+The existing Android-direct `phone-use-node` also accepts `CONTROL_ACCESS_TOKEN` (`PHONE_USE_TOKEN`
+remains a compatibility fallback).
+
+The command refuses to start if the daemon cannot be reached: first run `phone-use service start`
+(or `phone-use daemon`) and check `--socket` / `--instance`.
+Each invocation holds one session for the daemon's **currently controlled** device. It polls the daemon
+snapshot every second, deletes the old session before registering a changed device, and holds no session
+when no device is controlled or the daemon is unavailable. Gateway/relay failures reconnect with exponential
+backoff (1–30 seconds); a device change interrupts the backoff. To expose several phones simultaneously,
+run a daemon instance and a node command for each phone.
+
+HELLO carries the real platform and serial, and the device name plus model in `productName` for gateway
+cards/MCP. Since daemon snapshots omit USB VID/PID, the bridge supplies stable interface identifiers.
+Each relay request is forwarded to the daemon with `expect_udid` and `cancel_on_close: true`;
+CANCEL closes the call's socket. Daemon refusals remain normal error results. Screenshots (including
+`frame.jpg` requests) work through ordinary requests; live screen streaming is not provided by this bridge.
+
+The gateway node accepts only these protocol operations by default: `status`, `screenshot`, `observe`,
+`list_elements`, `tap`, `tap_sequence`, `tap_element`, `swipe`, `long_press`, `type_text`, `replace_text`,
+`press_button`, `touch`, `list_apps`, `launch_app`, `terminate_app`, `open_url`, `wait_for`,
+`wait_for_disappearance`, `scroll_collect`, `settle`, `alert_check`, and read-only `list_devices`.
+
+Add `--allow-dev-tools` only when the gateway should also have access to `install_app`, `uninstall_app`,
+`web_targets`, `web_eval`, `app_logs`, and `crash_reports`. This includes installing an app from a path
+on the daemon's machine. The flag defaults to off. Local administration, signing/unlock setup,
+selection/pinning, task management, daemon diagnostics, WDA forwarding, and streaming remain blocked
+even with this flag. Malformed or disallowed requests return `NotSent` / `Preflight` errors before
+opening a daemon connection. Gateway-supplied task tokens and extra metadata are discarded; only
+validated diagnostic trace IDs can accompany the parsed request and the node's own device/cancellation/language keys.
+
 ### Execution and approval credentials
 
 `POST /api/sessions` requires the trusted controller token and returns two session-scoped secrets to the browser:

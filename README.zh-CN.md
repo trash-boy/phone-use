@@ -45,7 +45,7 @@
 | 手机旁的电脑 | 支持 WebUSB 的 Chrome/Edge，无需 Phone Use daemon | macOS 11+ 或 Linux，安装 `phone-use` |
 | 设备由谁持有 / 连接条件 | 浏览器标签页；保持页面打开、USB 连接 | daemon；前台运行或 launchd/systemd 用户服务 |
 | USB 传输 | Rust/WASM 协议栈，Android 配有 SDK 桥接 | 系统 usbmuxd、本地 ADB server、原生 USB HDC |
-| MCP 传输 | 网关 Streamable HTTP | 经 Unix socket 的本机 stdio；可选 Viewer HTTP |
+| MCP 传输 | 网关 Streamable HTTP | 经 Unix socket 的本机 stdio；可选 Viewer HTTP 或网关节点 |
 | 默认端口 / 端点 | **8787**：`/mcp` 或 `/api/sessions/{id}/mcp` | daemon 不开 TCP 端口；Viewer **8200**：`/mcp` |
 
 Windows 仅走浏览器路线，需核实主机 USB 驱动兼容性。网关主机需安装 Docker 和 Compose，可以与浏览器不在同一台电脑上。
@@ -183,6 +183,10 @@ Viewer 在 `http://127.0.0.1:8200` 提供控制台和 `/mcp`，本机访问也�
 `viewer --lan` 通过 HTTPS 开放局域网访问。另一台机器上的 stdio 客户端可用
 `phone-use mcp --url https://HOST:8200` 转接 Viewer；设置 `PHONE_USE_VIEWER_TOKEN`，
 使用自签证书时加 `--ca cert.pem`。这个桥接命令连接的是 Viewer。
+
+把守护进程当前控制的手机接入网关：设置 `CONTROL_ACCESS_TOKEN` 后运行
+`phone-use node --gateway https://GATEWAY`。支持 iOS、Android 和 HarmonyOS，并跟随设备切换；
+见[网关节点配置](docs/v2-browser-stack.md#connect-this-machines-phones-to-a-gateway)。
 
 </details>
 
@@ -356,12 +360,12 @@ WDA supervisor 验证就绪状态，允许最多三次自动崩溃重启，并�
 | [`ictl-unlock`](crates/ictl-unlock/Cargo.toml) | 按需启用的 iOS 密码解锁及出错停用。 |
 | [`ictl-daemon`](crates/ictl-daemon/Cargo.toml) | 本机设备持有、监控、任务与 Unix socket 服务。 |
 | [`ictl-mcp`](crates/ictl-mcp/Cargo.toml) | 工具目录、共享参数契约和 MCP 结果封装。 |
-| [`phone-use`](apps/phone-use/Cargo.toml) | 本机 CLI、daemon 入口、stdio MCP 与 Viewer。 |
+| [`phone-use`](apps/phone-use/Cargo.toml) | 本机 CLI、daemon 入口、stdio MCP、Viewer 与 `node --gateway`。 |
 | [`ictl-gateway`](crates/ictl-gateway/Cargo.toml) | 浏览器会话、HTTP MCP 鉴权与任务路由。 |
 | [`ictl-web`](crates/ictl-web/Cargo.toml) | Rust/WASM 浏览器界面和设备传输适配。 |
 | [`ictl-hdc`](crates/ictl-hdc/Cargo.toml) | 原生与浏览器共用的鸿蒙 USB HDC 协议和执行器。 |
 | [`ictl-adb`](crates/ictl-adb/Cargo.toml) | 共享 Android 执行器与本地 ADB server 客户端。 |
-| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | 把本地 ADB 设备接为网关执行会话。 |
+| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | 共用的 relay 后端接口和 Android 直连网关节点。 |
 
 </details>
 

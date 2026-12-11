@@ -56,7 +56,7 @@ async fn m2b_node_cancel_stop_or_disconnect_quiesces_an_inflight_android_gesture
 
 #[tokio::test(start_paused = true)]
 async fn p1b_generic_device_cancel_keeps_heartbeat_live_and_suppresses_result() {
-    struct Slow;
+    struct Slow(Rc<std::cell::Cell<usize>>);
     impl Device for Slow {
         fn identity(&self) -> Value {
             json!({})
@@ -65,13 +65,17 @@ async fn p1b_generic_device_cancel_keeps_heartbeat_live_and_suppresses_result() 
             tokio::time::sleep(Duration::from_secs(30)).await;
             Response::text("cancelled normal result")
         }
+        fn cancel(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
     }
     let node = Node::new("http://localhost", "token", None).unwrap();
     let created =
         Created { id: "s".into(), device_id: "d".into(), token: "t".into(), relay_url: "ws://localhost".into() };
     let (input, rx) = futures_channel::mpsc::unbounded();
     let (output, mut replies) = futures_channel::mpsc::unbounded();
-    let mut slow = Slow;
+    let cancelled = Rc::new(std::cell::Cell::new(0));
+    let mut slow = Slow(cancelled.clone());
     let io = node.relay_io(&mut slow, json!({}), &created, std::future::pending(), output, rx);
     tokio::pin!(io);
     let test = async {
@@ -101,6 +105,7 @@ async fn p1b_generic_device_cancel_keeps_heartbeat_live_and_suppresses_result() 
         })
         .unwrap();
         assert_eq!(frame.kind, PONG, "cancelled request emitted RESULT");
+        assert_eq!(cancelled.get(), 1, "backend cancellation hook was skipped");
     };
     tokio::pin!(test);
     tokio::select! { r=&mut io=>panic!("relay ended: {r:?}"), _=&mut test=>{} }

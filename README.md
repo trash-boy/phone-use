@@ -45,7 +45,7 @@ Choose your route in 60 seconds; first-time builds and device preparation take l
 | Host beside the phone | Chrome/Edge with WebUSB; no Phone Use daemon | macOS 11+ or Linux; `phone-use` installed |
 | Device owner / lifetime | Browser tab; keep it open and USB attached | Daemon; foreground or launchd/systemd user service |
 | USB transport | Rust/WASM stacks, with Android SDK bridges | System usbmuxd, local ADB server, native USB HDC |
-| MCP transport | Gateway Streamable HTTP | Local stdio through a Unix socket; optional Viewer HTTP |
+| MCP transport | Gateway Streamable HTTP | Local stdio through a Unix socket; optional Viewer HTTP or gateway node |
 | Default port / endpoint | **8787**: `/mcp` or `/api/sessions/{id}/mcp` | No daemon TCP port; Viewer **8200**: `/mcp` |
 
 Windows is browser-only; check the host's USB driver compatibility. The gateway host needs Docker with Compose and can be separate from the browser host.
@@ -183,6 +183,10 @@ Viewer serves `http://127.0.0.1:8200` and `/mcp`, with token authentication even
 `viewer --lan` enables LAN access with HTTPS. For a stdio client on another machine,
 `phone-use mcp --url https://HOST:8200` bridges to Viewer; set `PHONE_USE_VIEWER_TOKEN`
 and use `--ca cert.pem` for its self-signed certificate. This bridge targets Viewer.
+
+To connect the daemon's current phone to a gateway, run `phone-use node --gateway https://GATEWAY`
+with `CONTROL_ACCESS_TOKEN` set. It follows device switches on iOS, Android and HarmonyOS;
+see [gateway node setup](docs/v2-browser-stack.md#connect-this-machines-phones-to-a-gateway).
 
 </details>
 
@@ -356,12 +360,12 @@ The following list follows the root [Cargo workspace](Cargo.toml); vendored depe
 | [`ictl-unlock`](crates/ictl-unlock/Cargo.toml) | Opt-in iOS passcode unlock and failure lockout. |
 | [`ictl-daemon`](crates/ictl-daemon/Cargo.toml) | Local device ownership, supervision, tasks and Unix socket. |
 | [`ictl-mcp`](crates/ictl-mcp/Cargo.toml) | Tool catalog, shared argument contract and MCP results. |
-| [`phone-use`](apps/phone-use/Cargo.toml) | Local CLI, daemon entry point, stdio MCP and Viewer. |
+| [`phone-use`](apps/phone-use/Cargo.toml) | Local CLI, daemon entry point, stdio MCP, Viewer and `node --gateway`. |
 | [`ictl-gateway`](crates/ictl-gateway/Cargo.toml) | Browser sessions, authenticated HTTP MCP and task routing. |
 | [`ictl-web`](crates/ictl-web/Cargo.toml) | Rust/WASM browser UI and device transports. |
 | [`ictl-hdc`](crates/ictl-hdc/Cargo.toml) | Native/browser HarmonyOS USB HDC protocol and executor. |
 | [`ictl-adb`](crates/ictl-adb/Cargo.toml) | Shared Android executor and local ADB server client. |
-| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | Expose local ADB devices as gateway executor sessions. |
+| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | Shared relay backend API and Android-direct gateway node. |
 
 </details>
 
