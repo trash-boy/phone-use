@@ -16,7 +16,7 @@ impl Daemon {
     /// Reject stale display tokens without unlocking or touching device services.
     pub(crate) fn check_coordinate_view(g: &Inner, view: Option<&str>) -> crate::error::Result<()> {
         if let Some(id) = view
-            && g.dev.display.as_ref().is_none_or(|v| v.id != id)
+            && g.ios.dev.display.as_ref().is_none_or(|v| v.id != id)
         {
             return Err(Error::preflight(ictl_l10n::tr!(
                 "画面已变化或尺寸尚未确认，请在新画面上重试",
@@ -164,7 +164,7 @@ impl Daemon {
     ) -> Result<(), Response> {
         if phase == TouchPhase::Prepare {
             self.hid(g).await.map_err(Response::error)?;
-            g.hid_used = Some(Instant::now());
+            g.ios.hid_used = Some(Instant::now());
             return Ok(());
         }
         self.release_expired_touch(g).await;
@@ -180,7 +180,7 @@ impl Daemon {
                 };
                 match fresh {
                     Some(r) => {
-                        g.dev.last_rotation = Some((Instant::now(), r));
+                        g.ios.dev.last_rotation = Some((Instant::now(), r));
                         r
                     }
                     // no HID fallback below iOS 27: as `send_touch` says it, so the page sends the whole gesture
@@ -195,7 +195,7 @@ impl Daemon {
                     None => self.hid_touch_rotation(g).await.map_err(Response::error)?,
                 }
             };
-            g.dev.touch_rotation = Some(rotation);
+            g.ios.dev.touch_rotation = Some(rotation);
         }
         self.send_touch(g, phase, x, y).await
     }
@@ -208,7 +208,7 @@ impl Daemon {
         y: f64,
     ) -> Result<(), Response> {
         let contact = phase != TouchPhase::Up;
-        let Some(rot) = g.dev.touch_rotation else {
+        let Some(rot) = g.ios.dev.touch_rotation else {
             return Err(Response::error(ictl_l10n::tr!(
                 "没有按下的手指,先发 down",
                 "No finger is down; send down first"
@@ -216,7 +216,7 @@ impl Daemon {
             .with_failure(Delivery::NotSent, FailureStage::Preflight));
         };
         let prepared = touch_prepared(async {
-            if g.tunnel.as_mut().and_then(|t| t.open_hid()).is_none() {
+            if g.ios.tunnel.as_mut().and_then(|t| t.open_hid()).is_none() {
                 self.hid(g).await.map(|_| ()).map_err(|message| Response::Error {
                     message: message.into(),
                     retry_as_gesture: phase == TouchPhase::Down,
@@ -228,31 +228,31 @@ impl Daemon {
         })
         .await;
         match prepared {
-            Ok(at) => g.dev.touch_updated = Some(at),
+            Ok(at) => g.ios.dev.touch_updated = Some(at),
             Err(error) => {
-                g.dev.touch_rotation = None;
+                g.ios.dev.touch_rotation = None;
                 return Err(error);
             }
         }
-        let h = g.tunnel.as_mut().and_then(|t| t.open_hid()).expect("HID prepared above");
+        let h = g.ios.tunnel.as_mut().and_then(|t| t.open_hid()).expect("HID prepared above");
         h.rotation = rot;
         let result = Box::pin(h.touch(contact, x, y)).await;
-        g.hid_used = Some(Instant::now());
+        g.ios.hid_used = Some(Instant::now());
         match result {
             // the finger is up once that was sent, not before: an up refused below leaves it down, to be lifted
-            Ok(()) if !contact => g.dev.touch_rotation = None,
+            Ok(()) if !contact => g.ios.dev.touch_rotation = None,
             Ok(()) => {}
             // refused before anything was sent (a point that isn't a number, an unknown screen size): the tunnel and
             // its sessions are fine; a finger that is down stays where it was
             Err(e @ ictl_device::DeviceError::InvalidInput(_)) => {
                 if phase == TouchPhase::Down {
-                    g.dev.touch_rotation = None;
+                    g.ios.dev.touch_rotation = None;
                 }
                 return Err(Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight));
             }
             Err(e) => {
                 // A failed write may still have reached the phone.
-                g.dev.touch_rotation = None;
+                g.ios.dev.touch_rotation = None;
                 drop_tunnel(g).await;
                 return Err(Response::error(ictl_l10n::trf!("HID 命令失败: {e}", "HID command failed: {e}")));
             }
@@ -263,8 +263,8 @@ impl Daemon {
     /// Independent of the viewer connection and screen viewers: a dead page cannot send its own Up.
     pub(crate) async fn release_expired_touch(&self, g: &mut Inner) {
         use ictl_execution_core::control::{ContactRelease, ControlPhase};
-        if g.dev.touch_rotation.is_some()
-            && (g.dev.touch_updated.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
+        if g.ios.dev.touch_rotation.is_some()
+            && (g.ios.dev.touch_updated.is_some_and(|at| at.elapsed() >= Duration::from_millis(500))
                 || self.tasks.fence.snapshot().phase == ControlPhase::Quiescing)
         {
             // The device lock orders release after the last Move. Require an actual release receipt.
@@ -272,7 +272,7 @@ impl Daemon {
                 return;
             }
             let cleanup = self.tasks.fence.cleanup_contact().ok();
-            let released = if let Some(hid) = g.tunnel.as_mut().and_then(|t| t.open_hid()) {
+            let released = if let Some(hid) = g.ios.tunnel.as_mut().and_then(|t| t.open_hid()) {
                 hid.release_current_contact().await.is_ok()
             } else {
                 false

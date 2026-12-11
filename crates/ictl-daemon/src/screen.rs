@@ -6,7 +6,7 @@
 //! them to the page. The host encodes nothing, and WDA doesn't have to capture its MJPEG picture (at 60 frames a
 //! second that cost WDA over 100 % of a core, and iOS kills a process above 80 % over a minute).
 //!
-//! While a page watches, the HID session stays open (`Inner::screen_viewers`): the phone keeps its screen on and
+//! While a page watches, the HID session stays open (`crate::platform::ios::IosState::screen_viewers`): the phone keeps its screen on and
 //! shows "viewed remotely" meanwhile, as it does during HID use.
 //!
 //! A page in low-bandwidth mode ([`crate::protocol::LOW_BANDWIDTH`]) gets the video capped at
@@ -47,7 +47,7 @@ const REOPEN_AFTER: Duration = Duration::from_millis(200);
 const REOPEN_TRIES: u32 = 10;
 
 /// One watching page: counted while it lives, so the HID session isn't closed under it. The flag: in low-bandwidth
-/// mode (`Inner::low_bandwidth_viewers`)
+/// mode (`crate::platform::ios::IosState::low_bandwidth_viewers`)
 struct Viewer(Arc<Daemon>, bool);
 
 impl Drop for Viewer {
@@ -58,15 +58,15 @@ impl Drop for Viewer {
         // after `Daemon::shutdown`
         tokio::task::spawn_local(async move {
             let mut g = d.inner.lock().await;
-            g.screen_viewers = g.screen_viewers.saturating_sub(1);
+            g.ios.screen_viewers = g.ios.screen_viewers.saturating_sub(1);
             if low {
-                g.low_bandwidth_viewers = g.low_bandwidth_viewers.saturating_sub(1);
+                g.ios.low_bandwidth_viewers = g.ios.low_bandwidth_viewers.saturating_sub(1);
                 // the last page in low-bandwidth mode is gone: the others get the full rate (their connections wait
                 // for the new stream, see the module docs)
                 let full = video_bitrate(&g);
-                if g.low_bandwidth_viewers == 0
-                    && g.screen_viewers > 0
-                    && g.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
+                if g.ios.low_bandwidth_viewers == 0
+                    && g.ios.screen_viewers > 0
+                    && g.ios.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() < full)
                 {
                     close_hid(&mut g).await;
                     tracing::info!(
@@ -79,7 +79,7 @@ impl Drop for Viewer {
                 }
             }
             // the idle countdown starts now
-            g.hid_used = Some(Instant::now());
+            g.ios.hid_used = Some(Instant::now());
         });
     }
 }
@@ -284,7 +284,7 @@ impl Daemon {
             () = page_gone(reader) => return None,
         };
         let feed = self.open_feed(&mut g, expect_udid, low_bandwidth).await.ok()?;
-        g.hid_used = Some(Instant::now());
+        g.ios.hid_used = Some(Instant::now());
         let frames = feed.subscribe()?;
         Some((feed, frames))
     }
@@ -299,11 +299,11 @@ impl Daemon {
         let mut g = self.inner.lock().await;
         let g = &mut *g;
         let feed = self.open_feed(g, expect_udid, low_bandwidth).await?;
-        g.screen_viewers += 1;
+        g.ios.screen_viewers += 1;
         if low_bandwidth {
-            g.low_bandwidth_viewers += 1;
+            g.ios.low_bandwidth_viewers += 1;
         }
-        g.hid_used = Some(Instant::now());
+        g.ios.hid_used = Some(Instant::now());
         Ok((feed, Viewer(self.clone(), low_bandwidth)))
     }
 
@@ -315,7 +315,7 @@ impl Daemon {
         low_bandwidth: bool,
     ) -> crate::error::Result<ictl_device::ScreenFeed> {
         let udid =
-            g.device.as_ref().map(|d| d.udid.clone()).ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+            g.ios.device.as_ref().map(|d| d.udid.clone()).ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
             return Err(ictl_l10n::tr!("正在控制的设备变了", "The controlled device changed").into());
         }
@@ -325,7 +325,7 @@ impl Daemon {
             );
         }
         let rate = if low_bandwidth { ictl_device::LOW_BANDWIDTH_BITRATE } else { video_bitrate(g) };
-        if g.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
+        if g.ios.tunnel.as_mut().and_then(Tunnel::open_hid).is_some_and(|h| h.max_bitrate() != rate) {
             close_hid(g).await;
             tracing::info!(
                 "{}",
@@ -405,16 +405,16 @@ mod tests {
         let (d, dir) = test_daemon("stream-stale-rotation");
         let mut g = d.inner.lock().await;
         let rotation = Rotation::UpsideDown;
-        DisplayGeometry::update(&mut g.dev.display, Some((ScreenSize { width: 393., height: 852. }, rotation)));
-        g.dev.display_verified_at = Some(Instant::now());
-        g.dev.last_rotation = Some((Instant::now(), rotation));
-        g.dev.touch_rotation = Some(rotation);
+        DisplayGeometry::update(&mut g.ios.dev.display, Some((ScreenSize { width: 393., height: 852. }, rotation)));
+        g.ios.dev.display_verified_at = Some(Instant::now());
+        g.ios.dev.last_rotation = Some((Instant::now(), rotation));
+        g.ios.dev.touch_rotation = Some(rotation);
         drop(g);
 
         assert_eq!(d.current_rotation().await, None);
         let g = d.inner.lock().await;
-        assert!(g.dev.display.is_none());
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.ios.dev.display.is_none());
+        assert!(g.ios.dev.touch_rotation.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

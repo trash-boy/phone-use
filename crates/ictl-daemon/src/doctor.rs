@@ -60,7 +60,7 @@ impl Daemon {
             }
             None => {}
         }
-        match (&g.device, &g.info) {
+        match (&g.ios.device, &g.info) {
             (Some(d), info) => {
                 let i = info.clone().unwrap_or_default();
                 out.push(ictl_l10n::trf!(
@@ -189,7 +189,7 @@ impl Daemon {
         } else {
             out.push(ictl_l10n::tr!("⚠️  没有配置通知  重签失败、手机离线、需要输密码时不会提醒你", "⚠️  No notifications configured  you won't be alerted when re-signing fails, the phone goes offline or a passcode is needed").into());
         }
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.ios.device.as_ref().map(|d| d.udid.as_str()));
         if self.cfg.legacy_passcode_file().is_file() {
             out.push(
                 ictl_l10n::tr!("⚠️  有一份旧版本保存的锁屏密码,没记是哪台设备的;同时接着几台时不会用它\n     \
@@ -204,7 +204,7 @@ impl Daemon {
             fails += 1;
         } else if unlock.enabled() {
             out.push(ictl_l10n::tr!("✅ 自动解锁已启用(这台设备)", "✅ Auto-unlock enabled (this device)").into());
-        } else if g.device.is_some() {
+        } else if g.ios.device.is_some() {
             out.push(ictl_l10n::tr!("⚠️  这台设备没设自动解锁密码  锁屏时需要人工解锁(可选:phone-use passcode set)", "⚠️  No auto-unlock passcode for this device  unlock it by hand when locked (optional: phone-use passcode set)").into());
         } else {
             out.push(
@@ -415,10 +415,10 @@ impl Daemon {
             Some(b) => {
                 out.push(ictl_l10n::trf!("✅ WDA 已签名 {b}", "✅ WDA signed {b}"));
                 // 接着手机时看手机上装的那份：最近一次签名可能是给别的手机签的
-                if g.device.is_some() {
+                if g.ios.device.is_some() {
                     self.refresh_device_profile(g).await;
                 }
-                let whose = match &g.dev.device_profile {
+                let whose = match &g.ios.dev.device_profile {
                     DeviceProfile::Expires(_) => {
                         ictl_l10n::tr!("这台手机上的描述文件", "The provisioning profile on this phone")
                     }
@@ -428,8 +428,8 @@ impl Daemon {
                     }
                     _ => ictl_l10n::tr!("描述文件", "The provisioning profile"),
                 };
-                match g.dev.device_profile.left(&g.persisted) {
-                    _ if g.dev.device_profile == DeviceProfile::Missing => {
+                match g.ios.dev.device_profile.left(&g.persisted) {
+                    _ if g.ios.dev.device_profile == DeviceProfile::Missing => {
                         out.push(
                             ictl_l10n::tr!("❌ 这台手机上没有装当前 Apple ID 签的 WDA\n     → phone-use setup(会把这台手机注册到 Apple ID 并装上 WDA)", "❌ No WDA signed by the current Apple ID on this phone\n     → phone-use setup (registers this phone with the Apple ID and installs WDA)")
                                 .into(),
@@ -465,7 +465,7 @@ impl Daemon {
                 }
                 // 描述文件有效不代表能启动：签 WDA 的证书一被吊销（同一个 Apple ID 在别处新建证书、满了吊销旧的），
                 // 每台设备上用它签的 WDA 都起不来
-                match (g.device.is_some(), g.dev.wda_signed_elsewhere) {
+                match (g.ios.device.is_some(), g.ios.dev.wda_signed_elsewhere) {
                     (true, Some(true)) if g.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
                         "⚠️  这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
                         "⚠️  The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"
@@ -486,7 +486,7 @@ impl Daemon {
                     ),
                     _ => {}
                 }
-                match g.own_cert {
+                match g.ios.own_cert {
                     Some((at, true)) => out.push(ictl_l10n::trf!(
                         "✅ 本机的签名证书还在 Apple ID 的团队里  {}前查过",
                         "✅ This machine's signing certificate is still in the Apple ID's team  checked {} ago",

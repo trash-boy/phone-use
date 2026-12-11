@@ -23,15 +23,15 @@ impl Daemon {
     /// （别处新建证书时把它吊销了）。都不是就多半是还没信任开发者，留给用户（状态里有提示）。
     /// 同一台 [`CERT_HEAL_EVERY`] 内只自动重签一次
     pub(super) fn maybe_heal_certificate(self: &Arc<Self>, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
-        if g.resigning || g.persisted.wda_bundle.is_none() {
+        let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) else { return };
+        if g.ios.resigning || g.persisted.wda_bundle.is_none() {
             return;
         }
-        if g.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
+        if g.ios.cert_heals.get(&udid).is_some_and(|t| t.elapsed() < CERT_HEAL_EVERY) {
             return;
         }
-        g.cert_heals.insert(udid.clone(), Instant::now());
-        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.wda_signed_elsewhere));
+        g.ios.cert_heals.insert(udid.clone(), Instant::now());
+        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.ios.dev.wda_signed_elsewhere));
     }
 
     async fn heal_certificate(self: Arc<Self>, udid: String, wda_signed_elsewhere: Option<bool>) {
@@ -57,7 +57,7 @@ impl Daemon {
         {
             let mut g = self.inner.lock().await;
             // 查证书期间切到了别的设备，或用户已经在重签了
-            if g.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str()) || g.resigning {
+            if g.ios.device.as_ref().map(|d| d.udid.as_str()) != Some(udid.as_str()) || g.ios.resigning {
                 return;
             }
             self.log.log(&ictl_l10n::log_trf!(
@@ -96,7 +96,7 @@ impl Daemon {
         .await;
         match r {
             Ok(Ok(Ok(Some(listed)))) => {
-                self.inner.lock().await.own_cert = Some((Instant::now(), listed));
+                self.inner.lock().await.ios.own_cert = Some((Instant::now(), listed));
                 Some(listed)
             }
             Ok(Ok(Err(e))) => {
@@ -174,7 +174,7 @@ impl Daemon {
             SessionCheckOutcome::Ok(listed) => {
                 g.dedup.clear("session");
                 if let Some(l) = listed {
-                    g.own_cert = Some((now, l));
+                    g.ios.own_cert = Some((now, l));
                     if !l {
                         self.log.log(ictl_l10n::log_tr!(
                             "本机的签名证书已不在 Apple ID 的团队里（别处新建证书时把它吊销了）：用它签的 WDA 起不来，会自动重签",
@@ -228,13 +228,13 @@ impl Daemon {
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(g).await;
-                if g.dev.device_profile == DeviceProfile::Missing {
+                if g.ios.dev.device_profile == DeviceProfile::Missing {
                     // 自动重签不替没装过的手机注册设备（占 Apple ID 的设备名额），交给用户决定
                     return Ok(
                         ictl_l10n::tr!("这台手机上没有装当前 Apple ID 签的 WDA,不自动重签;要装就运行 phone-use setup", "No WDA signed by the current Apple ID on this phone, not re-signing automatically; run phone-use setup to install it").into()
                     );
                 }
-                if let Some(left) = g.dev.device_profile.left(&g.persisted)
+                if let Some(left) = g.ios.dev.device_profile.left(&g.persisted)
                     && left > self.cfg.resign_min
                 {
                     return Ok(ictl_l10n::trf!(
@@ -244,14 +244,14 @@ impl Daemon {
                     ));
                 }
             }
-            if g.resigning {
+            if g.ios.resigning {
                 return Ok(ictl_l10n::tr!(
                     "正在重签,稍后用 phone-use status 查看结果",
                     "Re-signing, check the result later with phone-use status"
                 )
                 .into());
             }
-            let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+            let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
             if let Some(want) = expect
                 && !want.eq_ignore_ascii_case(&device.udid)
             {
@@ -266,7 +266,7 @@ impl Daemon {
             let pass = self.gate.admit(Some(crate::admission::Long::Resign))?;
             let name =
                 g.info.as_ref().map(|i| i.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| "phone-use".into());
-            g.resigning = true;
+            g.ios.resigning = true;
             self.log.log(ictl_l10n::log_tr!("开始重签", "Re-signing started"));
             (device, name, pass)
         };
@@ -330,7 +330,7 @@ impl Daemon {
 
         let mut g = self.inner.lock().await;
         let g = &mut *g;
-        g.resigning = false;
+        g.ios.resigning = false;
         let r = match r {
             Ok(s) => {
                 if s.new_certificate {
@@ -348,12 +348,12 @@ impl Daemon {
                     self.notify(g, Event::CertificateChanged { revoked: s.revoked_certificate });
                 }
                 // 刚用它签成功，本机的证书肯定在团队里
-                g.own_cert = Some((Instant::now(), true));
+                g.ios.own_cert = Some((Instant::now(), true));
                 let exp = s.profile.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
                 g.persisted.record_resign(now_secs(), None);
                 // what was signed describes that device: written only while it is still the one held (the lease of
                 // then); otherwise the device controlled now keeps its own, and the next check looks at it again
-                let here = current && g.device.as_ref().is_some_and(|d| d.udid == signed_udid);
+                let here = current && g.ios.device.as_ref().is_some_and(|d| d.udid == signed_udid);
                 if here {
                     g.persisted.team_id = Some(s.team_id);
                     g.persisted.wda_bundle = Some(s.bundle_id);
@@ -372,7 +372,7 @@ impl Daemon {
                     self.wda_replaced(g);
                     self.drop_session(g).await;
                     self.refresh_device_profile(g).await;
-                    g.backoff.reset();
+                    g.ios.backoff.reset();
                     self.wake.notify_one();
                 }
                 g.dedup.clear("resign");
@@ -521,7 +521,7 @@ mod tests {
             // Recovery clears dedup and records own_cert.
             d.apply_session_check(&mut g, SessionCheckOutcome::Ok(Some(true)), now, true);
             assert!(!g.dedup.was_sent("session"));
-            assert_eq!(g.own_cert, Some((now, true)));
+            assert_eq!(g.ios.own_cert, Some((now, true)));
         }
 
         let log_text = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap();

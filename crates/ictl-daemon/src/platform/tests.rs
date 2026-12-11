@@ -822,7 +822,7 @@ async fn selection_helpers_keep_the_legacy_ios_truth_table() {
     let (d, dir) = crate::core::tests::test_daemon("selection-helpers");
     let mut g = d.inner.lock().await;
     for has_device in [false, true] {
-        g.device = has_device
+        g.ios.device = has_device
             .then(|| ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "ios-id".into(), device_id: 1 }));
         for selected in [None, Some(Platform::Ios), Some(Platform::Android), Some(Platform::Harmony)] {
             g.selected = selected.map(|platform| DeviceRef { platform, id: "selected-id".into() });

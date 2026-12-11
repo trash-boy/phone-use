@@ -92,7 +92,7 @@ impl Daemon {
             },
             None => None,
         };
-        let target = named.or_else(|| g.device.as_ref().map(|d| d.udid.clone()));
+        let target = named.or_else(|| g.ios.device.as_ref().map(|d| d.udid.clone()));
         if let (Some(want), Some(t)) = (expect, target.as_deref())
             && !want.eq_ignore_ascii_case(t)
         {
@@ -186,7 +186,7 @@ impl Daemon {
     /// 旧版本那份不知道是哪台的密码：USB 上只接着一台、正好是要控制的这台、这台还没有自己的密码时，归到它名下。
     /// 接着多台时不动它（也不用它）。上次归到这台时中断了的，不管接着几台都由这台接着做完（`Config::adopt_legacy_passcode`）
     pub(crate) fn adopt_legacy_passcode(&self, g: &Inner) {
-        let Some(d) = &g.device else { return };
+        let Some(d) = &g.ios.device else { return };
         // set aside for this device by an adoption cut short: it finishes, whatever else is connected
         let staged = self.cfg.legacy_passcode_staged_for(&d.udid);
         let alone = matches!(&g.connected[..], [only] if only.udid == d.udid);

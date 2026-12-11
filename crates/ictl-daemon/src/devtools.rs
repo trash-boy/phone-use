@@ -60,8 +60,8 @@ impl Daemon {
         limit: usize,
         errors_only: bool,
     ) -> crate::error::Result<String> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
-        let running = g.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let running = g.ios.dev.log_capture.as_ref().is_some_and(|c| c.udid == device.udid && !c.task.is_finished());
         if !running {
             let mut stream = device.log_stream().await?;
             let buf = Arc::new(Mutex::new(Buffer::default()));
@@ -75,15 +75,16 @@ impl Daemon {
                 }
             });
             let now = Instant::now();
-            g.dev.log_capture = Some(Capture { udid: device.udid.clone(), started: now, buf, last_query: now, task });
+            g.ios.dev.log_capture =
+                Some(Capture { udid: device.udid.clone(), started: now, buf, last_query: now, task });
         }
-        if let Some(c) = g.dev.log_capture.as_mut() {
+        if let Some(c) = g.ios.dev.log_capture.as_mut() {
             c.last_query = Instant::now();
         }
 
         // an app's name or bundle ID → the process it runs as; anything else is taken as a process name
         let wanted = if process.is_empty() { None } else { Some(self.process_name(g, process).await) };
-        let c = g.dev.log_capture.as_ref().expect("set above");
+        let c = g.ios.dev.log_capture.as_ref().expect("set above");
         let filter = LogFilter::new(wanted.as_deref(), grep, errors_only);
         let from = Instant::now().checked_sub(since);
         let (lines, oldest) = {
@@ -137,8 +138,8 @@ impl Daemon {
     /// Stops the log capture after [`IDLE`] without a request, or once its stream has ended. Called from the health
     /// check, which holds the daemon lock
     pub(crate) fn log_housekeeping(g: &mut Inner) {
-        if g.dev.log_capture.as_ref().is_some_and(|c| c.last_query.elapsed() > IDLE || c.task.is_finished()) {
-            g.dev.log_capture = None;
+        if g.ios.dev.log_capture.as_ref().is_some_and(|c| c.last_query.elapsed() > IDLE || c.task.is_finished()) {
+            g.ios.dev.log_capture = None;
         }
     }
 
@@ -219,7 +220,7 @@ impl Daemon {
         // the lists are another device's by now if the lease changed (it can't while this holds its pass)
         let mut g = self.inner.lock().await;
         if pass.current() {
-            g.dev.apps.clear();
+            g.ios.dev.apps.clear();
         }
         Ok(ictl_l10n::trf!("已安装 {path}", "Installed {path}"))
     }
@@ -228,7 +229,7 @@ impl Daemon {
     /// match exactly: a bundle ID or the whole display name. The app lists are read again first, so an app installed
     /// a moment ago is found. The uninstall itself is the caller's, without the device lock (`core`'s `Lane::Apart`)
     pub(crate) async fn uninstall_target_of(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
-        g.dev.apps.clear();
+        g.ios.dev.apps.clear();
         let mut all = self.list_apps(g, false).await?;
         all.extend(self.list_apps(g, true).await?);
         let bid = uninstall_target(app, &all)?;

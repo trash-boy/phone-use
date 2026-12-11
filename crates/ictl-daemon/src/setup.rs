@@ -29,6 +29,7 @@ impl Daemon {
             .into());
         }
         let device = g
+            .ios
             .device
             .clone()
             .filter(|d| d.udid.eq_ignore_ascii_case(udid))

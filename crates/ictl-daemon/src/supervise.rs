@@ -70,10 +70,11 @@ impl Daemon {
             };
             let started = self.ensure_usbmuxd(&mut g, false).await;
             let health = g
+                .ios
                 .runner
                 .as_ref()
                 .filter(|r| r.alive())
-                .zip(g.wda.as_ref())
+                .zip(g.ios.wda.as_ref())
                 .map(|(r, w)| (r.diagnostics().snapshot().identity.runner_id, w.health_client()));
             (started, health)
         };
@@ -92,14 +93,14 @@ impl Daemon {
             crate::diagnostics::lock(&self.diagnostics).skip();
             return false;
         };
-        g.health_sample =
-            sampled.filter(|s| g.runner.as_ref().is_some_and(|r| r.diagnostics().snapshot().identity.runner_id == s.0));
+        g.ios.health_sample = sampled
+            .filter(|s| g.ios.runner.as_ref().is_some_and(|r| r.diagnostics().snapshot().identity.runner_id == s.0));
         let g = &mut *g;
 
         Box::pin(self.restore_deferred_paste(g, true)).await;
-        if g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
-            && g.screen_viewers == 0
-            && g.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
+        if g.ios.tunnel.as_ref().is_some_and(Tunnel::hid_open)
+            && g.ios.screen_viewers == 0
+            && g.ios.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
         {
             close_hid(g).await;
             tracing::info!(
@@ -110,8 +111,8 @@ impl Daemon {
                 )
             );
         }
-        if g.ax_used.is_none_or(|t| t.elapsed() >= AX_IDLE)
-            && let Some(t) = g.tunnel.as_mut().filter(|t| t.ax_open())
+        if g.ios.ax_used.is_none_or(|t| t.elapsed() >= AX_IDLE)
+            && let Some(t) = g.ios.tunnel.as_mut().filter(|t| t.ax_open())
         {
             t.close_ax().await;
             tracing::info!("{}", ictl_l10n::log_tr!("无障碍会话空闲，已关闭", "Accessibility session idle, closed it"));
@@ -146,7 +147,9 @@ impl Daemon {
             }
         };
         if self.cfg.manage_usbmuxd
-            && g.mux.observe(ictl_device::ios_usb_count(std::path::Path::new(ictl_device::SYSFS_USB)), devices.len())
+            && g.ios
+                .mux
+                .observe(ictl_device::ios_usb_count(std::path::Path::new(ictl_device::SYSFS_USB)), devices.len())
         {
             self.ensure_usbmuxd(g, true).await;
             self.publish(g);
@@ -175,10 +178,10 @@ impl Daemon {
         }
 
         let now = Instant::now();
-        let upkeep = wda_upkeep(g.device.is_some(), self.native(g), g.persisted.wda_bundle.is_some());
+        let upkeep = wda_upkeep(g.ios.device.is_some(), self.native(g), g.persisted.wda_bundle.is_some());
         // 不该做的这一轮不算数：换到用 WDA 的设备后下一轮就做，不用再等一个周期
-        if now >= g.next_resign && upkeep.resign {
-            g.next_resign = now + self.cfg.resign_check;
+        if now >= g.ios.next_resign && upkeep.resign {
+            g.ios.next_resign = now + self.cfg.resign_check;
             let d = self.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) = d.resign_now(false, None).await {
@@ -187,7 +190,7 @@ impl Daemon {
                 }
             });
         }
-        self.web_housekeeping(g.device.as_ref().map(|d| d.udid.as_str()));
+        self.web_housekeeping(g.ios.device.as_ref().map(|d| d.udid.as_str()));
         Self::log_housekeeping(g);
         self.publish(g);
         true
@@ -195,8 +198,8 @@ impl Daemon {
 
     /// Returns the rotation actually observed in this sample and whether the published view changed.
     pub(crate) async fn sample_display(&self, g: &mut Inner, gesture_start: bool) -> (Option<Rotation>, bool) {
-        let previous = g.dev.display.as_ref().map(|v| v.rotation);
-        let device = g.device.clone();
+        let previous = g.ios.dev.display.as_ref().map(|v| v.rotation);
+        let device = g.ios.device.clone();
         // an old size is measured again only while nobody acts: on an iPad mini 5 that takes WDA 0.95 s
         let refresh = !gesture_start && !self.acting_now(ACTION_QUIET);
         let wda = match self.route(g) {
@@ -226,10 +229,10 @@ impl Daemon {
         gesture_start: bool,
     ) -> bool {
         if let Some(r) = rotation {
-            g.dev.last_rotation = Some((Instant::now(), r));
+            g.ios.dev.last_rotation = Some((Instant::now(), r));
         }
         // Other clients use the last known size for HID even on WDA versions without /rotation.
-        if let (Some(size), Some(device)) = (size, &g.device) {
+        if let (Some(size), Some(device)) = (size, &g.ios.device) {
             let udid = device.udid.clone();
             if g.persisted.record_screen(&udid, size) {
                 g.persisted.save(&self.cfg.state_file());
@@ -238,8 +241,8 @@ impl Daemon {
         let sample = size.zip(rotation);
         if sample.is_none()
             && !gesture_start
-            && g.dev.display_verified_at.is_some_and(|at| at.elapsed() < DISPLAY_SAMPLE_GRACE)
-            && let Some(view) = &g.dev.display
+            && g.ios.dev.display_verified_at.is_some_and(|at| at.elapsed() < DISPLAY_SAMPLE_GRACE)
+            && let Some(view) = &g.ios.dev.display
             && size.is_none_or(|s| (s.width, s.height) == (view.width, view.height))
             && rotation.is_none_or(|r| r.degrees() == view.rotation)
         {
@@ -249,14 +252,14 @@ impl Daemon {
     }
 
     async fn update_display(&self, g: &mut Inner, sample: Option<(ScreenSize, Rotation)>) -> bool {
-        g.dev.display_verified_at = sample.map(|_| Instant::now());
-        if !crate::core::DisplayGeometry::update(&mut g.dev.display, sample) {
+        g.ios.dev.display_verified_at = sample.map(|_| Instant::now());
+        if !crate::core::DisplayGeometry::update(&mut g.ios.dev.display, sample) {
             return false;
         }
-        if g.dev.touch_rotation.is_some() {
+        if g.ios.dev.touch_rotation.is_some() {
             close_hid(g).await;
         } else if let Some((size, _)) = sample
-            && let Some(hid) = g.tunnel.as_mut().and_then(Tunnel::open_hid)
+            && let Some(hid) = g.ios.tunnel.as_mut().and_then(Tunnel::open_hid)
         {
             hid.screen = size;
         }
@@ -267,7 +270,7 @@ impl Daemon {
         let now = Instant::now();
         let peer_selected = g.non_ios_selected().is_some();
         g.selected = None;
-        if g.device.take().is_some() || peer_selected {
+        if g.ios.device.take().is_some() || peer_selected {
             self.log.log(ictl_l10n::log_tr!("手机离线", "Phone offline"));
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             // 名字、型号、iOS 版本是这台的：留着的话状态、提示文字会把它当成还在控制的设备
@@ -289,8 +292,8 @@ impl Daemon {
         g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
         // 只比 UDID 不够：断开几秒又接上（短于离线判定、落在两轮巡检之间）时 UDID 不变，
         // usbmuxd 却换了编号，旧句柄的每个连接都报 bad device，永远恢复不了
-        if !g.device.as_ref().is_some_and(|d| d.is_connection(seen)) {
-            match g.device.take() {
+        if !g.ios.device.as_ref().is_some_and(|d| d.is_connection(seen)) {
+            match g.ios.device.take() {
                 Some(old) if old.udid == seen.udid => self.log.log(&ictl_l10n::log_trf!(
                     "手机重新接入（usbmuxd 编号 {} → {}），重建连接",
                     "Phone reconnected (usbmuxd id {} → {}), reconnecting",
@@ -311,9 +314,9 @@ impl Daemon {
             let model =
                 g.info.as_ref().map(|i| format!(" {} iOS {}", i.product_type, i.product_version)).unwrap_or_default();
             self.log.log(&ictl_l10n::log_trf!("手机在线{model}", "Phone online{model}"));
-            g.device = Some(d);
-            g.backoff.reset();
-            g.next_resign = g.next_resign.min(Instant::now() + RESIGN_CHECK_AFTER_CONNECT);
+            g.ios.device = Some(d);
+            g.ios.backoff.reset();
+            g.ios.next_resign = g.ios.next_resign.min(Instant::now() + RESIGN_CHECK_AFTER_CONNECT);
             if let Some(since) = g.offline_since.take()
                 && g.dedup.was_sent("offline")
             {
@@ -321,11 +324,11 @@ impl Daemon {
                 self.notify(g, Event::DeviceOnline { minutes: since.elapsed().as_secs() / 60 });
             }
         }
-        let device = g.device.clone().expect("刚设置过");
+        let device = g.ios.device.clone().expect("刚设置过");
 
         match device.paired().await {
             Ok(true) => {
-                if g.dev.device_profile == DeviceProfile::NotChecked {
+                if g.ios.dev.device_profile == DeviceProfile::NotChecked {
                     self.refresh_device_profile(g).await;
                 }
             }
@@ -372,8 +375,8 @@ impl Daemon {
         }
         let bundle = match g.persisted.wda_bundle.clone() {
             Some(b) => b,
-            None if !g.dev.wda_takeover_tried => {
-                g.dev.wda_takeover_tried = true;
+            None if !g.ios.dev.wda_takeover_tried => {
+                g.ios.dev.wda_takeover_tried = true;
                 match self.take_over_wda(g, &device).await {
                     Some(b) => b,
                     None => return self.set_state(g, DeviceState::NeedsSigning),
@@ -382,19 +385,19 @@ impl Daemon {
             None => return self.set_state(g, DeviceState::NeedsSigning),
         };
 
-        if matches!(g.wda_supervisor.phase(), ictl_execution_core::wda_supervisor::Phase::Failed) {
+        if matches!(g.ios.wda_supervisor.phase(), ictl_execution_core::wda_supervisor::Phase::Failed) {
             return;
         }
         // WDA 健康：本进程的 runner 还活着，且 /status ready
-        let runner_alive = g.runner.as_ref().is_some_and(|r| r.alive());
+        let runner_alive = g.ios.runner.as_ref().is_some_and(|r| r.alive());
         let began = Instant::now();
-        let (health, elapsed) = match g.health_sample.take().filter(|s| {
+        let (health, elapsed) = match g.ios.health_sample.take().filter(|s| {
             s.1.elapsed() <= crate::core::TICK
-                && g.runner.as_ref().is_some_and(|r| r.diagnostics().snapshot().identity.runner_id == s.0)
+                && g.ios.runner.as_ref().is_some_and(|r| r.diagnostics().snapshot().identity.runner_id == s.0)
         }) {
             Some((_, _, health, elapsed)) => (health, elapsed),
             None => (
-                match (&g.wda, runner_alive) {
+                match (&g.ios.wda, runner_alive) {
                     (Some(w), true) => w.ready().await,
                     _ => Ok(false),
                 },
@@ -402,29 +405,29 @@ impl Daemon {
             ),
         };
         let ready = matches!(health, Ok(true)) && runner_alive;
-        g.wda_checked_at = Some(tokio::time::Instant::now());
-        if let Some(runner) = &g.runner {
+        g.ios.wda_checked_at = Some(tokio::time::Instant::now());
+        if let Some(runner) = &g.ios.runner {
             let evidence = runner.diagnostics();
             let id = evidence.snapshot().identity.runner_id;
             let mut diagnostics = crate::diagnostics::lock(&self.diagnostics);
             diagnostics.set_runner(evidence);
             diagnostics.complete(id, elapsed, health_failure(&health).0);
         }
-        g.wda_unreachable_until = (!ready).then(|| Instant::now() + Duration::from_secs(5));
+        g.ios.wda_unreachable_until = (!ready).then(|| Instant::now() + Duration::from_secs(5));
         // /status 不经 XCTest：WDA 半死时它照样 ready。经 XCTest 的请求（工具调用的、这里探测的）接连没有应答就当它卡死
         if ready && self.xctest_stalled(g).await {
             return self.restart_stalled_wda(g).await;
         }
-        if ready && g.wda.as_ref().is_some_and(|w| w.unanswered() > 0) {
+        if ready && g.ios.wda.as_ref().is_some_and(|w| w.unanswered() > 0) {
             self.health_loss(g, false);
             // 刚有请求没应答、还没到判定卡死：先不采样屏幕（同样经 XCTest，每次还要白等 10 秒）
             return;
         }
         if ready {
-            g.wda_supervisor.ready(tokio::time::Instant::now());
-            g.health_misses.reset();
-            g.health_link_down.reset();
-            g.wda_misses.reset();
+            g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+            g.ios.health_misses.reset();
+            g.ios.health_link_down.reset();
+            g.ios.wda_misses.reset();
             self.sample_display(g, false).await;
             if g.state != DeviceState::Ready {
                 if g.state == DeviceState::NeedsAutomationPin || g.dedup.was_sent("pin") {
@@ -432,7 +435,7 @@ impl Daemon {
                     self.notify(g, Event::WdaRecovered);
                 }
                 self.set_state(g, DeviceState::Ready);
-                g.backoff.reset();
+                g.ios.backoff.reset();
             }
             return;
         }
@@ -440,45 +443,46 @@ impl Daemon {
             let now = Instant::now();
             let (category, response_failure) = health_failure(&health);
             let link_restart =
-                g.health_link_down.observe(now, matches!(health, Err(ictl_wda::WdaError::Unavailable(_))));
+                g.ios.health_link_down.observe(now, matches!(health, Err(ictl_wda::WdaError::Unavailable(_))));
             let restart = if response_failure {
-                g.health_misses.hit(now)
+                g.ios.health_misses.hit(now)
             } else {
-                g.health_misses.reset();
+                g.ios.health_misses.reset();
                 link_restart
             };
             tracing::info!(
                 event = "wda_health_failed",
                 category,
                 restart,
-                consecutive_failures = g.health_misses.count(),
-                failure_window_ms = g.health_misses.elapsed(now).as_millis() as u64,
-                link_down_ms = g.health_link_down.elapsed(now).as_millis() as u64
+                consecutive_failures = g.ios.health_misses.count(),
+                failure_window_ms = g.ios.health_misses.elapsed(now).as_millis() as u64,
+                link_down_ms = g.ios.health_link_down.elapsed(now).as_millis() as u64
             );
             if !restart {
                 return;
             }
             self.health_loss(g, true);
         }
-        if g.starting.is_some() {
+        if g.ios.starting.is_some() {
             return;
         }
-        if g.runner.is_none() && g.wda_supervisor.phase() == ictl_execution_core::wda_supervisor::Phase::Missing {
+        if g.ios.runner.is_none() && g.ios.wda_supervisor.phase() == ictl_execution_core::wda_supervisor::Phase::Missing
+        {
             self.spawn_start(g, device, bundle);
             return;
         }
         if !self.confirm_wda_loss(g, false).await {
             return;
         }
-        if g.runner.is_some() {
+        if g.ios.runner.is_some() {
             self.log.log(ictl_l10n::log_tr!("WDA 不可用", "WDA unavailable"));
             self.forget_detached_here(g);
             // 隧道和 HID 也一起丢：WDA 掉线常常是底层连接断了（例如 usbmuxd 重启），
             // 留着旧隧道，下次查镜像就报 socket io failed 并白白退避 60 秒
             self.drop_session(g).await;
         }
-        g.wda_misses.reset();
-        if g.starting.is_some() {
+        g.ios.wda_misses.reset();
+        if g.ios.starting.is_some() {
             return;
         }
         self.spawn_start(g, device, bundle);
@@ -488,13 +492,13 @@ impl Daemon {
     /// user's own and never deleted)
     fn ddi_failed(&self, g: &mut Inner, mount_failed: bool) {
         if mount_failed && self.cfg.ddi_dir.is_none() {
-            g.dev.ddi_failures += 1;
-            if g.dev.ddi_failures >= DDI_FAILURES_INVALIDATE {
-                self.log.log(&ictl_l10n::log_trf!("开发者镜像连续 {} 次挂载失败，清掉缓存，下次重新下载", "Mounting the developer disk image failed {} times in a row, clearing the cache to download it again", g.dev.ddi_failures));
+            g.ios.dev.ddi_failures += 1;
+            if g.ios.dev.ddi_failures >= DDI_FAILURES_INVALIDATE {
+                self.log.log(&ictl_l10n::log_trf!("开发者镜像连续 {} 次挂载失败，清掉缓存，下次重新下载", "Mounting the developer disk image failed {} times in a row, clearing the cache to download it again", g.ios.dev.ddi_failures));
                 // the cache of the image this phone takes (the classic personalized one on iOS 17–18)
                 let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
                 ictl_device::ddi::invalidate(&self.cfg.ddi_cache_for(legacy), ictl_device::ddi::files_for(legacy));
-                g.dev.ddi_failures = 0;
+                g.ios.dev.ddi_failures = 0;
             }
         }
     }
@@ -503,11 +507,11 @@ impl Daemon {
     /// ([`crate::hidmark`]): once it is ready, a session opened and closed clears that. A session open now clears it
     /// when it closes; after [`crate::hidmark::TRIES`] failed tries it is left alone
     async fn clear_left_viewed(&self, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
-        let Some(&tries) = g.hid_orphans.get(&udid) else { return };
+        let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(&tries) = g.ios.hid_orphans.get(&udid) else { return };
         if g.state != DeviceState::Ready
             || !crate::core::hid_supported(g.info.as_ref())
-            || g.tunnel.as_ref().is_some_and(Tunnel::hid_open)
+            || g.ios.tunnel.as_ref().is_some_and(Tunnel::hid_open)
         {
             return;
         }
@@ -523,10 +527,10 @@ impl Daemon {
             Err(e) => {
                 tracing::warn!("clearing the leftover HID state of {udid} failed: {e}");
                 if tries + 1 >= crate::hidmark::TRIES {
-                    g.hid_orphans.remove(&udid);
+                    g.ios.hid_orphans.remove(&udid);
                     crate::hidmark::clear(&self.cfg.hid_marker_dir(), &udid);
                 } else {
-                    g.hid_orphans.insert(udid, tries + 1);
+                    g.ios.hid_orphans.insert(udid, tries + 1);
                 }
             }
         }
@@ -692,20 +696,20 @@ mod display_tests {
         let (d, dir) = test_daemon("display-grace");
         let mut g = d.inner.lock().await;
         d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await;
-        let id = g.dev.display.as_ref().unwrap().id.clone();
-        g.dev.touch_rotation = Some(Rotation::Portrait);
+        let id = g.ios.dev.display.as_ref().unwrap().id.clone();
+        g.ios.dev.touch_rotation = Some(Rotation::Portrait);
 
         // A timeout/unknown sample during a drag should not tear down the video or finger.
         assert!(!d.record_display_sample(&mut g, Some(SIZE), None, false).await);
-        assert_eq!(g.dev.display.as_ref().unwrap().id, id);
-        assert_eq!(g.dev.touch_rotation, Some(Rotation::Portrait));
+        assert_eq!(g.ios.dev.display.as_ref().unwrap().id, id);
+        assert_eq!(g.ios.dev.touch_rotation, Some(Rotation::Portrait));
         assert!(!d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await);
 
         // A fresh rotation alone does not extend the validity of an old complete sample.
-        g.dev.display_verified_at = Some(Instant::now() - DISPLAY_SAMPLE_GRACE);
+        g.ios.dev.display_verified_at = Some(Instant::now() - DISPLAY_SAMPLE_GRACE);
         assert!(d.record_display_sample(&mut g, None, Some(Rotation::Portrait), false).await);
-        assert!(g.dev.display.is_none());
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.ios.dev.display.is_none());
+        assert!(g.ios.dev.touch_rotation.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -718,10 +722,10 @@ mod display_tests {
             [(None, Some(Rotation::TopToLeft), false), (Some(resized), None, false), (Some(SIZE), None, true)]
         {
             d.record_display_sample(&mut g, Some(SIZE), Some(Rotation::Portrait), false).await;
-            g.dev.touch_rotation = Some(Rotation::Portrait);
+            g.ios.dev.touch_rotation = Some(Rotation::Portrait);
             assert!(d.record_display_sample(&mut g, size, rotation, start).await);
-            assert!(g.dev.display.is_none());
-            assert!(g.dev.touch_rotation.is_none());
+            assert!(g.ios.dev.display.is_none());
+            assert!(g.ios.dev.touch_rotation.is_none());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -773,7 +777,7 @@ mod upkeep_tests {
         let d = crate::Daemon::new(cfg);
         {
             let mut g = d.inner.lock().await;
-            g.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST-UDID".into(), device_id: 1 }));
+            g.ios.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST-UDID".into(), device_id: 1 }));
         }
 
         let own = ictl_l10n::own_lang();

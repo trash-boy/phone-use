@@ -73,7 +73,7 @@ impl Daemon {
     /// 按客户端记录的连续无应答或长请求后的失败短探测判断是否需恢复。
     /// 尚未判定时再探测一次；正常回答或远端错误都表明仍有响应，会清零计数。
     pub(super) async fn xctest_stalled(&self, g: &mut Inner) -> bool {
-        let Some(w) = g.wda.as_ref() else { return false };
+        let Some(w) = g.ios.wda.as_ref() else { return false };
         if !w.stalled()
             && let Err(e) = w.xctest_responsive().await
             && e.no_answer()
@@ -92,7 +92,7 @@ impl Daemon {
     /// WDA 卡死（[`WdaClient::stalled`]）：丢掉会话，重新启动。巡检和每个工具请求开头都会检查：
     /// 工具调用接连不断时巡检抢不到设备，不能只靠它
     pub(crate) async fn restart_stalled_wda(&self, g: &mut Inner) {
-        let Some(reason) = g.wda.as_ref().and_then(|w| w.stall_reason()) else { return };
+        let Some(reason) = g.ios.wda.as_ref().and_then(|w| w.stall_reason()) else { return };
         crate::diagnostics::lock(&self.diagnostics).stop(ictl_wda::diagnostics::StopReason::HealthRestart);
         let why = reason.describe();
         // 请求入口也会走这里，未必刚检查过 /status，不宣称它此刻正常。
@@ -110,7 +110,7 @@ impl Daemon {
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
     pub(crate) fn forget_detached_here(&self, g: &mut Inner) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) else { return };
         if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), &udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
         }
@@ -184,12 +184,12 @@ impl Daemon {
         g.persisted.wda_bundle = Some(r.bundle.clone());
         g.persisted.team_id = r.team.clone();
         self.refresh_device_profile(g).await;
-        let ours =
-            matches!(g.dev.device_profile, DeviceProfile::Expires(_)) && g.dev.wda_signed_elsewhere == Some(false);
+        let ours = matches!(g.ios.dev.device_profile, DeviceProfile::Expires(_))
+            && g.ios.dev.wda_signed_elsewhere == Some(false);
         if !ours {
             (g.persisted.wda_bundle, g.persisted.team_id) = before;
-            g.dev.device_profile = DeviceProfile::NotChecked;
-            g.dev.wda_signed_elsewhere = None;
+            g.ios.dev.device_profile = DeviceProfile::NotChecked;
+            g.ios.dev.wda_signed_elsewhere = None;
             return None;
         }
         g.persisted.save(&self.cfg.state_file());
@@ -239,7 +239,7 @@ impl Daemon {
 
     /// Keep an active view and finger through the same transient status misses as the runner.
     pub(crate) async fn confirm_wda_loss(&self, g: &mut Inner, runner_alive: bool) -> bool {
-        if runner_alive && !g.wda_misses.hit() {
+        if runner_alive && !g.ios.wda_misses.hit() {
             return false;
         }
         self.update_display(g, None).await;
@@ -248,7 +248,7 @@ impl Daemon {
     }
 
     pub(crate) fn wda_supervisor_status(&self, g: &Inner) -> serde_json::Value {
-        let s = &g.wda_supervisor;
+        let s = &g.ios.wda_supervisor;
         serde_json::json!({"phase":s.phase().as_str(), "revision":s.revision(), "generation":s.generation(),
             "attempt":s.attempts(), "maxRestarts":ictl_execution_core::wda_supervisor::MAX_RESTARTS,
             "reason":s.reason(), "retryInMs":s.due().map(|at| at.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64)})
@@ -256,9 +256,9 @@ impl Daemon {
 
     #[cfg(any(feature = "ios-signing", test))]
     pub(crate) fn wda_replaced(&self, g: &mut Inner) {
-        g.wda_supervisor.replaced();
+        g.ios.wda_supervisor.replaced();
         self.tasks.fence.backend_lost();
-        g.dev.ios_core.invalidate();
+        g.ios.dev.core.invalidate();
         g.elements_cache = None;
     }
 
@@ -269,20 +269,20 @@ impl Daemon {
     }
 
     pub(crate) fn wda_lost(&self, g: &mut Inner, reason: &str) {
-        let before = g.wda_supervisor.revision();
-        g.wda_supervisor.lost(tokio::time::Instant::now(), reason);
-        if g.wda_supervisor.revision() != before {
+        let before = g.ios.wda_supervisor.revision();
+        g.ios.wda_supervisor.lost(tokio::time::Instant::now(), reason);
+        if g.ios.wda_supervisor.revision() != before {
             self.tasks.fence.backend_lost();
-            g.dev.ios_core.invalidate();
+            g.ios.dev.core.invalidate();
             g.elements_cache = None;
-            let state = if g.wda_supervisor.phase() == Phase::Failed {
+            let state = if g.ios.wda_supervisor.phase() == Phase::Failed {
                 DeviceState::WdaFailed { last_error: reason.into() }
             } else {
                 DeviceState::WdaStarting { last_error: Some(reason.into()) }
             };
             self.set_state(g, state);
             // The 10s maintenance interval must not stretch the 1/2/4s retry schedule.
-            if let Some(due) = g.wda_supervisor.due() {
+            if let Some(due) = g.ios.wda_supervisor.due() {
                 let wake = self.wake.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep_until(due).await;
@@ -295,11 +295,11 @@ impl Daemon {
     /// 在后台启动 WDA：挂开发者镜像（单独开一条隧道，用完关掉）→ 启动 runner 等就绪。
     /// 启动与探测合计最多 2 分钟；worker 不持设备锁，WDA 依赖写入在恢复期间拒绝。
     pub(super) fn spawn_start(&self, g: &mut Inner, device: Device, bundle: String) {
-        if g.starting.is_some() {
+        if g.ios.starting.is_some() {
             return;
         }
         let Ok(lease) = crate::maintenance::shared() else { return };
-        if !g.wda_supervisor.begin_launch(tokio::time::Instant::now()) {
+        if !g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()) {
             return;
         }
         // 正在等密码、等解锁时保持这个状态，免得每次重试都在两个状态间来回切、刷日志
@@ -329,7 +329,7 @@ impl Daemon {
         let (cache, url, user_dir) =
             (self.cfg.ddi_cache_for(legacy), self.cfg.ddi_url.clone(), self.cfg.ddi_dir.clone());
         let wake = self.wake.clone();
-        g.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
+        g.ios.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             tokio::time::timeout(ictl_execution_core::wda_supervisor::LAUNCH_TIMEOUT, async move {
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
@@ -399,10 +399,10 @@ impl Daemon {
 
     /// 后台启动做完了就收结果
     pub(super) async fn poll_start(self: &Arc<Self>, g: &mut Inner) {
-        if !g.starting.as_ref().is_some_and(|h| h.is_finished()) {
+        if !g.ios.starting.as_ref().is_some_and(|h| h.is_finished()) {
             return;
         }
-        let h = g.starting.take().expect("刚检查过");
+        let h = g.ios.starting.take().expect("刚检查过");
         let outcome = h.await.unwrap_or_else(|e| {
             StartOutcome::Wda(WdaError::StartFailed(ictl_l10n::textf!("启动任务异常：{e}", "Start task failed: {e}")))
         });
@@ -424,34 +424,36 @@ impl Daemon {
                 }
                 // this device's record only: the other devices' background WDAs keep running and are attached to
                 // again when switched back to
-                if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) {
+                if let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) {
                     self.record_adopt(g, &udid, detached.pid(), *proof);
                 }
-                g.dev.ddi_failures = 0;
+                g.ios.dev.ddi_failures = 0;
                 runner.diagnostics().detached_process(detached.pid());
                 crate::diagnostics::lock(&self.diagnostics).set_runner(runner.diagnostics());
                 client.capture_policy(
                     self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
                     self.cfg.low_latency,
                 );
-                g.runner = Some(runner);
+                g.ios.runner = Some(runner);
                 // the live viewer's picture at 60 fps, so it follows the pointer (see `WdaClient::fast_stream`)
                 client.fast_stream();
-                g.wda = Some(*client);
+                g.ios.wda = Some(*client);
                 // 状态在下面 online() 的健康检查里变成 Ready
             }
             StartOutcome::NeedsUnlock => {
                 // 不退避的话，紧接着的 online() 会立刻重新启动，状态被改回「正在启动」，用户看不到要解锁
-                g.wda_supervisor.prompt(tokio::time::Instant::now(), "Unlock the phone; WDA will retry automatically");
+                g.ios
+                    .wda_supervisor
+                    .prompt(tokio::time::Instant::now(), "Unlock the phone; WDA will retry automatically");
                 self.set_state(g, DeviceState::NeedsUnlock);
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
                 // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
                 self.ddi_failed(g, mount_failed);
                 let reason = ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
-                if g.wda_supervisor.prerequisite_failed(tokio::time::Instant::now(), reason.clone()) {
+                if g.ios.wda_supervisor.prerequisite_failed(tokio::time::Instant::now(), reason.clone()) {
                     self.set_state(g, DeviceState::WdaStarting { last_error: Some(reason) });
-                    if let Some(due) = g.wda_supervisor.due() {
+                    if let Some(due) = g.ios.wda_supervisor.due() {
                         let wake = self.wake.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep_until(due).await;
@@ -461,7 +463,7 @@ impl Daemon {
                 }
             }
             StartOutcome::Wda(WdaError::NeedsAutomationPin) => {
-                g.wda_supervisor.prompt(
+                g.ios.wda_supervisor.prompt(
                     tokio::time::Instant::now(),
                     "Enter the Enable UI Automation passcode; WDA will retry automatically",
                 );
@@ -487,17 +489,17 @@ impl Daemon {
                 self.wda_lost(g, &e);
                 let refused = refused_in_background || ictl_wda::runner::launch_refused(&e);
                 self.set_state(g, DeviceState::WdaStarting { last_error: Some(e) });
-                if refused && g.wda_supervisor.phase() != Phase::Failed {
-                    g.wda_supervisor.needs_human("Trust the developer or re-sign WDA, then Retry");
+                if refused && g.ios.wda_supervisor.phase() != Phase::Failed {
+                    g.ios.wda_supervisor.needs_human("Trust the developer or re-sign WDA, then Retry");
                     self.maybe_heal_certificate(g);
                 }
             }
         }
-        if g.wda_supervisor.phase() == Phase::Failed {
+        if g.ios.wda_supervisor.phase() == Phase::Failed {
             self.set_state(
                 g,
                 DeviceState::WdaFailed {
-                    last_error: g.wda_supervisor.reason().unwrap_or("WDA restart limit reached").into(),
+                    last_error: g.ios.wda_supervisor.reason().unwrap_or("WDA restart limit reached").into(),
                 },
             );
         }
@@ -571,26 +573,26 @@ mod supervisor_tests {
                 let (d, dir) = crate::core::tests::test_daemon("ddi-retry");
                 let mut g = d.inner.lock().await;
                 let device = Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
-                g.device = Some(device.clone());
+                g.ios.device = Some(device.clone());
                 let cache = d.cfg.ddi_cache_for(false);
                 std::fs::create_dir_all(&cache).unwrap();
                 let cached_file = cache.join("Image.dmg");
                 std::fs::write(&cached_file, b"broken image").unwrap();
                 let grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
-                let epoch = g.dev.ios_core.text_epoch();
+                let epoch = g.ios.dev.core.text_epoch();
                 for (index, seconds) in [5, 10, 20, 40, 60, 60, 60, 60, 60, 60].into_iter().enumerate() {
-                    assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
-                    g.starting = Some(tokio::task::spawn_local(async {
+                    assert!(g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                    g.ios.starting = Some(tokio::task::spawn_local(async {
                         StartOutcome::Ddi { error: "device socket io failed".into(), mount_failed: true }
                     }));
                     tokio::task::yield_now().await;
                     d.poll_start(&mut g).await;
-                    assert_eq!(g.wda_supervisor.attempts(), 0);
-                    assert_eq!(g.wda_supervisor.phase(), Phase::NeedsHuman);
+                    assert_eq!(g.ios.wda_supervisor.attempts(), 0);
+                    assert_eq!(g.ios.wda_supervisor.phase(), Phase::NeedsHuman);
                     assert!(matches!(g.state, DeviceState::WdaStarting { last_error: Some(_) }));
                     assert!(grant.check().is_ok(), "preparation must not revoke control grants");
-                    assert_eq!(g.dev.ios_core.text_epoch(), epoch);
-                    assert_eq!(g.dev.ddi_failures, (index as u32 + 1) % 3);
+                    assert_eq!(g.ios.dev.core.text_epoch(), epoch);
+                    assert_eq!(g.ios.dev.ddi_failures, (index as u32 + 1) % 3);
                     assert_eq!(cached_file.exists(), index < 2, "cache is cleared on the third mount failure");
                     let status = d.wda_supervisor_status(&g);
                     assert_eq!(status["retryInMs"], seconds * 1000);
@@ -598,8 +600,8 @@ mod supervisor_tests {
                     assert!(reason.contains("开发者镜像") || reason.contains("Developer disk image"));
                     tokio::time::advance(Duration::from_secs(seconds)).await;
                 }
-                assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
-                g.starting = Some(tokio::task::spawn_local(async move {
+                assert!(g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                g.ios.starting = Some(tokio::task::spawn_local(async move {
                     StartOutcome::Ready {
                         runner: WdaRunner::fake_alive(),
                         client: Box::new(WdaClient::new(DeviceTransport::new(device.provider(), 8100))),
@@ -610,14 +612,14 @@ mod supervisor_tests {
                 }));
                 tokio::task::yield_now().await;
                 d.poll_start(&mut g).await;
-                assert!(g.runner.as_ref().unwrap().alive());
-                assert!(g.wda.is_some());
-                assert_eq!(g.dev.ddi_failures, 0);
+                assert!(g.ios.runner.as_ref().unwrap().alive());
+                assert!(g.ios.wda.is_some());
+                assert_eq!(g.ios.dev.ddi_failures, 0);
                 // online() publishes Ready only after the separate status/XCTest health checks.
-                g.wda_supervisor.ready(tokio::time::Instant::now());
-                assert_eq!(g.wda_supervisor.phase(), Phase::Ready);
-                assert_eq!(g.wda_supervisor.attempts(), 0);
-                assert!(g.wda_supervisor.due().is_none());
+                g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+                assert_eq!(g.ios.wda_supervisor.phase(), Phase::Ready);
+                assert_eq!(g.ios.wda_supervisor.attempts(), 0);
+                assert!(g.ios.wda_supervisor.due().is_none());
                 std::fs::remove_dir_all(dir).unwrap();
             })
             .await;
@@ -630,24 +632,24 @@ mod supervisor_tests {
                 let (d, dir) = crate::core::tests::test_daemon("ddi-late");
                 let mut g = d.inner.lock().await;
                 let device = Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
-                g.runner = Some(WdaRunner::fake_alive());
-                g.wda = Some(WdaClient::new(DeviceTransport::new(device.provider(), 8100)));
-                g.wda_supervisor.ready(tokio::time::Instant::now());
+                g.ios.runner = Some(WdaRunner::fake_alive());
+                g.ios.wda = Some(WdaClient::new(DeviceTransport::new(device.provider(), 8100)));
+                g.ios.wda_supervisor.ready(tokio::time::Instant::now());
                 g.state = DeviceState::Ready;
-                let revision = g.wda_supervisor.revision();
-                let runner_id = g.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id;
+                let revision = g.ios.wda_supervisor.revision();
+                let runner_id = g.ios.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id;
                 let grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
-                g.starting = Some(tokio::task::spawn_local(async {
+                g.ios.starting = Some(tokio::task::spawn_local(async {
                     StartOutcome::Ddi { error: "late query failure".into(), mount_failed: false }
                 }));
                 tokio::task::yield_now().await;
                 d.poll_start(&mut g).await;
                 assert_eq!(g.state, DeviceState::Ready);
-                assert_eq!(g.wda_supervisor.phase(), Phase::Ready);
-                assert_eq!(g.wda_supervisor.revision(), revision);
-                assert_eq!(g.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id, runner_id);
-                assert!(g.runner.as_ref().unwrap().alive());
-                assert!(g.wda.is_some());
+                assert_eq!(g.ios.wda_supervisor.phase(), Phase::Ready);
+                assert_eq!(g.ios.wda_supervisor.revision(), revision);
+                assert_eq!(g.ios.runner.as_ref().unwrap().diagnostics().snapshot().identity.runner_id, runner_id);
+                assert!(g.ios.runner.as_ref().unwrap().alive());
+                assert!(g.ios.wda.is_some());
                 assert!(grant.check().is_ok());
                 std::fs::remove_dir_all(dir).unwrap();
             })
@@ -660,16 +662,16 @@ mod supervisor_tests {
             .run_until(async {
                 let (d, dir) = crate::core::tests::test_daemon("wda-supervisor");
                 let mut g = d.inner.lock().await;
-                g.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
+                g.ios.device = Some(Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
                 let start = tokio::time::Instant::now();
-                assert!(g.wda_supervisor.begin_launch(start));
-                g.wda_supervisor.ready(tokio::time::Instant::now());
-                let epoch = g.dev.ios_core.text_epoch();
+                assert!(g.ios.wda_supervisor.begin_launch(start));
+                g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+                let epoch = g.ios.dev.core.text_epoch();
                 let old_grant = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
                 d.wda_lost(&mut g, "runner exited");
                 assert!(old_grant.current());
                 assert!(old_grant.check().is_err());
-                assert!(g.dev.ios_core.text_epoch() > epoch);
+                assert!(g.ios.dev.core.text_epoch() > epoch);
                 d.publish(&g);
                 drop(g);
                 let status = d.handle(Request::Daemon, Instant::now(), Default::default()).await;
@@ -681,16 +683,16 @@ mod supervisor_tests {
                 let mut g = d.inner.lock().await;
                 for seconds in [1, 2, 4] {
                     tokio::time::advance(Duration::from_secs(seconds)).await;
-                    assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
-                    g.starting = Some(tokio::task::spawn_local(async {
+                    assert!(g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                    g.ios.starting = Some(tokio::task::spawn_local(async {
                         StartOutcome::Wda(WdaError::StartFailed("synthetic launch failure".into()))
                     }));
                     tokio::task::yield_now().await;
                     d.poll_start(&mut g).await;
                 }
-                assert_eq!(g.wda_supervisor.phase(), Phase::Failed);
+                assert_eq!(g.ios.wda_supervisor.phase(), Phase::Failed);
                 assert!(matches!(g.state, DeviceState::WdaFailed { .. }));
-                assert!(!g.wda_supervisor.begin_launch(start + Duration::from_secs(3600)));
+                assert!(!g.ios.wda_supervisor.begin_launch(start + Duration::from_secs(3600)));
                 let generation = d.tasks.fence.snapshot().generation;
                 drop(g);
                 let req = Request::TaskControl {
@@ -711,7 +713,7 @@ mod supervisor_tests {
                 assert!(matches!(denied, Response::Error { .. }));
                 let accepted = d.handle(req, Instant::now(), Default::default()).await;
                 assert!(matches!(accepted, Response::Text { .. }), "{accepted:?}");
-                assert_eq!(d.inner.lock().await.wda_supervisor.phase(), Phase::Missing);
+                assert_eq!(d.inner.lock().await.ios.wda_supervisor.phase(), Phase::Missing);
                 assert!(
                     d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).is_err(),
                     "Retry must not clear the observation fence"
@@ -733,8 +735,8 @@ mod p0a_prompt_tests {
                     let (d, dir) = crate::core::tests::test_daemon("prompt-retry");
                     let mut g = d.inner.lock().await;
                     for _ in 0..5 {
-                        assert!(g.wda_supervisor.begin_launch(tokio::time::Instant::now()));
-                        g.starting = Some(tokio::task::spawn_local(async move {
+                        assert!(g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                        g.ios.starting = Some(tokio::task::spawn_local(async move {
                             if pin {
                                 StartOutcome::Wda(WdaError::NeedsAutomationPin)
                             } else {
@@ -743,11 +745,11 @@ mod p0a_prompt_tests {
                         }));
                         tokio::task::yield_now().await;
                         d.poll_start(&mut g).await;
-                        assert_eq!(g.wda_supervisor.phase(), Phase::NeedsHuman);
-                        assert_eq!(g.wda_supervisor.attempts(), 0);
-                        assert!(g.wda_supervisor.due().is_some(), "prompt state must schedule another launch");
+                        assert_eq!(g.ios.wda_supervisor.phase(), Phase::NeedsHuman);
+                        assert_eq!(g.ios.wda_supervisor.attempts(), 0);
+                        assert!(g.ios.wda_supervisor.due().is_some(), "prompt state must schedule another launch");
                         assert_eq!(
-                            g.wda_supervisor.due().unwrap().saturating_duration_since(tokio::time::Instant::now()),
+                            g.ios.wda_supervisor.due().unwrap().saturating_duration_since(tokio::time::Instant::now()),
                             Duration::from_secs(5)
                         );
                         tokio::time::advance(Duration::from_secs(5)).await;
@@ -770,11 +772,11 @@ mod p0a_policy_tests {
     async fn p0a_transient_health_miss_keeps_grants_and_restart_budget() {
         let (d, dir) = crate::core::tests::test_daemon("health-miss-fence");
         let mut g = d.inner.lock().await;
-        g.wda_supervisor.ready(tokio::time::Instant::now());
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
         let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
-        let revision = g.wda_supervisor.revision();
+        let revision = g.ios.wda_supervisor.revision();
         d.health_loss(&mut g, false);
-        assert_eq!(g.wda_supervisor.revision(), revision);
+        assert_eq!(g.ios.wda_supervisor.revision(), revision);
         assert!(lease.check().is_ok());
         d.health_loss(&mut g, true);
         assert!(lease.check().is_err());
@@ -786,24 +788,24 @@ mod p0a_policy_tests {
         let (d, dir) = crate::core::tests::test_daemon("planned-install");
         let mut g = d.inner.lock().await;
         for failed in [false, true] {
-            g.wda_supervisor = Supervisor::default();
+            g.ios.wda_supervisor = Supervisor::default();
             let now = tokio::time::Instant::now();
-            g.wda_supervisor.ready(now);
+            g.ios.wda_supervisor.ready(now);
             if failed {
                 for seconds in [1, 2, 4] {
-                    g.wda_supervisor.lost(now, "crash");
-                    g.wda_supervisor.begin_launch(now + Duration::from_secs(seconds));
-                    g.wda_supervisor.ready(now);
+                    g.ios.wda_supervisor.lost(now, "crash");
+                    g.ios.wda_supervisor.begin_launch(now + Duration::from_secs(seconds));
+                    g.ios.wda_supervisor.ready(now);
                 }
-                g.wda_supervisor.lost(now, "crash");
-                assert_eq!(g.wda_supervisor.phase(), Phase::Failed);
+                g.ios.wda_supervisor.lost(now, "crash");
+                assert_eq!(g.ios.wda_supervisor.phase(), Phase::Failed);
             } else {
-                g.wda_supervisor.needs_human("certificate");
+                g.ios.wda_supervisor.needs_human("certificate");
             }
             d.wda_replaced(&mut g);
-            assert_eq!(g.wda_supervisor.phase(), Phase::Missing);
-            assert_eq!(g.wda_supervisor.attempts(), 0);
-            assert!(g.wda_supervisor.begin_launch(now));
+            assert_eq!(g.ios.wda_supervisor.phase(), Phase::Missing);
+            assert_eq!(g.ios.wda_supervisor.attempts(), 0);
+            assert!(g.ios.wda_supervisor.begin_launch(now));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

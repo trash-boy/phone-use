@@ -16,19 +16,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ictl_device::{AppInfo, Device, DeviceError, DeviceInfo, Rotation, ScreenSize, Tunnel, UsbDevice};
+use ictl_device::{Device, DeviceError, DeviceInfo, Rotation, ScreenSize, Tunnel, UsbDevice};
 use ictl_unlock::UnlockConfig;
-use ictl_wda::{WdaClient, WdaRunner, http::DeviceTransport};
+use ictl_wda::{WdaClient, http::DeviceTransport};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinHandle;
 
 use crate::config::Config;
 use crate::eventlog::EventLog;
-use crate::machine::{Backoff, DeviceState, Misses};
+use crate::machine::DeviceState;
 use crate::notify::{self, Dedup, Event};
+use crate::platform::ios::{IosPerDevice, IosState};
 use crate::protocol::{Delivery, FailureStage, Request, Response};
-use crate::supervise::StartOutcome;
 use crate::watchdog::Heartbeat;
 
 pub const TICK: Duration = Duration::from_secs(10);
@@ -208,55 +207,6 @@ pub struct InstanceIdentity {
     pub selection_generation: u64,
 }
 
-/// What is known about the device being controlled. Replaced as a whole when that device goes away or changes
-/// ([`Daemon::forget_device`]), so a new field can't be left holding the previous device's value
-#[derive(Default)]
-pub(crate) struct PerDevice {
-    /// A blind HID paste leaves its prompt up until the user answers it.
-    pub pending_paste: Option<(Instant, ictl_device::PendingRestore)>,
-    pub ios_core: ictl_ios::execution::CoreState,
-    pub ios_input: ictl_ios::InputContext,
-    pub ios_connection_generation: u64,
-    pub ios_settled_frame: Option<(Instant, Vec<u8>, &'static str)>,
-    pub display: Option<DisplayGeometry>,
-    /// Last complete measurement; passive partial samples never extend this window.
-    pub display_verified_at: Option<Instant>,
-    /// 这台手机上的 WDA 描述文件
-    pub device_profile: DeviceProfile,
-    /// 那份描述文件里没有本机签名私钥的证书（Some(true)）：WDA 是别的机器、旧的数据目录签的，或本机的证书是后来才
-    /// 新建的。这时 WDA 起不来多半是签它的证书被吊销了，用本机的证书重签就好（[`Daemon::heal_certificate`]）。
-    /// None：不知道（没读到描述文件、本机还没签过名）
-    pub wda_signed_elsewhere: Option<bool>,
-    /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化
-    pub last_rotation: Option<(Instant, Rotation)>,
-    /// 开发者镜像连续挂载失败次数，到 3 次清缓存重新下载
-    pub ddi_failures: u32,
-    /// 原生控制就绪后，上次查开发者镜像和无障碍服务还在不在的时间，和接连几次没查成（[`crate::supervise::native::Liveness`]）
-    pub alive_checked: Option<Instant>,
-    pub alive_misses: u32,
-    /// 最近一次经本进程锁屏的时间（自动解锁要等锁屏过渡走完，见 [`crate::tools::LOCK_SETTLE`]）
-    pub last_lock: Option<Instant>,
-    /// The orientation of the finger the web viewer is moving (`Request::Touch`), worked out when it touched down
-    pub touch_rotation: Option<Rotation>,
-    /// Only live touch reports renew this deadline; video/AX traffic must not keep a lost pointer alive.
-    pub touch_updated: Option<Instant>,
-    pub apps: HashMap<bool, Vec<AppInfo>>,
-    /// Log capture for `AppLogs` (developer tools), started by the first request
-    pub log_capture: Option<crate::devtools::Capture>,
-    /// 原生控制：上次因为无障碍服务不应答而重启手机上 axauditd 的时间（`tools::native::AX_RESTART_EVERY` 内只重启一次）
-    pub ax_restarted: Option<Instant>,
-    /// Whether taking over the WDA another instance left on this device was tried ([`Daemon::take_over_wda`]): once
-    /// per device connection
-    pub wda_takeover_tried: bool,
-    /// How long the request being handled spent unlocking the phone first ([`Daemon::ensure_unlocked`]); taken by
-    /// [`Daemon::dispatch`], which says so in the answer
-    pub unlocked: Option<Duration>,
-    /// 原生控制：进程号 → Bundle ID（前台 App 由无障碍服务给进程号）
-    pub bundles: PidCache<String>,
-    /// 原生控制：进程号 → 是不是网页内容进程（WebKit WebContent，网页的元素来自它）
-    pub web_pids: PidCache<bool>,
-}
-
 /// What a process of the phone is, by its number, for a while ([`PidCache::FOR`]). A number is given to another
 /// process only once the phone has gone through all of them (iOS: up to 99999), which takes far longer than that; kept
 /// for good, an entry could name an app that is long gone, and a task's scope would go by it (a daemon runs for weeks)
@@ -311,19 +261,9 @@ pub(crate) type Prepared =
     std::result::Result<(Option<String>, Option<(String, crate::detached::StoppedWda)>), (DeviceError, bool)>;
 
 pub(crate) struct Inner {
-    pub mux: crate::machine::MuxWatch,
-    pub usbmuxd: Option<tokio::process::Child>,
-    pub usbmuxd_started: Option<Instant>,
-    pub usbmuxd_retry_at: Option<Instant>,
-    pub usbmuxd_delay: Duration,
-    pub health_misses: crate::machine::HealthMisses,
-    pub health_link_down: crate::machine::LinkDown,
-    pub health_sample: Option<(u64, Instant, ictl_wda::Result<bool>, Duration)>,
-    pub wda_unreachable_until: Option<Instant>,
     pub persisted: Persisted,
-    pub dev: PerDevice,
+    pub ios: IosState,
     pub state: DeviceState,
-    pub device: Option<Device>,
     pub info: Option<DeviceInfo>,
     /// 最近一轮巡检时 USB 上接着的全部设备
     pub connected: Vec<UsbDevice>,
@@ -334,52 +274,14 @@ pub(crate) struct Inner {
     pub lease: Option<crate::lease::Lease>,
     /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
     pub infos: HashMap<String, crate::devices::CachedInfo>,
-    /// HID 和截图用的隧道（HID 会话归它所有）
-    pub tunnel: Option<Tunnel>,
-    pub wda_supervisor: ictl_execution_core::wda_supervisor::Supervisor,
-    pub wda_health_epoch: u64,
-    pub wda_checked_at: Option<tokio::time::Instant>,
-    pub runner: Option<WdaRunner>,
-    pub wda: Option<WdaClient<DeviceTransport>>,
-    /// 后台启动 WDA 的任务（含挂开发者镜像），巡检里收结果
-    pub starting: Option<JoinHandle<StartOutcome>>,
-    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
-    pub resigning: bool,
-    pub wda_misses: Misses,
-    pub backoff: Backoff,
     /// 连续列不出设备的次数（usbmuxd 抖一下不立刻当成离线）
     pub list_errors: u32,
     pub offline_since: Option<Instant>,
     /// The device that went offline, for the notification once it has been gone long enough (its details are gone)
     pub offline_target: Option<crate::notify::Target>,
-    /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
-    pub hid_used: Option<Instant>,
-    /// The marker of the HID session open now ([`crate::hidmark`]), removed when it closes properly
-    pub hid_marker: Option<std::path::PathBuf>,
-    /// Phones an earlier daemon left "viewed remotely" (it ended with a HID session open), and the tries at clearing
-    /// that so far ([`crate::hidmark`])
-    pub hid_orphans: HashMap<String, u32>,
-    /// 原生控制：无障碍会话最近一次使用的时间；空闲超过 [`crate::supervise::AX_IDLE`] 就关掉
-    pub ax_used: Option<Instant>,
-    /// 原生控制：后台挂开发者镜像（结果：挂上的版本，已挂载为 None；失败时带上「是不是挂载这一步」）
-    pub preparing: Option<JoinHandle<Prepared>>,
-    /// Control pages watching the screen media stream (`screen.rs`): while there are any, the HID session (which owns
-    /// the stream) stays open however long it is idle
-    pub screen_viewers: usize,
-    /// Of those, the pages in low-bandwidth mode ([`ictl_protocol::LOW_BANDWIDTH`]): while there are any, the HID
-    /// session's video is capped at [`ictl_device::LOW_BANDWIDTH_BITRATE`]
-    pub low_bandwidth_viewers: usize,
     /// 最近一次读到的元素树。只在调用方允许（max_age_ms）时复用；改变界面的操作做完就清掉
     pub elements_cache: Option<(Instant, ictl_ui::Tree)>,
     pub dedup: Dedup,
-    /// 各设备最近一次因为证书自动重签的时间（按 UDID，换设备、重插也记着）：[`crate::supervise::resign::CERT_HEAL_EVERY`] 内
-    /// 不再自动重签同一台，免得重签也治不好时反复签
-    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
-    pub cert_heals: HashMap<String, Instant>,
-    /// 本机的签名证书还在不在团队里，和查的时间（会话检查、自动重签前联网查；doctor 显示它，不在持锁时联网）
-    #[cfg_attr(not(feature = "ios-signing"), allow(dead_code))]
-    pub own_cert: Option<(Instant, bool)>,
-    pub next_resign: Instant,
 }
 
 pub struct Daemon {
@@ -447,13 +349,13 @@ impl Daemon {
 /// 停掉 HID 会话（屏幕媒体流），隧道保留。媒体流不停的话手机一直以为「配对的电脑」在看屏幕：
 /// 灵动岛常驻图标、不会自动锁屏，本进程退出、拔插数据线都清不掉（iOS 27 真机）
 pub(crate) async fn close_hid(g: &mut Inner) {
-    g.dev.touch_rotation = None;
-    g.dev.touch_updated = None;
-    if let Some(t) = g.tunnel.as_mut() {
+    g.ios.dev.touch_rotation = None;
+    g.ios.dev.touch_updated = None;
+    if let Some(t) = g.ios.tunnel.as_mut() {
         let had_hid = t.hid_open();
         t.close_hid().await;
-        if had_hid && g.wda.is_none() {
-            g.dev.ios_core.reconcile_input();
+        if had_hid && g.ios.wda.is_none() {
+            g.ios.dev.core.reconcile_input();
         }
     }
     hid_closed(g);
@@ -462,9 +364,9 @@ pub(crate) async fn close_hid(g: &mut Inner) {
 /// The HID session was closed properly: its marker goes, and with it any state an earlier daemon left on that phone
 /// (closing a session clears it, see [`crate::hidmark`])
 fn hid_closed(g: &mut Inner) {
-    if let Some(p) = g.hid_marker.take() {
+    if let Some(p) = g.ios.hid_marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
-            g.hid_orphans.remove(udid);
+            g.ios.hid_orphans.remove(udid);
         }
         let _ = std::fs::remove_file(p);
     }
@@ -472,16 +374,16 @@ fn hid_closed(g: &mut Inner) {
 
 /// 丢掉隧道。一律走这里：先停 HID 媒体流再断（见 [`close_hid`]）
 pub(crate) async fn drop_tunnel(g: &mut Inner) {
-    g.dev.ios_connection_generation = g.dev.ios_connection_generation.wrapping_add(1);
-    g.dev.ios_core.invalidate();
-    g.dev.ios_settled_frame = None;
-    g.dev.touch_rotation = None;
-    g.dev.touch_updated = None;
-    if let Some(t) = g.tunnel.take() {
+    g.ios.dev.connection_generation = g.ios.dev.connection_generation.wrapping_add(1);
+    g.ios.dev.core.invalidate();
+    g.ios.dev.settled_frame = None;
+    g.ios.dev.touch_rotation = None;
+    g.ios.dev.touch_updated = None;
+    if let Some(t) = g.ios.tunnel.take() {
         // boxed: the future holds the whole tunnel, and every tool that may drop it would carry that
         Box::pin(t.close()).await;
-        if g.wda.is_none() {
-            g.dev.ios_core.reconcile_input();
+        if g.ios.wda.is_none() {
+            g.ios.dev.core.reconcile_input();
         }
     }
     hid_closed(g);
@@ -577,19 +479,9 @@ impl Daemon {
         let persisted = Persisted::load(&cfg.state_file());
         let now = Instant::now();
         let inner = Inner {
-            mux: Default::default(),
-            usbmuxd: None,
-            usbmuxd_started: None,
-            usbmuxd_retry_at: None,
-            usbmuxd_delay: Duration::ZERO,
-            health_misses: Default::default(),
-            health_link_down: Default::default(),
-            health_sample: None,
-            wda_unreachable_until: None,
+            ios: IosState::new(now, crate::hidmark::left_over(&cfg.hid_marker_dir())),
             persisted,
-            dev: PerDevice::default(),
             state: DeviceState::Absent,
-            device: None,
             info: None,
             connected: Vec::new(),
             peers: Default::default(),
@@ -597,32 +489,11 @@ impl Daemon {
             adb_available: false,
             lease: None,
             infos: HashMap::new(),
-            tunnel: None,
-            wda_supervisor: Default::default(),
-            wda_health_epoch: 1,
-            wda_checked_at: None,
-            runner: None,
-            wda: None,
-            starting: None,
-            resigning: false,
-            wda_misses: Misses::default(),
-            backoff: Backoff::default(),
             list_errors: 0,
             offline_since: Some(now),
             offline_target: None,
-            hid_used: None,
-            hid_marker: None,
-            hid_orphans: crate::hidmark::left_over(&cfg.hid_marker_dir()),
-            ax_used: None,
-            preparing: None,
-            screen_viewers: 0,
-            low_bandwidth_viewers: 0,
             elements_cache: None,
             dedup: Dedup::default(),
-            cert_heals: HashMap::new(),
-            own_cert: None,
-            // 启动一分钟后再做第一次重签检查和会话验证，先让设备就绪
-            next_resign: now + Duration::from_secs(60),
         };
         let first = Snapshot {
             control: None,
@@ -751,20 +622,20 @@ impl Daemon {
     /// 重读这台手机上的 WDA 描述文件（misagent，一次约几十毫秒）
     #[cfg(feature = "ios-signing")]
     pub(crate) async fn refresh_device_profile(&self, g: &mut Inner) {
-        let Some(d) = g.device.clone() else {
-            g.dev.device_profile = DeviceProfile::NotChecked;
+        let Some(d) = g.ios.device.clone() else {
+            g.ios.dev.device_profile = DeviceProfile::NotChecked;
             return;
         };
         let Some(bundle) = g.persisted.wda_bundle.clone() else {
-            g.dev.device_profile = DeviceProfile::Missing;
+            g.ios.dev.device_profile = DeviceProfile::Missing;
             return;
         };
-        g.dev.wda_signed_elsewhere = None;
-        g.dev.device_profile = match d.installed_profiles().await {
+        g.ios.dev.wda_signed_elsewhere = None;
+        g.ios.dev.device_profile = match d.installed_profiles().await {
             Ok(ps) => match wda_profile(&ps, g.persisted.team_id.as_deref(), &bundle, &d.udid) {
                 Some(p) => {
                     let keys = self.account().local_public_keys();
-                    g.dev.wda_signed_elsewhere = (!keys.is_empty()).then(|| !p.signed_with_any(&keys));
+                    g.ios.dev.wda_signed_elsewhere = (!keys.is_empty()).then(|| !p.signed_with_any(&keys));
                     DeviceProfile::Expires(p.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
                 }
                 None => DeviceProfile::Missing,
@@ -786,25 +657,25 @@ impl Daemon {
     pub(crate) async fn drop_session(&self, g: &mut Inner) {
         Box::pin(self.restore_deferred_paste(g, false)).await;
         crate::diagnostics::lock(&self.diagnostics).stop(ictl_wda::diagnostics::StopReason::Unattributed);
-        if let Some(h) = g.starting.take() {
+        if let Some(h) = g.ios.starting.take() {
             h.abort();
         }
-        if let Some(h) = g.preparing.take() {
+        if let Some(h) = g.ios.preparing.take() {
             h.abort();
         }
-        if let Some(r) = g.runner.take() {
+        if let Some(r) = g.ios.runner.take() {
             r.stop();
         }
-        g.wda = None;
-        g.dev.display = None;
-        g.dev.display_verified_at = None;
+        g.ios.wda = None;
+        g.ios.dev.display = None;
+        g.ios.dev.display_verified_at = None;
         g.elements_cache = None;
         drop_tunnel(g).await;
-        g.wda_misses.reset();
-        g.health_misses.reset();
-        g.health_link_down.reset();
-        g.health_sample = None;
-        g.wda_unreachable_until = None;
+        g.ios.wda_misses.reset();
+        g.ios.health_misses.reset();
+        g.ios.health_link_down.reset();
+        g.ios.health_sample = None;
+        g.ios.wda_unreachable_until = None;
     }
 
     pub(crate) async fn ensure_tunnel<'a>(
@@ -812,38 +683,38 @@ impl Daemon {
         g: &'a mut Inner,
         device: &Device,
     ) -> Result<&'a mut Tunnel, DeviceError> {
-        if g.tunnel.is_none() {
+        if g.ios.tunnel.is_none() {
             // boxed: the tunnel's handshake is a large future (about 35 KB), and nearly every tool may open one
-            g.tunnel = Some(Box::pin(device.open_tunnel()).await?);
+            g.ios.tunnel = Some(Box::pin(device.open_tunnel()).await?);
         }
-        Ok(g.tunnel.as_mut().expect("刚建好"))
+        Ok(g.ios.tunnel.as_mut().expect("刚建好"))
     }
 
     /// 不再控制当前这台（断开、重新接入、换设备）：停掉它的会话，清掉关于它的一切
     pub(crate) async fn forget_device(&self, g: &mut Inner) {
-        crate::diagnostics::lock(&self.diagnostics).stop(if g.device.is_some() {
+        crate::diagnostics::lock(&self.diagnostics).stop(if g.ios.device.is_some() {
             ictl_wda::diagnostics::StopReason::DeviceReplacement
         } else {
             ictl_wda::diagnostics::StopReason::DeviceOffline
         });
         Box::pin(self.restore_deferred_paste(g, false)).await;
         self.drop_session(g).await;
-        g.wda_supervisor = Default::default();
-        g.wda_health_epoch += 1;
-        g.wda_checked_at = None;
-        g.dev = PerDevice::default();
+        g.ios.wda_supervisor = Default::default();
+        g.ios.wda_health_epoch += 1;
+        g.ios.wda_checked_at = None;
+        g.ios.dev = IosPerDevice::default();
     }
 
     pub(crate) fn note_wda_unavailable(&self, g: &mut Inner) {
-        g.wda_unreachable_until = Some(Instant::now() + Duration::from_secs(5));
+        g.ios.wda_unreachable_until = Some(Instant::now() + Duration::from_secs(5));
     }
 
     /// WDA 可用就返回客户端（本进程 runner 存活）
     pub(crate) fn wda<'a>(&self, g: &'a mut Inner) -> Option<&'a mut WdaClient<DeviceTransport>> {
-        if g.wda_unreachable_until.is_some_and(|until| Instant::now() < until) {
+        if g.ios.wda_unreachable_until.is_some_and(|until| Instant::now() < until) {
             return None;
         }
-        if g.runner.as_ref().is_some_and(|r| r.alive()) { g.wda.as_mut() } else { None }
+        if g.ios.runner.as_ref().is_some_and(|r| r.alive()) { g.ios.wda.as_mut() } else { None }
     }
 
     /// How an action reaches the device in use now ([`Route`])
@@ -889,7 +760,7 @@ impl Daemon {
     pub(crate) fn publish(&self, g: &Inner) {
         self.heartbeat.beat();
         self.tasks.device_is(g.current_id());
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.ios.device.as_ref().map(|d| d.udid.as_str()));
         let pinned = self.pinned(g);
         let devices = self.connected_infos(g);
         // USB identity is available even when lockdown refuses the metadata connection.
@@ -902,9 +773,10 @@ impl Daemon {
         });
         self.snap.send_replace(Snapshot {
             control: None,
-            health_checked_at: g.wda_checked_at,
-            health: (!self.native(g) && g.device.is_some()).then(|| g.wda_supervisor.health(g.wda_health_epoch)),
-            wda_supervisor: g.device.is_some().then(|| {
+            health_checked_at: g.ios.wda_checked_at,
+            health: (!self.native(g) && g.ios.device.is_some())
+                .then(|| g.ios.wda_supervisor.health(g.ios.wda_health_epoch)),
+            wda_supervisor: g.ios.device.is_some().then(|| {
                 if self.native(g) { serde_json::json!({"phase":"not_required"}) } else { self.wda_supervisor_status(g) }
             }),
             diagnostics: None,
@@ -916,11 +788,11 @@ impl Daemon {
             devices,
             peer_devices: g.peers.values().map(|d| d.identity.clone()).collect(),
             adb_available: g.adb_available,
-            display: g.dev.display.clone(),
+            display: g.ios.dev.display.clone(),
             pinned,
             pinned_by_env: self.cfg.udid.is_some(),
             persisted: g.persisted.clone(),
-            device_profile: g.dev.device_profile.clone(),
+            device_profile: g.ios.dev.device_profile.clone(),
             native: self.native(g),
             auto_unlock: unlock.enabled(),
             unlock_disabled: unlock.disabled_by_failure(),
@@ -948,7 +820,7 @@ impl Daemon {
         self.log.log(ictl_l10n::log_tr!("收到停止信号,退出", "Received stop signal, exiting"));
         // 停 HID 媒体流、runner（经系统的 usbmuxd）
         self.drop_session(&mut g).await;
-        if let Some(mut child) = g.usbmuxd.take() {
+        if let Some(mut child) = g.ios.usbmuxd.take() {
             let _ = child.kill().await;
         }
         // the lease stays held until the process ends, and the kernel lets go of it: a re-signing's thread may still be

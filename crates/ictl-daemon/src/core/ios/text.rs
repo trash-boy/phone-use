@@ -134,25 +134,25 @@ impl HidText for Services<'_> {
     }
     async fn ascii(&mut self, payload: &str) -> Result<(), Response> {
         let input = self.input.clone();
-        let h = self.g.tunnel.as_mut().and_then(|t| t.open_hid()).expect("prepared HID");
+        let h = self.g.ios.tunnel.as_mut().and_then(|t| t.open_hid()).expect("prepared HID");
         let result = h
             .type_ascii_checked(payload, || {
                 input.before_send().map_err(|_| ictl_device::DeviceError::InvalidInput("Input cancelled".into()))
             })
             .await;
-        self.g.hid_used = Some(Instant::now());
+        self.g.ios.hid_used = Some(Instant::now());
         self.hid_receipt(result)
     }
     async fn paste(&mut self, text: &str) -> Result<(), Response> {
         // Keep the restore token before the first write, including partial stage/shortcut failures.
-        let t = self.g.tunnel.as_mut().expect("prepared HID tunnel");
+        let t = self.g.ios.tunnel.as_mut().expect("prepared HID tunnel");
         let mut pending = t.prepare_text_paste(text, Duration::from_secs(5)).await.map_err(|_| {
             Response::error("Clipboard unavailable or not restorable; no paste sent")
                 .with_failure(Delivery::NotSent, FailureStage::Preflight)
         })?;
         HidText::recheck(self).await?;
         let input = self.input.clone();
-        let t = self.g.tunnel.as_mut().expect("prepared HID tunnel");
+        let t = self.g.ios.tunnel.as_mut().expect("prepared HID tunnel");
         let result = async {
             input.check().map_err(|_| ictl_device::DeviceError::InvalidInput("Input cancelled".into()))?;
             t.stage_text_paste(&mut pending, Duration::from_secs(10)).await?;
@@ -164,8 +164,8 @@ impl HidText for Services<'_> {
                 .await
         }
         .await;
-        self.g.dev.pending_paste = Some((Instant::now(), pending));
-        self.g.hid_used = Some(Instant::now());
+        self.g.ios.dev.pending_paste = Some((Instant::now(), pending));
+        self.g.ios.hid_used = Some(Instant::now());
         if result.is_err() && !Box::pin(self.scope.d.restore_deferred_paste(self.g, false)).await {
             self.core.release_unknown = true;
             self.input.unknown();
@@ -200,18 +200,18 @@ impl Services<'_> {
 impl Daemon {
     /// Delayed restoration leaves the user's paste prompt available; never overwrite another copy operation.
     pub(crate) async fn restore_deferred_paste(&self, g: &mut Inner, due_only: bool) -> bool {
-        if due_only && g.dev.pending_paste.as_ref().is_none_or(|(at, _)| at.elapsed() < Duration::from_secs(45)) {
+        if due_only && g.ios.dev.pending_paste.as_ref().is_none_or(|(at, _)| at.elapsed() < Duration::from_secs(45)) {
             return true;
         }
-        let Some((_, pending)) = g.dev.pending_paste.take() else {
+        let Some((_, pending)) = g.ios.dev.pending_paste.take() else {
             return true;
         };
-        if g.tunnel.is_none()
-            && let Some(device) = g.device.clone()
+        if g.ios.tunnel.is_none()
+            && let Some(device) = g.ios.device.clone()
         {
             let _ = self.ensure_tunnel(g, &device).await;
         }
-        if let Some(t) = g.tunnel.as_mut() {
+        if let Some(t) = g.ios.tunnel.as_mut() {
             let result = Box::pin(t.restore_text_paste(pending)).await;
             if matches!(result, ictl_device::ClipboardRestore::Failed(_)) {
                 tracing::warn!("Deferred text clipboard restore unavailable");

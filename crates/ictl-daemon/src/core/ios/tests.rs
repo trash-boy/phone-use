@@ -145,7 +145,7 @@ fn info() -> ictl_device::DeviceInfo {
 }
 async fn connect(d: &Daemon, g: &mut Inner, phone: Phone, warm: bool) {
     let provider = Arc::new(Provider(phone));
-    g.device = Some(ictl_device::Device::with_provider("M4", provider.clone()));
+    g.ios.device = Some(ictl_device::Device::with_provider("M4", provider.clone()));
     g.info = Some(info());
     let crate::lease::Claim::Got(lease) =
         crate::lease::try_claim(&d.cfg.devices_dir(), "M4", crate::lease::Holder::instance("m4")).unwrap()
@@ -153,13 +153,13 @@ async fn connect(d: &Daemon, g: &mut Inner, phone: Phone, warm: bool) {
         panic!("fixture lease")
     };
     g.lease = Some(lease);
-    g.runner = Some(WdaRunner::fake_alive());
+    g.ios.runner = Some(WdaRunner::fake_alive());
     let mut client = WdaClient::new(DeviceTransport::new(provider, 8100));
     client.stay_quick();
     if warm {
         assert!(!client.locked().await.unwrap());
     }
-    g.wda = Some(client);
+    g.ios.wda = Some(client);
     d.tasks.device_is(Some("M4"));
 }
 fn facts(response: Response) -> Value {
@@ -363,7 +363,7 @@ async fn m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe() {
     assert!(matches!(response, Response::Error { .. }), "{response:?}");
     assert_eq!(response.delivery(&req), Delivery::Sent);
     assert_eq!(w.count("POST", "/actions"), 1);
-    assert!(!g.dev.ios_core.release_unknown, "the atomic actions reply confirmed Up");
+    assert!(!g.ios.dev.core.release_unknown, "the atomic actions reply confirmed Up");
     drop(g);
     drop(d);
     std::fs::remove_dir_all(dir).unwrap();
@@ -390,7 +390,7 @@ async fn m4_unknown_release_blocks_text_and_touch_too() {
     let response =
         d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(response.delivery(&req), Delivery::Unknown);
-    assert!(g.dev.ios_core.release_unknown);
+    assert!(g.ios.dev.core.release_unknown);
     assert_eq!(w.count("POST", "/session"), sessions, "Unknown must not recreate a session to restore settings");
     let before = w.requests().len();
     drop(g);
@@ -444,7 +444,7 @@ async fn x1_shared_daemon_wda_cancellation_fixture() {
             .await;
         assert_eq!(serde_json::to_value(r.delivery(&req)).unwrap(), case["delivery"], "{case}: {r:?}");
         assert_eq!(w.count("POST", "/actions") as u64, case["writes"].as_u64().unwrap());
-        assert_eq!(g.dev.ios_core.release_unknown, case["blocked"] == true, "{case}");
+        assert_eq!(g.ios.dev.core.release_unknown, case["blocked"] == true, "{case}");
         if case["blocked"] == true {
             w.on("POST", "/actions", Reply::value(json!({})));
             drop(g);
@@ -636,7 +636,7 @@ async fn m4_connection_replacement_invalidates_the_admitted_host() {
         admission: &admission,
         request: &req,
         unknown_approved: false,
-        connection_generation: g.dev.ios_connection_generation,
+        connection_generation: g.ios.dev.connection_generation,
         view: None,
         watched: false,
     };
@@ -695,7 +695,7 @@ async fn m4_bounded_remote_settle_never_requests_full_resolution_or_fallback() {
     );
     assert_eq!(w.count("GET", "/screenshot"), 0);
     assert_eq!(w.count("GET", "/source"), before);
-    assert!(g.tunnel.is_none());
+    assert!(g.ios.tunnel.is_none());
     drop(g);
     drop(d);
     std::fs::remove_dir_all(dir).unwrap();
@@ -848,7 +848,7 @@ async fn m4_text_unknown_never_replays_and_quarantines_both_routes() {
         let r =
             d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
         assert_eq!(r.delivery(&req), Delivery::Unknown, "{r:?}");
-        assert!(!g.dev.ios_core.release_unknown, "text keys never hold a screen contact");
+        assert!(!g.ios.dev.core.release_unknown, "text keys never hold a screen contact");
         assert_eq!(w.count("POST", "/wda/keys"), 1);
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 1);
         assert_eq!(w.count("POST", "/session"), sessions);
@@ -978,19 +978,19 @@ async fn m4_native_text_readback_reuses_then_tree_and_expires_on_fresh_read() {
     let sample = ax_sample(&["Cached text field"]);
     let source = ictl_ax::node::to_node(&sample.app, &[], 430., 932., &Default::default(), false);
     let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 430., height: 932. });
-    g.dev.ios_core.text_readback = Some((Instant::now(), tree.clone()));
+    g.ios.dev.core.text_readback = Some((Instant::now(), tree.clone()));
     let before = w.count("GET", "/source");
     let (text, _) = d.list_elements(&mut g, "Cached", 50, Duration::from_millis(1000), false).await.unwrap();
     assert!(text.contains("Cached text field"));
     assert_eq!(w.count("GET", "/source"), before);
     // Expired and keep_locked reads require a fresh tree.
     for (age, keep_locked) in [(2, false), (0, true)] {
-        g.dev.ios_core.text_readback = Some((Instant::now() - Duration::from_secs(age), tree.clone()));
+        g.ios.dev.core.text_readback = Some((Instant::now() - Duration::from_secs(age), tree.clone()));
         let before = w.count("GET", "/source");
         let (text, _) = d.list_elements(&mut g, "", 50, Duration::ZERO, keep_locked).await.unwrap();
         assert!(text.contains("Wi-Fi"));
         assert_eq!(w.count("GET", "/source"), before + 1);
-        assert!(g.dev.ios_core.text_readback.is_none());
+        assert!(g.ios.dev.core.text_readback.is_none());
     }
     drop(g);
     drop(d);
@@ -1057,9 +1057,9 @@ async fn p0a_zero_age_elements_bypass_text_readback_cache() {
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "OLD-CACHE", 50)]))));
-    let old = g.wda.as_mut().unwrap().tree().await.unwrap();
+    let old = g.ios.wda.as_mut().unwrap().tree().await.unwrap();
     w.on("GET", "/source", Reply::value(json!(xml(&[("Button", "NEW", 50)]))));
-    g.dev.ios_core.text_readback = Some((Instant::now(), old));
+    g.ios.dev.core.text_readback = Some((Instant::now(), old));
     let before = w.count("GET", "/source");
     let (text, _) = d.list_elements(&mut g, "", 20, Duration::ZERO, false).await.unwrap();
     assert!(!text.contains("OLD-CACHE"));
@@ -1078,7 +1078,7 @@ async fn p0a_wait_timeout_and_missing_app_are_not_sent() {
     assert_eq!(error.delivery(&req), Delivery::NotSent);
     assert_eq!(error.failure_stage(), Some(FailureStage::Readback));
     for system in [false, true] {
-        g.dev.apps.insert(system, vec![]);
+        g.ios.dev.apps.insert(system, vec![]);
     }
     // A fresh empty app list is enough to prove that the name doesn't resolve.
     let error = d.resolve_app(&mut g, "Missing App").await.unwrap_err().response();
@@ -1135,7 +1135,7 @@ async fn p1b_human_reconcile_clears_executor_contact_quarantine() {
     let (d, dir) = test_daemon("p1b-reconcile");
     let mut g = d.inner.lock().await;
     connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
-    g.dev.ios_core.release_unknown = true;
+    g.ios.dev.core.release_unknown = true;
     let lease = d.tasks.fence.lease(ictl_execution_core::control::Owner::Actor).unwrap();
     d.tasks.fence.start(&lease).unwrap().finish(Delivery::Unknown, ContactRelease::Unknown);
     drop(g);
@@ -1150,7 +1150,7 @@ async fn p1b_human_reconcile_clears_executor_contact_quarantine() {
     let r = d.handle(req, Instant::now(), Default::default()).await;
     assert!(matches!(r, Response::Text { .. }), "{r:?}");
     assert!(
-        !d.inner.lock().await.dev.ios_core.release_unknown,
+        !d.inner.lock().await.ios.dev.core.release_unknown,
         "fence cleared but executor remains permanently blocked"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -1215,7 +1215,7 @@ async fn p1b_settle_reuses_swipe_tree_and_retains_alert_note() {
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     let source = ictl_ui::Source::from_xml(&xml(&[("Alert", "Allow access?", 50), ("Button", "Allow", 100)]));
     let tree = ictl_ui::Tree::of(&source, ictl_device::ScreenSize { width: 130., height: 280. });
-    g.dev.ios_core.stopped = Some((
+    g.ios.dev.core.stopped = Some((
         Instant::now(),
         tree,
         ictl_protocol::SettleOutcome {
@@ -1352,7 +1352,7 @@ async fn core_hid_tree_requests_preserve_actionable_wda_down_guidance() {
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     g.info.as_mut().unwrap().product_version = "27.2.1".into();
-    g.runner = None;
+    g.ios.runner = None;
     g.state = crate::core::DeviceState::Ready;
     let requests = [
         Request::TapElement {
@@ -1395,7 +1395,7 @@ async fn core_hid_real_dispatch_connect_failure_is_not_sent() {
     let mut g = d.inner.lock().await;
     connect(&d, &mut g, Phone::Scene(scripted(), false), true).await;
     g.info.as_mut().unwrap().product_version = "27.2.1".into();
-    g.runner = None;
+    g.ios.runner = None;
     let req = Request::TypeText { text: "hello".into(), submit: false };
     let r = d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(r.delivery(&req), Delivery::NotSent, "{r:?}");

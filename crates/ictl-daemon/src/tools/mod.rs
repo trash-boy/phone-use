@@ -42,9 +42,9 @@ const LOCK_WAIT: Duration = Duration::from_secs(3);
 impl Daemon {
     /// 配置了密码就在锁屏时自动解锁；没配置而手机锁着则报错（与 toolkit 一致）
     pub(crate) async fn ensure_unlocked(&self, g: &mut Inner) -> crate::error::Result<()> {
-        let cfg = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let cfg = self.unlock_cfg(g.ios.device.as_ref().map(|d| d.udid.as_str()));
         let t0 = Instant::now();
-        if let Some(left) = g.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
+        if let Some(left) = g.ios.dev.last_lock.and_then(|t| LOCK_SETTLE.checked_sub(t.elapsed())) {
             tokio::time::sleep(left).await;
         }
         let r = match self.route(g) {
@@ -55,10 +55,10 @@ impl Daemon {
         };
         match r {
             Ok(ictl_unlock::Outcome::Unlocked) => {
-                g.dev.ios_core.text_readback = None;
+                g.ios.dev.core.text_readback = None;
                 let took = t0.elapsed();
                 // the answer says so (`dispatch`), and the event log: the action took seconds longer than usual
-                g.dev.unlocked = Some(took);
+                g.ios.dev.unlocked = Some(took);
                 self.log.log(&ictl_l10n::log_trf!(
                     "已自动解锁(用时 {:.1} 秒)",
                     "Unlocked automatically ({:.1} s)",
@@ -88,14 +88,14 @@ impl Daemon {
         }
         // 原生控制每次读界面都记下尺寸（[`Self::ax_read`]）：按现在的方向给
         if self.native(g)
-            && let Some(s) = g.persisted.screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            && let Some(s) = g.persisted.screen_for(g.ios.device.as_ref().map(|d| d.udid.as_str()))
         {
-            let landscape = g.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape());
+            let landscape = g.ios.dev.last_rotation.is_some_and(|(_, r)| r.is_landscape());
             return Ok(if landscape { ScreenSize { width: s.height, height: s.width } } else { s });
         }
         // 这台设备记下的尺寸（别的设备的不用；旧版本没记是哪台，照用）
         g.persisted
-            .screen_for(g.device.as_ref().map(|d| d.udid.as_str()))
+            .screen_for(g.ios.device.as_ref().map(|d| d.udid.as_str()))
             .or(self.cfg.screen_fallback)
             .ok_or_else(|| ictl_l10n::tr!("WDA 不可用,也不知道屏幕尺寸;等 WDA 起来一次,或在 ~/.config/phone-use/env 里设 SCREEN_W/SCREEN_H", "WDA is unavailable and the screen size is unknown; wait for WDA to start once, or set SCREEN_W/SCREEN_H in ~/.config/phone-use/env").into())
     }
@@ -112,7 +112,7 @@ impl Daemon {
         if self.native(g)
             && let Some(r) = self.native_rotation(g).await
         {
-            g.dev.last_rotation = Some((Instant::now(), r));
+            g.ios.dev.last_rotation = Some((Instant::now(), r));
             return Ok(r);
         }
         self.sample_display(g, false).await;
@@ -124,13 +124,13 @@ impl Daemon {
         })?;
         let (w, h) = imaging::png_size(&png)
             .ok_or(ictl_l10n::tr!("无法读取截图尺寸，没有发送触摸", "Can't read the screenshot size, no touch sent"))?;
-        let known = g.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
+        let known = g.ios.dev.last_rotation.map(|(at, r)| (at.elapsed(), r));
         Ok(hid_rotation(w, h, known)?)
     }
 
     /// 经隧道截图（WDA 不可用时）。失败就丢掉隧道，下次重建
     async fn hid_screenshot(&self, g: &mut Inner) -> crate::error::Result<Vec<u8>> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let t = self.ensure_tunnel(g, &device).await?;
         // boxed: the screenshot service's future is large (tens of KB), and every tool that may take one carries it
         match Box::pin(t.screenshot_png()).await {
@@ -159,7 +159,7 @@ impl Daemon {
             return Err(wda_down(&g.state, g.info.as_ref()).into());
         }
         let screen = self.screen(g).await?;
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         // HID 触摸按设备竖放的坐标归一化
         let screen = screen.portrait();
         let t = self
@@ -175,10 +175,10 @@ impl Daemon {
         // a new session: marked until it closes properly, so a daemon that ends without closing it is noticed by the
         // next one ([`crate::hidmark`])
         if !was_open {
-            g.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), &device.udid);
+            g.ios.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), &device.udid);
         }
         // 第二次调用直接返回已开好的会话（这样写是为了绕开借用检查对条件返回的限制）
-        Ok(Box::pin(g.tunnel.as_mut().expect("刚建好").hid(screen, max_bitrate)).await?)
+        Ok(Box::pin(g.ios.tunnel.as_mut().expect("刚建好").hid(screen, max_bitrate)).await?)
     }
 
     async fn hid_do<F>(&self, g: &mut Inner, f: F) -> crate::error::Result<()>
@@ -189,7 +189,7 @@ impl Daemon {
             -> std::pin::Pin<Box<dyn std::future::Future<Output = ictl_device::Result<()>> + Send + 'h>>,
     {
         let r = f(self.hid(g).await.map_err(|e| Error::action(Delivery::NotSent, FailureStage::Connect, e))?).await;
-        g.hid_used = Some(Instant::now());
+        g.ios.hid_used = Some(Instant::now());
         match r {
             Ok(()) => Ok(()),
             // 参数问题（例如不能输入的字符），连接没坏，不用重建
@@ -275,14 +275,14 @@ impl Daemon {
         if let Some(l) = self.devices_line(g) {
             daemon_line = format!("{l}\n{daemon_line}");
         }
-        let unlock = self.unlock_cfg(g.device.as_ref().map(|d| d.udid.as_str()));
+        let unlock = self.unlock_cfg(g.ios.device.as_ref().map(|d| d.udid.as_str()));
         if !self.native(g)
             && !matches!(
-                g.wda_supervisor.phase(),
+                g.ios.wda_supervisor.phase(),
                 ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
             )
         {
-            return (format!("{daemon_line}\nWDA {}", g.wda_supervisor.phase().as_str()), StatusData::default());
+            return (format!("{daemon_line}\nWDA {}", g.ios.wda_supervisor.phase().as_str()), StatusData::default());
         }
         let w = match self.route(g) {
             Route::Wda(w) => w,
@@ -342,10 +342,10 @@ impl Daemon {
         }
         self.ensure_unlocked(g).await?;
         let fetched = Instant::now();
-        let cached = g.dev.ios_settled_frame.take().filter(|(at, _, _)| {
+        let cached = g.ios.dev.settled_frame.take().filter(|(at, _, _)| {
             !bounded
                 && region.is_none()
-                && g.dev.unlocked.is_none()
+                && g.ios.dev.unlocked.is_none()
                 && at.elapsed() < ictl_look::settle::SETTLED_FRAME_FRESH
         });
         let (png, via) = if let Some((_, png, via)) = cached {
@@ -476,7 +476,7 @@ fn needs_wda() -> &'static str {
 /// The screen video's bitrate cap for a HID session opened now: low while a page in low-bandwidth mode watches
 /// (`crate::screen` opens the session again when that changes)
 pub(crate) fn video_bitrate(g: &Inner) -> u32 {
-    if g.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
+    if g.ios.low_bandwidth_viewers > 0 { ictl_device::LOW_BANDWIDTH_BITRATE } else { ictl_device::FULL_BITRATE }
 }
 
 /// Whether a screenshot is held to the gateway's bounded-remote policy (WDA's MJPEG frame only, no fallback). A phone
@@ -527,12 +527,12 @@ mod tests {
         // coordinate preparation can opt in to the whole-gesture fallback.
         g.info = Some(ictl_device::DeviceInfo { product_version: "18.0".into(), ..Default::default() });
         for phase in [TouchPhase::Down, TouchPhase::Move, TouchPhase::Up] {
-            g.dev.touch_rotation = Some(Rotation::Portrait);
+            g.ios.dev.touch_rotation = Some(Rotation::Portrait);
             let err = d.send_touch(&mut g, phase, 20., 50.).await.unwrap_err();
             assert!(
                 matches!(err, Response::Error { retry_as_gesture, .. } if retry_as_gesture == (phase == TouchPhase::Down))
             );
-            assert!(g.dev.touch_rotation.is_none());
+            assert!(g.ios.dev.touch_rotation.is_none());
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -559,7 +559,7 @@ mod tests {
             Err(Response::Error { message, retry_as_gesture: true, .. }) => assert!(down(&message), "{message}"),
             other => panic!("{other:?}"),
         }
-        assert!(g.dev.touch_rotation.is_none());
+        assert!(g.ios.dev.touch_rotation.is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

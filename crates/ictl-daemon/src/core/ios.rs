@@ -54,7 +54,7 @@ pub(crate) struct Scope<'a> {
 }
 impl Scope<'_> {
     async fn recheck(&self, g: &mut Inner) -> Result<(), ExecutionError> {
-        if g.dev.ios_connection_generation != self.connection_generation {
+        if g.ios.dev.connection_generation != self.connection_generation {
             return Err(ExecutionError::ContextChanged);
         }
         let id = g.current_id().ok_or_else(|| error("Phone not connected"))?;
@@ -66,7 +66,7 @@ impl Scope<'_> {
             return Err(ExecutionError::Cancelled);
         }
         self.d.scope_recheck(g, self.request, self.admission, self.unknown_approved).await.map_err(message)?;
-        if g.dev.ios_connection_generation != self.connection_generation {
+        if g.ios.dev.connection_generation != self.connection_generation {
             return Err(ExecutionError::ContextChanged);
         }
         Ok(())
@@ -112,9 +112,9 @@ impl Daemon {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         let abort = Abort::new();
-        let input = g.dev.ios_input.clone();
+        let input = g.ios.dev.input.clone();
         input.reset(abort.clone());
-        g.dev.unlocked = None;
+        g.ios.dev.unlocked = None;
         let scope = Scope {
             d: self,
             admission,
@@ -122,9 +122,9 @@ impl Daemon {
             unknown_approved: options.unknown_approved,
             view: options.view,
             watched: options.watched,
-            connection_generation: g.dev.ios_connection_generation,
+            connection_generation: g.ios.dev.connection_generation,
         };
-        let core = std::mem::take(&mut g.dev.ios_core);
+        let core = std::mem::take(&mut g.ios.dev.core);
         let mut host = Services { scope, g, core, input, unlocked: false, polling: false, unlock_failure: None };
         host.core.settle = None;
         let result = {
@@ -147,7 +147,7 @@ impl Daemon {
             // Restore settings only in the confirmed existing session. Never recreate one after Unknown.
             let _ = tokio::time::timeout(Duration::from_millis(500), w.end_polling()).await;
         }
-        if host.g.dev.ios_connection_generation != host.scope.connection_generation {
+        if host.g.ios.dev.connection_generation != host.scope.connection_generation {
             host.core.invalidate();
         }
         // The host's unlock may have sent input outside the shared operation's primary tracker.
@@ -162,8 +162,8 @@ impl Daemon {
         } else {
             response
         };
-        host.g.dev.ios_core = host.core;
-        with_unlock_note(response, host.g.dev.unlocked.take())
+        host.g.ios.dev.core = host.core;
+        with_unlock_note(response, host.g.ios.dev.unlocked.take())
     }
 
     /// Final target input retains Tree hit protection, but prepares first, rechecks scope, then sends once.
@@ -173,7 +173,7 @@ impl Daemon {
         point: (f64, f64),
         scope: Scope<'_>,
     ) -> crate::error::Result<()> {
-        let input = g.dev.ios_input.clone();
+        let input = g.ios.dev.input.clone();
         let map = |e| crate::error::Error::action(input.delivery(), FailureStage::Preflight, e);
         if matches!(self.route(g), Route::Wda(_)) {
             let clock = ictl_execution_core::context::RuntimeClock::default();
@@ -188,11 +188,11 @@ impl Daemon {
             .await
             .map_err(map)?;
             cx.run(scope.recheck(g)).await.map_err(map)?;
-            let w = g.wda.as_mut().ok_or_else(|| map(error("WDA unavailable")))?;
+            let w = g.ios.wda.as_mut().ok_or_else(|| map(error("WDA unavailable")))?;
             execution::wda_gesture(
                 w,
                 &input,
-                &mut g.dev.ios_core,
+                &mut g.ios.dev.core,
                 &ictl_wda::client::tap_steps(point.0, point.1, 50),
                 &cx,
             )
@@ -203,7 +203,7 @@ impl Daemon {
             self.hid(g).await?;
             scope.recheck(g).await.map_err(map)?;
             input.before_send().map_err(|e| map(error(e)))?;
-            let h = g.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| map(error("HID session closed")))?;
+            let h = g.ios.tunnel.as_mut().and_then(|t| t.open_hid()).ok_or_else(|| map(error("HID session closed")))?;
             h.rotation = rotation;
             let down = tokio::time::timeout(Duration::from_millis(200), h.touch(true, point.0, point.1)).await;
             // Up is independent of cancellation, even if Down's acknowledgement was lost.
@@ -211,9 +211,9 @@ impl Daemon {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             let up = tokio::time::timeout(Duration::from_millis(500), h.touch(false, point.0, point.1)).await;
-            g.hid_used = Some(Instant::now());
+            g.ios.hid_used = Some(Instant::now());
             if !matches!(up, Ok(Ok(()))) {
-                g.dev.ios_core.release_unknown = true;
+                g.ios.dev.core.release_unknown = true;
                 input.unknown();
             }
             if matches!(down, Ok(Ok(()))) && matches!(up, Ok(Ok(()))) {
@@ -349,7 +349,7 @@ impl Services<'_> {
                         let target = crate::tools::TapTarget { text, index: *index, scroll: *scroll, selector };
                         let input = self.input.clone();
                         // Publish quarantine before the target's independently awaited Up; merge it back afterwards.
-                        self.g.dev.ios_core.release_unknown = self.core.release_unknown;
+                        self.g.ios.dev.core.release_unknown = self.core.release_unknown;
                         let result = self
                             .scope
                             .d
@@ -361,7 +361,7 @@ impl Services<'_> {
                                 self.scope,
                             )
                             .await;
-                        self.core.release_unknown |= self.g.dev.ios_core.release_unknown;
+                        self.core.release_unknown |= self.g.ios.dev.core.release_unknown;
                         result
                             .map(|(text, missed)| {
                                 outcome.tapped_nothing = missed;
@@ -382,7 +382,7 @@ impl Services<'_> {
 
 impl Host for Services<'_> {
     fn cheap_stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
-        if self.g.wda.as_ref().is_some_and(|w| w.has_cheap_capture()) {
+        if self.g.ios.wda.as_ref().is_some_and(|w| w.has_cheap_capture()) {
             vec![ictl_execution_core::settle::EvidenceSource::Frame]
         } else {
             vec![]
@@ -401,14 +401,14 @@ impl Host for Services<'_> {
     fn decode_cheap_frame<'a>(&'a mut self, jpeg: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, ExecutionError>> {
         Box::pin(async move {
             let image = NativeCodec.decode_png(jpeg).await.map_err(error)?;
-            self.g.dev.ios_settled_frame = Some((Instant::now(), jpeg.to_vec(), "WDA"));
+            self.g.ios.dev.settled_frame = Some((Instant::now(), jpeg.to_vec(), "WDA"));
             Ok(image)
         })
     }
     fn stability_sources(&self) -> Vec<ictl_execution_core::settle::EvidenceSource> {
-        let wda = self.g.wda.is_some()
-            && self.g.runner.as_ref().is_some_and(|r| r.alive())
-            && !self.g.wda_unreachable_until.is_some_and(|until| Instant::now() < until);
+        let wda = self.g.ios.wda.is_some()
+            && self.g.ios.runner.as_ref().is_some_and(|r| r.alive())
+            && !self.g.ios.wda_unreachable_until.is_some_and(|until| Instant::now() < until);
         if wda && self.scope.d.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote {
             self.cheap_stability_sources()
         } else {
@@ -471,11 +471,11 @@ impl Host for Services<'_> {
                             }
                         }
                         Route::Native => {
-                            let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
+                            let device = self.g.ios.device.clone().ok_or_else(|| error("Phone not connected"))?;
                             let t = self.scope.d.ensure_tunnel(self.g, &device).await.map_err(error)?;
                             let snap =
                                 t.ax_screen(cx.remaining().min(crate::tools::AX_WAIT), true).await.map_err(error)?;
-                            self.g.ax_used = Some(Instant::now());
+                            self.g.ios.ax_used = Some(Instant::now());
                             let (source, size, _) = self.scope.d.ax_render(self.g, &snap).await.map_err(error)?;
                             let mut tree = ictl_ui::Tree::of(&source, size);
                             tree.incomplete |= !snap.app_complete || !snap.overlays_complete;
@@ -505,7 +505,7 @@ impl Host for Services<'_> {
                 .await;
             if native
                 && result.is_err()
-                && let Some(t) = self.g.tunnel.as_mut()
+                && let Some(t) = self.g.ios.tunnel.as_mut()
             {
                 t.discard_ax();
             }
@@ -575,7 +575,7 @@ impl Host for Services<'_> {
                         w.screenshot_probe(cx.remaining()).await.map_err(error)?
                     }
                     Route::Native => {
-                        let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
+                        let device = self.g.ios.device.clone().ok_or_else(|| error("Phone not connected"))?;
                         self.scope
                             .d
                             .ensure_tunnel(self.g, &device)
@@ -590,7 +590,7 @@ impl Host for Services<'_> {
                     }
                 };
                 let image = NativeCodec.decode_png(&png).await.map_err(error)?;
-                self.g.dev.ios_settled_frame = Some((Instant::now(), png, if native { "CoreDevice" } else { "WDA" }));
+                self.g.ios.dev.settled_frame = Some((Instant::now(), png, if native { "CoreDevice" } else { "WDA" }));
                 Ok(image)
             })
             .await
@@ -618,21 +618,21 @@ impl ictl_ios::text_execution::NativeHost for Services<'_> {
     fn text_tunnel<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<(), ExecutionError>> {
         Box::pin(async move {
             cx.run(async {
-                let device = self.g.device.clone().ok_or_else(|| error("Phone not connected"))?;
+                let device = self.g.ios.device.clone().ok_or_else(|| error("Phone not connected"))?;
                 self.scope.d.ensure_tunnel(self.g, &device).await.map(|_| ()).map_err(error)
             })
             .await
         })
     }
     fn open_text_tunnel(&mut self) -> Option<&mut ictl_device::Tunnel> {
-        self.g.tunnel.as_mut()
+        self.g.ios.tunnel.as_mut()
     }
     fn text_tree<'a>(
         &'a mut self,
         screen: &'a ictl_device::ax::AxScreen,
     ) -> LocalFuture<'a, Result<ictl_ui::Tree, ExecutionError>> {
         Box::pin(async move {
-            self.g.ax_used = Some(Instant::now());
+            self.g.ios.ax_used = Some(Instant::now());
             let (source, size, _) = self.scope.d.ax_render(self.g, screen).await.map_err(error)?;
             let mut tree = ictl_ui::Tree::of(&source, size);
             tree.incomplete |= !screen.app_complete || !screen.overlays_complete;
@@ -652,7 +652,7 @@ impl ictl_ios::text_execution::NativeHost for Services<'_> {
         })
     }
     fn text_hid_used(&mut self) {
-        self.g.hid_used = Some(Instant::now());
+        self.g.ios.hid_used = Some(Instant::now());
     }
     fn text_readback(&mut self, tree: ictl_ui::Tree) {
         self.g.elements_cache = Some((Instant::now(), tree.clone()));
@@ -683,6 +683,7 @@ impl ContactBackend for Contact<'_, '_> {
             let h = self
                 .host
                 .g
+                .ios
                 .tunnel
                 .as_mut()
                 .and_then(|t| t.open_hid())
@@ -690,7 +691,7 @@ impl ContactBackend for Contact<'_, '_> {
             h.rotation = self.rotation;
             let r =
                 tokio::time::timeout(cx.remaining().min(Duration::from_millis(200)), h.contact_sample(point, cx)).await;
-            self.host.g.hid_used = Some(Instant::now());
+            self.host.g.ios.hid_used = Some(Instant::now());
             if let Ok(Err(e @ ExecutionError::BeforeSend(_))) = r {
                 return Err(e);
             }
@@ -715,6 +716,7 @@ impl ContactBackend for Contact<'_, '_> {
             let h = self
                 .host
                 .g
+                .ios
                 .tunnel
                 .as_mut()
                 .and_then(|t| t.open_hid())

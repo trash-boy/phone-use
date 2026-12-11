@@ -154,21 +154,21 @@ impl Daemon {
 
     /// Records how a button works on the current device, in `state.json` ([`crate::core::Persisted::button_ways`])
     fn learn(&self, g: &mut Inner, f: impl FnOnce(&mut crate::core::ButtonWays)) {
-        let Some(udid) = g.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) else { return };
         if g.persisted.record_ways(&udid, f) {
             g.persisted.save(&self.cfg.state_file());
         }
     }
 
     pub(super) fn locked_now(&self, g: &mut Inner) -> crate::error::Result<String> {
-        g.dev.last_lock = Some(Instant::now());
+        g.ios.dev.last_lock = Some(Instant::now());
         Ok(ictl_l10n::tr!("已锁屏", "Locked").into())
     }
 }
 
 /// What is known of the current device's buttons ([`crate::core::Persisted::ways_for`])
 fn ways(g: &Inner) -> crate::core::ButtonWays {
-    g.persisted.ways_for(g.device.as_ref().map(|d| d.udid.as_str()))
+    g.persisted.ways_for(g.ios.device.as_ref().map(|d| d.udid.as_str()))
 }
 
 /// 按 Home，等主屏真的到前台再说「已按」（紧接着查状态时前台不再是旧 App）。

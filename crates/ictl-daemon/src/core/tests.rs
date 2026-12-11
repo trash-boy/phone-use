@@ -1,5 +1,6 @@
 use super::dispatch::{Lane, Waiting, admit, check_request, lane, recheck_front, with_unlock_note};
 use super::*;
+use crate::machine::Misses;
 
 /// What takes seconds without needing the device lock doesn't hold it: `doctor` checks this machine before
 /// taking it, crash reports and uninstalling (lockdown services of their own) don't take it at all
@@ -438,17 +439,17 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
     let (d, dir) = test_daemon("status-miss-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393., height: 852. };
-    DisplayGeometry::update(&mut g.dev.display, Some((size, Rotation::Portrait)));
-    let id = g.dev.display.as_ref().unwrap().id.clone();
-    g.dev.touch_rotation = Some(Rotation::Portrait);
+    DisplayGeometry::update(&mut g.ios.dev.display, Some((size, Rotation::Portrait)));
+    let id = g.ios.dev.display.as_ref().unwrap().id.clone();
+    g.ios.dev.touch_rotation = Some(Rotation::Portrait);
     for _ in 1..Misses::LIMIT {
         assert!(!d.confirm_wda_loss(&mut g, true).await);
-        assert_eq!(g.dev.display.as_ref().unwrap().id, id);
-        assert_eq!(g.dev.touch_rotation, Some(Rotation::Portrait));
+        assert_eq!(g.ios.dev.display.as_ref().unwrap().id, id);
+        assert_eq!(g.ios.dev.touch_rotation, Some(Rotation::Portrait));
     }
     assert!(d.confirm_wda_loss(&mut g, true).await);
-    assert!(g.dev.display.is_none());
-    assert!(g.dev.touch_rotation.is_none());
+    assert!(g.ios.dev.display.is_none());
+    assert!(g.ios.dev.touch_rotation.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -456,13 +457,16 @@ async fn transient_status_miss_keeps_the_view_and_finger_until_loss_is_confirmed
 async fn drag_continuations_only_validate_the_existing_view() {
     let (d, dir) = test_daemon("display-move-up");
     let mut g = d.inner.lock().await;
-    DisplayGeometry::update(&mut g.dev.display, Some((ScreenSize { width: 393., height: 852. }, Rotation::Portrait)));
-    let id = g.dev.display.as_ref().unwrap().id.clone();
+    DisplayGeometry::update(
+        &mut g.ios.dev.display,
+        Some((ScreenSize { width: 393., height: 852. }, Rotation::Portrait)),
+    );
+    let id = g.ios.dev.display.as_ref().unwrap().id.clone();
     // No WDA in this fixture: resampling would invalidate the geometry before the HID path.
     for phase in [crate::protocol::TouchPhase::Move, crate::protocol::TouchPhase::Up] {
-        g.dev.touch_rotation = Some(Rotation::Portrait);
+        g.ios.dev.touch_rotation = Some(Rotation::Portrait);
         let _ = d.touch(&mut g, phase, 20., 50., Some(&id)).await;
-        assert_eq!(g.dev.display.as_ref().unwrap().id, id);
+        assert_eq!(g.ios.dev.display.as_ref().unwrap().id, id);
         let stale = d.touch(&mut g, phase, 20., 50., Some("old")).await.unwrap_err();
         assert!(
             matches!(stale, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面") || message.contains("display changed"))
@@ -476,15 +480,15 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
     let (d, dir) = test_daemon("lost-display");
     let mut g = d.inner.lock().await;
     let size = ScreenSize { width: 393.0, height: 852.0 };
-    DisplayGeometry::update(&mut g.dev.display, Some((size, Rotation::Portrait)));
-    let ctx = CallCtx { expect_view: Some(g.dev.display.as_ref().unwrap().id.clone()), ..Default::default() };
+    DisplayGeometry::update(&mut g.ios.dev.display, Some((size, Rotation::Portrait)));
+    let ctx = CallCtx { expect_view: Some(g.ios.dev.display.as_ref().unwrap().id.clone()), ..Default::default() };
     drop(g);
     let req = Request::Touch { phase: crate::protocol::TouchPhase::Down, x: 20.0, y: 50.0 };
     let response = d.handle(req, Instant::now(), ctx).await;
     assert!(matches!(response, Response::Error { message, retry_as_gesture: false, .. } if message.contains("画面")));
     let g = d.inner.lock().await;
-    assert!(g.dev.display.is_none());
-    assert!(g.dev.touch_rotation.is_none());
+    assert!(g.ios.dev.display.is_none());
+    assert!(g.ios.dev.touch_rotation.is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -492,15 +496,15 @@ async fn a_known_view_losing_its_measurement_cannot_start_a_finger() {
 async fn live_touch_source_expiry_releases_even_with_video_and_recent_hid_activity() {
     let (d, dir) = test_daemon("live-touch-expiry");
     let mut g = d.inner.lock().await;
-    g.dev.touch_rotation = Some(Rotation::Portrait);
-    g.dev.touch_updated = Some(Instant::now());
-    g.screen_viewers = 1;
-    g.hid_used = Some(Instant::now());
+    g.ios.dev.touch_rotation = Some(Rotation::Portrait);
+    g.ios.dev.touch_updated = Some(Instant::now());
+    g.ios.screen_viewers = 1;
+    g.ios.hid_used = Some(Instant::now());
     d.release_expired_touch(&mut g).await;
-    assert!(g.dev.touch_rotation.is_some(), "a live source keeps its finger");
-    g.dev.touch_updated = Some(Instant::now() - Duration::from_millis(501));
+    assert!(g.ios.dev.touch_rotation.is_some(), "a live source keeps its finger");
+    g.ios.dev.touch_updated = Some(Instant::now() - Duration::from_millis(501));
     d.release_expired_touch(&mut g).await;
-    assert!(g.dev.touch_rotation.is_none(), "video cannot keep a dead source pressed");
+    assert!(g.ios.dev.touch_rotation.is_none(), "video cannot keep a dead source pressed");
     let result = d.touch(&mut g, crate::protocol::TouchPhase::Move, 20., 50., None).await;
     assert!(result.is_err(), "a late Move cannot resurrect an expired contact");
     std::fs::remove_dir_all(dir).unwrap();
@@ -784,9 +788,10 @@ async fn supervisor_cached_ready_expires_without_a_new_probe() {
     let (d, dir) = test_daemon("wda-health-expiry");
     {
         let mut g = d.inner.lock().await;
-        g.device = Some(ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
-        g.wda_supervisor.ready(tokio::time::Instant::now());
-        g.wda_checked_at = Some(tokio::time::Instant::now());
+        g.ios.device =
+            Some(ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+        g.ios.wda_checked_at = Some(tokio::time::Instant::now());
         g.state = DeviceState::Ready;
         d.publish(&g);
     }
@@ -832,7 +837,7 @@ async fn p0a_wda_barrier_preserves_ios27_hid_fallback_and_up_on_every_ios() {
     let (mut d, dir) = test_daemon("hid-fallback");
     Arc::get_mut(&mut d).unwrap().cfg.ios_backend = crate::config::IosBackend::Wda;
     let mut g = d.inner.lock().await;
-    g.wda_supervisor.needs_human("WDA unavailable");
+    g.ios.wda_supervisor.needs_human("WDA unavailable");
     let up = Request::Touch { phase: crate::protocol::TouchPhase::Up, x: 1., y: 2. };
     assert!(!d.wda_blocks_input(&g, &up));
     for version in ["26.0", "27.0"] {

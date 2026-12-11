@@ -13,6 +13,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
 mod actor;
 mod android;
 mod harmony;
+pub(crate) mod ios;
 pub(crate) use actor::{Actor, Executor, track_flight};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,7 +268,7 @@ impl Inner {
 
     /// Preserve the current-device precedence used by admission, task binding and leases.
     pub(crate) fn current_id(&self) -> Option<&str> {
-        self.device.as_ref().map(|d| d.udid.as_str()).or_else(|| self.non_ios_selected().map(|d| d.id.as_str()))
+        self.ios.device.as_ref().map(|d| d.udid.as_str()).or_else(|| self.non_ios_selected().map(|d| d.id.as_str()))
     }
 
     /// A named non-iOS target also fails preflight when the current selection is iOS or absent.
@@ -321,7 +322,7 @@ impl Daemon {
     pub(crate) async fn online_peer(&self, g: &mut Inner, id: &str) {
         if g.current_id() != Some(id) {
             self.forget_device(g).await;
-            g.device = None;
+            g.ios.device = None;
             g.selected = Some(DeviceRef {
                 platform: g.peers.get(id).map_or_else(|| Platform::of_id(id), |d| d.identity.platform),
                 id: id.to_owned(),

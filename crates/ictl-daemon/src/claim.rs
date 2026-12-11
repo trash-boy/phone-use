@@ -207,7 +207,7 @@ impl Daemon {
         let generation = self.gate.advance(Some(hold));
         tracing::info!("took the lease of {udid} (generation {generation})");
         if crate::hidmark::is_left(&self.cfg.hid_marker_dir(), &udid) {
-            g.hid_orphans.entry(udid).or_insert(0);
+            g.ios.hid_orphans.entry(udid).or_insert(0);
         }
     }
 
@@ -254,7 +254,7 @@ impl Daemon {
         if g.current_id().is_some() {
             g.selected = None;
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
-            g.device = None;
+            g.ios.device = None;
             g.info = None;
             self.forget_device(g).await;
         }

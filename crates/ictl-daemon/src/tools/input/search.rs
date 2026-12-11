@@ -169,7 +169,7 @@ impl Daemon {
         let mut current_landscape = None;
         if let Route::Native = self.route(g) {
             if tree.app_pid.is_some()
-                && let Some(t) = g.tunnel.as_mut()
+                && let Some(t) = g.ios.tunnel.as_mut()
                 && let Ok(pid) = t.ax_frontmost_pid(Duration::from_millis(500)).await
             {
                 current_pid = Some(pid);

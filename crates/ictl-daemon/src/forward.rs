@@ -247,6 +247,7 @@ impl Daemon {
         let (device, pass) = {
             let g = self.inner.lock().await;
             let device = g
+                .ios
                 .device
                 .clone()
                 .filter(|d| d.udid.eq_ignore_ascii_case(udid) && g.lease.as_ref().is_some_and(|l| l.is_for(udid)))
