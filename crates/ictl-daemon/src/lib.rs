@@ -1002,7 +1002,7 @@ mod tests {
     async fn a_resign_for_another_device_is_refused_before_signing() {
         let (d, dir) = core::tests::test_daemon("resign-expect");
         let usb = ictl_device::UsbDevice { udid: "00008130-00000000000000AA".into(), device_id: 1 };
-        d.inner.lock().await.device = Some(ictl_device::Device::from_usb(&usb));
+        d.inner.lock().await.ios.device = Some(ictl_device::Device::from_usb(&usb));
         let (req, _, ctx, _) =
             parse_request(br#"{"op":"resign","force":true,"expect_udid":"00008020-00000000000000BB"}"#).unwrap();
         assert_eq!(req, protocol::Request::Resign { force: true });
@@ -1011,7 +1011,7 @@ mod tests {
             matches!(&r, protocol::Response::Error { message, .. } if message.contains("00008020-00000000000000BB")),
             "{r:?}"
         );
-        assert!(!d.inner.lock().await.resigning, "never started");
+        assert!(!d.inner.lock().await.ios.resigning, "never started");
         let log = std::fs::read_to_string(dir.join("logs/daemon.log")).unwrap_or_default();
         assert!(!log.contains("开始重签") && !log.contains("Re-signing started"), "{log}");
         std::fs::remove_dir_all(dir).unwrap();

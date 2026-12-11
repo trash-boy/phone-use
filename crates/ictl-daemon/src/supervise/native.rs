@@ -66,14 +66,14 @@ impl Daemon {
     /// [`Self::online`] for a phone driven natively: the developer disk image mounted in the background (as before
     /// WDA starts), then the accessibility service's handshake and a first read of the screen
     pub(super) async fn native_online(&self, g: &mut Inner, device: Device) {
-        if g.preparing.as_ref().is_some_and(|h| h.is_finished()) {
-            let h = g.preparing.take().expect("刚检查过");
+        if g.ios.preparing.as_ref().is_some_and(|h| h.is_finished()) {
+            let h = g.ios.preparing.take().expect("刚检查过");
             let r = h.await.unwrap_or_else(|e| {
                 Err((DeviceError::Idevice(ictl_l10n::trf!("准备任务异常：{e}", "Preparing task failed: {e}")), false))
             });
             match r {
                 Ok((mounted, stopped)) => {
-                    g.dev.ddi_failures = 0;
+                    g.ios.dev.ddi_failures = 0;
                     if let Some((udid, s)) = stopped {
                         self.detached_stopped(g, &udid, s);
                     }
@@ -89,26 +89,26 @@ impl Daemon {
                                 "原生控制就绪（无障碍服务、HID，不用 WDA）",
                                 "Native control ready (accessibility service and HID, no WDA)"
                             ));
-                            g.dev.alive_checked = Some(Instant::now());
-                            g.dev.alive_misses = 0;
-                            g.backoff.reset();
+                            g.ios.dev.alive_checked = Some(Instant::now());
+                            g.ios.dev.alive_misses = 0;
+                            g.ios.backoff.reset();
                             self.set_state(g, DeviceState::Ready);
                             self.sample_display(g, false).await;
                         }
                         Err(e) => {
                             self.log.log(&ictl_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
-                            g.backoff.failed(Instant::now());
+                            g.ios.backoff.failed(Instant::now());
                             self.set_state(g, DeviceState::Preparing { last_error: Some(e) });
                         }
                     }
                 }
                 Err((DeviceError::PasswordProtected, _)) => {
-                    g.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
+                    g.ios.backoff.retry_after(Instant::now(), crate::machine::UNLOCK_RETRY);
                     self.set_state(g, DeviceState::NeedsUnlock);
                 }
                 Err((e, mount_failed)) => {
                     self.ddi_failed(g, mount_failed);
-                    g.backoff.failed(Instant::now());
+                    g.ios.backoff.failed(Instant::now());
                     let e = ictl_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
                     self.log.log(&ictl_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
                     self.set_state(g, DeviceState::Preparing { last_error: Some(e) });
@@ -118,13 +118,13 @@ impl Daemon {
         }
         if g.state == DeviceState::Ready {
             self.sample_display(g, false).await;
-            let due = g.dev.alive_checked.is_none_or(|t| t.elapsed() >= LIVENESS_EVERY);
+            let due = g.ios.dev.alive_checked.is_none_or(|t| t.elapsed() >= LIVENESS_EVERY);
             // ready still: nothing more this round. Gone: prepared again right away, below
             if !due || self.acting_now(LIVENESS_QUIET) || !self.native_gone(g, &device).await {
                 return;
             }
         }
-        if g.preparing.is_some() || !g.backoff.ready(Instant::now()) {
+        if g.ios.preparing.is_some() || !g.ios.backoff.ready(Instant::now()) {
             return;
         }
         // retrying: the last error stays up until this round's outcome
@@ -145,7 +145,7 @@ impl Daemon {
         };
         let Ok(lease) = crate::maintenance::shared() else { return };
         let wake = self.wake.clone();
-        g.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
+        g.ios.preparing = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
             let r = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
@@ -200,7 +200,7 @@ impl Daemon {
     /// Whether native control, ready until now, no longer works: the developer disk image went (unmounted by
     /// something else) or the tunnel can't be used. Then the phone is back to being prepared, and true
     async fn native_gone(&self, g: &mut Inner, device: &Device) -> bool {
-        g.dev.alive_checked = Some(Instant::now());
+        g.ios.dev.alive_checked = Some(Instant::now());
         let legacy = ictl_device::ddi::legacy(g.info.as_ref().map_or(0, |i| i.major_version()));
         let found = tokio::time::timeout(LIVENESS_WAIT, async {
             let t = self.ensure_tunnel(g, device).await.map_err(|e| e.to_string())?;
@@ -214,11 +214,11 @@ impl Daemon {
         .await
         .unwrap_or_else(|_| Err(ictl_l10n::tr!("查询超时", "the check timed out").into()));
         tracing::debug!("native liveness: {found:?}");
-        match liveness(found, &mut g.dev.alive_misses) {
+        match liveness(found, &mut g.ios.dev.alive_misses) {
             Liveness::Alive => false,
             Liveness::Unsure => {
                 // asked again at the next round, not in five minutes
-                g.dev.alive_checked = None;
+                g.ios.dev.alive_checked = None;
                 false
             }
             Liveness::Prepare(why) => {

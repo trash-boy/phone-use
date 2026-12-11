@@ -112,7 +112,7 @@ impl Daemon {
             self.cfg.notify.any()
         } else {
             // alone: as before, only for a device that uses WDA (a phone driven natively needs no Apple ID)
-            wda_checks_session(g.persisted.wda_bundle.is_some(), g.device.is_some(), self.native(&g))
+            wda_checks_session(g.persisted.wda_bundle.is_some(), g.ios.device.is_some(), self.native(&g))
         }
     }
 

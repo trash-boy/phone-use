@@ -320,8 +320,8 @@ impl Daemon {
             )
             .into());
         }
-        let starting = g.starting.take();
-        let preparing = g.preparing.take();
+        let starting = g.ios.starting.take();
+        let preparing = g.ios.preparing.take();
         drop(g);
         // 4. without the device lock: work let in may need it to finish
         self.gate.revoke_streams();
@@ -354,7 +354,7 @@ impl Daemon {
         if g.current_id().is_some() {
             g.selected = None;
             g.offline_target = None;
-            g.device = None;
+            g.ios.device = None;
             g.info = None;
             self.forget_device(&mut g).await;
         }
@@ -427,7 +427,7 @@ mod tests {
         g.connected = vec![usb(A, 1), usb(B, 2)];
         let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
         d.took(&mut g, l);
-        g.device = Some(Device::from_usb(&usb(A, 1)));
+        g.ios.device = Some(Device::from_usb(&usb(A, 1)));
         drop(g);
         (d, dir)
     }
@@ -710,7 +710,7 @@ mod tests {
             assert!(e.contains('1'), "{e}");
             assert!(short.current(), "the old lease is still the one held");
             let g = d.inner.lock().await;
-            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)) && g.device.is_some());
+            assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)) && g.ios.device.is_some());
             assert_eq!(g.persisted.selected_udid, None);
             drop(g);
             assert!(free(&d, B), "the new lease was let go");
@@ -762,7 +762,7 @@ mod tests {
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Device(u) if u.udid == A));
             // controlling A when a named instance appears (`instance add` about to pin it): A is kept
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.ios.device = Some(Device::from_usb(&usb(A, 1)));
             drop(g);
             std::fs::create_dir_all(&d.cfg.registry).unwrap();
             let p = crate::instance::Pending { name: "ipad".into(), udid: B.into(), port: 8203, started: 1 };
@@ -775,7 +775,7 @@ mod tests {
             let listed = ictl_l10n::with_lang(ictl_l10n::Lang::En, || d.list_devices_text(&g));
             assert!(listed.contains("none selected") && !listed.contains("automatic"), "{listed}");
             // gone: none other is chosen
-            g.device = None;
+            g.ios.device = None;
             drop(g);
             assert!(d.select("auto", &mut None).await.is_err());
             let e = d.select(B, &mut None).await.unwrap_err().to_string();
@@ -871,7 +871,7 @@ mod tests {
             g.connected = vec![usb(A, 1), usb(B, 2), usb(C, 3)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.ios.device = Some(Device::from_usb(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             // no named instance yet: select auto is offered
             let listed = with_lang(Lang::En, || d.list_devices_text(&g));
@@ -933,7 +933,7 @@ mod tests {
             g.connected = vec![usb(A, 1), usb(B, 2)];
             let Claim::Got(l) = try_claim(&d.cfg.devices_dir(), A, d.holder(&g)).unwrap() else { panic!("free") };
             d.took(&mut g, l);
-            g.device = Some(Device::from_usb(&usb(A, 1)));
+            g.ios.device = Some(Device::from_usb(&usb(A, 1)));
             g.persisted.selected_udid = Some(A.into());
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();

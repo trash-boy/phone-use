@@ -4,12 +4,12 @@ use super::*;
 
 impl Daemon {
     pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
-        if let Some(a) = g.dev.apps.get(&include_system) {
+        if let Some(a) = g.ios.dev.apps.get(&include_system) {
             return Ok(a.clone());
         }
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let a = device.list_apps(include_system).await?;
-        g.dev.apps.insert(include_system, a.clone());
+        g.ios.dev.apps.insert(include_system, a.clone());
         Ok(a)
     }
 
@@ -31,7 +31,7 @@ impl Daemon {
             return Ok(b);
         }
         // 守护进程启动后新装的 App 不在缓存里：刷新一次再找
-        g.dev.apps.clear();
+        g.ios.dev.apps.clear();
         self.resolve_cached(g, app).await.map_err(Error::preflight)?.ok_or_else(|| {
             Error::preflight(ictl_l10n::trf!(
                 "找不到名为 \"{app}\" 的 App,用 phone_list_apps 查看",

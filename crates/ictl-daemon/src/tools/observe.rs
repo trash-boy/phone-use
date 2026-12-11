@@ -12,8 +12,8 @@ impl Daemon {
             let tree = tree.clone();
             return Ok(tree);
         }
-        g.dev.ios_core.stopped = None;
-        g.dev.ios_core.text_readback = None;
+        g.ios.dev.core.stopped = None;
+        g.ios.dev.core.text_readback = None;
         let tree = match self.route(g) {
             Route::Wda(w) => w.tree().await?,
             Route::Native => Box::pin(self.ax_tree(g, super::native::AX_WAIT)).await?,
@@ -50,7 +50,7 @@ impl Daemon {
         }
         if !keep_locked
             && !max_age.is_zero()
-            && let Some((at, tree)) = g.dev.ios_core.text_readback.as_ref()
+            && let Some((at, tree)) = g.ios.dev.core.text_readback.as_ref()
             && at.elapsed() < Duration::from_secs(1)
         {
             return Ok(ictl_look::observe::list_elements(tree, filter, limit, &snapshot_note(None, tree)));
@@ -102,7 +102,7 @@ impl Daemon {
             "imageBase64": jpeg, "caption": caption, "geometry": geometry,
             "coordinateMapping": {"offsetX": geometry.region.x, "offsetY": geometry.region.y,
                 "scaleX": 1.0 / geometry.coordinate_scale, "scaleY": 1.0 / geometry.coordinate_scale},
-            "deviceId": g.device.as_ref().map(|d| d.udid.as_str()).unwrap_or(""), "elementsText": "",
+            "deviceId": g.ios.device.as_ref().map(|d| d.udid.as_str()).unwrap_or(""), "elementsText": "",
             "timings": {"screenshotMs": screenshot_ms}
         });
         if limit > 0 {

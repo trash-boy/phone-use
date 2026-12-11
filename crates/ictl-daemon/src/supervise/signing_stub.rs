@@ -19,16 +19,16 @@ impl Daemon {
 
     /// Inspect installed WDA without opening or changing the Apple ID account.
     pub(crate) async fn refresh_device_profile(&self, g: &mut Inner) {
-        let Some(device) = g.device.as_ref() else {
-            g.dev.device_profile = DeviceProfile::NotChecked;
+        let Some(device) = g.ios.device.as_ref() else {
+            g.ios.dev.device_profile = DeviceProfile::NotChecked;
             return;
         };
         let Some(bundle) = g.persisted.wda_bundle.as_deref() else {
-            g.dev.device_profile = DeviceProfile::Missing;
+            g.ios.dev.device_profile = DeviceProfile::Missing;
             return;
         };
-        g.dev.wda_signed_elsewhere = None;
-        g.dev.device_profile = match device.installed_profiles().await {
+        g.ios.dev.wda_signed_elsewhere = None;
+        g.ios.dev.device_profile = match device.installed_profiles().await {
             Ok(profiles) => match wda_profile_expiry(&profiles, g.persisted.team_id.as_deref(), bundle, &device.udid) {
                 Some(expires) => {
                     DeviceProfile::Expires(expires.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs())
@@ -74,9 +74,9 @@ mod tests {
         daemon.clone().lead_session_checks().await;
         let mut g = daemon.inner.lock().await;
         daemon.maybe_heal_certificate(&mut g);
-        assert!(g.cert_heals.is_empty());
-        assert!(g.own_cert.is_none());
-        assert!(!g.resigning);
+        assert!(g.ios.cert_heals.is_empty());
+        assert!(g.ios.own_cert.is_none());
+        assert!(!g.ios.resigning);
         assert_eq!(serde_json::to_value(&g.persisted).unwrap(), before);
         assert!(!dir.join("account/session-check.json").exists());
         assert!(!dir.join("state.json").exists());

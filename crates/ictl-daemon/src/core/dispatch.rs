@@ -72,8 +72,8 @@ impl Daemon {
                 return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
             }
             if *step != Some(self.tasks.fence.snapshot().generation)
-                || g.starting.is_some()
-                || !g.wda_supervisor.retry()
+                || g.ios.starting.is_some()
+                || !g.ios.wda_supervisor.retry()
             {
                 return Response::error("WDA is not waiting for human Retry")
                     .with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -107,7 +107,7 @@ impl Daemon {
                 let mut g = self.inner.lock().await;
                 g.elements_cache = None;
                 if matches!(&req,Request::TaskControl{action,..} if action=="reconcile") {
-                    g.dev.ios_core.reconcile_input();
+                    g.ios.dev.core.reconcile_input();
                     if let Some(actor) =
                         g.non_ios_selected().and_then(|d| g.peers.get(&d.id)).and_then(|d| d.actor.clone())
                     {
@@ -117,7 +117,7 @@ impl Daemon {
                         }
                     }
                 } else {
-                    g.dev.ios_core.invalidate();
+                    g.ios.dev.core.invalidate();
                 }
             }
             return r;
@@ -237,7 +237,7 @@ impl Daemon {
         if self.tasks.fence.snapshot().phase == ictl_execution_core::control::ControlPhase::NeedsReconciliation {
             let mut g = self.inner.lock().await;
             g.elements_cache = None;
-            g.dev.ios_core.invalidate();
+            g.ios.dev.core.invalidate();
         }
         let valid_observation = match &resp {
             Response::Image { jpeg_base64, .. } => !jpeg_base64.is_empty(),
@@ -561,7 +561,7 @@ impl Daemon {
                         if let Err(e) = g.require_request(&req) {
                             return e.response();
                         }
-                        let Some(device) = g.device.clone() else {
+                        let Some(device) = g.ios.device.clone() else {
                             return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                         };
                         match self.gate.admit(None) {
@@ -624,7 +624,7 @@ impl Daemon {
                     if let Err(e) = g.require_request(&req) {
                         return e.response();
                     }
-                    let Some(device) = g.device.clone() else {
+                    let Some(device) = g.ios.device.clone() else {
                         return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                     };
                     // long: a switch is refused while it runs, rather than waiting minutes for it
@@ -701,7 +701,7 @@ impl Daemon {
                 if let Err(e) = g.require_request(&req) {
                     return e.response();
                 }
-                let Some(device) = g.device.clone() else {
+                let Some(device) = g.ios.device.clone() else {
                     return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
                 };
                 let pass = match self.gate.admit(None) {
@@ -724,7 +724,7 @@ impl Daemon {
                         // an action on the phone: what was read of the screen and the apps is out of date
                         let mut g = self.inner.lock().await;
                         if pass.current() {
-                            g.dev.apps.clear();
+                            g.ios.dev.apps.clear();
                             g.elements_cache = None;
                         }
                         drop(g);
@@ -779,13 +779,13 @@ impl Daemon {
         if let Err(r) = self.scope_recheck(g, &req, admission, unknown_approved).await {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
-        if g.dev.ios_core.release_unknown && req.is_device_action() {
+        if g.ios.dev.core.release_unknown && req.is_device_action() {
             return Response::error("Contact release unknown; reconnect and reconcile before sending input")
                 .with_failure(Delivery::Unknown, FailureStage::Preflight);
         }
         if self.tasks.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::ActorOwned {
             g.elements_cache = None;
-            g.dev.ios_core.text_readback = None;
+            g.ios.dev.core.text_readback = None;
         }
         let view = ctx.expect_view.as_deref();
         // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
@@ -793,18 +793,18 @@ impl Daemon {
         let invalidates = req.is_device_action() && !keeps_cache;
         // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
         // 等不到它来重启
-        if !self.native(g) && g.runner.as_ref().is_some_and(|r| !r.alive()) {
+        if !self.native(g) && g.ios.runner.as_ref().is_some_and(|r| !r.alive()) {
             self.wda_lost(g, "WDA runner exited");
             self.forget_detached_here(g);
             self.drop_session(g).await;
         }
-        if g.wda.as_ref().is_some_and(|w| w.stalled()) {
+        if g.ios.wda.as_ref().is_some_and(|w| w.stalled()) {
             self.restart_stalled_wda(g).await;
         }
         if self.wda_blocks_input(g, &req) {
             return Response::error(format!(
                 "WDA unavailable ({}): input not sent; wait for Ready and observe again",
-                g.wda_supervisor.phase().as_str()
+                g.ios.wda_supervisor.phase().as_str()
             ))
             .with_failure(Delivery::NotSent, FailureStage::Connect);
         }
@@ -813,11 +813,11 @@ impl Daemon {
                 && matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
         };
         let acted = req.is_device_action();
-        if let Some(wda) = g.wda.as_mut() {
+        if let Some(wda) = g.ios.wda.as_mut() {
             wda.guard_input_generation(acted);
         }
         let fresh_read = crate::tasks::observes(&req);
-        let session_generation = g.wda.as_ref().map(|w| w.session_generation());
+        let session_generation = g.ios.wda.as_ref().map(|w| w.session_generation());
         let response = if background {
             // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
             let action = self.give_way.notified();
@@ -841,9 +841,9 @@ impl Daemon {
             if acted {
                 // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
                 // be found settled on the screen before the tap); a swipe sets it again as it ends
-                g.dev.ios_core.stopped = None;
-                g.dev.ios_core.text_readback = None;
-                g.dev.ios_settled_frame = None;
+                g.ios.dev.core.stopped = None;
+                g.ios.dev.core.text_readback = None;
+                g.ios.dev.settled_frame = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
             let r = match g.selected_platform() {
@@ -866,12 +866,12 @@ impl Daemon {
             }
             r
         };
-        if let Some(wda) = g.wda.as_mut() {
+        if let Some(wda) = g.ios.wda.as_mut() {
             wda.guard_input_generation(false);
         }
         let session_changed = session_generation
             .filter(|generation| *generation != 0)
-            .zip(g.wda.as_ref().map(|w| w.session_generation()))
+            .zip(g.ios.wda.as_ref().map(|w| w.session_generation()))
             .is_some_and(|(before, after)| before != after);
         if session_changed {
             if acted
@@ -880,7 +880,7 @@ impl Daemon {
             {
                 self.wda_lost(g, "WDA session changed; observe after recovery");
             }
-            g.dev.ios_core.invalidate();
+            g.ios.dev.core.invalidate();
         }
         if invalidates || session_changed {
             g.elements_cache = None;
@@ -908,7 +908,7 @@ impl Daemon {
             && !cleanup
             && !hid_fallback
             && !matches!(
-                g.wda_supervisor.phase(),
+                g.ios.wda_supervisor.phase(),
                 ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
             )
     }
@@ -967,7 +967,7 @@ impl Daemon {
         let mut outcome = crate::protocol::Outcome::default();
         // the same facts as data, for programs (Response::Text.data)
         let mut data = None;
-        g.dev.unlocked = None;
+        g.ios.dev.unlocked = None;
         let r = match req {
             Request::Observe { limit, snapshot_timeout_ms } => {
                 return self
@@ -991,7 +991,7 @@ impl Daemon {
             Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
             Request::Screenshot { region } => {
                 let r = self.screenshot(g, region).await.unwrap_or_else(crate::error::Error::response);
-                return with_unlock_note(r, g.dev.unlocked.take());
+                return with_unlock_note(r, g.ios.dev.unlocked.take());
             }
             Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
                 .list_elements(g, &filter, limit, Duration::from_millis(max_age_ms), keep_locked)
@@ -1078,7 +1078,7 @@ impl Daemon {
             | Request::PinCurrent { .. } => unreachable!("other lanes"),
         };
         let r = r.map(|t| Response::text_data(t, outcome, data)).unwrap_or_else(crate::error::Error::response);
-        with_unlock_note(r, g.dev.unlocked.take())
+        with_unlock_note(r, g.ios.dev.unlocked.take())
     }
 }
 

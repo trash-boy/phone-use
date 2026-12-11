@@ -51,7 +51,7 @@ impl Daemon {
         overlays: bool,
         restart_stuck: bool,
     ) -> crate::error::Result<ictl_device::ax::AxScreen> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         loop {
             let t = self
@@ -62,7 +62,7 @@ impl Daemon {
             if r.is_err() {
                 t.close_ax().await;
             }
-            g.ax_used = Some(Instant::now());
+            g.ios.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
                 drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
@@ -89,10 +89,10 @@ impl Daemon {
         if crate::core::in_background() {
             return false;
         }
-        if g.dev.ax_restarted.is_some_and(|t| t.elapsed() < AX_RESTART_EVERY) {
+        if g.ios.dev.ax_restarted.is_some_and(|t| t.elapsed() < AX_RESTART_EVERY) {
             return false;
         }
-        g.dev.ax_restarted = Some(Instant::now());
+        g.ios.dev.ax_restarted = Some(Instant::now());
         let Ok(t) = self.ensure_tunnel(g, device).await else { return false };
         match t.restart_ax_daemon().await {
             Ok(n) if n > 0 => {
@@ -120,7 +120,7 @@ impl Daemon {
         let root = s.app.first().and_then(|e| e.frame).map(|f| ScreenSize { width: f.2, height: f.3 });
         let size = match root.filter(|r| r.width > 1.0 && r.height > 1.0) {
             Some(r) => {
-                if let Some(udid) = g.device.as_ref().map(|d| d.udid.clone())
+                if let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone())
                     && g.persisted.record_screen(&udid, r.portrait())
                 {
                     g.persisted.save(&self.cfg.state_file());
@@ -153,18 +153,18 @@ impl Daemon {
         let mut pids: Vec<i64> = app.iter().map(ictl_ax::Element::pid).filter(|p| *p != app_pid).collect();
         pids.sort_unstable();
         pids.dedup();
-        if pids.iter().any(|p| g.dev.web_pids.get(*p).is_none())
-            && let Some(device) = g.device.clone()
+        if pids.iter().any(|p| g.ios.dev.web_pids.get(*p).is_none())
+            && let Some(device) = g.ios.device.clone()
             && let Ok(t) = self.ensure_tunnel(g, &device).await
             && let Ok(procs) = t.processes().await
         {
             for p in &pids {
                 let exe = procs.iter().find(|(q, _)| *q as i64 == *p).map(|(_, e)| e.as_str()).unwrap_or("");
                 let name = exe.rsplit('/').next().unwrap_or("");
-                g.dev.web_pids.insert(*p, name.starts_with("com.apple.WebKit.WebContent"));
+                g.ios.dev.web_pids.insert(*p, name.starts_with("com.apple.WebKit.WebContent"));
             }
         }
-        pids.into_iter().filter(|p| g.dev.web_pids.get(*p) == Some(&true)).collect()
+        pids.into_iter().filter(|p| g.ios.dev.web_pids.get(*p) == Some(&true)).collect()
     }
 
     /// The screen's elements through remoteAXService (see [`Self::ax_read`])
@@ -175,7 +175,7 @@ impl Daemon {
 
     /// The frontmost app's bundle ID (one request, no walk)
     pub(crate) async fn native_foreground(&self, g: &mut Inner) -> crate::error::Result<String> {
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let (mut restarted, mut rebuilt) = (false, false);
         let r = loop {
             let t = self.ensure_tunnel(g, &device).await?;
@@ -183,7 +183,7 @@ impl Daemon {
             if r.is_err() {
                 t.close_ax().await;
             }
-            g.ax_used = Some(Instant::now());
+            g.ios.ax_used = Some(Instant::now());
             if tunnel_timed_out(&r) {
                 drop_tunnel(g).await;
                 if !std::mem::replace(&mut rebuilt, true) {
@@ -204,10 +204,10 @@ impl Daemon {
     }
 
     pub(super) async fn bundle_of_pid(&self, g: &mut Inner, pid: i64) -> crate::error::Result<String> {
-        if let Some(b) = g.dev.bundles.get(pid) {
+        if let Some(b) = g.ios.dev.bundles.get(pid) {
             return Ok(b.clone());
         }
-        let device = g.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
+        let device = g.ios.device.clone().ok_or(ictl_l10n::tr!("手机未连接", "Phone not connected"))?;
         let procs = self.ensure_tunnel(g, &device).await?.processes().await?;
         let exe = procs
             .into_iter()
@@ -219,12 +219,12 @@ impl Daemon {
             let mut apps = self.list_apps(g, false).await?;
             apps.extend(self.list_apps(g, true).await?);
             if let Some(b) = apps::bundle_of_process(&exe, &apps) {
-                g.dev.bundles.insert(pid, b.clone());
+                g.ios.dev.bundles.insert(pid, b.clone());
                 return Ok(b);
             }
             // installed since the list was read
             if attempt == 0 {
-                g.dev.apps.clear();
+                g.ios.dev.apps.clear();
             }
         }
         Err(ictl_l10n::trf!("看不出进程 {pid}（{exe}）是哪个 App", "Can't tell which app process {pid} ({exe}) is")
@@ -266,7 +266,7 @@ impl Daemon {
 
     /// The interface's rotation, from SpringBoard (a lockdown service: no tunnel, no screenshot)
     pub(crate) async fn native_rotation(&self, g: &Inner) -> Option<Rotation> {
-        Box::pin(g.device.as_ref()?.interface_rotation()).await.ok().flatten()
+        Box::pin(g.ios.device.as_ref()?.interface_rotation()).await.ok().flatten()
     }
 
     pub(super) async fn snapshot_tree(
