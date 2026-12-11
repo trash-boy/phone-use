@@ -473,6 +473,46 @@ impl BrowserClient {
             obj(&[("requestId", request_id), ("deviceId", device_id), ("tool", tool.into()), ("args", args)]),
         )
     }
+
+    /// Existing host viewer endpoints only; never resolve these through a remote API base.
+    pub(crate) fn viewer_panel(&self, route: &str, check: bool) -> Promise {
+        if !embedded() || !["apps?system=0", "apps?system=1", "elements?filter=", "alert", "updates"].contains(&route) {
+            return Promise::reject(&error("Viewer panel unavailable"));
+        }
+        let snapshot = self.snapshot();
+        let session = get(&snapshot, "session");
+        if !truth(&get(&session, "localAttached")) {
+            return Promise::reject(&error("Local attachment required"));
+        }
+        let headers = obj(&[("X-Ictl-Device", get(&session, "deviceId"))]);
+        let options = obj(&[
+            ("method", if check { "POST" } else { "GET" }.into()),
+            ("credentials", "same-origin".into()),
+            ("cache", "no-store".into()),
+            ("redirect", "error".into()),
+            ("headers", headers.clone()),
+        ]);
+        if check {
+            if route != "updates" {
+                return Promise::reject(&error("Invalid viewer action"));
+            }
+            set(&headers, "Content-Type", &"application/json".into());
+            set(&options, "body", &"{}".into());
+        }
+        if let Ok(signal) = call(&get(&global(), "AbortSignal"), "timeout", &[9000.into()]) {
+            set(&options, "signal", &signal);
+        }
+        let url = format!("/api/{route}{}", if check { "/check" } else { "" });
+        let pending = apply(&self.fetch_impl(), &global(), &[url.into(), options]);
+        future_to_promise(async move {
+            let response = resolved(pending?).await?;
+            let value = invoke(&response, "json", &[]).await?;
+            if !truth(&get(&response, "ok")) {
+                return Err(error(format!("{} ({})", text(&value, "message"), number(&response, "status"))));
+            }
+            Ok(value)
+        })
+    }
     /// The page's own control session for the connected phone (iOS: `IosSession`, which can show the live
     /// screen locally), or `null`
     #[wasm_bindgen(js_name=localSession)]

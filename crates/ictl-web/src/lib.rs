@@ -50,3 +50,6 @@ pub use ui::mount;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod mount;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod viewer_panels;

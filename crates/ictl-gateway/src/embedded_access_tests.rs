@@ -95,6 +95,32 @@ async fn local_attachment_roles_are_scoped_and_remote_sessions_keep_capabilities
         if role != Role::View {
             assert!(result.to_string().contains("local-command-result"));
         }
+        // F3b panels share command authority and identity checks, including name-based input.
+        for (index, (tool, args)) in [
+            ("phone_launch_app", json!({"app":"test.fixture"})),
+            ("phone_terminate_app", json!({"app":"test.fixture"})),
+            ("phone_tap_element", json!({"text":"Save","index":1})),
+            ("phone_open_url", json!({"url":"https://example.com"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let command = json!({"deviceId":"android:attached", "requestId":format!("{name}-panel-{index}"), "tool":tool, "args":args});
+            assert_eq!(
+                cookie_call(&g, &cookie, Method::POST, &format!("{base}/command"), Some(command.clone())).await.0,
+                if role == Role::View { 403 } else { 200 },
+                "{name} {tool}"
+            );
+            for device in [Value::Null, json!("android:switched")] {
+                let mut mismatched = command.clone();
+                mismatched["deviceId"] = device;
+                assert_eq!(
+                    cookie_call(&g, &cookie, Method::POST, &format!("{base}/command"), Some(mismatched)).await.0,
+                    if role == Role::View { 403 } else { 409 },
+                    "{name} {tool} device fence"
+                );
+            }
+        }
         for route in ["tasks", "messages", "tasks/missing/stop", "tasks/missing/instruction", "attachments", "mcp"] {
             let (status, _) =
                 cookie_call(&g, &cookie, Method::POST, &format!("{base}/{route}"), Some(json!({"invalid":true}))).await;

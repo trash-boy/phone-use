@@ -19,6 +19,7 @@ mod console;
 mod device;
 mod fleet;
 mod icons;
+mod local_panels;
 mod login;
 mod mcp;
 mod progress;
@@ -212,6 +213,10 @@ fn Workspace(c: Console) -> impl IntoView {
                         let _ = crate::js::call(&crate::js::get(&crate::js::global(), "location"), "reload", &[]);
                     }>"刷新页面"</button>
                 </div>
+            </Show>
+            <Show when=move || d.viewer_attached()>
+                <local_panels::UpdateBanner c />
+                <local_panels::LocalAlert c />
             </Show>
             <RecoveryNotice c />
             <mcp::TakeoverBanner c />

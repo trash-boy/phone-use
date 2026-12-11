@@ -1,0 +1,321 @@
+//! Device panels for the host-owned attachment. Remote and browser USB sessions keep their UI.
+use super::*;
+use crate::viewer_panels::{app_rows, element_rows};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+fn lifetime() -> Arc<AtomicBool> {
+    let active = Arc::new(AtomicBool::new(true));
+    let cleanup = active.clone();
+    on_cleanup(move || cleanup.store(false, Ordering::Relaxed));
+    active
+}
+
+fn key(d: session::DeviceSession) -> (String, String) {
+    d.info.with(|i| (i.session_id.clone(), i.device_id.clone()))
+}
+fn current(d: session::DeviceSession, expected: &(String, String)) -> bool {
+    untrack(|| d.viewer_attached() && key(d) == *expected)
+}
+fn disabled(d: session::DeviceSession) -> bool {
+    !d.can_control() || d.busy.get() || d.input.with(|s| s.blocked)
+}
+fn act(c: Console, expected: (String, String), tool: &'static str, args: Value) {
+    if !current(c.device, &expected) || untrack(|| disabled(c.device)) {
+        return;
+    }
+    spawn_local(async move {
+        if !current(c.device, &expected) {
+            return;
+        }
+        let result = c.device.command_reply(tool, args).await;
+        if !current(c.device, &expected) {
+            return;
+        }
+        match result {
+            Ok(reply) => {
+                let text = string(&reply, "text");
+                if !text.is_empty() {
+                    c.toast(text, reply["outcome"]["tapped_nothing"] == true);
+                }
+            }
+            Err(e) => c.toast(e, true),
+        }
+    });
+}
+
+#[component]
+pub(super) fn LocalPanels(c: Console) -> impl IntoView {
+    let d = c.device;
+    let mounted = lifetime();
+    let apps = RwSignal::new(Vec::<Value>::new());
+    let elements = RwSignal::new(Vec::<Value>::new());
+    let app_query = RwSignal::new(String::new());
+    let element_query = RwSignal::new(String::new());
+    let system = RwSignal::new(false);
+    let app_status = RwSignal::new("读取已安装的 App。".to_owned());
+    let element_status = RwSignal::new("读取当前界面的元素。".to_owned());
+    let revision = RwSignal::new(0u64);
+    let url = RwSignal::new(String::new());
+    let target = RwSignal::new(String::new());
+    Effect::new(move |_| {
+        let _ = key(d);
+        revision.update(|r| *r += 1);
+        apps.set(vec![]);
+        elements.set(vec![]);
+        app_status.set("读取已安装的 App。".into());
+        element_status.set("读取当前界面的元素。".into());
+    });
+    let app_lifetime = mounted.clone();
+    let load_apps = move |_| {
+        let active = app_lifetime.clone();
+        if d.busy.get_untracked() {
+            return;
+        }
+        let expected = untrack(|| key(d));
+        let include_system = system.get_untracked();
+        let version = revision.get_untracked();
+        app_status.set("正在读取 App…".into());
+        spawn_local(async move {
+            let result = async {
+                let user = d.panel_read("phone_list_apps", value!({"include_system":false})).await?;
+                let extra = if include_system {
+                    d.panel_read("phone_list_apps", value!({"include_system":true})).await?
+                } else {
+                    Value::Null
+                };
+                Ok::<_, String>(app_rows(&user, &extra))
+            }
+            .await;
+            if !active.load(Ordering::Relaxed)
+                || !current(d, &expected)
+                || revision.get_untracked() != version
+                || system.get_untracked() != include_system
+            {
+                return;
+            }
+            match result {
+                Ok(rows) => {
+                    app_status.set(format!("{} 个 App", rows.len()));
+                    apps.set(rows);
+                }
+                Err(e) => {
+                    apps.set(vec![]);
+                    app_status.set(e);
+                }
+            }
+        });
+    };
+    let load_elements = move |_| {
+        let active = mounted.clone();
+        if d.busy.get_untracked() {
+            return;
+        }
+        let expected = untrack(|| key(d));
+        let version = revision.get_untracked();
+        element_status.set("正在读取元素…".into());
+        spawn_local(async move {
+            let result = d.panel_read("phone_list_elements", value!({})).await;
+            if !active.load(Ordering::Relaxed) || !current(d, &expected) || revision.get_untracked() != version {
+                return;
+            }
+            match result {
+                Ok(data) => {
+                    let rows = element_rows(&data);
+                    element_status.set(format!(
+                        "{} 个元素{}",
+                        rows.len(),
+                        if data["truncated"] == true || data["incomplete"] == true {
+                            " · 列表不完整"
+                        } else {
+                            ""
+                        }
+                    ));
+                    elements.set(rows);
+                }
+                Err(e) => {
+                    elements.set(vec![]);
+                    element_status.set(e);
+                }
+            }
+        });
+    };
+    view! {
+        <section aria-label="应用" class="field">
+            <h3>"应用"</h3>
+            <label class="field-label" for="local-url">"打开链接"</label>
+            <input id="local-url" type="url" prop:value=move || url.get() on:input=move |e| url.set(event_target_value(&e)) />
+            <button class="button secondary small" disabled=move || disabled(d) || url.with(|v| v.trim().is_empty()) on:click=move |_| act(c, untrack(|| key(d)), "phone_open_url", value!({"url":url.get_untracked()}))>"打开链接"</button>
+            <label class="field-label" for="local-app-query">"搜索 App"</label>
+            <input id="local-app-query" type="search" prop:value=move || app_query.get() on:input=move |e| app_query.set(event_target_value(&e)) />
+            <label><input type="checkbox" prop:checked=move || system.get() on:change=move |e| {system.set(event_target_checked(&e)); apps.set(vec![]); app_status.set("请重新读取 App。".into());} />"包含系统 App"</label>
+            <button class="button secondary small" disabled=move || !d.ready() || d.busy.get() on:click=load_apps>"读取 App"</button>
+            <p class="hint" role="status">{move || app_status.get()}</p>
+            <ul class="step-list">{move || {
+                let q = app_query.get().to_lowercase();
+                let expected = key(d);
+                apps.get().into_iter().filter(|a| format!("{} {}", string(a,"name"), string(a,"bundle_id")).to_lowercase().contains(&q)).map(|a| {
+                    let name = string(&a,"name"); let id = string(&a,"bundle_id");
+                    let launch = id.clone(); let terminate = id.clone();
+                    let first = expected.clone(); let second = expected.clone();
+                    view! { <li><span><strong>{name}</strong><p class="mono">{id}</p></span><div class="button-row">
+                        <button class="button secondary small" disabled=move || disabled(d) on:click=move |_| act(c,first.clone(),"phone_launch_app",value!({"app":launch}))>"启动"</button>
+                        <button class="button ghost small" disabled=move || disabled(d) on:click=move |_| act(c,second.clone(),"phone_terminate_app",value!({"app":terminate}))>"结束"</button>
+                    </div></li> }
+                }).collect_view()
+            }}</ul>
+        </section>
+        <section aria-label="元素" class="field">
+            <h3>"元素"</h3>
+            <label class="field-label" for="local-element-query">"筛选元素"</label>
+            <input id="local-element-query" type="search" prop:value=move || element_query.get() on:input=move |e| element_query.set(event_target_value(&e)) />
+            <button class="button secondary small" disabled=move || !d.ready() || d.busy.get() on:click=load_elements>"读取元素"</button>
+            <p class="hint" role="status">{move || element_status.get()}</p>
+            <ul class="step-list">{move || {
+                let q = element_query.get().to_lowercase();
+                let expected = key(d);
+                elements.get().into_iter().filter(|e| format!("{} {}",string(e,"label"),string(e,"type")).to_lowercase().contains(&q)).map(|e| {
+                    let label = string(&e,"label"); let kind = string(&e,"type"); let args = e["tapArgs"].clone(); let expected = expected.clone();
+                    view! { <li><span><strong>{label}</strong><p>{kind}</p></span>
+                        <button class="button secondary small" disabled=move || disabled(d) on:click=move |_| { act(c,expected.clone(),"phone_tap_element",args.clone()); elements.set(vec![]); element_status.set("界面可能已变化，请重新读取。".into()); }>"点它"</button>
+                    </li> }
+                }).collect_view()
+            }}</ul>
+            <label class="field-label" for="local-element-name">"按名称点击 / 等待文字"</label>
+            <input id="local-element-name" prop:value=move || target.get() on:input=move |e| target.set(event_target_value(&e)) />
+            <div class="button-row">
+                <button class="button secondary small" disabled=move || disabled(d) || target.with(|v| v.trim().is_empty()) on:click=move |_| act(c,untrack(|| key(d)),"phone_tap_element",value!({"text":target.get_untracked()}))>"按名称点击"</button>
+                <button class="button secondary small" disabled=move || disabled(d) || target.with(|v| v.trim().is_empty()) on:click=move |_| act(c,untrack(|| key(d)),"phone_wait_for",value!({"text":target.get_untracked(),"timeout":5}))>"等待 5 秒"</button>
+            </div>
+        </section>
+    }
+}
+
+#[component]
+pub(super) fn LocalAlert(c: Console) -> impl IntoView {
+    let d = c.device;
+    let alert = RwSignal::new(Value::Null);
+    Effect::new(move |_| {
+        let expected = key(d);
+        alert.set(Value::Null);
+        let active = Arc::new(AtomicBool::new(true));
+        let cleanup = active.clone();
+        on_cleanup(move || cleanup.store(false, Ordering::Relaxed));
+        spawn_local(async move {
+            while active.load(Ordering::Relaxed) && current(d, &expected) {
+                if !truth(&get(&get(&global(), "document"), "hidden")) && !d.busy.get_untracked() {
+                    let result = resolved(d.client().viewer_panel("alert", false).into()).await;
+                    if !active.load(Ordering::Relaxed) || !current(d, &expected) {
+                        return;
+                    }
+                    if let Ok(v) = result {
+                        let v = value_from_js(v);
+                        if v["busy"] != true {
+                            alert.set(v["alert"].clone());
+                        }
+                    }
+                }
+                let _ = resolved(timeout(2000.0).into()).await;
+            }
+        });
+    });
+    view! {
+        <Show when=move || !alert.with(Value::is_null)>
+            <section class="notice warn" role="alertdialog" aria-label="系统弹窗">
+                <div><strong>"系统弹窗"</strong><p>{move || alert.with(|a| string(a,"text"))}</p>
+                <div class="button-row">{move || {
+                    let expected = key(d);
+                    alert.with(|a| a["buttons"].as_array().cloned().unwrap_or_default()).into_iter().map(|b| {
+                        let expected = expected.clone();
+                        view! { <button class="button secondary small" disabled=move || disabled(d) on:click=move |_| {act(c,expected.clone(),"phone_tap",value!({"x":b["x"],"y":b["y"]})); alert.set(Value::Null);}>{string(&b,"label")}</button> }
+                    }).collect_view()
+                }}</div></div>
+            </section>
+        </Show>
+    }
+}
+
+#[component]
+pub(super) fn UpdateBanner(c: Console) -> impl IntoView {
+    let d = c.device;
+    let report = RwSignal::new(Value::Null);
+    let error_text = RwSignal::new(String::new());
+    let checking = RwSignal::new(false);
+    let mounted = StoredValue::new_local(lifetime());
+    let read = move |check: bool| {
+        let active = mounted.get_value();
+        if checking.get_untracked() {
+            return;
+        }
+        let expected = untrack(|| key(d));
+        checking.set(true);
+        spawn_local(async move {
+            let result = async {
+                if check {
+                    resolved(d.client().viewer_panel("updates", true).into()).await?;
+                }
+                loop {
+                    let v = resolved(d.client().viewer_panel("updates", false).into()).await?;
+                    if !check
+                        || !truth(&get(&v, "checking"))
+                        || !active.load(Ordering::Relaxed)
+                        || !current(d, &expected)
+                    {
+                        break Ok(v);
+                    }
+                    let _ = resolved(timeout(700.0).into()).await;
+                }
+            }
+            .await;
+            if !active.load(Ordering::Relaxed) || !current(d, &expected) {
+                return;
+            }
+            checking.set(false);
+            match result {
+                Ok(v) => {
+                    report.set(value_from_js(v));
+                    error_text.set(String::new());
+                }
+                Err(e) => error_text.set(message(&e)),
+            }
+        });
+    };
+    Effect::new(move |_| {
+        let expected = key(d);
+        report.set(Value::Null);
+        checking.set(false);
+        let active = Arc::new(AtomicBool::new(true));
+        let cleanup = active.clone();
+        on_cleanup(move || cleanup.store(false, Ordering::Relaxed));
+        read(false);
+        spawn_local(async move {
+            while active.load(Ordering::Relaxed) && current(d, &expected) {
+                let delay = if report.with_untracked(|r| r["checking"] == true) { 1000.0 } else { 60000.0 };
+                let _ = resolved(timeout(delay).into()).await;
+                if active.load(Ordering::Relaxed)
+                    && current(d, &expected)
+                    && !truth(&get(&get(&global(), "document"), "hidden"))
+                {
+                    read(false);
+                }
+            }
+        });
+    });
+    view! {
+        <details class="notice" aria-label="版本更新">
+            <summary>{move || report.with(|r| if r["availability"] == "available" {format!("可更新到 {}",string(r,"available_version"))} else {"版本更新".into()})}</summary>
+            <div class="field">
+                <p>{move || report.with(|r| format!("Viewer {} · 已安装 {} · daemon {}",string(r,"running_version"),string(r,"installed_version"),string(r,"daemon_version")))}</p>
+                <p role="status">{move || if checking.get() || report.with(|r| r["checking"] == true) {"检查中…".into()} else {report.with(|r| [string(r,"availability"),string(r,"error_code"),string(r,"check_error"),string(r,"guidance")].into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" · "))}}</p>
+                <p class="hint">{move || error_text.get()}</p>
+                <code>{move || report.with(|r| string(r,"upgrade_command"))}</code>
+                <Show when=move || report.with(|r| string(r,"release_url").starts_with("https://"))>
+                    <a href=move || report.with(|r| string(r,"release_url")) target="_blank" rel="noopener noreferrer">"发行说明"</a>
+                </Show>
+                <button class="button secondary small" disabled=move || checking.get() || report.with(|r| r["checking"] == true || r["publisher"].is_null()) || d.session.with(|s| s["canOperate"] == false) on:click=move |_| read(true)>"检查更新"</button>
+            </div>
+        </details>
+    }
+}

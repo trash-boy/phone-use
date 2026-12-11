@@ -127,6 +127,64 @@ changes. Pointer input uses the existing session command queue and its device ID
 ratio and native-video rotation, using the old viewer's geometry rule; display changes cancel
 gestures. Standalone and browser-owned/remote sessions keep their existing behavior.
 
-The rest of F3 remains separate: the viewer's element/app/alert panels, local agent tasks,
-update checks and LAN/TLS setup UI have not moved to the wasm console. F4 will retire the old UI only
-after that work; this change keeps its routes and task model intact.
+F3b adds the app and element sections to the **设备** tab for embedded `localAttached`
+sessions, a system-alert notice beside the workbench, and a host-update banner. Operators read
+apps/elements and launch, terminate, open URLs, tap elements or wait for text through the existing
+`/console/api/sessions/:id/command` path. Each command carries `deviceId`; the gateway checks it
+against the immutable attachment and the daemon checks `expect_udid`. System-app results are
+merged with user apps (the daemon's two list modes are separate), deduplicated by bundle ID.
+Filtering duplicate element labels preserves their occurrence in the original list for
+`phone_tap_element {text,index}`. Both row taps and direct name taps are session commands.
+
+View visitors read the existing `/api/apps` and `/api/elements` endpoints instead: the command
+endpoint remains operate-only, and the viewer's `keep_locked` read semantics are preserved.
+These reads, and `/api/alert` polls, carry `X-Ictl-Device`, now propagated to every daemon request
+in the read, including the alert's element lookup. Alerts expose the phone's actual button labels
+(including accept/dismiss choices); clicking one sends a pinned `phone_tap` session command.
+No button-label heuristic automatically accepts a prompt. Mutations follow the existing role,
+task/control and unknown-delivery fences. View users see disabled mutation controls. Late panel
+results are discarded after the session/device changes or the panel unmounts.
+
+The update banner is created only when `crate::mount::embedded()` and `localAttached` are true.
+It reads the host's `/api/updates`, displays available/running/installed/daemon versions, guidance,
+an upgrade command and release link, and checks via `/api/updates/check`. Existing server policy
+is unchanged: authenticated GET, operate/owner POST; view cannot initiate checks. This is not an
+owner-only endpoint. The check carries the session's device header, although it updates host
+release metadata rather than operating on a phone. No host update/alert/panel requests are added
+to standalone or non-local workbenches. Gateway Apple signing and browser-local WDA retry controls
+are hidden for daemon attachments: they do not administer the daemon's local setup.
+
+F3c must finish the remaining parity items below before F4 removes the old UI. The local agent
+model and routes remain unchanged; gateway model tasks do not replace them.
+
+## Viewer feature inventory (F3b)
+
+Audited all `apps/phone-use/web/js/*.js`, `index.html` and the handlers in
+`apps/phone-use/src/viewer/{routes,api,actions,stream,events,server,console,head,lan,tls,mcp}.rs`.
+UI paths below are relative to `apps/phone-use/web/`; viewer routes are origin-root.
+“Exists” identifies current console behavior, not an assertion of identical presentation.
+
+| Feature | Old UI file / viewer route (handler) | Console status |
+| --- | --- | --- |
+| Cookie login, logout, read-only role | `index.html`, `info.js`, `screen.js`; `/login`, `/logout`, GET `/api/info` (`server.rs`, `routes.rs`, `head.rs`) | **Exists** — shared F1 auth, F2 local role grants and logout; mutations remain server-checked. |
+| Local device identity, connection/readiness, dimensions and diagnostics | `device.js`, `info.js`; GET `/api/daemon`, `/api/status`, `/api/info`, `/api/devices`, SSE `/api/events` (`api.rs`, `events.rs`, `stream.rs`) | **Exists** — fleet, device tab, session health and live-screen metadata. Detailed local foreground/lock/auto-unlock facts and setup checklist are **deferred to F3c**: gateway health is not the complete viewer checklist. |
+| Select physical daemon device / automatic selection | `device.js`, `index.html`; POST `/api/select` (`actions.rs`) | **Deferred to F3c** — fleet opens the current trusted attachment; choosing another attached session does not select the daemon's physical device. Needs a device-pinned host selection flow. |
+| Local WDA signing/install and recovery retry | `device.js`, `info.js`; POST `/api/sign`, `/api/wda-retry` (`actions.rs`) | **Deferred to F3c** — gateway Apple/setup controls target browser-owned USB sessions, not daemon setup; hidden for local attachments. Needs daemon generation/caller admission. |
+| Native/host H.264/HEVC video, MJPEG, reconnect and screenshot fallback | `video.js`, `screen.js`, `info.js`; `/video`, `/stream`, POST `/api/video/ack`, GET `/api/info?feed=…` (`stream.rs`, `api.rs`, `actions.rs`) | **Exists** — F3a shared player, rotation/crop, ACKs, bounded failover, retry button and pinned media. |
+| Tap, long press, swipe/drag, hardware buttons | `screen.js`; POST `/api/tap`, `/api/long_press`, `/api/swipe`, `/api/touch`, `/api/button` (`actions.rs`) | **Exists** — screen interactions and hardware toolbar through pinned session commands. |
+| Type text and submit | `screen.js`, `index.html`; POST `/api/type` (`actions.rs`) | **Exists** — text input via session commands; the separate Enter key and submit-with-text shortcut are **deferred to F3c** as interaction polish. |
+| Zoom, actual-size/fit and element hover/focus boxes | `screen.js`, `layout.js`, `index.html`; client-side geometry | **Deferred to F3c** — console fits the screen and provides input geometry, but has no equivalent zoom controls or element hover boxes. Keep the F4 parity gate open. |
+| Installed apps, system-app inclusion, search, launch/terminate | `device.js`, `index.html`; GET `/api/apps?system=…`, POST `/api/launch_app`, `/api/terminate_app` (`api.rs`, `actions.rs`) | **Ported in this PR** — device sections, merged lists/search; session tools `phone_list_apps`, `phone_launch_app`, `phone_terminate_app`; view reads use existing pinned GET. |
+| Open URL / URL scheme | `device.js`, `index.html`; POST `/api/open_url` (`actions.rs`) | **Ported in this PR** — `phone_open_url` session command, existing remote tool URL policy. |
+| List/filter elements, tap by name/duplicate occurrence | `device.js`, `index.html`; GET `/api/elements?filter=…`, POST `/api/tap_element` (`api.rs`, `actions.rs`) | **Ported in this PR** — structured `phone_list_elements`, original occurrence indices, `phone_tap_element`; direct-name input and pinned view reads. |
+| Wait for text | `device.js`, `index.html`; POST `/api/wait_for` (`actions.rs`) | **Ported in this PR** — five-second `phone_wait_for` session command; command failures use existing console toasts. |
+| System alert text and accept/dismiss/button actions | `alert.js`, `index.html`; GET `/api/alert`, POST `/api/tap` (`api.rs`, `actions.rs`) | **Ported in this PR** — foreground polling with background daemon admission, text/buttons, pinned session tap; view can read but buttons stay disabled. |
+| Host update availability/check, versions, guidance, upgrade command and release link | `info.js`, `index.html`; GET `/api/updates`, POST `/api/updates/check` (`actions.rs`) | **Ported in this PR** — embedded local banner/details and checking poll; existing operate policy, no standalone host requests. Extra release-note excerpts, update-policy/outcome details and copy shortcut are **deferred to F3c** as update-details parity. |
+| Local Claude/Codex task creation and backend selection | `tasks.js`, `layout.js`, `index.html`; GET `/api/agent/backends`, GET/POST `/api/agent/tasks` (`routes.rs`, `actions.rs`) | **Deferred to F3c** — explicitly out of F3b; preserve local agent model alongside existing gateway tasks. |
+| Local task events/history, summaries, rerun, clear/delete local records | `tasks.js`, `state.js`, `ui.js`; GET `/api/agent/tasks/:id/events`, GET `/api/agent/tasks`, `/api/info?tasks=1`, SSE `/api/events`; browser storage | **Deferred to F3c** — task lifecycle and persisted history belong to the unchanged local-agent flow. |
+| Local task pause/resume/stop/confirm/takeover/handback and control reconciliation | `tasks.js`, `screen.js`; POST `/api/agent/tasks/:id/{pause,resume,stop,confirm,takeover,handback}`, `/api/reconcile`; agent `/api/agent/tasks/{open,finish}` (`actions.rs`, `routes.rs`, `stream.rs`) | **Deferred to F3c** — console gateway control/approval UI exists, but uses a different task model and cannot stand in for local task admission or process/generation fences. |
+| Local task allowed-app scope picker | `scope.js`, `tasks.js`; GET `/api/apps?system=1`, POST `/api/agent/tasks` with `apps` (`actions.rs`) | **Deferred to F3c** — part of local task creation and daemon-enforced app limits. |
+| External MCP client access/activity | `tasks.js`, `screen.js`; `/mcp` (`mcp.rs`) | **Exists** — console MCP connection dialog/activity, mounted `/console/mcp`; local task event projection is deferred with local tasks. |
+| LAN/HTTPS setup and trust | No setup panel in `index.html` / JS; host CLI and viewer transport (`lan.rs`, `tls.rs`, `server.rs`) | **Deferred to F3c** — requested host setup UI; current console already shares viewer LAN HTTPS transport, but does not configure it. |
+| Token management | No token-admin panel or route in old UI; local viewer token CLI and shared auth (`auth.rs`, `head.rs`) | **Deferred to F3c** — explicitly out of F3b; login exists, management remains CLI-only. |
+| Theme/language/text size, weak-network mode, responsive drawers, offline demo | `ui.js`, `i18n.js`, `layout.js`, `state.js`, `demo.js`, `index.html`; client-side preferences/demo; low-bandwidth GET `/api/events` | **Exists** — console responsive layout and polling. Viewer-specific preferences, explicit low-bandwidth switch and offline demo are **deferred to F3c**: presentational parity, no new device routes. |

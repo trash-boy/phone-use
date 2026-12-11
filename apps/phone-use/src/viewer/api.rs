@@ -208,11 +208,39 @@ pub(super) async fn list_apps(ctx: &Ctx, system: bool) -> Result<Vec<(String, St
     })
 }
 
+// Console panel reads carry the attached device even when the daemon selection changes.
+async fn panel_data(
+    ctx: &Ctx,
+    req: Request,
+    device: Option<&str>,
+    background: bool,
+) -> Result<Option<protocol::Data>, String> {
+    answer_data(
+        protocol::exchange_on(
+            &ctx.socket,
+            &req,
+            Some(Duration::from_secs(60)),
+            device,
+            None,
+            background.then_some(protocol::BACKGROUND),
+        )
+        .await
+        .map_err(|e| e.source),
+    )
+}
+
+async fn panel_apps(ctx: &Ctx, system: bool, device: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    Ok(match panel_data(ctx, Request::ListApps { include_system: system }, device, false).await? {
+        Some(protocol::Data::Apps { apps }) => apps.into_iter().map(|a| (a.name, a.bundle_id)).collect(),
+        _ => Vec::new(),
+    })
+}
+
 /// `{ apps: [{ name, bundle_id }] }`: the user's apps, and with `system` the system's too
-pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
-    let mut all = list_apps(ctx, false).await?;
+pub(super) async fn apps(ctx: &Ctx, system: bool, device: Option<&str>) -> Result<Value, String> {
+    let mut all = panel_apps(ctx, false, device).await?;
     if system {
-        all.extend(list_apps(ctx, true).await?);
+        all.extend(panel_apps(ctx, true, device).await?);
     }
     let mut seen = std::collections::HashSet::new();
     all.retain(|(_, b)| seen.insert(b.clone()));
@@ -221,9 +249,14 @@ pub(super) async fn apps(ctx: &Ctx, system: bool) -> Result<Value, String> {
 
 /// `{ elements: [{ type, label, x, y, width, height }] }`, `x`/`y` the top-left corner in points
 /// `keep_locked`: a read-only visitor, for whom a locked phone isn't unlocked
-pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Result<Value, String> {
+pub(super) async fn elements(
+    ctx: &Ctx,
+    filter: &str,
+    keep_locked: bool,
+    device: Option<&str>,
+) -> Result<Value, String> {
     let req = Request::ListElements { filter: filter.to_owned(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
-    Ok(serde_json::to_value(element_list(data_of(&ctx.socket, req).await?)).expect("element list is JSON"))
+    Ok(serde_json::to_value(element_list(panel_data(ctx, req, device, false).await?)).expect("element list is JSON"))
 }
 
 /// A system alert on the phone (a permission prompt and the like): `{ alert: null }` or
@@ -233,15 +266,15 @@ pub(super) async fn elements(ctx: &Ctx, filter: &str, keep_locked: bool) -> Resu
 /// while WDA's screenshot had it. The page asks while it shows that video and puts the alert next to the picture.
 /// `AlertCheck` is two quick WDA calls (the foreground app; the alert's text only when SpringBoard is in front); the
 /// element tree is only read when there is an alert
-pub(super) async fn alert(ctx: &Ctx, keep_locked: bool) -> Result<Value, String> {
-    let text = match polled(&ctx.socket, Request::AlertCheck).await? {
+pub(super) async fn alert(ctx: &Ctx, keep_locked: bool, device: Option<&str>) -> Result<Value, String> {
+    let text = match panel_data(ctx, Request::AlertCheck, device, true).await? {
         Some(protocol::Data::Alert { text: Some(text) }) => text,
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => return Ok(json!({"alert": null})),
     };
     let req = Request::ListElements { filter: String::new(), limit: ELEMENT_LIMIT, max_age_ms: 0, keep_locked };
     // without its buttons the page still says there is an alert
-    let els = data_of(&ctx.socket, req).await.map(element_list).unwrap_or_default();
+    let els = panel_data(ctx, req, device, false).await.map(element_list).unwrap_or_default();
     let (frame, buttons) = alert_parts(&els.elements);
     Ok(json!({"alert": {"text": text, "frame": frame, "buttons": buttons}}))
 }

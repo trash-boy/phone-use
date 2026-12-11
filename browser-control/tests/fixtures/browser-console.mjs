@@ -105,11 +105,30 @@ function recordTask() {
 }
 const fetchImpl = async (url, options = {}) => {
   const body = options.body ? JSON.parse(options.body) : null;
-  fixture.calls.push({ url, method: options.method, body });
+  fixture.calls.push({ url, method: options.method, body, headers: options.headers });
   const reply = (data) =>
     new Response(JSON.stringify(data), {
       headers: { "Content-Type": "application/json" },
     });
+  if (url.startsWith('/api/updates')) {
+    if (options.method === 'POST') fixture.updateChecks = (fixture.updateChecks || 0) + 1;
+    return reply({publisher:'fixture', running_version:'0.5.0', installed_version:'0.5.0', daemon_version:'0.5.0',
+      availability:'available', available_version:'0.5.1', upgrade_command:'phone-use update', release_url:'https://example.com/release', checking:false});
+  }
+  if (url === '/api/alert') return reply(fixture.alertReply ?? {alert:{text:'Fixture permission prompt', buttons:[
+    {label:'允许',x:25,y:60,width:50},{label:'不允许',x:25,y:80,width:50}]}});
+  const appData = {apps:[{name:'Fixture App',bundle_id:'test.fixture'}, ...(body?.args?.include_system || url.includes('system=1') ? [{name:'Settings',bundle_id:'com.apple.Preferences'}] : [])]};
+  const elementData = {elements:[{type:'Button',label:'Save',x:1,y:2,width:20,height:10},{type:'Text',label:'Save',x:1,y:20,width:20,height:10}]};
+  if (url.startsWith('/api/apps')) return reply(appData);
+  if (url.startsWith('/api/elements')) return reply(elementData);
+  if (url.endsWith('/command') && fixture.state.localAttached && !fixture.commandReply) {
+    const data = body.tool === 'phone_list_apps' ? appData : body.tool === 'phone_list_elements' ? elementData : {};
+    if (fixture.holdNextCommand) {
+      fixture.holdNextCommand = false; fixture.heldCommand = url;
+      return new Promise(resolve => (releaseCommand = () => resolve(reply({kind:'text',text:'fixture',data}))));
+    }
+    return reply({kind:'text',text:'fixture',data});
+  }
   if (url.endsWith("/api/config")) return reply(fixture.ai);
   if (url.endsWith("/api/sessions") && (options.method ?? "GET") === "GET") {
     fixture.tokens = [...(fixture.tokens || []), options.headers?.Authorization];
@@ -250,7 +269,7 @@ const fetchImpl = async (url, options = {}) => {
 // The embedded workbench opens an existing session, without WebUSB registration.
 // Its very first snapshot must include the immutable local-attachment metadata.
 if (window.__PHONE_USE_CONSOLE__ && location.pathname === '/console/session/fixture-local') {
-  Object.assign(fixture.state, { id: 'fixture-local', platform: 'ios', localAttached: true });
+  Object.assign(fixture.state, { id: 'fixture-local', platform: 'ios', localAttached: true, canOperate: window.fixtureRole !== 'view', canApprove: window.fixtureRole === 'owner' });
 }
 mount({
   sdk,
