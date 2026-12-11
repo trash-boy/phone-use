@@ -52,7 +52,7 @@ fake shell 覆盖：native 端点/速度换算、10s 上限、过低速度、lon
 
 - `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked --no-fail-fast -p ictl-hdc -p ictl-daemon -p ictl-execution-core`：HDC 两侧各 57 项、core 两侧各 34 项通过；daemon 两侧各 264 项通过、8 项受当前沙箱 socket 限制。无过滤/忽略，doc tests 全通过（0 项）。
 - 本轮沙箱外完整复验请求仍返回 `Rejected("approval request failed")`。用户提供 Claude 沙箱外的上一版 workspace、开关开启的 HDC/daemon/core、Node 321/321、viewer/Python 和 clippy 全通过证据；这解释旧版 8 个 socket 失败，不能冒充本轮新增代码的外部复验结果。
-- 8 项受限项：`foreign::tests::{discovery_selection_and_dispatch_use_the_local_server, stalled_discovery_is_bounded_and_missing_server_is_quiet}`，`supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`，`tests::{a_resign_for_another_device_is_refused_before_signing, an_opened_task_holds_the_phone_until_its_lease_goes, no_task_opens_while_an_update_is_prepared, pin_current_keeps_its_device_over_the_socket}`，`watch::tests::unix_mock::usbmuxd_watcher_wakes_daemon_reconnects_after_drop_and_aborts_cleanly`。
+- 8 项受限项：`platform::tests::{discovery_selection_and_dispatch_use_the_local_server, stalled_discovery_is_bounded_and_missing_server_is_quiet}`，`supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`，`tests::{a_resign_for_another_device_is_refused_before_signing, an_opened_task_holds_the_phone_until_its_lease_goes, no_task_opens_while_an_update_is_prepared, pin_current_keeps_its_device_over_the_socket}`，`watch::tests::unix_mock::usbmuxd_watcher_wakes_daemon_reconnects_after_drop_and_aborts_cleanly`。
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo check --locked --target wasm32-unknown-unknown -p ictl-web`；修改 crate 的 `cargo fmt --check`；`git diff --check` 均通过，vendor 无修改。
 
 ## §12 B 面登记及剩余项

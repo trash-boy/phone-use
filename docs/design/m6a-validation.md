@@ -67,7 +67,7 @@ cargo test --workspace --no-fail-fast
 
 `cargo fmt` / `--check` 使用 `cargo metadata --no-deps` 列出的每个 workspace member，通过重复 `--package` 参数执行，未使用覆盖 vendor 的全目录格式化。
 
-gateway 的 15 个精确 `--skip` 名称来自完整运行的失败记录，仅过滤 `model::cc_tests` 的 8 个 Unix bridge 监听用例与 `model::ocr_tests` 的 7 个临时服务监听用例；两模块其余测试照跑。daemon 精确过滤：`foreign::tests::{discovery_selection_and_dispatch_use_the_local_server, stalled_discovery_is_bounded_and_missing_server_is_quiet}`、`supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`、`tests::{a_resign_for_another_device_is_refused_before_signing, an_opened_task_holds_the_phone_until_its_lease_goes, no_task_opens_while_an_update_is_prepared, pin_current_keeps_its_device_over_the_socket}`、`watch::tests::unix_mock`。完整运行仍保留这些用例并如实失败；以上过滤结果不替代沙箱外全量回归。
+gateway 的 15 个精确 `--skip` 名称来自完整运行的失败记录，仅过滤 `model::cc_tests` 的 8 个 Unix bridge 监听用例与 `model::ocr_tests` 的 7 个临时服务监听用例；两模块其余测试照跑。daemon 精确过滤：`platform::tests::{discovery_selection_and_dispatch_use_the_local_server, stalled_discovery_is_bounded_and_missing_server_is_quiet}`、`supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`、`tests::{a_resign_for_another_device_is_refused_before_signing, an_opened_task_holds_the_phone_until_its_lease_goes, no_task_opens_while_an_update_is_prepared, pin_current_keeps_its_device_over_the_socket}`、`watch::tests::unix_mock`。完整运行仍保留这些用例并如实失败；以上过滤结果不替代沙箱外全量回归。
 
 最终 daemon 回归曾触发 `fake_shell_routes_actions_and_preserves_tasks_leases_and_selection` 栈溢出；将入口和新增 scope discovery 的大 future 装箱后，该用例单独复验及 267 项 daemon 回归均在默认测试栈通过，没有提高 `RUST_MIN_STACK` 掩盖问题。
 

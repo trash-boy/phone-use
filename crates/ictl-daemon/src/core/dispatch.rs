@@ -1,6 +1,7 @@
 //! 一个请求怎么走：分流（[`Lane`]）、准入（取消、过期、设备、任务范围）、拿锁，然后执行
 
 use super::*;
+use crate::platform::{Platform, capability_of};
 
 impl Daemon {
     // ------------------------------------------------------------------ 请求处理
@@ -108,7 +109,7 @@ impl Daemon {
                 if matches!(&req,Request::TaskControl{action,..} if action=="reconcile") {
                     g.dev.ios_core.reconcile_input();
                     if let Some(actor) =
-                        g.foreign_selected.as_ref().and_then(|id| g.foreign.get(id)).and_then(|d| d.actor.clone())
+                        g.non_ios_selected().and_then(|d| g.peers.get(&d.id)).and_then(|d| d.actor.clone())
                     {
                         let reset = actor.reconcile_input().await;
                         if matches!(reset, Response::Error { .. }) {
@@ -183,31 +184,15 @@ impl Daemon {
         };
         let changes = acts_control(&req);
         let cleanup = matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. });
-        if changes && !cleanup && lease.is_none() {
-            let control = self.tasks.fence.snapshot();
-            use ictl_execution_core::control::ControlPhase;
-            let message = match control.phase {
-                ControlPhase::Reobserving => ictl_l10n::tr!(
-                    "设备刚重新连接或控制权变化，先截图或读元素再操作；输入未发出",
-                    "Device reconnected or control changed; take a screenshot or read elements first; input not sent"
-                )
-                .to_owned(),
-                ControlPhase::NeedsReconciliation => {
-                    let generation = control.generation;
-                    ictl_l10n::trf!(
-                        "上次输入或触点释放状态未知；确认执行已停止、触点已释放后运行 phone-use reconcile --generation {generation} --executor-stopped --contact-released，再截图或读元素；本次输入未发出",
-                        "Previous input or contact release is unknown; confirm the executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe; this input was not sent"
-                    )
-                }
-                _ => ictl_l10n::tr!(
-                    "当前控制权不允许操作；输入未发出",
-                    "Current control ownership blocks input; input not sent"
-                )
-                .to_owned(),
-            };
-            return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        let selecting = matches!(req, Request::SelectDevice { .. });
+        let switching = selecting && (self.selection_ready() || (lease.is_some() && !self.tasks.fence.contact_held()));
+        if changes && !cleanup && lease.is_none() && !switching {
+            return self.control_refusal().response();
         }
-        let flight = if cleanup && self.tasks.fence.contact_held() {
+        // Selection changes host state, never sends input or owns an executor receipt.
+        let flight = if selecting {
+            None
+        } else if cleanup && self.tasks.fence.contact_held() {
             self.tasks.fence.cleanup_contact().ok()
         } else {
             lease.as_ref().and_then(|lease| {
@@ -220,7 +205,7 @@ impl Daemon {
                     .ok()
             })
         };
-        if changes && flight.is_none() && !cleanup {
+        if changes && flight.is_none() && !cleanup && !switching {
             return Response::error("Control fence or active contact blocks input")
                 .with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
@@ -230,7 +215,7 @@ impl Daemon {
             InputScope::read_only()
         };
         let check = req.clone();
-        let (resp, flight) = crate::foreign::track_flight(
+        let (resp, flight) = crate::platform::track_flight(
             flight,
             input_scope.run(Box::pin(self.handle_admitted(req, queued_at, ctx, &admission, gated.unknown_approved))),
         )
@@ -263,6 +248,40 @@ impl Daemon {
             observation.observed();
         }
         resp
+    }
+
+    /// Selection may leave a dead backend without borrowing an input grant.
+    pub(crate) fn selection_ready(&self) -> bool {
+        use ictl_execution_core::control::ControlPhase;
+        let control = self.tasks.fence.snapshot();
+        matches!(control.phase, ControlPhase::ActorOwned | ControlPhase::Reobserving)
+            && control.in_flight == 0
+            && !self.tasks.fence.contact_held()
+    }
+
+    pub(crate) fn control_refusal(&self) -> crate::error::Error {
+        let control = self.tasks.fence.snapshot();
+        use ictl_execution_core::control::ControlPhase;
+        let message = match control.phase {
+            ControlPhase::Reobserving => ictl_l10n::tr!(
+                "设备刚重新连接或控制权变化，先截图或读元素再操作；输入未发出",
+                "Device reconnected or control changed; take a screenshot or read elements first; input not sent"
+            )
+            .to_owned(),
+            ControlPhase::NeedsReconciliation => {
+                let generation = control.generation;
+                ictl_l10n::trf!(
+                    "上次输入或触点释放状态未知；确认执行已停止、触点已释放后运行 phone-use reconcile --generation {generation} --executor-stopped --contact-released，再截图或读元素；本次输入未发出",
+                    "Previous input or contact release is unknown; confirm the executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe; this input was not sent"
+                )
+            }
+            _ => ictl_l10n::tr!(
+                "当前控制权不允许操作；输入未发出",
+                "Current control ownership blocks input; input not sent"
+            )
+            .to_owned(),
+        };
+        crate::error::Error::preflight(message)
     }
 
     /// A request's lock, once the tasks still let it through ([`crate::tasks::Tasks::still`]): it may have queued
@@ -352,8 +371,7 @@ impl Daemon {
                 "Can't tell which app is in front ({why}); this task is limited to some apps, so nothing was done. Take a screenshot and try again shortly"
             ))
         };
-        if let Some(actor) = g.foreign_selected.as_ref().and_then(|id| g.foreign.get(id)).and_then(|d| d.actor.clone())
-        {
+        if let Some(actor) = g.non_ios_selected().and_then(|d| g.peers.get(&d.id)).and_then(|d| d.actor.clone()) {
             let pass = self
                 .gate
                 .admit(None)
@@ -454,14 +472,19 @@ impl Daemon {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
-            if g.foreign_selected.is_some() || matches!(&req, Request::SetupStep { udid, .. } if udid.contains(':')) {
+            let target = match &req {
+                Request::SetupStep { udid, .. } => Some(udid.as_str()),
+                _ => None,
+            };
+            let platform = g.request_platform(target);
+            if let Some(capability) = capability_of(&req).filter(|c| !platform.supports(*c)) {
                 if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
                 if let Err(e) = self.gate.check_open() {
                     return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                return crate::foreign::iphone_only();
+                return crate::platform::unsupported_on(platform, capability).response();
             }
         }
         match lane(&req) {
@@ -527,8 +550,8 @@ impl Daemon {
                         if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                             return r;
                         }
-                        if g.foreign_selected.is_some() {
-                            return crate::foreign::iphone_only();
+                        if let Err(e) = g.require_request(&req) {
+                            return e.response();
                         }
                         let Some(device) = g.device.clone() else {
                             return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -590,8 +613,8 @@ impl Daemon {
                     if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                         return r;
                     }
-                    if g.foreign_selected.is_some() {
-                        return crate::foreign::iphone_only();
+                    if let Err(e) = g.require_request(&req) {
+                        return e.response();
                     }
                     let Some(device) = g.device.clone() else {
                         return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -616,7 +639,7 @@ impl Daemon {
                         Ok(g) => g,
                         Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
                     };
-                    if g.foreign_selected.is_some() {
+                    if g.non_ios_selected().is_some() {
                         if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                         }
@@ -625,7 +648,7 @@ impl Daemon {
                         }
                         let mut text = self.list_devices_text(&g);
                         if !g.adb_available {
-                            text.push_str(&format!("\n{}", crate::foreign::adb_hint()));
+                            text.push_str(&format!("\n{}", crate::platform::adb_hint()));
                         }
                         return Response::text(text);
                     }
@@ -667,8 +690,8 @@ impl Daemon {
                 if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                if g.foreign_selected.is_some() {
-                    return crate::foreign::iphone_only();
+                if let Err(e) = g.require_request(&req) {
+                    return e.response();
                 }
                 let Some(device) = g.device.clone() else {
                     return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"));
@@ -734,7 +757,7 @@ impl Daemon {
             return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         // A platform can have changed since the early argument check. iOS still rejects Android-only buttons.
-        if g.foreign_selected.is_none()
+        if g.is_ios_selected()
             && let Err(e) = check_request(&req)
         {
             return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
@@ -815,17 +838,20 @@ impl Daemon {
                 g.dev.ios_settled_frame = None;
             }
             // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = if super::ios::selected(&req) && g.foreign_selected.is_none() {
-                Box::pin(self.dispatch_ios_core(
-                    g,
-                    &req,
-                    admission,
-                    super::ios::DispatchOptions { unknown_approved, view, watched: ctx.watched },
-                    &mut may_continue,
-                ))
-                .await
-            } else {
-                Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await
+            let r = match g.selected_platform() {
+                Platform::Ios if super::ios::selected(&req) => {
+                    Box::pin(self.dispatch_ios_core(
+                        g,
+                        &req,
+                        admission,
+                        super::ios::DispatchOptions { unknown_approved, view, watched: ctx.watched },
+                        &mut may_continue,
+                    ))
+                    .await
+                }
+                Platform::Ios | Platform::Android | Platform::Harmony => {
+                    Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await
+                }
             };
             if acted {
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
@@ -868,7 +894,7 @@ impl Daemon {
                     | Request::Touch { .. }
                     | Request::TypeText { .. }
             );
-        g.foreign_selected.is_none()
+        g.is_ios_selected()
             && !self.native(g)
             && req.is_device_action()
             && !cleanup
@@ -887,42 +913,45 @@ impl Daemon {
         watched: bool,
         may_continue: &mut dyn FnMut(&Request) -> bool,
     ) -> Response {
-        if !matches!(req, Request::ListDevices)
-            && let Some(id) = &g.foreign_selected
-        {
-            if !crate::foreign::supported(&req) {
-                return crate::foreign::iphone_only();
-            }
-            let Some(device) = g.foreign.get(id) else {
-                return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
-                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
-            };
-            if device.identity.state != "device" {
-                return Response::error(device.identity.hint())
-                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
-            }
-            let Some(actor) = device.actor.clone() else {
-                return Response::error(device.identity.hint())
-                    .with_failure(Delivery::NotSent, FailureStage::Preflight);
-            };
-            let pass = match self.gate.admit(None) {
-                Ok(p) => p,
-                Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
-            };
-            let check = req.clone();
-            let request = actor.handle_leased(req, Some(pass));
-            tokio::pin!(request);
-            let mut ticks = tokio::time::interval(Duration::from_millis(50));
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = ticks.tick() => {
-                        if !may_continue(&check) {
-                            return Response::error(ictl_l10n::tr!("请求已中断，请重新查看屏幕后继续", "Request interrupted; inspect the screen before continuing"))
-                                .with_failure(Delivery::Unknown, FailureStage::Reply);
+        match g.selected_platform() {
+            Platform::Ios => {}
+            Platform::Android | Platform::Harmony if matches!(req, Request::ListDevices) => {}
+            Platform::Android | Platform::Harmony => {
+                if let Err(e) = g.require_request(&req) {
+                    return e.response();
+                }
+                let id = &g.non_ios_selected().expect("peer platform selected").id;
+                let Some(device) = g.peers.get(id) else {
+                    return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                };
+                if device.identity.state != "device" {
+                    return Response::error(device.identity.hint())
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                let Some(actor) = device.actor.clone() else {
+                    return Response::error(device.identity.hint())
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                };
+                let pass = match self.gate.admit(None) {
+                    Ok(p) => p,
+                    Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
+                };
+                let check = req.clone();
+                let request = actor.handle_leased(req, Some(pass));
+                tokio::pin!(request);
+                let mut ticks = tokio::time::interval(Duration::from_millis(50));
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = ticks.tick() => {
+                            if !may_continue(&check) {
+                                return Response::error(ictl_l10n::tr!("请求已中断，请重新查看屏幕后继续", "Request interrupted; inspect the screen before continuing"))
+                                    .with_failure(Delivery::Unknown, FailureStage::Reply);
+                            }
                         }
+                        response = &mut request => return response,
                     }
-                    response = &mut request => return response,
                 }
             }
         }
@@ -942,7 +971,7 @@ impl Daemon {
             Request::Status => {
                 let (mut text, status) = self.status(g).await;
                 if !g.adb_available {
-                    text.push_str(&format!("\n{}", crate::foreign::adb_hint()));
+                    text.push_str(&format!("\n{}", crate::platform::adb_hint()));
                 }
                 data = Some(crate::protocol::Data::Status(status));
                 Ok(text)

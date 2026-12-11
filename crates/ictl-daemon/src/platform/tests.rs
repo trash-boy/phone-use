@@ -1,8 +1,10 @@
 use super::*;
 use crate::core::CallCtx;
+use ictl_protocol::{Delivery, FailureStage, Response};
 use std::sync::Mutex;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
 
 struct FakeAdb {
     server: AdbServer,
@@ -124,8 +126,8 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
         scan(&d, &adb).await;
         {
             let mut g = d.inner.lock().await;
-            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(id) if id == "android:SERIAL"));
-            d.online_foreign(&mut g, "android:SERIAL").await;
+            assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(id) if id == "android:SERIAL"));
+            d.online_peer(&mut g, "android:SERIAL").await;
             d.publish(&g);
         }
         assert!(matches!(call(&d, Request::Screenshot { region: None }).await, Response::Image { .. }));
@@ -136,13 +138,13 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
             Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
             Request::CrashReports { filter: String::new(), name: String::new() }] {
             let r = call(&d, req).await;
-            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("iPhone only")), "{r:?}");
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("is not supported on")), "{r:?}");
         }
         assert_eq!(adb.commands.lock().unwrap().len(), count);
         let snapshot = text(call(&d, Request::Daemon).await);
         let snapshot: crate::Snapshot = serde_json::from_str(&snapshot).unwrap();
         assert_eq!(snapshot.device.unwrap().udid, "android:SERIAL");
-        assert_eq!(snapshot.foreign_devices[0].platform, "Android");
+        assert_eq!(snapshot.peer_devices[0].platform, Platform::Android);
         assert!(snapshot.adb_available);
         assert!(text(call(&d, Request::Doctor).await).contains("Android"));
         assert!(text(call(&d, Request::SelectDevice { device: "Pixel 9".into() }).await).contains("selected"));
@@ -159,7 +161,7 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
         assert_eq!(adb.commands.lock().unwrap().len(), count);
         *adb.list.lock().unwrap() = String::new();
         scan(&d, &adb).await;
-        assert!(d.inner.lock().await.foreign.is_empty());
+        assert!(d.inner.lock().await.peers.is_empty());
         let mut g = d.inner.lock().await;
         assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
         drop(g);
@@ -179,7 +181,7 @@ async fn stalled_discovery_is_bounded_and_missing_server_is_quiet() {
     let (d, dir) = crate::core::tests::test_daemon("android-missing");
     let mut g = d.inner.lock().await;
     d.note_android(&mut g, &server, Err(()));
-    assert!(!g.adb_available && g.foreign.is_empty());
+    assert!(!g.adb_available && g.peers.is_empty());
     assert!(adb_hint().contains("adb start-server"));
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
@@ -251,8 +253,8 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         {
             let mut g = d.inner.lock().await;
             d.note_android(&mut g, &server, Ok(vec![entry("device")]));
-            g.foreign.get_mut("android:SERIAL").unwrap().actor = Some(actor);
-            d.online_foreign(&mut g, "android:SERIAL").await;
+            g.peers.get_mut("android:SERIAL").unwrap().actor = Some(actor);
+            d.online_peer(&mut g, "android:SERIAL").await;
             d.publish(&g);
         }
         assert!(matches!(call(&d, Request::Screenshot { region: None }).await, Response::Image { .. }));
@@ -264,12 +266,12 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
             Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
             Request::CrashReports { filter: String::new(), name: String::new() }] {
             let r = call(&d, req).await;
-            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("iPhone only")), "{r:?}");
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("is not supported on")), "{r:?}");
         }
         assert_eq!(commands.lock().unwrap().len(), count);
         let snapshot: crate::Snapshot = serde_json::from_str(&text(call(&d, Request::Daemon).await)).unwrap();
         assert_eq!(snapshot.device.unwrap().udid, "android:SERIAL");
-        assert_eq!(snapshot.foreign_devices[0].platform, "Android");
+        assert_eq!(snapshot.peer_devices[0].platform, Platform::Android);
         assert!(text(call(&d, Request::Doctor).await).contains("Android"));
         assert!(text(call(&d, Request::SelectDevice { device: "Pixel".into() }).await).contains("selected"));
         d.pin_current("android:SERIAL", &d.selection_token()).await.unwrap();
@@ -310,7 +312,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         {
             let mut g = d.inner.lock().await;
             d.note_android(&mut g, &server, Ok(Vec::new()));
-            assert!(g.foreign.is_empty());
+            assert!(g.peers.is_empty());
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
             d.let_go(&mut g).await;
             d.publish(&g);
@@ -389,11 +391,11 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
             {
                 let mut g = d.inner.lock().await;
                 d.note_android(&mut g, &server, Ok(vec![entry()]));
-                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)));
-                d.online_foreign(&mut g, "android:SERIAL").await;
+                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)));
+                d.online_peer(&mut g, "android:SERIAL").await;
                 g.connected.push(ios());
                 assert!(
-                    matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)),
+                    matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)),
                     "keeps the Android device when iOS appears"
                 );
                 d.note_android(&mut g, &server, Ok(Vec::new()));
@@ -421,8 +423,8 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
                 let mut g = d.inner.lock().await;
                 g.connected.push(ios());
                 d.note_android(&mut g, &server, Ok(vec![entry()]));
-                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Foreign(_)));
-                d.online_foreign(&mut g, "android:SERIAL").await;
+                assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)));
+                d.online_peer(&mut g, "android:SERIAL").await;
                 d.publish(&g);
             }
             assert!(d.select("IOS", &mut None).await.is_err(), "named instance stays pinned to Android");
@@ -434,9 +436,9 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
         .await;
 }
 
-/// The HDC adapter uses exactly the same actor, selection, leases and iPhone-only guard as Android.
+/// The HDC adapter uses exactly the same actor, selection, leases and capability guard as Android.
 #[tokio::test]
-async fn harmony_routes_through_foreign_actor_and_reports_authorization_without_waiting() {
+async fn harmony_routes_through_peer_actor_and_reports_authorization_without_waiting() {
     tokio::task::LocalSet::new().run_until(async {
         use ictl_hdc::{HdcDevice, HdcKeypair, Transport, native::NativeHost, proto::*};
         struct FakeUsb(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
@@ -478,8 +480,8 @@ async fn harmony_routes_through_foreign_actor_and_reports_authorization_without_
         let (d, dir) = crate::core::tests::test_daemon("harmony-routing");
         {
             let mut g = d.inner.lock().await;
-            g.foreign.insert("harmony:MATE".into(), Device {
-                identity: Identity { platform: "HarmonyOS NEXT".into(), id: "harmony:MATE".into(), name: "HUAWEI Mate".into(), model: "Mate".into(), state: "unauthorized".into() },
+            g.peers.insert("harmony:MATE".into(), Device {
+                identity: DeviceRecord { platform: Platform::Harmony, id: "harmony:MATE".into(), name: "HUAWEI Mate".into(), model: "Mate".into(), state: "unauthorized".into() },
                 actor: Some(actor),
             });
         }
@@ -490,12 +492,14 @@ async fn harmony_routes_through_foreign_actor_and_reports_authorization_without_
         assert!(matches!(error, Response::Error { message, .. } if message.contains("允许 USB 调试")));
         {
             let mut g = d.inner.lock().await;
-            g.foreign.get_mut("harmony:MATE").unwrap().identity.state = "device".into();
-            d.online_foreign(&mut g, "harmony:MATE").await;
+            g.peers.get_mut("harmony:MATE").unwrap().identity.state = "device".into();
+            d.online_peer(&mut g, "harmony:MATE").await;
             d.publish(&g);
         }
+        // This routing fixture supplies a fresh observation after authorization.
+        assert!(d.tasks.fence.observation().observed());
         assert!(text(call(&d, Request::PressButton { button: "home".into() }).await).contains("home"));
-        assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains("iPhone only")));
+        assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains("is not supported on")));
         call(&d, Request::SelectDevice { device: "HUAWEI Mate".into() }).await;
         assert_eq!(d.controlled_udid().as_deref(), Some("harmony:MATE"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -515,8 +519,8 @@ async fn harmony_discovery_keeps_pending_actor_across_reset_and_keeps_refusal_fi
         }
     }
     let (d, dir) = crate::core::tests::test_daemon("harmony-discovery");
-    let identity = Identity {
-        platform: "HarmonyOS NEXT".into(),
+    let identity = DeviceRecord {
+        platform: Platform::Harmony,
         id: "harmony:MATE".into(),
         name: "Mate".into(),
         model: "Mate".into(),
@@ -527,18 +531,18 @@ async fn harmony_discovery_keeps_pending_actor_across_reset_and_keeps_refusal_fi
     actor.1 = Some(rx);
     let original = actor.clone();
     let mut g = d.inner.lock().await;
-    g.foreign.insert(identity.id.clone(), Device { identity, actor: Some(actor) });
+    g.peers.insert(identity.id.clone(), Device { identity, actor: Some(actor) });
     d.note_harmony(&mut g, Vec::new());
-    assert!(g.foreign["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
+    assert!(g.peers["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
     status.send_modify(|i| {
         i.name = "HUAWEI Mate".into();
         i.state = "拒绝 USB 调试 E000003".into();
     });
     d.note_harmony(&mut g, vec![ictl_hdc::native::DeviceInfo { serial: "MATE".into(), product: "localhost".into() }]);
-    assert_eq!(g.foreign["harmony:MATE"].identity.name, "HUAWEI Mate");
-    assert!(g.foreign["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
+    assert_eq!(g.peers["harmony:MATE"].identity.name, "HUAWEI Mate");
+    assert!(g.peers["harmony:MATE"].actor.as_ref().unwrap().0.same_channel(&original.0));
     d.note_harmony(&mut g, Vec::new());
-    assert!(!g.foreign.contains_key("harmony:MATE"));
+    assert!(!g.peers.contains_key("harmony:MATE"));
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -554,8 +558,8 @@ async fn harmony_discovery_does_not_claim_another_instances_usb_interface() {
     };
     let mut g = d.inner.lock().await;
     d.note_harmony(&mut g, vec![ictl_hdc::native::DeviceInfo { serial: "OTHER".into(), product: "Mate".into() }]);
-    assert!(g.foreign["harmony:OTHER"].actor.is_none());
-    assert!(g.foreign["harmony:OTHER"].identity.hint().contains("实例"));
+    assert!(g.peers["harmony:OTHER"].actor.is_none());
+    assert!(g.peers["harmony:OTHER"].identity.hint().contains("实例"));
     drop(g);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -647,7 +651,7 @@ async fn fake_adb_frame_parser_rejects_noise_without_tcp() {
 }
 
 #[tokio::test]
-async fn p0a_cancelled_foreign_waiter_keeps_flight_until_executor_stops() {
+async fn p0a_cancelled_peer_waiter_keeps_flight_until_executor_stops() {
     tokio::task::LocalSet::new()
         .run_until(async {
             struct Slow {
@@ -671,16 +675,16 @@ async fn p0a_cancelled_foreign_waiter_keeps_flight_until_executor_stops() {
             let end = Arc::new(tokio::sync::Notify::new());
             let (a, b) = (began.clone(), end.clone());
             let actor = Actor::spawn(move || Slow { began: a, end: b }).unwrap();
-            let (d, dir) = crate::core::tests::test_daemon("foreign-flight");
+            let (d, dir) = crate::core::tests::test_daemon("peers-flight");
             {
                 let mut g = d.inner.lock().await;
                 let id = "android:TEST";
-                g.foreign_selected = Some(id.into());
-                g.foreign.insert(
+                g.selected = Some(DeviceRef { platform: Platform::Android, id: id.into() });
+                g.peers.insert(
                     id.into(),
                     Device {
-                        identity: Identity {
-                            platform: "Android".into(),
+                        identity: DeviceRecord {
+                            platform: Platform::Android,
                             id: id.into(),
                             name: "Test".into(),
                             model: "Test".into(),
@@ -715,4 +719,245 @@ async fn p0a_cancelled_foreign_waiter_keeps_flight_until_executor_stops() {
             std::fs::remove_dir_all(dir).unwrap();
         })
         .await;
+}
+
+#[test]
+fn capabilities_preserve_actor_request_support_for_every_variant() {
+    use ictl_protocol::{ElementSelector, ScrollCollect, SetupStepKind, TouchPhase};
+    let requests = [
+        Request::Status,
+        Request::ScreenStream,
+        Request::MjpegStream,
+        Request::Screenshot { region: None },
+        Request::Observe { limit: 1, snapshot_timeout_ms: 100 },
+        Request::ListElements { filter: String::new(), limit: 1, max_age_ms: 0, keep_locked: false },
+        Request::ScrollCollect(ScrollCollect {
+            down: true,
+            max_scrolls: 1,
+            filter: String::new(),
+            until: String::new(),
+            limit: 1,
+            x: None,
+        }),
+        Request::Tap { x: 1., y: 1., count: 1 },
+        Request::TapSequence { points: vec![(1., 1.)] },
+        Request::TapElement {
+            text: "a".into(),
+            index: 0,
+            max_age_ms: 0,
+            scroll: None,
+            selector: ElementSelector::default(),
+        },
+        Request::LongPress { x: 1., y: 1., seconds: 1. },
+        Request::Swipe { from: (1., 1.), to: (2., 2.), seconds: 1., hold: 0. },
+        Request::TypeText { text: "a".into(), submit: false },
+        Request::ReplaceText { text: "a".into(), submit: false },
+        Request::PressButton { button: "home".into() },
+        Request::Touch { phase: TouchPhase::Prepare, x: 1., y: 1. },
+        Request::ListApps { include_system: false },
+        Request::LaunchApp { app: "com.example".into() },
+        Request::TerminateApp { app: "com.example".into() },
+        Request::OpenUrl { url: "https://example.com".into() },
+        Request::Settle { max_ms: 100, automatic: false, scope: None },
+        Request::AlertCheck,
+        Request::WaitFor { text: "a".into(), timeout_ms: 100, selector: ElementSelector::default() },
+        Request::WaitForDisappearance { text: "a".into(), timeout_ms: 100, selector: ElementSelector::default() },
+        Request::Daemon,
+        Request::Doctor,
+        Request::Resign { force: false },
+        Request::UnlockReset,
+        Request::UnlockResetDevice { udid: None },
+        Request::SetupStep { udid: "id".into(), step: SetupStepKind::PairStatus },
+        Request::PinCurrent { udid: "id".into(), expect_token: "token".into() },
+        Request::WdaForward { udid: "id".into() },
+        Request::ListDevices,
+        Request::SelectDevice { device: "auto".into() },
+        Request::AppLogs { process: String::new(), grep: String::new(), since_secs: 1, limit: 1, errors_only: false },
+        Request::CrashReports { filter: String::new(), name: String::new() },
+        Request::InstallApp { path: "app.ipa".into() },
+        Request::UninstallApp { app: "com.example".into() },
+        Request::WebTargets,
+        Request::WebEval { target: String::new(), expression: "1".into(), timeout_ms: 100 },
+        Request::TaskOpen { title: "task".into(), owner: String::new(), apps: vec![] },
+        Request::TaskEvents { id: "id".into() },
+        Request::TaskList,
+        Request::TaskControl {
+            id: "id".into(),
+            action: "pause".into(),
+            step: None,
+            approve: false,
+            by: None,
+            for_pid: None,
+        },
+        Request::TaskAgent,
+        Request::TaskCheck,
+        Request::TaskStep { tool: "iphone_status".into(), args: serde_json::Value::Null },
+        Request::TaskStepDone { step: 1, ok: true, ms: 0, text: String::new() },
+        Request::TaskConfirm { action: "action".into(), detail: String::new() },
+        Request::TaskNote { text: String::new() },
+        Request::TaskFinish { ok: true, summary: String::new() },
+    ];
+    for req in requests {
+        let capability = capability_of(&req);
+        for platform in [Platform::Android, Platform::Harmony] {
+            assert_eq!(
+                capability.is_some_and(|c| platform.supports(c)),
+                legacy_actor_supported(&req),
+                "{platform}: {req:?}"
+            );
+        }
+        assert!(capability.is_none_or(|c| Platform::Ios.supports(c)), "{req:?}");
+    }
+}
+
+#[tokio::test]
+async fn selection_helpers_keep_the_legacy_ios_truth_table() {
+    let (d, dir) = crate::core::tests::test_daemon("selection-helpers");
+    let mut g = d.inner.lock().await;
+    for has_device in [false, true] {
+        g.device = has_device
+            .then(|| ictl_device::Device::from_usb(&ictl_device::UsbDevice { udid: "ios-id".into(), device_id: 1 }));
+        for selected in [None, Some(Platform::Ios), Some(Platform::Android), Some(Platform::Harmony)] {
+            g.selected = selected.map(|platform| DeviceRef { platform, id: "selected-id".into() });
+            let ios_path = matches!(selected, None | Some(Platform::Ios));
+            assert_eq!(g.is_ios_selected(), ios_path);
+            assert_eq!(g.non_ios_selected().is_none(), ios_path);
+            assert_eq!(g.selected_platform(), selected.unwrap_or(Platform::Ios));
+            for (id, target) in [
+                ("ios-id", Platform::Ios),
+                ("android:SERIAL", Platform::Android),
+                ("harmony:MATE", Platform::Harmony),
+                ("other:ID", Platform::Android),
+            ] {
+                assert_eq!(g.request_platform(Some(id)), if ios_path { target } else { selected.unwrap() });
+            }
+            assert_eq!(
+                g.current_id(),
+                if has_device {
+                    Some("ios-id")
+                } else if ios_path {
+                    None
+                } else {
+                    Some("selected-id")
+                }
+            );
+        }
+    }
+    drop(g);
+    drop(d);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn unsupported_requests_have_uniform_localized_preflight_errors_on_both_peers() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (d, dir) = crate::core::tests::test_daemon("capability-errors");
+            for (platform, id) in [(Platform::Android, "android:SERIAL"), (Platform::Harmony, "harmony:MATE")] {
+                {
+                    let mut g = d.inner.lock().await;
+                    g.selected = Some(DeviceRef { platform, id: id.into() });
+                    d.publish(&g);
+                }
+                for (req, capability) in [
+                    (Request::UnlockReset, Capability::Unlock),
+                    (Request::Resign { force: true }, Capability::Signing),
+                    (Request::InstallApp { path: "/tmp/app.ipa".into() }, Capability::InstallApp),
+                    (Request::UninstallApp { app: "com.example".into() }, Capability::UninstallApp),
+                    (Request::WebTargets, Capability::WebInspector),
+                    (
+                        Request::AppLogs {
+                            process: String::new(),
+                            grep: String::new(),
+                            since_secs: 1,
+                            limit: 1,
+                            errors_only: false,
+                        },
+                        Capability::AppLogs,
+                    ),
+                    (Request::CrashReports { filter: String::new(), name: String::new() }, Capability::CrashReports),
+                    (
+                        Request::SetupStep { udid: id.into(), step: ictl_protocol::SetupStepKind::PairStatus },
+                        Capability::Setup,
+                    ),
+                    (Request::Touch { phase: ictl_protocol::TouchPhase::Prepare, x: 0., y: 0. }, Capability::Touch),
+                ] {
+                    for lang in [ictl_l10n::Lang::En, ictl_l10n::Lang::Zh] {
+                        let response =
+                            ictl_l10n::scope(lang, d.handle(req.clone(), Instant::now(), CallCtx::default())).await;
+                        let expected =
+                            ictl_l10n::scope(lang, async { unsupported_on(platform, capability).response() }).await;
+                        assert_eq!(
+                            serde_json::to_value(&response).unwrap(),
+                            serde_json::to_value(expected).unwrap(),
+                            "{req:?}"
+                        );
+                        if capability == Capability::Unlock {
+                            let expected = match lang {
+                                ictl_l10n::Lang::En => format!("Unlock is not supported on {platform}"),
+                                ictl_l10n::Lang::Zh => format!("{platform} 设备不支持：解锁"),
+                            };
+                            assert!(matches!(&response, Response::Error { message, .. } if message == &expected));
+                        }
+                        assert_eq!(response.delivery(&req), Delivery::NotSent);
+                        assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+                    }
+                }
+            }
+            drop(d);
+            let _ = std::fs::remove_dir_all(dir);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn registry_serialization_keeps_legacy_platform_strings_and_snapshot_key() {
+    let (d, dir) = crate::core::tests::test_daemon("registry-wire");
+    for (platform, label) in
+        [(Platform::Ios, "iOS"), (Platform::Android, "Android"), (Platform::Harmony, "HarmonyOS NEXT")]
+    {
+        let expected = format!(r#"{{"platform":"{label}","id":"id","name":"name","model":"model","state":"device"}}"#);
+        let record: DeviceRecord = serde_json::from_str(&expected).unwrap();
+        assert_eq!(record.platform, platform);
+        assert_eq!(serde_json::to_string(&record).unwrap(), expected);
+        let mut snapshot: crate::Snapshot = serde_json::from_str(&text(call(&d, Request::Daemon).await)).unwrap();
+        snapshot.peer_devices = vec![record];
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["foreign_devices"][0]["platform"], label);
+        assert!(json.get("peer_devices").is_none());
+        assert_eq!(
+            serde_json::to_string(&serde_json::from_value::<crate::Snapshot>(json).unwrap()).unwrap(),
+            serde_json::to_string(&snapshot).unwrap()
+        );
+    }
+    drop(d);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// The pre-refactor actor whitelist is an independent compatibility oracle.
+fn legacy_actor_supported(req: &Request) -> bool {
+    matches!(
+        req,
+        Request::Status
+            | Request::Screenshot { .. }
+            | Request::ListElements { .. }
+            | Request::Observe { .. }
+            | Request::Tap { .. }
+            | Request::TapSequence { .. }
+            | Request::TapElement { .. }
+            | Request::Swipe { .. }
+            | Request::LongPress { .. }
+            | Request::TypeText { .. }
+            | Request::ReplaceText { .. }
+            | Request::PressButton { .. }
+            | Request::ListApps { .. }
+            | Request::LaunchApp { .. }
+            | Request::TerminateApp { .. }
+            | Request::OpenUrl { .. }
+            | Request::WaitFor { .. }
+            | Request::WaitForDisappearance { .. }
+            | Request::ScrollCollect(..)
+            | Request::Settle { .. }
+            | Request::AlertCheck
+    )
 }

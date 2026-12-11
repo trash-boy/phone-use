@@ -130,7 +130,7 @@ impl Daemon {
                     )
                 );
                 if g.list_errors < LIST_ERRORS_OFFLINE {
-                    if g.foreign.is_empty() && g.foreign_selected.is_none() {
+                    if g.peers.is_empty() && g.is_ios_selected() {
                         self.publish(g);
                         return true;
                     }
@@ -156,8 +156,8 @@ impl Daemon {
                     self.offline_lease(g);
                 }
                 Round::Held => {}
-                Round::Foreign(id) => {
-                    self.online_foreign(g, &id).await;
+                Round::Peer(id) => {
+                    self.online_peer(g, &id).await;
                     self.describe_lease(g);
                 }
                 Round::Device(d) => {
@@ -260,8 +260,9 @@ impl Daemon {
 
     async fn offline(&self, g: &mut Inner) {
         let now = Instant::now();
-        let foreign = g.foreign_selected.take().is_some();
-        if g.device.take().is_some() || foreign {
+        let peer_selected = g.non_ios_selected().is_some();
+        g.selected = None;
+        if g.device.take().is_some() || peer_selected {
             self.log.log(ictl_l10n::log_tr!("手机离线", "Phone offline"));
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             // 名字、型号、iOS 版本是这台的：留着的话状态、提示文字会把它当成还在控制的设备
@@ -278,7 +279,8 @@ impl Daemon {
     }
 
     pub(crate) async fn online(&self, g: &mut Inner, seen: &UsbDevice) {
-        g.foreign_selected = None;
+        g.selected =
+            Some(crate::platform::DeviceRef { platform: crate::platform::Platform::Ios, id: seen.udid.clone() });
         g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
         // 只比 UDID 不够：断开几秒又接上（短于离线判定、落在两轮巡检之间）时 UDID 不变，
         // usbmuxd 却换了编号，旧句柄的每个连接都报 bad device，永远恢复不了

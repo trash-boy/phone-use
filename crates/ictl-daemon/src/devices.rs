@@ -277,7 +277,7 @@ impl Daemon {
             } else {
                 "  "
             };
-            if let Some(d) = g.foreign.get(&i.udid) {
+            if let Some(d) = g.peers.get(&i.udid) {
                 let by = sw.elsewhere.get(&i.udid).map(|e| e.describe()).unwrap_or_default();
                 lines.push(format!("{mark}{} [{}] {} {by}", device_label(i), d.identity.platform, d.identity.hint()));
                 continue;

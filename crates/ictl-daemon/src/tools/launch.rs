@@ -14,7 +14,7 @@ impl Daemon {
     }
 
     pub(crate) async fn resolve_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
-        if g.foreign_selected.is_some() {
+        if g.non_ios_selected().is_some() {
             if ictl_adb::text::loose_package(app) {
                 return Ok(app.to_owned());
             }

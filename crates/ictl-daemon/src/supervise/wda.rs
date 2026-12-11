@@ -181,11 +181,12 @@ impl Daemon {
         g.persisted.wda_bundle = Some(r.bundle.clone());
         g.persisted.team_id = r.team.clone();
         self.refresh_device_profile(g).await;
-        let ours = matches!(g.dev.device_profile, DeviceProfile::Expires(_)) && g.dev.foreign_wda == Some(false);
+        let ours =
+            matches!(g.dev.device_profile, DeviceProfile::Expires(_)) && g.dev.wda_signed_elsewhere == Some(false);
         if !ours {
             (g.persisted.wda_bundle, g.persisted.team_id) = before;
             g.dev.device_profile = DeviceProfile::NotChecked;
-            g.dev.foreign_wda = None;
+            g.dev.wda_signed_elsewhere = None;
             return None;
         }
         g.persisted.save(&self.cfg.state_file());

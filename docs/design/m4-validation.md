@@ -61,8 +61,8 @@ native 搜索测试只执行 find，不把 fake 目标输入当成真实 HID tap
 
 当前环境完整 daemon 测试的以下 8 项因 `Operation not permitted` 失败，均未改成 ignore、未按通过登记。已按要求请求沙箱外重跑，但工具拒绝创建提权进程（`approval request failed`）；**全量测试全通过的验收条件尚未达成，需有权限的环境复跑。**
 
-- `foreign::tests::discovery_selection_and_dispatch_use_the_local_server`
-- `foreign::tests::stalled_discovery_is_bounded_and_missing_server_is_quiet`
+- `platform::tests::discovery_selection_and_dispatch_use_the_local_server`
+- `platform::tests::stalled_discovery_is_bounded_and_missing_server_is_quiet`
 - `supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`
 - `tests::a_resign_for_another_device_is_refused_before_signing`
 - `tests::an_opened_task_holds_the_phone_until_its_lease_goes`

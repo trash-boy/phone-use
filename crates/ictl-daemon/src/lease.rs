@@ -142,6 +142,7 @@ fn path(dir: &Path, udid: &str) -> io::Result<PathBuf> {
         use sha2::Digest;
         let digest = sha2::Sha256::digest(udid.to_ascii_uppercase().as_bytes());
         let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        // Keep foreign-{hash}.lock compatible with leases held by running older instances.
         return Ok(dir.join(format!("foreign-{hash}.lock")));
     }
     if !valid_udid(udid) {
