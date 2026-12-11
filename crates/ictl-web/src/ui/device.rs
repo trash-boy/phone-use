@@ -10,7 +10,7 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
         view! {
             <Show when=move || !value.with(String::is_empty)>
                 <div class="info-row">
-                    <dt>{label}</dt>
+                    <dt>{move || tr(label)}</dt>
                     <dd class:mono=mono>{move || value.get()}</dd>
                 </div>
             </Show>
@@ -19,15 +19,15 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
     view! {
         <section class="device-panel" aria-labelledby="device-heading">
             <header class="panel-header">
-                <h2 id="device-heading">"设备"</h2>
+                <h2 id="device-heading">{move || tr("设备")}</h2>
                 <span class=move || format!("status-pill {}", d.state.with(|s| s.tone()))>
                     <span class="dot" aria-hidden="true" />
                     {move || d.state.with(|s| s.label())}
                 </span>
             </header>
             <dl class="info-list">
-                {row("系统", Signal::derive(move || d.platform.get().map_or("", Platform::label).into()), false)}
-                {row("名称", Signal::derive(move || d.info.with(|i| i.name.clone())), false)}
+                {row(tr("系统"), Signal::derive(move || d.platform.get().map_or("", Platform::label).into()), false)}
+                {row(tr("名称"), Signal::derive(move || d.info.with(|i| i.name.clone())), false)}
                 {row("序列号", Signal::derive(move || d.info.with(|i| i.serial.clone())), true)}
                 {row("会话", Signal::derive(move || d.info.with(|i| i.session_id.clone())), true)}
                 {row("链路", Signal::derive(move || d.info.with(|i| i.transport.clone())), false)}
@@ -37,7 +37,7 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             </dl>
             <Show when=move || !d.occupied()>
                 <div class="field">
-                    <label class="field-label" for="server-url">"服务器地址"</label>
+                    <label class="field-label" for="server-url">{move || tr("服务器地址")}</label>
                     <input
                         id="server-url"
                         type="url"
@@ -53,8 +53,8 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
                 <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
             </Show>
             <Show when=move || !d.viewer_attached() && d.session.with(|s| matches!(s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(), Some("failed" | "needs_human")))>
-                <p class="notice warn" role="status">"WDA 需要人工处理。完成手机上的提示后重试；就绪后请重新观察屏幕。"</p>
-                <button class="button secondary" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>"重试 WDA"</button>
+                <p class="notice warn" role="status">{move || tr("WDA 需要人工处理。完成手机上的提示后重试；就绪后请重新观察屏幕。")}</p>
+                <button class="button secondary" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>{move || tr("重试 WDA")}</button>
             </Show>
             <Show when=move || d.viewer_attached()>
                 <super::local_setup::LocalSetup c />
@@ -66,14 +66,14 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             <div class="button-row">
                 <Show when=move || d.occupied()>
                     <button class="button secondary" on:click=move |_| d.disconnect()>
-                        {move || if d.state.with(LinkState::connecting) { "取消连接" } else { "断开连接" }}
+                        {move || if d.state.with(LinkState::connecting) { tr("取消连接") } else { "断开连接" }}
                     </button>
                 </Show>
-                <button class="button ghost" on:click=move |_| c.logout()>"退出登录"</button>
+                <button class="button ghost" on:click=move |_| c.logout()>{move || tr("退出登录")}</button>
             </div>
             <p class="hint">
                 <Icon name="shield" />
-                "USB 数据只经过此浏览器；关闭或刷新页面会断开设备。"
+                {move || tr("USB 数据只经过此浏览器；关闭或刷新页面会断开设备。")}
             </p>
         </section>
     }

@@ -29,6 +29,32 @@ pub(crate) fn element_rows(data: &Value) -> Vec<Value> {
         .collect()
 }
 
+/// First changelog item, rendered as plain text, bounded even for malformed metadata.
+pub(crate) fn update_excerpt(markdown: &str) -> String {
+    let line = markdown
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with(['#']) && !s.starts_with("---") && !s.starts_with("<!--"))
+        .unwrap_or_default();
+    let line =
+        line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).or_else(|| line.strip_prefix("+ ")).unwrap_or(line);
+    let line = if let Some((number, rest)) = line.split_once(['.', ')']) {
+        if !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()) { rest.trim_start() } else { line }
+    } else {
+        line
+    };
+    let mut text = line.replace("**", "").replace("__", "").replace('`', "");
+    while let Some(start) = text.find('[') {
+        let Some((label, tail)) = text[start + 1..].split_once("](") else { break };
+        let Some(end) = tail.find(')') else { break };
+        let end = start + 1 + label.len() + 2 + end + 1;
+        let label = label.to_owned();
+        let start = if start > 0 && text.as_bytes()[start - 1] == b'!' { start - 1 } else { start };
+        text.replace_range(start..end, &label);
+    }
+    text.chars().take(600).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -50,5 +76,15 @@ mod tests {
         assert_eq!(rows[0]["tapArgs"], json!({"text":"Save","index":0}));
         assert_eq!(rows[1]["tapArgs"], json!({"text":"Save","index":1}));
         assert!(element_rows(&Value::Null).is_empty());
+    }
+    #[test]
+    fn update_notes_are_a_bounded_plain_text_excerpt() {
+        assert_eq!(
+            update_excerpt("# Release\n\n---\n<!-- note -->\n- **Fix** [`input`](https://example.com)"),
+            "Fix input"
+        );
+        assert_eq!(update_excerpt("1. __中文__ `text`"), "中文 text");
+        assert_eq!(update_excerpt("# Only a header"), "");
+        assert_eq!(update_excerpt(&"x".repeat(1000)).len(), 600);
     }
 }

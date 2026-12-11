@@ -107,13 +107,13 @@ pub enum LinkState {
 impl LinkState {
     pub fn label(&self) -> String {
         match self {
-            LinkState::Idle => "未连接设备".into(),
-            LinkState::Releasing => "等待 USB 释放".into(),
-            LinkState::Selecting => "等待 USB 授权".into(),
-            LinkState::Pairing => "正在配对与准备".into(),
+            LinkState::Idle => tr("未连接设备").into(),
+            LinkState::Releasing => tr("等待 USB 释放").into(),
+            LinkState::Selecting => tr("等待 USB 授权").into(),
+            LinkState::Pairing => tr("正在配对与准备").into(),
             LinkState::Setup(label) => (*label).into(),
-            LinkState::Ready => "可以控制".into(),
-            LinkState::Offline => "设备离线".into(),
+            LinkState::Ready => tr("可以控制").into(),
+            LinkState::Offline => tr("设备离线").into(),
             LinkState::Error(reason) => reason.clone(),
         }
     }
@@ -163,11 +163,11 @@ impl Button {
     }
     pub fn label(self) -> &'static str {
         match self {
-            Button::Home => "主屏幕",
+            Button::Home => tr("主屏幕"),
             Button::Back => "返回",
-            Button::Lock => "锁屏",
-            Button::VolumeDown => "音量减",
-            Button::VolumeUp => "音量加",
+            Button::Lock => tr("锁屏"),
+            Button::VolumeDown => tr("音量减"),
+            Button::VolumeUp => tr("音量加"),
         }
     }
     pub fn icon(self) -> &'static str {
@@ -225,6 +225,10 @@ pub struct DeviceSession {
     pub busy: RwSignal<bool>,
     pub input: RwSignal<Interaction>,
     pub input_mode: RwSignal<String>,
+    /// Element bounds in device points, only used by the embedded local screen.
+    pub element_highlight: RwSignal<Value>,
+    pub viewer_zoom: RwSignal<String>,
+    pub viewer_live_revision: RwSignal<u64>,
     pub frame_at: RwSignal<Option<f64>>,
     pub frame_cutoff: RwSignal<f64>,
     pub recovery_review: RwSignal<bool>,
@@ -352,6 +356,13 @@ impl DeviceSession {
             busy,
             input: RwSignal::new(Interaction { stale: true, ..Interaction::default() }),
             input_mode: RwSignal::new("auto".into()),
+            element_highlight: RwSignal::new(Value::Null),
+            viewer_zoom: RwSignal::new(
+                preferences::read("ictl.zoom")
+                    .filter(|v| v == "fit" || v.parse::<f64>().is_ok_and(|z| z.is_finite() && (0.5..=2.0).contains(&z)))
+                    .unwrap_or_else(|| "fit".into()),
+            ),
+            viewer_live_revision: RwSignal::new(0),
             frame_at: RwSignal::new(None),
             frame_cutoff: RwSignal::new(0.0),
             recovery_review: RwSignal::new(false),
@@ -717,7 +728,10 @@ impl DeviceSession {
         self.command("phone_press_button", value!({"button": button.id()})).await
     }
     pub async fn type_text(self, text: String) -> Result<(), String> {
-        self.command("phone_type_text", value!({"text": text, "submit": false})).await
+        self.type_text_submit(text, false).await
+    }
+    pub async fn type_text_submit(self, text: String, submit: bool) -> Result<(), String> {
+        self.command("phone_type_text", value!({"text": text, "submit": submit})).await
     }
     /// Capture a fresh screen into `frame`.
     pub async fn screenshot(self) -> Result<(), String> {
@@ -875,6 +889,13 @@ impl DeviceSession {
         self.invalidate_frame();
         self.stream.set(LOCAL_LIVE.into());
         Ok(())
+    }
+    pub fn reconnect_viewer_live(self) {
+        if self.viewer_attached() && self.live() {
+            self.invalidate_frame();
+            self.element_highlight.set(Value::Null);
+            self.viewer_live_revision.update(|revision| *revision += 1);
+        }
     }
     pub fn stop_live(self) {
         let was_live = self.stream_is_local();

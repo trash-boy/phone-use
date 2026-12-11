@@ -251,7 +251,7 @@ fn LocalLive(
         <canvas
             node_ref=canvas_ref
             class="phone-screen"
-            aria-label="手机实时画面"
+            aria-label=move || tr("手机实时画面")
             tabindex="0"
             aria-describedby="keyboard-ownership"
             on:pointerdown=move |e| { let g = at(&e); begin(e, d, g, loaded.get_untracked()); }
@@ -282,6 +282,7 @@ fn ViewerLive(
     let identity = Memo::new(move |_| d.session.with(|s| (string(s, "id"), string(s, "deviceId"))));
     Effect::new(move |_| {
         let (session, device) = identity.get();
+        d.viewer_live_revision.track();
         let old = disposer.get_value();
         if old.is_function() {
             let _ = apply(&old, &JsValue::UNDEFINED, &[]);
@@ -298,6 +299,7 @@ fn ViewerLive(
             let id = text(&p, "id");
             if display_id.get_value() != id {
                 d.cancel_input("显示几何改变");
+                d.element_highlight.set(Value::Null);
                 display_id.set_value(id);
             }
             let size = match (get(&p, "width").as_f64(), get(&p, "height").as_f64()) {
@@ -350,7 +352,7 @@ fn ViewerLive(
         <canvas
             node_ref=canvas_ref
             class="phone-screen"
-            aria-label="手机实时画面"
+            aria-label=move || tr("手机实时画面")
             tabindex="0"
             aria-describedby="keyboard-ownership"
             on:pointerdown=move |e| { let g = at(&e); begin(e, d, g, loaded.get_untracked()); }
@@ -359,6 +361,28 @@ fn ViewerLive(
             on:pointercancel=move |e| cancel_pointer(&e, d)
             on:lostpointercapture=move |e| cancel_pointer(&e, d)
         />
+    }
+}
+
+/// CSS sizing leaves input in the canvas's measured client rectangle; no transformed coordinates.
+#[component]
+pub(super) fn ZoomControls(c: Console) -> impl IntoView {
+    let d = c.device;
+    let zoom = move |value: String| {
+        d.cancel_input("画面缩放改变");
+        preferences::write("ictl.zoom", &value);
+        d.viewer_zoom.set(value);
+    };
+    view! {
+        <div class="button-row" role="group" aria-label=move || tr("画面缩放")>
+            <label for="viewer-zoom">{move || tr("缩放")}</label>
+            <select id="viewer-zoom" prop:value=move || d.viewer_zoom.get() on:change=move |e| zoom(event_target_value(&e))>
+                <option value="fit">{move || tr("适应")}</option>
+                {[0.5,0.67,0.75,0.9,1.0,1.1,1.25,1.5,1.75,2.0].into_iter().map(|z| view! { <option value=z.to_string()>{format!("{:.0}%",z*100.0)}</option> }).collect_view()}
+            </select>
+            <button class="button secondary small" on:click=move |_| zoom("1".into())>{move || tr("实际大小")}</button>
+            <button class="button secondary small" on:click=move |_| zoom("fit".into())>{move || tr("适应")}</button>
+        </div>
     }
 }
 
@@ -375,6 +399,12 @@ pub(super) fn LiveScreen(
     // Overlay coordinate space: phone points of the shown frame.
     let screen_size = RwSignal::new((0.0_f64, 0.0_f64));
     let image_ref = NodeRef::<leptos::html::Img>::new();
+    let outline_geometry =
+        Memo::new(move |_| (d.info.with(|i| (i.session_id.clone(), i.device_id.clone())), screen_size.get()));
+    Effect::new(move |_| {
+        outline_geometry.track();
+        d.element_highlight.set(Value::Null);
+    });
 
     let load_state = StoredValue::new_local(crate::interaction::view::ScreenLoad::default());
     Effect::new(move |_| {
@@ -502,9 +532,13 @@ pub(super) fn LiveScreen(
             data-active-pointer=move || d.input.with(|s| s.active.as_ref().map(|g| g.pointer.to_string()))
             class:has-screen=move || source().is_some()
             class:wide=move || landscape.get()
+            class:viewer-zoomed=move || d.viewer_attached() && d.viewer_zoom.get() != "fit"
             style=move || {
                 let (w, h) = screen_size.get();
-                (w > 0.0 && h > 0.0).then(|| format!("--ar: {w} / {h}"))
+                (w > 0.0 && h > 0.0).then(|| {
+                    let z = d.viewer_zoom.get().parse::<f64>().ok().filter(|z| z.is_finite() && (0.5..=2.0).contains(z)).unwrap_or(1.0);
+                    format!("--ar: {w} / {h}; --viewer-width: {}px",w*z)
+                })
             }
         >
             <Show
@@ -536,7 +570,7 @@ pub(super) fn LiveScreen(
                     tabindex="0"
                     aria-describedby="keyboard-ownership"
                     src=move || if local() { String::new() } else { source().unwrap_or_default() }
-                    alt="手机当前屏幕"
+                    alt=move || tr("手机当前屏幕")
                     draggable="false"
                     on:load=move |e| {
                         if let Some(image) = e.current_target().and_then(|v| v.dyn_into::<HtmlImageElement>().ok()) {
@@ -563,10 +597,10 @@ pub(super) fn LiveScreen(
                 />
                 <TouchOverlay c size=screen_size loaded />
                 <Show when=move || d.live() && d.frame_at.get().is_some_and(|at| now() - at > 500.0) && !d.input.with(|s| s.stale)>
-                    <span class="frame-stale" role="status">"画面延迟"</span>
+                    <span class="frame-stale" role="status">{move || tr("画面延迟")}</span>
                 </Show>
                 <Show when=move || d.input.with(|s| s.stale)>
-                    <span class="frame-stale" role="status">"过期 · 旧画面不可操作，请刷新"</span>
+                    <span class="frame-stale" role="status">{move || tr("过期 · 旧画面不可操作，请刷新")}</span>
                 </Show>
             </Show>
         </div>
@@ -579,7 +613,13 @@ fn TouchOverlay(c: Console, size: RwSignal<(f64, f64)>, loaded: RwSignal<bool>) 
     let d = c.device;
     view! {
         <svg class="touch-overlay" viewBox=move || { let (w,h)=size.get(); format!("0 0 {w} {h}") }
-            preserveAspectRatio="xMidYMid meet" hidden=move || !loaded.get() aria-label="输入状态反馈">
+            preserveAspectRatio="xMidYMid meet" hidden=move || !loaded.get() aria-label=move || tr("输入状态反馈")>
+            {move || (d.viewer_attached() && loaded.get()).then(|| d.element_highlight.with(|e| {
+                let (x,y,w,h)=(e["x"].as_f64()?,e["y"].as_f64()?,e["width"].as_f64()?,e["height"].as_f64()?);
+                let (sw,sh)=size.get();
+                if ![x,y,w,h].iter().all(|n| n.is_finite()) || w <= 0.0 || h <= 0.0 || x >= sw || y >= sh || x+w <= 0.0 || y+h <= 0.0 { return None; }
+                Some(view! { <rect class="element-highlight" x=x y=y width=w height=h /> })
+            })).flatten()}
             <For each=move || d.input.with(|s| s.overlays.iter().map(|o| o.id).collect::<Vec<_>>()) key=move |id| item_key("overlay", &[&d.session_id(), &id.to_string()])
                 children=move |id| view! { <InputMark d id size /> } />
             {move || {
@@ -619,26 +659,26 @@ pub(super) fn InputControls(c: Console) -> impl IntoView {
     let d = c.device;
     view! {
         <div class="input-mode">
-            <label>"离散模式 "
-                <select aria-label="手势模式" prop:value=move || d.input_mode.get()
+            <label>{move || tr("离散模式 ")}
+                <select aria-label=move || tr("手势模式") prop:value=move || d.input_mode.get()
                     on:change=move |e| { d.cancel_input("手势模式改变"); d.input_mode.set(event_target_value(&e)); }>
-                    <option value="auto">"自动（需已校准设备点）"</option>
-                    <option value="tap">"点击"</option><option value="long_press">"长按"</option>
-                    <option value="swipe">"滑动"</option><option value="drag">{move || match d.platform.get() {Some(Platform::Android)=>"拖动（映射为滑动）",Some(Platform::Harmony)=>"拖动（系统默认长按）",_=>"长按后拖动"}}</option>
+                    <option value="auto">{move || tr("自动（需已校准设备点）")}</option>
+                    <option value="tap">{move || tr("点击")}</option><option value="long_press">{move || tr("长按")}</option>
+                    <option value="swipe">{move || tr("滑动")}</option><option value="drag">{move || match d.platform.get() {Some(Platform::Android)=> tr("拖动（映射为滑动）"),Some(Platform::Harmony)=> tr("拖动（系统默认长按）"),_=> tr("长按后拖动")}}</option>
                 </select>
             </label>
             <Show when=move || d.platform.get() != Some(Platform::Ios)>
-                <span>"设备点单位未校准，请显式选择手势"</span>
+                <span>{move || tr("设备点单位未校准，请显式选择手势")}</span>
             </Show>
             <Show when=move || d.input.with(|s| s.blocked)>
                 <button class="button secondary small" disabled=move || d.busy.get() || !d.ready()
                     on:click=move |_| spawn_local(async move {
                         let since = now();
                         if d.screenshot().await.is_ok() { d.reconcile_after.set(Some(since)); }
-                    })>"已核对，刷新画面"</button>
+                    })>{move || tr("已核对，刷新画面")}</button>
             </Show>
         </div>
-        <p id="keyboard-ownership" class="keyboard-ownership">"键盘归浏览器；手机文字仅通过输入框显式发送，未启用键盘转发。"</p>
+        <p id="keyboard-ownership" class="keyboard-ownership">{move || tr("键盘归浏览器；手机文字仅通过输入框显式发送，未启用键盘转发。")}</p>
         <p class="input-notice" role="status" aria-live="polite">{move || d.input.with(|s| s.notice.clone())}</p>
     }
 }

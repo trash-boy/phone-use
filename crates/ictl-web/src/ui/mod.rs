@@ -24,10 +24,12 @@ mod local_setup;
 mod local_tasks;
 mod login;
 mod mcp;
+mod preferences;
 mod progress;
 mod screen;
 mod session;
 mod stage;
+mod translations;
 
 use crate::continuity::{item_key, keyed_rows};
 use crate::{BrowserClient, actions::create_task_actions, js::*, polling::start_session_polling};
@@ -35,6 +37,7 @@ use console::{Console, Tab};
 use icons::Icon;
 use js_sys::Promise;
 use leptos::prelude::*;
+use preferences::tr;
 use serde_json::{Value, json as value};
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
@@ -125,9 +128,17 @@ pub fn mount(options: JsValue) -> Result<(), JsValue> {
     let fleet =
         if embedded { path.is_empty() || path == "/" } else { path == "/console" || path.starts_with("/console/") };
     if fleet {
-        leptos::mount::mount_to(root, move || view! { <fleet::FleetApp /> }).forget();
+        leptos::mount::mount_to(root, move || {
+            preferences::init();
+            view! { <fleet::FleetApp /> }
+        })
+        .forget();
     } else {
-        leptos::mount::mount_to(root, move || view! { <App options=options.clone() /> }).forget();
+        leptos::mount::mount_to(root, move || {
+            preferences::init();
+            view! { <App options=options.clone() /> }
+        })
+        .forget();
     }
     Ok(())
 }
@@ -159,7 +170,7 @@ fn Workspace(c: Console) -> impl IntoView {
                 on:click=move |_| c.tab.set(tab)
             >
                 <Icon name=icon />
-                <span>{label}</span>
+                <span>{move || tr(label)}</span>
                 {(tab == Tab::Mcp).then(|| view! {
                     <Show when=move || { mcp_count.get() > 0 }>
                         <span class="tab-badge">{move || mcp_count.get().min(99)}</span>
@@ -170,11 +181,11 @@ fn Workspace(c: Console) -> impl IntoView {
     };
     view! {
         <div class="app" class:sheet-expanded=move || c.sheet_expanded.get()>
-            <a class="skip-link" href="#workspace">"跳到工作台"</a>
+            <a class="skip-link" href="#workspace">{move || tr("跳到工作台")}</a>
             <header class="topbar">
                 <div class="brand">
                     <span class="brand-mark"><Icon name="phone" /></span>
-                    <h1>"设备工作台"</h1>
+                    <h1>{move || tr("设备工作台")}</h1>
                     <span class="build-tag" title=move || {
                         let server = c.server_build.get();
                         if server.is_empty() { format!("页面版本 {}", crate::BUILD) }
@@ -185,14 +196,14 @@ fn Workspace(c: Console) -> impl IntoView {
                     <span class="dot" aria-hidden="true" />
                     <span class="status-text">{move || d.state.with(|s| s.label())}</span>
                 </span>
-                <div class="topbar-actions">
-                    <a class="button ghost" href=move || crate::mount::page_url(if crate::mount::embedded() { "/" } else { "/console" }) aria-label="总控台">
+                <div class="topbar-actions"><preferences::Preferences />
+                    <a class="button ghost" href=move || crate::mount::page_url(if crate::mount::embedded() { "/" } else { "/console" }) aria-label=move || tr("总控台")>
                         <Icon name="grid" />
-                        <span class="hide-narrow">"总控台"</span>
+                        <span class="hide-narrow">{move || tr("总控台")}</span>
                     </a>
                     <button
                         class="button ghost"
-                        aria-label="连接外部 AI"
+                        aria-label=move || tr("连接外部 AI")
                         on:click=move |_| {
                             if let Some(dialog) = mcp_dialog.get() {
                                 open_dialog(&dialog.into());
@@ -200,7 +211,7 @@ fn Workspace(c: Console) -> impl IntoView {
                         }
                     >
                         <Icon name="plug" />
-                        <span class="hide-narrow">"连接外部 AI"</span>
+                        <span class="hide-narrow">{move || tr("连接外部 AI")}</span>
                     </button>
                 </div>
             </header>
@@ -213,7 +224,7 @@ fn Workspace(c: Console) -> impl IntoView {
                     )}</span>
                     <button class="button" on:click=move |_| {
                         let _ = crate::js::call(&crate::js::get(&crate::js::global(), "location"), "reload", &[]);
-                    }>"刷新页面"</button>
+                    }>{move || tr("刷新页面")}</button>
                 </div>
             </Show>
             <Show when=move || d.viewer_attached()>
@@ -281,7 +292,7 @@ fn Toasts(c: Console) -> impl IntoView {
                         let claim = toast.text.to_lowercase();
                         (claim.contains("claim") || claim.contains("exclusive usb")).then(|| view! {
                             <p class="toast-hint">
-                                "请保持手机解锁，关闭占用设备的其他标签页或 adb / hdc，然后重新连接。"
+                                {move || tr("请保持手机解锁，关闭占用设备的其他标签页或 adb / hdc，然后重新连接。")}
                             </p>
                         })
                     }
@@ -330,7 +341,7 @@ fn RecoveryNotice(c: Console) -> impl IntoView {
                             d.recovery_review.set(false);
                             d.recovery_visible.set(false);
                         }
-                    }>"已核对新画面"</button>
+                    }>{move || tr("已核对新画面")}</button>
                 </Show>
             </section>
         </Show>

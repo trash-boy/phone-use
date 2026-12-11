@@ -330,37 +330,37 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
         });
     };
     view! {
-        <section class="chat-panel local-tasks" aria-label="本机 Agent 任务">
-            <header class="panel-header"><h2>"本机 Agent 任务"</h2><span class="ai-notice">"本机后端 · 守护进程任务"</span></header>
-            <Show when=move || !tasks.allowed()><p class="ai-notice">"只读登录：可以查看任务和进度。"</p></Show>
+        <section class="chat-panel local-tasks" aria-label=move || tr("本机 Agent 任务")>
+            <header class="panel-header"><h2>{move || tr("本机 Agent 任务")}</h2><span class="ai-notice">{move || tr("本机后端 · 守护进程任务")}</span></header>
+            <Show when=move || !tasks.allowed()><p class="ai-notice">{move || tr("只读登录：可以查看任务和进度。")}</p></Show>
             <Show when=move || !tasks.error.get().is_empty()><p role="alert" class="ai-notice">{move || tasks.error.get()}</p></Show>
             <Show when=move || tasks.daemon.with(|v| v["control"]["phase"] == "NeedsReconciliation")>
-                <div class="notice"><p>"控制状态需要人工核对，请确认设备后恢复控制。"</p><button class="button secondary" disabled=disabled on:click=move |_| tasks.reconcile()>"核对并恢复本机控制"</button></div>
+                <div class="notice"><p>{move || tr("控制状态需要人工核对，请确认设备后恢复控制。")}</p><button class="button secondary" disabled=disabled on:click=move |_| tasks.reconcile()>{move || tr("核对并恢复本机控制")}</button></div>
             </Show>
             <div class="chat-messages" data-scroll-key="local-agent-tasks">
                 <For each=move || tasks.history.with(|h| h.records.iter().map(|t| string(t,"id")).collect::<Vec<_>>()) key=|id| id.clone() children=move |id| view!{ <LocalTask tasks id /> } />
-                <Show when=move || tasks.history.with(|h| h.records.is_empty())><p class="ai-notice">"给本机 Agent 一条指令，或在这里查看从其他程序启动的任务。"</p></Show>
+                <Show when=move || tasks.history.with(|h| h.records.is_empty())><p class="ai-notice">{move || tr("给本机 Agent 一条指令，或在这里查看从其他程序启动的任务。")}</p></Show>
             </div>
             <div class="composer-bar">
-                <button class="button ghost small" disabled=move || disabled() || tasks.busy() || tasks.history.with(|h| h.records.is_empty()) on:click=move |_| tasks.clear.set(true)>"清空本机记录"</button>
+                <button class="button ghost small" disabled=move || disabled() || tasks.busy() || tasks.history.with(|h| h.records.is_empty()) on:click=move |_| tasks.clear.set(true)>{move || tr("清空本机记录")}</button>
                 <Show when=move || tasks.clear.get()><button class="button danger small" disabled=move || disabled() || tasks.busy() on:click=move |_| {
                     if disabled() || tasks.busy() { return; }
                     let ids = tasks.history.with_untracked(|h| h.records.iter().map(|t| string(t,"id")).collect::<Vec<_>>());
                     tasks.history.update(|h| { for id in ids { h.hide(&id); } }); tasks.clear.set(false);
-                }>"确认清空"</button><button class="button ghost small" on:click=move |_| tasks.clear.set(false)>"取消"</button></Show>
+                }>{move || tr("确认清空")}</button><button class="button ghost small" on:click=move |_| tasks.clear.set(false)>{move || tr("取消")}</button></Show>
             </div>
             <form class="composer" on:submit=move |e| { e.prevent_default(); tasks.send(); }>
-                <label for="local-task-backend">"本机后端"</label>
+                <label for="local-task-backend">{move || tr("本机后端")}</label>
                 <select id="local-task-backend" disabled=move || disabled() || tasks.busy() on:change=move |e| tasks.backend.set(event_target_value(&e))>
                     <For each=move || tasks.backends.get() key=|b| string(b,"id") children=move |b| {
                         let id=string(&b,"id"); let available=b["available"] == true;
-                        view!{ <option value=id.clone() selected=move || tasks.backend.get()==id disabled=!available>{format!("{}{}",string(&b,"name"),if available {""} else {"（未安装）"})}</option> }
+                        view!{ <option value=id.clone() selected=move || tasks.backend.get()==id disabled=!available>{format!("{}{}",string(&b,"name"),if available {""} else {tr("（未安装）")})}</option> }
                     } />
                 </select>
-                <details class="operation-card"><summary>"允许操作的 App："{move || if tasks.scope.with(Vec::is_empty) { "所有 App".into() } else { tasks.scope.get().join("、") }}</summary>
-                    <button type="button" class="button secondary small" disabled=move || disabled() || tasks.busy() on:click=load_apps>"读取范围 App"</button>
-                    <input id="local-scope-query" aria-label="搜索范围 App" placeholder="名称或 bundle ID" on:keydown=move |e| { if e.key() == "Enter" { e.prevent_default(); } } prop:value=move || tasks.app_query.get() on:input=move |e| tasks.app_query.set(event_target_value(&e)) />
-                    <button type="button" class="button ghost small" disabled=move || disabled() || tasks.busy() on:click=move |_| tasks.scope.set(vec![])>"不限 App"</button>
+                <details class="operation-card"><summary>{move || tr("允许操作的 App：")}{move || if tasks.scope.with(Vec::is_empty) { tr("所有 App").into() } else { tasks.scope.get().join("、") }}</summary>
+                    <button type="button" class="button secondary small" disabled=move || disabled() || tasks.busy() on:click=load_apps>{move || tr("读取范围 App")}</button>
+                    <input id="local-scope-query" aria-label=move || tr("搜索范围 App") placeholder=move || tr("名称或 bundle ID") on:keydown=move |e| { if e.key() == "Enter" { e.prevent_default(); } } prop:value=move || tasks.app_query.get() on:input=move |e| tasks.app_query.set(event_target_value(&e)) />
+                    <button type="button" class="button ghost small" disabled=move || disabled() || tasks.busy() on:click=move |_| tasks.scope.set(vec![])>{move || tr("不限 App")}</button>
                     <For each=move || {
                         let mut apps=tasks.apps.get();
                         for id in tasks.scope.get() { if !apps.iter().any(|a| a["bundle_id"]==id) { apps.push(value!({"bundle_id":id,"name":id})); } }
@@ -373,7 +373,7 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
                         } />{format!("{} · {}",string(&a,"name"),id)}</label> }
                     } />
                 </details>
-                <textarea id="local-task-instruction" aria-label="本机任务指令" placeholder="想让设备做什么？" prop:value=move || tasks.prompt.get() disabled=move || disabled() || tasks.busy()
+                <textarea id="local-task-instruction" aria-label=move || tr("本机任务指令") placeholder=move || tr("想让设备做什么？") prop:value=move || tasks.prompt.get() disabled=move || disabled() || tasks.busy()
                     on:compositionstart=move |_| composing.set(true) on:compositionend=move |_| composing.set(false)
                     on:keydown=move |e| {
                         if e.key() == "Enter" && !e.shift_key() && !e.is_composing() && e.key_code() != 229 && !composing.get_untracked() {
@@ -387,7 +387,7 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
                             let _ = target.set_attribute("style", &format!("height:{}px", target.scroll_height().min(180)));
                         }
                     } />
-                <div class="composer-bar"><span class="ai-notice">"App 范围由守护进程执行。记录仅在此浏览器清除。"</span><button type="submit" class="send-button" aria-label="发送本机任务" disabled=move || disabled() || tasks.busy() || tasks.backend.with(String::is_empty) || tasks.prompt.with(|p| p.trim().is_empty())><Icon name="send" /></button></div>
+                <div class="composer-bar"><span class="ai-notice">{move || tr("App 范围由守护进程执行。记录仅在此浏览器清除。")}</span><button type="submit" class="send-button" aria-label=move || tr("发送本机任务") disabled=move || disabled() || tasks.busy() || tasks.backend.with(String::is_empty) || tasks.prompt.with(|p| p.trim().is_empty())><Icon name="send" /></button></div>
             </form>
         </section>
     }
@@ -403,7 +403,7 @@ fn LocalTask(tasks: Tasks, id: String) -> impl IntoView {
     let ctl_id = id;
     let control = move |action: &'static str, label: &'static str| {
         let id = ctl_id;
-        view! { <button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(id.get_value(), action, value!({}))>{label}</button> }
+        view! { <button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(id.get_value(), action, value!({}))>{move || tr(label)}</button> }
     };
     let rerun = move |_| {
         if !untrack(|| tasks.allowed()) || untrack(|| tasks.busy()) || tasks.pending.get_untracked() {
@@ -437,8 +437,8 @@ fn LocalTask(tasks: Tasks, id: String) -> impl IntoView {
                     let approve_id=task_id;
                     view!{ <li><div><strong>{move || detail.with(|s| {let thought=string(s,"thought"); if thought.is_empty(){ progress::tool_label(&string(s,"tool")) } else { thought }})}</strong><p>{move || detail.with(|s|local_state(&string(s,"status")))}</p>
                         <Show when=move || detail.with(|s| s["status"]=="waiting" && s["confirm"].is_object())><div class="confirmation"><strong>{move || detail.with(|s|string(&s["confirm"],"action"))}</strong><p>{move || detail.with(|s|string(&s["confirm"],"detail"))}</p>
-                        <button class="button primary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(approve_id.get_value(),"confirm",value!({"step":detail.get_untracked()["id"],"approve":true}))>"批准并执行"</button>
-                        <button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(task_id.get_value(),"confirm",value!({"step":detail.get_untracked()["id"],"approve":false}))>"拒绝"</button></div></Show>
+                        <button class="button primary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(approve_id.get_value(),"confirm",value!({"step":detail.get_untracked()["id"],"approve":true}))>{move || tr("批准并执行")}</button>
+                        <button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() on:click=move |_| tasks.control(task_id.get_value(),"confirm",value!({"step":detail.get_untracked()["id"],"approve":false}))>{move || tr("拒绝")}</button></div></Show>
                     </div></li> }
                 } /></ol>
             </details>
@@ -449,9 +449,9 @@ fn LocalTask(tasks: Tasks, id: String) -> impl IntoView {
                 <Show when=move || task.with(|t| t["state"]=="takeover")>{control("handback","交还 AI")}</Show>
                 <Show when=move || task.with(active)>{control("stop","停止本机任务")}</Show>
                 <Show when=move || !task.with(active)>
-                    <Show when=move || task.with(|t| tasks.backends.with(|b|b.iter().any(|b|b["id"]==t["owner"])))><button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() || tasks.busy() || task.with(|t| !tasks.backends.with(|b| b.iter().any(|b| b["id"] == t["owner"] && b["available"] == true))) on:click=rerun>"重新执行"</button></Show>
-                    <button class="button ghost small" disabled=move || !tasks.allowed() on:click=move |_| tasks.delete.set(ask_id.get_value())>"删除记录"</button>
-                    <Show when=move || tasks.delete.get()==match_id.get_value()><button class="button danger small" disabled=move || !tasks.allowed() on:click=move |_| { if tasks.allowed() { tasks.history.update(|h|h.hide(&delete_id.get_value())); tasks.delete.set(String::new()); } }>"确认删除"</button><button class="button ghost small" on:click=move |_| tasks.delete.set(String::new())>"取消"</button></Show>
+                    <Show when=move || task.with(|t| tasks.backends.with(|b|b.iter().any(|b|b["id"]==t["owner"])))><button class="button secondary small" disabled=move || !tasks.allowed() || tasks.pending.get() || tasks.busy() || task.with(|t| !tasks.backends.with(|b| b.iter().any(|b| b["id"] == t["owner"] && b["available"] == true))) on:click=rerun>{move || tr("重新执行")}</button></Show>
+                    <button class="button ghost small" disabled=move || !tasks.allowed() on:click=move |_| tasks.delete.set(ask_id.get_value())>{move || tr("删除记录")}</button>
+                    <Show when=move || tasks.delete.get()==match_id.get_value()><button class="button danger small" disabled=move || !tasks.allowed() on:click=move |_| { if tasks.allowed() { tasks.history.update(|h|h.hide(&delete_id.get_value())); tasks.delete.set(String::new()); } }>{move || tr("确认删除")}</button><button class="button ghost small" on:click=move |_| tasks.delete.set(String::new())>{move || tr("取消")}</button></Show>
                 </Show>
             </div>
         </article>
@@ -460,15 +460,15 @@ fn LocalTask(tasks: Tasks, id: String) -> impl IntoView {
 
 fn local_state(state: &str) -> String {
     match state {
-        "running" => "执行中",
-        "paused" => "已暂停",
-        "waiting" => "等待确认",
-        "takeover" => "你在接管",
-        "ok" | "completed" => "已完成",
-        "error" | "failed" => "没有完成",
-        "cancelled" | "stopped" => "已停止",
-        "rejected" => "已拒绝",
-        "abandoned" | "interrupted" => "已中断",
+        "running" => tr("执行中"),
+        "paused" => tr("已暂停"),
+        "waiting" => tr("等待确认"),
+        "takeover" => tr("你在接管"),
+        "ok" | "completed" => tr("已完成"),
+        "error" | "failed" => tr("没有完成"),
+        "cancelled" | "stopped" => tr("已停止"),
+        "rejected" => tr("已拒绝"),
+        "abandoned" | "interrupted" => tr("已中断"),
         other => other,
     }
     .to_owned()

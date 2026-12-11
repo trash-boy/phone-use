@@ -2,13 +2,13 @@ use super::*;
 pub(super) fn tool_label(name: &str) -> String {
     match name {
         "phone_tap" => "点按屏幕",
-        "phone_swipe" => "滑动屏幕",
-        "phone_long_press" => "长按",
+        "phone_swipe" => tr("滑动屏幕"),
+        "phone_long_press" => tr("长按"),
         "phone_press_button" => "按下设备按键",
-        "phone_type_text" => "输入文字",
+        "phone_type_text" => tr("输入文字"),
         "phone_tap_element" => "点按界面元素",
         "phone_launch_app" => "打开应用",
-        "phone_open_url" => "打开链接",
+        "phone_open_url" => tr("打开链接"),
         "phone_terminate_app" => "关闭应用",
         "phone_wait_for" => "等待界面",
         other => other,
@@ -40,12 +40,12 @@ pub(super) fn timing_text(timings: &Value) -> String {
 }
 pub(super) fn step_label(state: &str) -> String {
     match state {
-        "pending" => "等待",
-        "awaiting_confirmation" => "待确认",
+        "pending" => tr("等待"),
+        "awaiting_confirmation" => tr("待确认"),
         "executing" => "操作中",
         "succeeded" => "已执行",
         "missed" => "未命中",
-        "failed" => "失败",
+        "failed" => tr("失败"),
         "cancelled" => "已取消",
         "uncertain" => "结果不确定",
         other => other,
