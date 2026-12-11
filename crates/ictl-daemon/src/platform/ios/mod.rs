@@ -1,5 +1,8 @@
 //! iOS transport, supervision, and session state owned by the daemon.
 
+mod driver;
+pub(crate) use driver::IosDriver;
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 

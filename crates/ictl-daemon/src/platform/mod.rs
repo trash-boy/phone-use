@@ -14,7 +14,7 @@ mod actor;
 mod android;
 mod harmony;
 pub(crate) mod ios;
-pub(crate) use actor::{Actor, Executor, track_flight};
+pub(crate) use actor::{Actor, Executor, PeerDriver, track_flight};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
@@ -282,7 +282,10 @@ impl Inner {
 
     pub(crate) fn require_request(&self, req: &Request) -> crate::error::Result<()> {
         if let Some(capability) = capability_of(req) {
-            self.require(capability)?;
+            match req {
+                Request::SetupStep { udid, .. } => self.request_platform(Some(udid)).require(capability)?,
+                _ => self.require(capability)?,
+            }
         }
         Ok(())
     }

@@ -2,6 +2,7 @@
 use super::DeviceRecord;
 use ictl_protocol::{Delivery, FailureStage, Request, Response};
 use std::future::Future;
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 /// Implemented by Android and HarmonyOS. Construct this inside Actor::spawn's factory, never on the caller's
@@ -135,6 +136,53 @@ impl Actor {
             }
             Err(_) => Response::error(ictl_l10n::tr!("设备执行线程已停止", "Device actor stopped"))
                 .with_failure(Delivery::Unknown, FailureStage::Preflight),
+        }
+    }
+}
+
+/// Daemon-side driver for the Android/HarmonyOS actors. The actor keeps ownership of in-flight input.
+pub(crate) struct PeerDriver;
+
+impl PeerDriver {
+    pub(crate) async fn handle(
+        d: &crate::core::Daemon,
+        g: &mut crate::core::Inner,
+        req: Request,
+        may_continue: &mut dyn FnMut(&Request) -> bool,
+    ) -> Response {
+        if let Err(e) = g.require_request(&req) {
+            return e.response();
+        }
+        let id = &g.non_ios_selected().expect("peer platform selected").id;
+        let Some(device) = g.peers.get(id) else {
+            return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
+                .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        };
+        if device.identity.state != "device" {
+            return Response::error(device.identity.hint()).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
+        let Some(actor) = device.actor.clone() else {
+            return Response::error(device.identity.hint()).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        };
+        let pass = match d.gate.admit(None) {
+            Ok(p) => p,
+            Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
+        };
+        let check = req.clone();
+        let request = actor.handle_leased(req, Some(pass));
+        tokio::pin!(request);
+        let mut ticks = tokio::time::interval(Duration::from_millis(50));
+        loop {
+            tokio::select! {
+                biased;
+                _ = ticks.tick() => {
+                    if !may_continue(&check) {
+                        return Response::error(ictl_l10n::tr!("请求已中断，请重新查看屏幕后继续", "Request interrupted; inspect the screen before continuing"))
+                            .with_failure(Delivery::Unknown, FailureStage::Reply);
+                    }
+                }
+                response = &mut request => return response,
+            }
         }
     }
 }

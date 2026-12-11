@@ -974,3 +974,78 @@ fn legacy_actor_supported(req: &Request) -> bool {
             | Request::AlertCheck
     )
 }
+
+/// Exercise the driver polling path after the actor has started, rather than cancelling a queued request.
+#[tokio::test]
+async fn peer_driver_interrupts_with_unknown_reply_and_releases_the_actor_pass() {
+    struct Pending(Arc<tokio::sync::Notify>);
+    impl Executor for Pending {
+        async fn handle(&mut self, _: Request) -> Response {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+        fn take_timing(&self) -> String {
+            String::new()
+        }
+    }
+    for platform in [Platform::Android, Platform::Harmony] {
+        let (d, dir) = crate::core::tests::test_daemon(&format!("driver-interrupt-{platform}"));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let actor = Actor::spawn(move || Pending(signal)).unwrap();
+        let mut g = d.inner.lock().await;
+        let id = "peer:TEST".to_owned();
+        g.selected = Some(DeviceRef { platform, id: id.clone() });
+        g.peers.insert(
+            id.clone(),
+            Device {
+                identity: DeviceRecord {
+                    platform,
+                    id,
+                    name: "test".into(),
+                    model: String::new(),
+                    state: "device".into(),
+                },
+                actor: Some(actor),
+            },
+        );
+        let keep_going = std::cell::Cell::new(true);
+        let polls = std::cell::Cell::new(0);
+        let polled = tokio::sync::Notify::new();
+        let mut may_continue = |_: &Request| {
+            polls.set(polls.get() + 1);
+            if keep_going.get() {
+                polled.notify_one();
+            }
+            keep_going.get()
+        };
+        let work = PeerDriver::handle(&d, &mut g, Request::Status, &mut may_continue);
+        let interrupt = async {
+            started.notified().await;
+            polled.notified().await;
+            assert_eq!(d.gate.in_progress(), 1);
+            keep_going.set(false);
+        };
+        let (response, ()) =
+            tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(work, interrupt) }).await.unwrap();
+        assert!(
+            matches!(
+                response,
+                Response::Error {
+                    failure: Some(ictl_protocol::ActionFailure {
+                        delivery: Delivery::Unknown,
+                        stage: FailureStage::Reply
+                    }),
+                    ..
+                }
+            ),
+            "{response:?}"
+        );
+        assert!(polls.get() >= 2, "initial tick and the interruption tick");
+        d.gate.close();
+        d.gate.drain(Duration::from_secs(1)).await.unwrap();
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
