@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { readFileSync } from 'node:fs';
 import { viewerPage } from './page.mjs';
 
 const html = viewerPage();
@@ -11,7 +12,8 @@ const code = html.slice(html.indexOf('<script>'), html.lastIndexOf('</script>'))
 test('the picture connects without APIs that need a secure context', () => {
   assert.doesNotMatch(code.replace(/\/\*[^]*?\*\//g, ''), /crypto\.randomUUID\(/, 'crypto.randomUUID is missing on http://<address>');
   const fn = html.match(/^function newFeedId\([^]*?^}/m)[0];
-  const { newFeedId } = runInNewContext(fn + '\n({ newFeedId })', { crypto: { getRandomValues: a => { for (let i = 0; i < a.length; i++) a[i] = i * 17; return a; } } });
+  const shared = readFileSync(new URL('../../browser-control/web/viewer-video.mjs', import.meta.url), 'utf8');
+  const { newFeedId } = runInNewContext(shared + '\n' + fn + '\n({ newFeedId })', { crypto: { getRandomValues: a => { for (let i = 0; i < a.length; i++) a[i] = i * 17; return a; } } });
   assert.match(newFeedId(), /^[0-9a-f]{32}$/);
   assert.ok(newFeedId().length <= 80, 'the viewer accepts feed ids up to 80 characters');
 });

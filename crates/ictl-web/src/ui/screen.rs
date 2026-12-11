@@ -1,7 +1,7 @@
 //! Live device screen: shows the session's current [`Frame`], maps pointer
 //! gestures to phone points and draws the external-MCP touch overlay.
 
-use super::session::{DeviceSession, Frame, LOCAL_LIVE, Platform};
+use super::session::{DeviceSession, Frame, LOCAL_LIVE, Platform, VIEWER_LIVE};
 use super::*;
 use crate::interaction::{
     Rect,
@@ -263,6 +263,105 @@ fn LocalLive(
     }
 }
 
+/// The viewer adapter draws both WebCodecs and MJPEG on this canvas; gestures
+/// still pass through the console's existing admission queue and session command.
+#[component]
+fn ViewerLive(
+    c: Console,
+    position: RwSignal<String>,
+    screen_size: RwSignal<(f64, f64)>,
+    loaded: RwSignal<bool>,
+    landscape: RwSignal<bool>,
+) -> impl IntoView {
+    let d = c.device;
+    let feedback_at = StoredValue::new_local(-100.0);
+    let canvas_ref = NodeRef::<leptos::html::Canvas>::new();
+    let points = StoredValue::new_local(None::<(f64, f64)>);
+    let display_id = StoredValue::new_local(String::new());
+    let disposer = StoredValue::new_local(JsValue::NULL);
+    let identity = Memo::new(move |_| d.session.with(|s| (string(s, "id"), string(s, "deviceId"))));
+    Effect::new(move |_| {
+        let (session, device) = identity.get();
+        let old = disposer.get_value();
+        if old.is_function() {
+            let _ = apply(&old, &JsValue::UNDEFINED, &[]);
+        }
+        points.set_value(None);
+        loaded.set(false);
+        let Some(canvas) = canvas_ref.get() else { return };
+        let origin = session.clone();
+        let frame = callback(move |v| {
+            if !d.is_current(&origin) || !d.stream_is_local() {
+                return JsValue::UNDEFINED;
+            }
+            let p = get(&v, "points");
+            let id = text(&p, "id");
+            if display_id.get_value() != id {
+                d.cancel_input("显示几何改变");
+                display_id.set_value(id);
+            }
+            let size = match (get(&p, "width").as_f64(), get(&p, "height").as_f64()) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some((w, h)),
+                _ => None,
+            };
+            points.set_value(size);
+            let (w, h) = (number(&v, "width"), number(&v, "height"));
+            if w > 0.0 && h > 0.0 {
+                loaded.set(true);
+                landscape.set(w > h);
+                screen_size.set(size.unwrap_or((w, h)));
+                if let Some(canvas) = canvas_ref.get()
+                    && let Some(size) = size
+                {
+                    geometry(canvas.unchecked_ref(), size, d);
+                }
+                d.frame_at.set(Some(now()));
+            }
+            JsValue::UNDEFINED
+        });
+        let end = callback(move |_| {
+            if d.is_current(&session) {
+                d.stop_live();
+            }
+            JsValue::UNDEFINED
+        });
+        match apply(
+            &get(&global(), "IctlStartViewerLive"),
+            &JsValue::UNDEFINED,
+            &[canvas.into(), device.into(), frame, end],
+        ) {
+            Ok(stop) => disposer.set_value(stop),
+            Err(_) => d.stop_live(),
+        }
+    });
+    on_cleanup(move || {
+        let stop = disposer.get_value();
+        if stop.is_function() {
+            let _ = apply(&stop, &JsValue::UNDEFINED, &[]);
+        }
+        d.cancel_input("本地画面卸载");
+        loaded.set(false);
+    });
+    let at = move |e: &PointerEvent| {
+        let canvas = e.current_target()?.dyn_into::<HtmlCanvasElement>().ok()?;
+        Some(geometry(canvas.unchecked_ref(), points.get_value()?, d))
+    };
+    view! {
+        <canvas
+            node_ref=canvas_ref
+            class="phone-screen"
+            aria-label="手机实时画面"
+            tabindex="0"
+            aria-describedby="keyboard-ownership"
+            on:pointerdown=move |e| { let g = at(&e); begin(e, d, g, loaded.get_untracked()); }
+            on:pointermove=move |e| { let g = at(&e); sample(e, d, g, position, false, feedback_at); }
+            on:pointerup=move |e| { let g = at(&e); sample(e, d, g, position, true, feedback_at); }
+            on:pointercancel=move |e| cancel_pointer(&e, d)
+            on:lostpointercapture=move |e| cancel_pointer(&e, d)
+        />
+    }
+}
+
 #[component]
 pub(super) fn LiveScreen(
     c: Console,
@@ -280,7 +379,7 @@ pub(super) fn LiveScreen(
     let load_state = StoredValue::new_local(crate::interaction::view::ScreenLoad::default());
     Effect::new(move |_| {
         let (local, source) = match d.frame.get() {
-            Frame::Stream(url) => (url == LOCAL_LIVE, Some(url)),
+            Frame::Stream(url) => (url == LOCAL_LIVE || url == VIEWER_LIVE, Some(url)),
             Frame::Still(still) => (false, Some(still.src)),
             Frame::Empty => (false, None),
         };
@@ -334,7 +433,7 @@ pub(super) fn LiveScreen(
         while running.load(std::sync::atomic::Ordering::Relaxed) {
             if loaded.get_untracked()
                 && let Some(image) = image_ref.get()
-                && !matches!(d.frame.get_untracked(),Frame::Stream(ref url) if url==LOCAL_LIVE)
+                && !matches!(d.frame.get_untracked(),Frame::Stream(ref url) if url==LOCAL_LIVE || url==VIEWER_LIVE)
             {
                 measure(&image);
             }
@@ -368,13 +467,15 @@ pub(super) fn LiveScreen(
     // status poll so rotations during a stream update the layout.
     Effect::new(move |_| {
         d.view.track();
-        if matches!(d.frame.get_untracked(),Frame::Stream(ref url) if url!=LOCAL_LIVE)
+        if matches!(d.frame.get_untracked(),Frame::Stream(ref url) if url!=LOCAL_LIVE && url!=VIEWER_LIVE)
             && let Some(image) = image_ref.get()
         {
             measure(&image);
         }
     });
-    let local = move || matches!(d.frame.get(), Frame::Stream(ref url) if url == LOCAL_LIVE);
+    let usb = move || matches!(d.frame.get(), Frame::Stream(ref url) if url == LOCAL_LIVE);
+    let viewer = move || matches!(d.frame.get(), Frame::Stream(ref url) if url == VIEWER_LIVE);
+    let local = move || usb() || viewer();
     let source = move || match d.frame.get() {
         Frame::Stream(url) => Some(url),
         Frame::Still(still) => Some(still.src),
@@ -422,8 +523,11 @@ pub(super) fn LiveScreen(
                     </div>
                 }
             >
-                <Show when=local>
+                <Show when=usb>
                     <LocalLive c position screen_size loaded landscape />
+                </Show>
+                <Show when=viewer>
+                    <ViewerLive c position screen_size loaded landscape />
                 </Show>
                 <img
                     node_ref=image_ref

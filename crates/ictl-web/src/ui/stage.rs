@@ -83,7 +83,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                 </span>
             </div>
             <div class="toolbar-actions">
-                <Show when=move || crate::interaction::view::live_button_available(ios(), d.platform.get() == Some(Platform::Android), !d.local_session().is_null(), d.live())>
+                <Show when=move || d.viewer_attached() || crate::interaction::view::live_button_available(ios(), d.platform.get() == Some(Platform::Android), !d.local_session().is_null(), d.live())>
                     <button
                         class="button ghost small"
                         aria-pressed=move || d.live().to_string()

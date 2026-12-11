@@ -46,7 +46,7 @@ function stopMjpegTurn() {
 }
 /* 画面流的编号。不用 crypto.randomUUID：它只在安全上下文（HTTPS 或 localhost）里有，从局域网地址（viewer --lan）打开时没有 */
 function newFeedId() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+  return IctlViewerVideo.newFeedId();
 }
 function connect() {
   stopMjpegTurn();
@@ -107,99 +107,35 @@ function videoEnded(dev, got, refused) {
   connect();
 }
 function stopVideo() {
-  if (V.ctrl) V.ctrl.abort();
-  V.ctrl = null; V.on = false; V.got = false; V.rate = null; V.stream = ''; V.recv = 0; V.acked = 0; V.acking = 0; V.reported = 0;
+  V.player?.stop(); V.player = null;
+  V.on = false; V.got = false; V.rate = null;
   V.device = false; V.crop = false; V.rot = null; V.frameRotation = null; V.bytes = 0; V.codecName = '';
-  if (V.dec && V.dec.state !== 'closed') { try { V.dec.close(); } catch { /* 已经关了 */ } }
-  V.dec = null;
 }
-async function startVideo(q, dev) {
-  const ctrl = new AbortController(); V.ctrl = ctrl;
-  // `refused`：这一路走不通（见 videoEnded）
-  const ended = (refused = false) => {
-    if (V.ctrl !== ctrl) return;   // 已经换了一条连接
-    const got = V.got;
-    stopVideo();
-    videoEnded(dev, got, refused);
-  };
-  const onFrame = f => {
-    if (V.ctrl !== ctrl) { f.close(); return; }
-    // 手机的视频是竖放的帧缓冲，宽高补到 16 的倍数（1320×2868 编成 1328×2896）：裁掉补的边，再按界面方向转正
-    let sw = f.displayWidth, sh = f.displayHeight;
-    if (V.crop && S.size) {
-      const pw = Math.min(S.size.w, S.size.h), ph = Math.max(S.size.w, S.size.h), k = Math.round(sw / pw) || 1;
-      sw = Math.min(sw, Math.round(pw * k)); sh = Math.min(sh, Math.round(ph * k));
-    }
-    const r = V.crop ? (V.rot ?? S.display?.rotation ?? 0) : wdaTurn(sw, sh), turned = r === 90 || r === 270;
-    const W = turned ? sh : sw, H = turned ? sw : sh;
-    const resized = cv.width !== W || cv.height !== H;
-    if (resized) { cv.width = W; cv.height = H; }
-    if (r) {
-      cvx.save(); cvx.translate(W / 2, H / 2); cvx.rotate(r * Math.PI / 180);  // r：竖放的顶边顺时针转过的角度，画面同向转回来
-      cvx.drawImage(f, 0, 0, sw, sh, -sw / 2, -sh / 2, sw, sh); cvx.restore();
-    } else cvx.drawImage(f, 0, 0, sw, sh, 0, 0, sw, sh);
-    f.close();
-    const reoriented = V.frameRotation !== r;
-    // 这一路出了画面：之前断开过几次不算数了，以后再断开还能重试那么多次
-    if (!V.got) { if (dev) V.devRetries = 0; else V.offRetries = 0; }
-    V.frameRotation = r; V.got = true;
-    refreshFrame(reoriented);
-  };
-  try {
-    const r = await fetch(`/video?${q}${dev ? '&src=device' : ''}${lowBandwidthOn() ? '&low=1' : ''}`, { signal: ctrl.signal, headers: { 'X-Ictl-Lang': LANG } });
-    if (loggedOut(r)) return;
-    if (!r.ok || !r.body) return ended(r.status === 404);
-    const rd = r.body.getReader();
-    let buf = new Uint8Array(0);
-    for (;;) {
-      const { value, done } = await rd.read();
-      if (V.ctrl !== ctrl) return;
-      if (done) return ended();
-      V.bytes += value.length; V.recv += value.length;
-      const n = new Uint8Array(buf.length + value.length); n.set(buf); n.set(value, buf.length); buf = n;
-      while (buf.length >= 5) {
-        const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
-        if (buf.length < 5 + len) break;
-        const kind = buf[0], body = buf.slice(5, 5 + len);
-        buf = buf.slice(5 + len);
-        if (kind === 0) {
-          const c = JSON.parse(new TextDecoder().decode(body));
-          // 手机的 HEVC 是 Annex-B（参数集在关键帧里），不带 description
-          const config = c.annexb ? { codec: c.codec, optimizeForLatency: true }
-            : { codec: c.codec, description: Uint8Array.from(c.description.match(/../g) || [], h => parseInt(h, 16)), optimizeForLatency: true };
-          V.device = !!c.annexb; V.crop = !!c.annexb; V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264';
-          let ok = false;
-          try { ok = (await VideoDecoder.isConfigSupported(config)).supported; } catch { /* 当作不支持 */ }
-          if (!ok) return ended(true);
-          if (V.ctrl !== ctrl) return;
-          if (!V.dec) V.dec = new VideoDecoder({ output: onFrame, error: () => ended() });
-          V.dec.configure(config); V.label = c.encoder || ''; V.stream = c.stream || '';
-        } else if (kind === 3) {
-          // 手机的视频：界面转了多少度（竖放的顶边顺时针转过去的角度），下一帧按它转正
-          try { const i = JSON.parse(new TextDecoder().decode(body)); if (typeof i.rotation === 'number') V.rot = i.rotation; } catch { /* 忽略 */ }
-        } else if (V.dec && V.dec.state === 'configured') {
-          V.dec.decode(new EncodedVideoChunk({ type: kind === 1 ? 'key' : 'delta', timestamp: V.ts += 40000, data: body }));
-        }
-      }
-    }
-  } catch {
-    if (!ctrl.signal.aborted) ended();
-  }
+function startVideo(q, dev) {
+  V.player = IctlViewerVideo.startVideo({
+    url: `/video?${q}${dev ? '&src=device' : ''}${lowBandwidthOn() ? '&low=1' : ''}`,
+    headers: { 'X-Ictl-Lang': LANG, 'X-Ictl-Device': S.udid },
+    onResponse: loggedOut,
+    onFrame(f) {
+      const g = IctlViewerVideo.frameGeometry(f.displayWidth, f.displayHeight,
+        { crop: V.crop, rotation: V.rot, size: S.size, display: S.display });
+      IctlViewerVideo.drawFrame(cv, f, g);
+      const reoriented = V.frameRotation !== g.rotation;
+      if (!V.got) { if (dev) V.devRetries = 0; else V.offRetries = 0; }
+      V.frameRotation = g.rotation; V.got = true;
+      refreshFrame(reoriented);
+    },
+    onConfig(c) {
+      V.device = !!c.annexb; V.crop = !!c.annexb;
+      V.codecName = /^(hvc|hev)/.test(c.codec) ? 'HEVC' : 'H.264'; V.label = c.encoder || '';
+    },
+    onRotation(i) { if (typeof i.rotation === 'number') V.rot = i.rotation; },
+    onBytes(n) { V.bytes += n; },
+    onEnd({ got, refused }) { stopVideo(); videoEnded(dev, got, refused); },
+  });
 }
-/* 每秒算一次 H.264 画面的流量，显示在画面下方 */
+/* Per-second throughput; acknowledgements live in the shared client. */
 setInterval(() => { if (V.on) { V.rate = V.bytes; V.bytes = 0; renderFeed(); } }, 1000);
-/* 告诉服务端读到了多少：链路慢、隧道里堆了数据时，它据此少编几帧，画面不会越来越滞后。
- * 服务端收到才算报过，丢了的下一轮再报（不然它会一直等这次回报）。最多两个回报同时在路上：
- * Wi-Fi 上一次回报偶尔要几百毫秒，下一个不必等它，先到的就先算 */
-setInterval(() => {
-  if (!V.on || !V.stream || V.recv === V.acked || V.acking >= 2 || V.recv === V.reported) return;
-  const stream = V.stream, bytes = V.recv;
-  V.acking = (V.acking || 0) + 1; V.reported = bytes;
-  fetch('/api/video/ack', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ stream, bytes }) })
-    .then(r => { if (r.ok && V.stream === stream) V.acked = Math.max(V.acked, bytes); else if (V.stream === stream) V.reported = V.acked; })
-    .catch(() => { if (V.stream === stream) V.reported = V.acked; })
-    .finally(() => { if (V.stream === stream) V.acking = Math.max(0, V.acking - 1); });
-}, 100);
 function renderFeed() {
   const dot = $('#feed-dot'), txt = $('#feed-text');
   dot.className = 'feed-dot';

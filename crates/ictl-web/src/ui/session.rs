@@ -201,6 +201,8 @@ pub enum Frame {
 
 /// [`Frame::Stream`] value for the live screen decoded in this page (iOS HEVC via WebCodecs on a canvas)
 pub const LOCAL_LIVE: &str = "local:live";
+/// Live stream from the embedding viewer, pinned to the attached session device.
+pub const VIEWER_LIVE: &str = "viewer:live";
 
 /// A live MJPEG stream counts as stale after this long without a new frame.
 pub const LIVE_STALE_MS: u64 = 5000;
@@ -517,8 +519,11 @@ impl DeviceSession {
             )
         })
     }
+    pub fn viewer_attached(self) -> bool {
+        crate::mount::embedded() && self.session.with(|s| s["localAttached"] == true)
+    }
     pub fn stream_is_local(self) -> bool {
-        self.stream.with_untracked(|u| u == LOCAL_LIVE)
+        self.stream.with_untracked(|u| u == LOCAL_LIVE || u == VIEWER_LIVE)
     }
     pub fn live(self) -> bool {
         matches!(self.frame.get(), Frame::Stream(_))
@@ -526,7 +531,7 @@ impl DeviceSession {
     /// The MJPEG stream delivered a frame recently.
     pub fn live_fresh(self) -> bool {
         // the page-local stream is drawn straight from the phone: no gateway freshness to check
-        if self.stream.with(|u| u == LOCAL_LIVE) {
+        if self.stream.with(|u| u == LOCAL_LIVE || u == VIEWER_LIVE) {
             return true;
         }
         self.session.with(|s| s["preview"]["ageMs"].as_u64().is_some_and(|age| age <= LIVE_STALE_MS))
@@ -678,10 +683,7 @@ impl DeviceSession {
                     if status == Status::NotSent {
                         self.report("操作未发送".into());
                     }
-                    if status == Status::Sent
-                        && self.is_current(&session)
-                        && self.stream.with_untracked(|u| u != LOCAL_LIVE)
-                    {
+                    if status == Status::Sent && self.is_current(&session) && !self.stream_is_local() {
                         self.capture(session);
                     }
                     Ok(JsValue::UNDEFINED)
@@ -784,7 +786,7 @@ impl DeviceSession {
                         }));
                     }
                     // the page's own live view already shows the result
-                    if self.stream.with_untracked(|u| u == LOCAL_LIVE) {
+                    if self.stream_is_local() {
                         return Ok(());
                     }
                     self.accept_screen(
@@ -805,6 +807,11 @@ impl DeviceSession {
     /// Start the live screen: the phone's own video, decoded in this page (see [`LOCAL_LIVE`]); nothing is
     /// streamed through the gateway.
     pub async fn start_live(self) -> Result<(), String> {
+        if self.viewer_attached() {
+            self.invalidate_frame();
+            self.stream.set(VIEWER_LIVE.into());
+            return Ok(());
+        }
         let local = self.client().local_session();
         if local.is_null() {
             return Err("实时画面需要手机直接连在这个浏览器上".into());
@@ -814,7 +821,7 @@ impl DeviceSession {
         Ok(())
     }
     pub fn stop_live(self) {
-        let was_live = self.stream.with_untracked(|u| u == LOCAL_LIVE);
+        let was_live = self.stream_is_local();
         self.invalidate_frame();
         self.stream.set(String::new());
         self.live_rate.set(String::new());
@@ -949,14 +956,16 @@ impl DeviceSession {
         let auto_live = StoredValue::new_local(String::new());
         Effect::new(move |_| {
             let id = session_id.get();
-            let ready = self.ready() && matches!(self.platform.get(), Some(Platform::Android | Platform::Ios));
-            if id.is_empty() || !ready || auto_live.get_value() == id || self.local_session().is_null() {
+            let viewer = self.viewer_attached();
+            let ready =
+                self.ready() && (viewer || matches!(self.platform.get(), Some(Platform::Android | Platform::Ios)));
+            if id.is_empty() || !ready || auto_live.get_value() == id || (!viewer && self.local_session().is_null()) {
                 return;
             }
             auto_live.set_value(id);
             if untrack(|| self.stream.get().is_empty()) {
                 self.invalidate_frame();
-                self.stream.set(LOCAL_LIVE.into());
+                self.stream.set(if viewer { VIEWER_LIVE } else { LOCAL_LIVE }.into());
             }
         });
         // Show every task observation as the model receives it. While a task owns the
@@ -1013,7 +1022,7 @@ impl DeviceSession {
         Effect::new(move |_| {
             self.view.track();
             let url = self.stream.get();
-            if url.is_empty() || url == LOCAL_LIVE {
+            if url.is_empty() || url == LOCAL_LIVE || url == VIEWER_LIVE {
                 stream_started.set_value((String::new(), 0.0));
                 return;
             }
@@ -1061,7 +1070,7 @@ impl DeviceSession {
                         .into(),
                     ),
                     // nor while the page shows the phone's own video
-                    ("previewActive", callback(move |_| self.stream.with_untracked(|u| u == LOCAL_LIVE).into())),
+                    ("previewActive", callback(move |_| self.stream_is_local().into())),
                     (
                         "onScreen",
                         callback(move |image| {

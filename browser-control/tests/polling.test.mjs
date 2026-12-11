@@ -154,3 +154,49 @@ test('visible/online recovery bypasses backoff and repeated wakeups never overla
   assert.equal(h.timers.size,1);
   stop(); assert.equal(listeners.size,0); assert.equal(h.timers.size,0);
 });
+
+test('an opened local iOS session resumes read-only screenshots when live preview stops', async () => {
+  const { default: wasm } = await import('../web/wasm.mjs');
+  const session = {
+    id: 'attached', deviceId: 'phone', platform: 'ios', localAttached: true,
+    ready: true, state: 'connected', canOperate: false, daemon: { state: { state: 'ready' } },
+  };
+  const calls = [], published = [], frames = [], errors = [], timers = new Map();
+  const client = new wasm.BrowserClient({ fetchImpl: async (url, options) => {
+    calls.push([url, options]);
+    return { ok: true, json: async () => url.includes('/preview') ? { deviceId: 'phone', imageBase64: 'fixture' } : session };
+  } });
+  const unsubscribe = client.subscribe(() => {
+    const current = client.snapshot().session;
+    if (current) published.push(current);
+  });
+  let stop;
+  try {
+    await client.openSession('attached');
+    assert.ok(published.length > 0);
+    assert.ok(published.every(s => s.localAttached === true), 'the first published session already identifies a daemon attachment');
+    let live = true;
+    stop = startSessionPolling(client, {
+      screenshots: client.snapshot().session.localAttached === true,
+      previewActive: () => live,
+      onScreen: frame => frames.push(frame), onError: e => errors.push(e),
+      schedule: (fn, ms) => { const id = Symbol(); timers.set(id, { fn, ms }); return id; },
+      unschedule: id => timers.delete(id),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls.filter(([url]) => url.includes('/preview')).length, 0);
+    live = false;
+    for (let i = 0; i < 2; i++) {
+      const [id, timer] = [...timers].find(([, timer]) => timer.ms === 1800);
+      timers.delete(id); timer.fn();
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(frames.length, 2, 'periodic captures resume without any operate permission');
+    assert.ok(frames.every(frame => frame.deviceId === 'phone' && frame.imageBase64 === 'fixture'));
+    assert.deepEqual(errors, []);
+    assert.ok(calls.every(([, options]) => options.method === 'GET'), 'no commands or registration required');
+  } finally {
+    stop?.(); unsubscribe(); await client.disconnect();
+  }
+  assert.equal(timers.size, 0);
+});
