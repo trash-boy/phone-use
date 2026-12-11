@@ -16,7 +16,7 @@ test('low-bandwidth mode is kept in the browser and asks the viewer for it with 
   const broken = runInNewContext(fn + '\n({ lowBandwidthOn })', { localStorage: { getItem() { throw new Error('denied'); } } });
   assert.equal(broken.lowBandwidthOn(), false, 'storage turned off');
   // one request for every kind of picture: the phone's own HEVC and the H.264
-  const fetches = [...html.matchAll(/fetch\(`\/video\?[^`]*`/g)].map(m => m[0]);
+  const fetches = [...html.matchAll(/url: `\/video\?[^`]*`/g)].map(m => m[0]);
   assert.equal(fetches.length, 1, fetches.join('\n'));
   assert.match(fetches[0], /lowBandwidthOn\(\) \? '&low=1' : ''/);
 });

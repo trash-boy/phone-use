@@ -54,7 +54,8 @@ their existing scoped execution/approval capabilities, retaining F1's existing g
 The ordinary execution capability cannot approve a task/takeover; the approval capability still can.
 Viewing/closing a local-session workbench does not delete the daemon attachment. The UI omits Bearer
 headers for that session and uses the existing cookie; it never obtains the attachment's capability.
-Fresh screenshot polling is available for all attached platforms, including view users. Session JSON
+Live screens are available for attached platforms through the viewer media routes, including for view users;
+screenshot polling remains the final fallback. Session JSON
 also carries `canOperate` and `canApprove` so read-only and approval controls can be disabled.
 
 No `CONTROL_ACCESS_TOKEN` is needed. A private random
@@ -93,7 +94,7 @@ The console entry points and flows are:
 | Flow | Embedded URL | Access / behavior |
 | --- | --- | --- |
 | Fleet | `/console/` | view and above; lists the daemon attachment and provides its “open device” link |
-| Local session / live screenshots | `/console/session/:id` | view and above; polls preview/screenshot routes without WebUSB or a capability token |
+| Local session / live screen | `/console/session/:id` | view and above; viewer video → MJPEG → screenshot polling, without WebUSB or a capability token |
 | Command / tap / type | Same session workbench | operate and above; uses `/console/api/sessions/:id/command` and the daemon allowlist |
 | Gateway model task start | Fleet or session workbench | operate and above; needs a configured, available model backend; `autoConfirm` requires owner |
 | Browser WebUSB connect | `/console/connect` | owner registers a browser-owned session; iOS/Android/HarmonyOS relays use the mounted API base and retain their own capability |
@@ -106,6 +107,26 @@ HttpOnly cookie credentials cannot be exported to an external MCP client: obtain
 `phone-use viewer token` and point that client at `/console/mcp` instead. Browser-owned session capability
 copying remains available for its creator.
 
-F3 remains separate: daemon live video and the viewer's element/app/alert panels, local agent tasks,
+F3a adds daemon live video for embedded `localAttached` sessions. The shared client in
+`browser-control/web/viewer-video.mjs` is bundled by Vite and inlined into the old viewer by
+`build.rs`; its framing parser, WebCodecs decoder (H.264 description / Annex-B HEVC), cumulative
+100 ms byte ACKs (at most two in flight), padding crop and rotation have one implementation.
+The browser-owned iOS HEVC decoder has no viewer framing/ACK protocol, so adapting that path
+would duplicate more code. No new server routes are needed.
+
+The console tries native `/video?src=device` when advertised, then host `/video`, then `/stream`
+MJPEG, then its existing screenshot polling. Unsupported codecs, refused/ended streams and
+9 s first-frame timeouts advance to the next choice. Video stalls and closed MJPEG feeds are
+checked through `/api/info?feed=...`. Metadata reads also have a 9 s timeout. After final fallback,
+use **实时画面** to retry; the old viewer retains its existing bounded retry policy.
+All media requests carry the session device ID in `udid` and, for fetch requests,
+`X-Ictl-Device`, using same-origin cookies. Session changes/unmount abort fetches, stop ACKs,
+close decoders and remove image sources. The adapter also stops if the viewer's selected device
+changes. Pointer input uses the existing session command queue and its device ID/daemon
+`expect_udid` fence. It maps only when measured display points match the drawn frame's aspect
+ratio and native-video rotation, using the old viewer's geometry rule; display changes cancel
+gestures. Standalone and browser-owned/remote sessions keep their existing behavior.
+
+The rest of F3 remains separate: the viewer's element/app/alert panels, local agent tasks,
 update checks and LAN/TLS setup UI have not moved to the wasm console. F4 will retire the old UI only
 after that work; this change keeps its routes and task model intact.

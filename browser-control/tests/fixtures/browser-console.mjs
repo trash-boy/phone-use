@@ -1,3 +1,4 @@
+import "/web/viewer-live.mjs";
 import init, { mount } from "/pkg/ictl_web.js";
 await init();
 const UID = "00008140-001234567890ABCD";
@@ -246,6 +247,11 @@ const fetchImpl = async (url, options = {}) => {
   recordTask();
   return reply(fixture.state);
 };
+// The embedded workbench opens an existing session, without WebUSB registration.
+// Its very first snapshot must include the immutable local-attachment metadata.
+if (window.__PHONE_USE_CONSOLE__ && location.pathname === '/console/session/fixture-local') {
+  Object.assign(fixture.state, { id: 'fixture-local', platform: 'ios', localAttached: true });
+}
 mount({
   sdk,
   androidSdk: {

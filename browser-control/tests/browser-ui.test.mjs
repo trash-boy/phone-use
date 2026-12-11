@@ -55,9 +55,12 @@ before(async () => {
               res.end(fixtureScript);
               return;
             }
-            if (req.url !== "/__test__/console.html") return next();
+            const attached = req.url === "/console/session/fixture-local";
+            if (req.url !== "/__test__/console.html" && !attached) return next();
             res.setHeader("Content-Type", "text/html");
-            res.end(fixturePage);
+            res.end(attached
+              ? fixturePage.replace('<head>', '<head><script>window.__PHONE_USE_CONSOLE__=true;</script>')
+              : fixturePage);
           });
         },
       },
@@ -1428,4 +1431,79 @@ test('P2 first connection has no recovery banner and principal change clears rec
   assert.equal(await page.locator('.toasts').textContent().catch(()=>''),'');
   await connect(page);
   assert.equal(await page.locator('[data-recovery-stage]').count(),0);
+});
+
+
+test('F3a embedded local screen uses viewer fallbacks and session commands in display points', async t => {
+  const page = await pageFor(t, true, { login: false, clock: true, reducedMotion: true });
+  const media = [];
+  const jpeg = Buffer.from(await page.evaluate(() => fixture.image.imageBase64), 'base64');
+  await page.route('**/api/info?*', route => route.fulfill({ json: {
+    udid: '00008140-001234567890ABCD', device_video: true, video: 'encoder', feed_open: true,
+    width: 50, height: 100, display: { id: 'display-points', width: 50, height: 100, rotation: 0 },
+  } }));
+  await page.route('**/video?*', route => {
+    media.push(route.request());
+    return route.fulfill({ status: 404 });
+  });
+  await page.route('**/stream?*', route => {
+    media.push(route.request());
+    return route.fulfill({ contentType: 'image/jpeg', body: jpeg });
+  });
+  // Open an already attached daemon session, just as the fleet's link does.
+  // WebUSB connect publishes a provisional non-local snapshot and intentionally
+  // disables idle iOS screenshots; changing later responses cannot model attach.
+  await page.goto(base + '/console/session/fixture-local');
+  await waitForStatus(page, '可以控制');
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.choose).length), 0);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/api/sessions') && c.method === 'POST').length), 0);
+  assert.ok(await page.evaluate(() => fixture.calls.some(c => c.url?.endsWith('/api/sessions/fixture-local') && c.method === 'GET')));
+  const canvas = page.locator('canvas.phone-screen');
+  await canvas.waitFor();
+  await page.waitForFunction(() => document.querySelector('canvas.phone-screen')?.width === 100);
+  await page.clock.runFor(100);
+  await page.locator('.phone-frame[data-frame-state="fresh"][data-input-state="ready"]').waitFor();
+  assert.equal(await page.locator('svg.touch-overlay').getAttribute('viewBox'), '0 0 50 100');
+  assert.equal(media.length, 3);
+  assert.equal(new URL(media[0].url()).searchParams.get('src'), 'device');
+  assert.equal(new URL(media[1].url()).searchParams.get('src'), null);
+  assert.equal(new URL(media[2].url()).pathname, '/stream');
+  for (const r of media) assert.equal(new URL(r.url()).searchParams.get('udid'), '00008140-001234567890ABCD');
+  await page.getByRole('combobox', { name: '手势模式' }).selectOption('tap');
+  const box = await canvas.boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await page.clock.runFor(100);
+  let commands = await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')));
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].body.tool, 'phone_tap');
+  assert.equal(commands[0].body.deviceId, '00008140-001234567890ABCD');
+  assert.ok(Math.abs(commands[0].body.args.x - 25) < 1 && Math.abs(commands[0].body.args.y - 50) < 1);
+  await page.getByRole('combobox', { name: '手势模式' }).selectOption('swipe');
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height * .75);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height * .25, { steps: 4 });
+  await page.mouse.up();
+  await page.clock.runFor(100);
+  commands = await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')));
+  assert.equal(commands.length, 2); assert.equal(commands[1].body.tool, 'phone_swipe');
+  assert.ok(Math.abs(commands[1].body.args.from_y - 75) < 1 && Math.abs(commands[1].body.args.to_y - 25) < 1);
+  await page.evaluate(() => { fixture.state.canOperate = false; });
+  await page.clock.runFor(1100);
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await page.clock.runFor(100);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')).length), 2);
+  const previews = await page.evaluate(() => fixture.calls.filter(c => /\/preview(\?|$)/.test(c.url || '')).length);
+  await page.clock.runFor(3000);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => /\/preview(\?|$)/.test(c.url || '')).length), previews, 'live view suppresses periodic screenshots');
+  await page.getByRole('button', { name: '停止实时', exact: true }).click();
+  await page.clock.runFor(2000);
+  assert.equal(await canvas.count(), 0, 'stopping disposes the viewer canvas');
+  assert.equal(await page.getByRole('button', { name: '实时画面', exact: true }).getAttribute('aria-pressed'), 'false');
+  await page.locator('img.phone-screen:not([hidden])').waitFor();
+  await page.waitForFunction(() => {
+    const image = document.querySelector('img.phone-screen:not([hidden])');
+    return image?.complete && image.naturalWidth > 0;
+  });
+  assert.equal(media.length, 3, 'stopping does not automatically restart live video');
+  assert.ok(await page.evaluate(() => fixture.calls.filter(c => /\/preview(\?|$)/.test(c.url || '')).length) > previews, 'view-only screenshot polling resumes');
 });
