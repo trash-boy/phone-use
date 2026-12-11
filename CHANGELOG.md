@@ -6,6 +6,7 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Make iOS WDA signing optional with the default-on `ios-signing` Cargo feature. `--no-default-features` omits the Apple signing stack while keeping Android, HarmonyOS, pre-installed WDA, and iOS 27 native control; signing requests clearly report the missing feature and existing account/state data is preserved.
 - Rename MCP tools from `iphone_*` to canonical `phone_*` names across all platforms. The old names remain permanent input aliases, including in batch steps. `tools/list` advertises only canonical names by default; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment to advertise legacy names instead. Migrate Claude Code permissions such as `mcp__phone__iphone_tap` to `mcp__phone__phone_tap` (or keep both during migration); the middle `phone` is your registered server name. Existing allowlists can keep using legacy advertised names with the environment switch.
 
 ## [0.5.0] - 2026-12-11

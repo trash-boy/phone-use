@@ -6,6 +6,7 @@
 
 ## [Unreleased]
 
+- 新增默认开启的 `ios-signing` Cargo feature；`--no-default-features` 可移除 iOS WDA 的 Apple 签名依赖，保留安卓、鸿蒙、已安装 WDA 和 iOS 27 原生控制。签名请求会明确提示缺少功能，已有账号和状态数据保持兼容。
 - MCP 工具统一从 `iphone_*` 改名为跨平台的 `phone_*`。旧名称永久作为输入别名保留，批量步骤也兼容。`tools/list` 默认只列出新名称；在 MCP 服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。Claude Code 权限白名单请将 `mcp__phone__iphone_tap` 迁移到 `mcp__phone__phone_tap`（迁移期间可同时保留两者）；中间的 `phone` 是注册的服务名。也可用该环境变量继续配合原白名单使用旧名称。
 
 ## [0.5.0] - 2026-12-11

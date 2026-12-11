@@ -456,6 +456,11 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         .with_env_filter(filter)
         .init();
 
+    #[cfg(not(feature = "ios-signing"))]
+    if matches!(cli.command, Some(Command::Login { .. } | Command::Sign | Command::Resign { .. })) {
+        bail!("{}", ictl_l10n::ios_signing_unavailable());
+    }
+
     // Lifetime clients hold this through pauses and confirmations, and direct-device CLI
     // commands participate even when they bypass the daemon. The MCP server, which agents keep running for hours,
     // takes it for each tool call instead (`ictl_mcp::serve_stdio`); over --url it talks to another machine.

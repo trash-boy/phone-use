@@ -137,8 +137,11 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
         for req in [Request::Resign { force: true }, Request::InstallApp { path: "/tmp/a.ipa".into() },
             Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
             Request::CrashReports { filter: String::new(), name: String::new() }] {
+            let expected = if matches!(&req, Request::Resign { .. }) && !cfg!(feature = "ios-signing") {
+                ictl_l10n::with_lang(ictl_l10n::Lang::En, ictl_l10n::ios_signing_unavailable)
+            } else { "is not supported on" };
             let r = call(&d, req).await;
-            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("is not supported on")), "{r:?}");
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains(expected)), "{r:?}");
         }
         assert_eq!(adb.commands.lock().unwrap().len(), count);
         let snapshot = text(call(&d, Request::Daemon).await);
@@ -265,8 +268,11 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         for req in [Request::Resign { force: true }, Request::InstallApp { path: "/tmp/a.ipa".into() },
             Request::UninstallApp { app: "com.example".into() }, Request::WebTargets, Request::UnlockReset,
             Request::CrashReports { filter: String::new(), name: String::new() }] {
+            let expected = if matches!(&req, Request::Resign { .. }) && !cfg!(feature = "ios-signing") {
+                ictl_l10n::with_lang(ictl_l10n::Lang::En, ictl_l10n::ios_signing_unavailable)
+            } else { "is not supported on" };
             let r = call(&d, req).await;
-            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains("is not supported on")), "{r:?}");
+            assert!(matches!(r, Response::Error { ref message, failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. } if message.contains(expected)), "{r:?}");
         }
         assert_eq!(commands.lock().unwrap().len(), count);
         let snapshot: crate::Snapshot = serde_json::from_str(&text(call(&d, Request::Daemon).await)).unwrap();
@@ -499,7 +505,8 @@ async fn harmony_routes_through_peer_actor_and_reports_authorization_without_wai
         // This routing fixture supplies a fresh observation after authorization.
         assert!(d.tasks.fence.observation().observed());
         assert!(text(call(&d, Request::PressButton { button: "home".into() }).await).contains("home"));
-        assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains("is not supported on")));
+        let expected = if cfg!(feature = "ios-signing") { "is not supported on" } else { ictl_l10n::with_lang(ictl_l10n::Lang::En, ictl_l10n::ios_signing_unavailable) };
+        assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains(expected)));
         call(&d, Request::SelectDevice { device: "HUAWEI Mate".into() }).await;
         assert_eq!(d.controlled_udid().as_deref(), Some("harmony:MATE"));
         std::fs::remove_dir_all(dir).unwrap();
@@ -885,8 +892,14 @@ async fn unsupported_requests_have_uniform_localized_preflight_errors_on_both_pe
                     for lang in [ictl_l10n::Lang::En, ictl_l10n::Lang::Zh] {
                         let response =
                             ictl_l10n::scope(lang, d.handle(req.clone(), Instant::now(), CallCtx::default())).await;
-                        let expected =
-                            ictl_l10n::scope(lang, async { unsupported_on(platform, capability).response() }).await;
+                        let expected = ictl_l10n::scope(lang, async {
+                            if capability == Capability::Signing && !cfg!(feature = "ios-signing") {
+                                crate::error::Error::preflight(ictl_l10n::ios_signing_unavailable()).response()
+                            } else {
+                                unsupported_on(platform, capability).response()
+                            }
+                        })
+                        .await;
                         assert_eq!(
                             serde_json::to_value(&response).unwrap(),
                             serde_json::to_value(expected).unwrap(),

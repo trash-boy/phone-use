@@ -333,7 +333,10 @@ mod tests {
             assert!(reply["error"].as_str().unwrap().contains(error), "{call} -> {reply}");
         }
         let sign = s.call(ios(), &json!({"service":"wdaSign"})).await;
+        #[cfg(feature = "ios-signing")]
         assert!(sign["error"].as_str().unwrap().starts_with(crate::apple::SIGNIN_REQUIRED), "{sign}");
+        #[cfg(not(feature = "ios-signing"))]
+        assert_eq!(sign["error"], ictl_l10n::ios_signing_unavailable());
         let android = Caller { session_id: "s", platform: Platform::Android, device_id: "android:X" };
         assert_eq!(
             s.call(android, &json!({"service":"wdaSign"})).await["error"],

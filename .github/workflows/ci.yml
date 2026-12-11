@@ -71,6 +71,14 @@ jobs:
           cargo fmt "${args[@]}" -- --check
       # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - run: cargo check --locked -p phone-use --no-default-features
+      - run: cargo check --locked -p ictl-gateway --no-default-features
+      - run: cargo clippy --locked -p phone-use -p ictl-daemon -p ictl-gateway --no-default-features --all-targets -- -D warnings
+      - name: Signing-free dependency guard
+        shell: bash
+        run: |
+          ! cargo tree --locked -p phone-use --no-default-features -e normal | grep -E "plume|omnisette|apple-codesign|ictl-sign"
+      - run: cargo test --locked -p ictl-daemon --no-default-features
       # Runs ictl-gateway and ictl-web native tests too; browser.yml does not repeat them.
       - run: cargo test --workspace --all-features --locked
       # The vendored jktcp carries local fixes and regression tests (THIRD_PARTY.md).

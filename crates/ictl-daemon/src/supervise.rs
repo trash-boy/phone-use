@@ -1,7 +1,12 @@
 //! 巡检和后台任务：每 10 秒推进状态机、后台启动 WDA、重签（含证书出问题时自动重签）、Apple ID 会话检查。
 
 pub(crate) mod native;
+#[cfg(feature = "ios-signing")]
 pub(crate) mod resign;
+#[cfg(not(feature = "ios-signing"))]
+#[path = "supervise/signing_stub.rs"]
+pub(crate) mod resign;
+#[cfg(feature = "ios-signing")]
 mod session;
 mod usbmux;
 mod wda;
@@ -537,7 +542,7 @@ struct Upkeep {
 /// 只为用 WDA 的设备做：在用的设备走原生控制时都不做（iOS 27 原生不要 Apple ID，见 docs/dev/ios27-native.md）。
 /// 没装过 WDA（`has_bundle` 为 false）也不做。会话检查在没连手机时照做，提早发现会话失效
 fn wda_upkeep(device: bool, native: bool, has_bundle: bool) -> Upkeep {
-    let wda = has_bundle && !(device && native);
+    let wda = cfg!(feature = "ios-signing") && has_bundle && !(device && native);
     Upkeep { resign: wda && device }
 }
 
@@ -745,7 +750,7 @@ mod upkeep_tests {
     #[test]
     fn wda_upkeep_is_only_for_devices_that_use_wda() {
         // a WDA device with WDA installed: both
-        assert_eq!(wda_upkeep(true, false, true), Upkeep { resign: true });
+        assert_eq!(wda_upkeep(true, false, true), Upkeep { resign: cfg!(feature = "ios-signing") });
         // the device in use is driven natively: neither, even with a WDA bundle left from another device
         assert_eq!(wda_upkeep(true, true, true), Upkeep { resign: false });
         // no phone: nothing to re-sign for, the Apple ID session is still checked
@@ -757,6 +762,7 @@ mod upkeep_tests {
 
     /// A `resign` failure inside `spawn_blocking` answers the caller in the request's language while recording the
     /// event log and `state.json` in the daemon's own language (never mixing or leaking the caller's language)
+    #[cfg(feature = "ios-signing")]
     #[tokio::test]
     async fn resign_error_follows_caller_language_without_polluting_daemon_log() {
         let dir = std::env::temp_dir().join(format!("ictl-resign-lang-{}", uuid::Uuid::new_v4()));

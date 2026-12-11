@@ -39,6 +39,7 @@ pub mod tasks;
 mod tools;
 mod watch;
 mod watchdog;
+#[cfg(feature = "ios-signing")]
 mod wda_pkg;
 mod web;
 
@@ -996,6 +997,7 @@ mod tests {
     /// `Resign` names its device with the top-level `expect_udid` every request has (taken off before the request is
     /// read, so a field of its own would always be empty): another device being controlled refuses it before anything
     /// is registered or signed (docs/dev/multi-instance-plan.md 4.5)
+    #[cfg(feature = "ios-signing")]
     #[tokio::test]
     async fn a_resign_for_another_device_is_refused_before_signing() {
         let (d, dir) = core::tests::test_daemon("resign-expect");

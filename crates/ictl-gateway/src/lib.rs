@@ -1,3 +1,7 @@
+#[cfg(feature = "ios-signing")]
+pub mod apple;
+#[cfg(not(feature = "ios-signing"))]
+#[path = "apple_stub.rs"]
 pub mod apple;
 pub mod attachments;
 pub mod browser;

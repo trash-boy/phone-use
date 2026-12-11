@@ -203,6 +203,7 @@ fn check_root(reported: &Path) -> anyhow::Result<PathBuf> {
 
 /// The anisette state is used by every instance once there are several: one of unknown origin first confirmed or
 /// provisioned again (docs/dev/multi-instance-plan.md 4.2, 10.4)
+#[cfg(feature = "ios-signing")]
 fn check_anisette(root: &Path) -> anyhow::Result<()> {
     use ictl_sign::account::OriginCheck;
     match ictl_daemon::Config::from_env(root).account().anisette_origin() {
@@ -223,6 +224,12 @@ fn check_anisette(root: &Path) -> anyhow::Result<()> {
         ),
         Err(e) => Err(e.into()),
     }
+}
+
+// Adding an instance must also work for Android, HarmonyOS, or pre-installed WDA without signing.
+#[cfg(not(feature = "ios-signing"))]
+fn check_anisette(_root: &Path) -> anyhow::Result<()> {
+    Ok(())
 }
 
 fn port_free(port: u16) -> bool {

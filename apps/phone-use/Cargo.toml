@@ -15,7 +15,7 @@ ictl-daemon.workspace = true
 ictl-device.workspace = true
 ictl-ax.workspace = true
 ictl-mcp = { workspace = true, features = ["server"] }
-ictl-sign.workspace = true
+ictl-sign = { workspace = true, optional = true }
 ictl-wda = { workspace = true, optional = true }
 clap = { workspace = true, features = ["string"] }
 clap_complete.workspace = true
@@ -33,7 +33,7 @@ http-body.workspace = true
 tokio-util.workspace = true
 bytes.workspace = true
 rcgen.workspace = true
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["json"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -50,6 +50,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
+default = ["ios-signing"]
+ios-signing = ["dep:ictl-sign", "ictl-daemon/ios-signing"]
 # `phone-use debug …` 真机诊断子命令（直接调设备层和 WDA，不经守护进程），开发时用，默认不编进去：
 #   cargo build --features debug-cmds
 debug-cmds = ["dep:ictl-wda"]

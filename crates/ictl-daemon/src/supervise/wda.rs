@@ -6,7 +6,9 @@ use std::time::Duration;
 use ictl_device::{Device, DeviceError, LogStream, Tunnel};
 use ictl_wda::{WdaClient, WdaError, WdaRunner, http::DeviceTransport};
 
-use crate::core::{Daemon, DeviceProfile, Inner};
+#[cfg(feature = "ios-signing")]
+use crate::core::DeviceProfile;
+use crate::core::{Daemon, Inner};
 use crate::detached;
 use crate::machine::DeviceState;
 use crate::notify::Event;
@@ -168,6 +170,7 @@ impl Daemon {
     /// and the record isn't to be cleaned up. Then its bundle becomes this instance's, and the usual start attaches to
     /// it (or launches it again). Otherwise nothing changes: the device needs signing for this instance, as before.
     /// Returns the bundle taken over
+    #[cfg(feature = "ios-signing")]
     pub(super) async fn take_over_wda(&self, g: &mut Inner, device: &Device) -> Option<String> {
         let r = crate::adopt::read(&self.cfg.adopt_dir(), &device.udid).ok().flatten()?;
         if !r.adoptable() {
@@ -196,6 +199,19 @@ impl Daemon {
             r.bundle
         ));
         Some(r.bundle)
+    }
+
+    /// A signing-free build can launch an installed WDA without an Apple ID or local certificate keys.
+    #[cfg(not(feature = "ios-signing"))]
+    pub(super) async fn take_over_wda(&self, g: &mut Inner, device: &Device) -> Option<String> {
+        let apps = device.list_apps(false).await.ok()?;
+        let record = crate::adopt::read(&self.cfg.adopt_dir(), &device.udid).ok().flatten();
+        let bundle = installed_wda_bundle(&apps, record.as_ref().filter(|r| r.adoptable()).map(|r| r.bundle.as_str()))?;
+        g.persisted.team_id = record.filter(|r| r.bundle == bundle).and_then(|r| r.team);
+        g.persisted.wda_bundle = Some(bundle.clone());
+        self.refresh_device_profile(g).await;
+        g.persisted.save(&self.cfg.state_file());
+        Some(bundle)
     }
 
     /// The background WDA launched on or attached to on `udid`, recorded for whoever controls the device next. The
@@ -238,6 +254,7 @@ impl Daemon {
             "reason":s.reason(), "retryInMs":s.due().map(|at| at.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64)})
     }
 
+    #[cfg(any(feature = "ios-signing", test))]
     pub(crate) fn wda_replaced(&self, g: &mut Inner) {
         g.wda_supervisor.replaced();
         self.tasks.fence.backend_lost();
@@ -789,5 +806,40 @@ mod p0a_policy_tests {
             assert!(g.wda_supervisor.begin_launch(now));
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Prefer a recorded installed bundle, otherwise require one unambiguous WDA runner.
+#[cfg(not(feature = "ios-signing"))]
+fn installed_wda_bundle(apps: &[ictl_device::AppInfo], recorded: Option<&str>) -> Option<String> {
+    if let Some(bundle) = recorded.filter(|b| apps.iter().any(|a| a.bundle_id == *b)) {
+        return Some(bundle.into());
+    }
+    let mut runners = apps.iter().filter(|a| a.executable == "WebDriverAgentRunner-Runner");
+    let runner = runners.next()?;
+    runners.next().is_none().then(|| runner.bundle_id.clone())
+}
+
+#[cfg(all(test, not(feature = "ios-signing")))]
+mod signing_free_tests {
+    use super::*;
+
+    #[test]
+    fn installed_wda_needs_no_account_or_signing_record() {
+        let app = |bundle: &str, executable: &str| ictl_device::AppInfo {
+            name: "runner".into(),
+            bundle_id: bundle.into(),
+            executable: executable.into(),
+            path: String::new(),
+            schemes: vec![],
+        };
+        let apps = vec![app("com.example.WDA", "WebDriverAgentRunner-Runner"), app("other", "Other")];
+        assert_eq!(installed_wda_bundle(&apps, None).as_deref(), Some("com.example.WDA"));
+        assert_eq!(installed_wda_bundle(&apps, Some("missing")).as_deref(), Some("com.example.WDA"));
+        let mut ambiguous = apps;
+        ambiguous.push(app("second.WDA", "WebDriverAgentRunner-Runner"));
+        assert_eq!(installed_wda_bundle(&ambiguous, None), None);
+        assert_eq!(installed_wda_bundle(&ambiguous, Some("second.WDA")).as_deref(), Some("second.WDA"));
+        assert_eq!(installed_wda_bundle(&[], None), None);
     }
 }
