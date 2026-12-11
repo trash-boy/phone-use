@@ -872,3 +872,48 @@ fn signing_state_round_trips_in_every_build() {
     let state: Persisted = serde_json::from_value(fixture.clone()).unwrap();
     assert_eq!(serde_json::to_value(state).unwrap(), fixture);
 }
+
+/// Capability failures retain the host action clock, cache invalidation and publication behavior.
+#[tokio::test]
+async fn peer_capability_rejection_preserves_host_bookkeeping() {
+    use crate::platform::{DeviceRef, Platform, capability_of, unsupported_on};
+    for platform in [Platform::Android, Platform::Harmony] {
+        let (d, dir) = crate::core::tests::test_daemon(&format!("driver-capability-{platform}"));
+        {
+            let mut g = d.inner.lock().await;
+            g.selected = Some(DeviceRef { platform, id: "peer:TEST".into() });
+            g.elements_cache = Some((Instant::now(), ictl_ui::Tree::default()));
+            g.ios.dev.settled_frame = Some((Instant::now(), vec![1, 2, 3], "test"));
+            g.ios.dev.unlocked = Some(Duration::from_secs(2));
+            g.ios.wda_supervisor.needs_human("stale iOS state");
+            d.publish(&g);
+        }
+        let updates = d.snap.subscribe();
+        for req in [
+            Request::Touch { phase: ictl_protocol::TouchPhase::Up, x: 1., y: 2. },
+            Request::AppLogs {
+                process: String::new(),
+                grep: String::new(),
+                since_secs: 1,
+                limit: 1,
+                errors_only: false,
+            },
+        ] {
+            let response =
+                ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req.clone(), Instant::now(), Default::default())).await;
+            let expected = ictl_l10n::with_lang(ictl_l10n::Lang::En, || {
+                unsupported_on(platform, capability_of(&req).unwrap()).response()
+            });
+            assert_eq!(response, expected);
+        }
+        let g = d.inner.lock().await;
+        assert_eq!(g.ios.dev.settled_frame.as_ref().unwrap().1, vec![1, 2, 3]);
+        assert_eq!(g.ios.dev.unlocked, Some(Duration::from_secs(2)));
+        assert!(g.elements_cache.is_none(), "dispatched actions still invalidate the elements cache");
+        assert!(d.last_action.lock().unwrap().is_some());
+        assert!(updates.has_changed().unwrap(), "dispatched capability failures still publish");
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

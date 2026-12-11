@@ -34,7 +34,7 @@ pub const TICK: Duration = Duration::from_secs(10);
 /// 改变手机状态的请求排队超过这么久就放弃
 pub const STALE: Duration = Duration::from_secs(30);
 
-mod dispatch;
+pub(crate) mod dispatch;
 pub(crate) mod ios;
 mod persist;
 #[cfg(test)]

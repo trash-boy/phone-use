@@ -36,7 +36,7 @@ fn gesture_error(e: crate::error::Error) -> ictl_ios::ExecutionFailure {
 }
 
 #[derive(Default)]
-pub(super) struct DispatchOptions<'a> {
+pub(crate) struct DispatchOptions<'a> {
     pub unknown_approved: bool,
     pub view: Option<&'a str>,
     pub watched: bool,
@@ -73,7 +73,7 @@ impl Scope<'_> {
     }
 }
 
-pub(super) fn selected(req: &Request) -> bool {
+pub(crate) fn selected(req: &Request) -> bool {
     matches!(
         req,
         Request::Tap { .. }
@@ -100,7 +100,7 @@ struct Services<'a> {
     unlock_failure: Option<Response>,
 }
 impl Daemon {
-    pub(super) async fn dispatch_ios_core(
+    pub(crate) async fn dispatch_ios_core(
         &self,
         g: &mut Inner,
         req: &Request,

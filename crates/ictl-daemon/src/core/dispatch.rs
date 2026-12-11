@@ -1,7 +1,7 @@
 //! 一个请求怎么走：分流（[`Lane`]）、准入（取消、过期、设备、任务范围）、拿锁，然后执行
 
 use super::*;
-use crate::platform::{Platform, capability_of};
+use crate::platform::{PeerDriver, Platform, ios::IosDriver};
 
 impl Daemon {
     // ------------------------------------------------------------------ 请求处理
@@ -480,19 +480,14 @@ impl Daemon {
                 Ok(g) => g,
                 Err(r) => return r.with_failure(Delivery::NotSent, FailureStage::Preflight),
             };
-            let target = match &req {
-                Request::SetupStep { udid, .. } => Some(udid.as_str()),
-                _ => None,
-            };
-            let platform = g.request_platform(target);
-            if let Some(capability) = capability_of(&req).filter(|c| !platform.supports(*c)) {
+            if let Err(e) = g.require_request(&req) {
                 if let Err(r) = admit(&req, queued_at, &ctx, g.current_id()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
                 if let Err(e) = self.gate.check_open() {
                     return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                return crate::platform::unsupported_on(platform, capability).response();
+                return e.response();
             }
         }
         match lane(&req) {
@@ -785,300 +780,88 @@ impl Daemon {
         }
         if self.tasks.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::ActorOwned {
             g.elements_cache = None;
-            g.ios.dev.core.text_readback = None;
         }
         let view = ctx.expect_view.as_deref();
         // 改变界面的操作做完后缓存的元素树就作废；只有调用方声明「不改变布局」的按名字点击（max_age_ms > 0）保留
         let keeps_cache = matches!(req, Request::TapElement { max_age_ms, .. } if max_age_ms > 0);
         let invalidates = req.is_device_action() && !keeps_cache;
-        // WDA 卡死（经 XCTest 的请求接连没有应答）：先重启它，这个请求按 WDA 正在启动处理。工具调用接连不断时巡检抢不到设备，
-        // 等不到它来重启
-        if !self.native(g) && g.ios.runner.as_ref().is_some_and(|r| !r.alive()) {
-            self.wda_lost(g, "WDA runner exited");
-            self.forget_detached_here(g);
-            self.drop_session(g).await;
-        }
-        if g.ios.wda.as_ref().is_some_and(|w| w.stalled()) {
-            self.restart_stalled_wda(g).await;
-        }
-        if self.wda_blocks_input(g, &req) {
-            return Response::error(format!(
-                "WDA unavailable ({}): input not sent; wait for Ready and observe again",
-                g.ios.wda_supervisor.phase().as_str()
-            ))
-            .with_failure(Delivery::NotSent, FailureStage::Connect);
-        }
         let mut may_continue = |req: &Request| {
             ctx.gone.as_mut().is_none_or(|rx| rx.try_recv().is_err())
                 && matches!(self.tasks.still(admission, req), crate::tasks::Still::Admitted)
         };
         let acted = req.is_device_action();
-        if let Some(wda) = g.ios.wda.as_mut() {
-            wda.guard_input_generation(acted);
-        }
         let fresh_read = crate::tasks::observes(&req);
-        let session_generation = g.ios.wda.as_ref().map(|w| w.session_generation());
-        let response = if background {
-            // an action that comes meanwhile gets the phone at once: the check is read-only, dropping it is safe
+        let response = match g.selected_platform() {
+            Platform::Ios => {
+                let mut driver = IosDriver::new(self, g);
+                if let Err(r) = driver.before(&req).await {
+                    return r;
+                }
+                let work = driver.handle(
+                    req,
+                    admission,
+                    super::ios::DispatchOptions { unknown_approved, view, watched: ctx.watched },
+                    &mut may_continue,
+                );
+                let response = self.run_device(background, acted, work).await;
+                driver.after(acted, fresh_read, invalidates);
+                response
+            }
+            Platform::Android | Platform::Harmony => {
+                let response = if matches!(req, Request::ListDevices) {
+                    self.dispatch_host(g, req)
+                } else {
+                    self.run_device(background, acted, PeerDriver::handle(self, g, req, &mut may_continue)).await
+                };
+                if invalidates {
+                    g.elements_cache = None;
+                }
+                response
+            }
+        };
+        self.publish(g);
+        response
+    }
+
+    /// Background reads yield immediately; completed foreground actions update the activity clock.
+    async fn run_device(
+        &self,
+        background: bool,
+        acted: bool,
+        work: impl std::future::Future<Output = Response>,
+    ) -> Response {
+        if background {
             let action = self.give_way.notified();
             tokio::pin!(action);
             action.as_mut().enable();
             if self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 gave_way()
             } else {
-                // dropping it halfway may leave the accessibility session's stream mid-message: the session then
-                // counts as closed and is opened again (`ictl_ax::Session`); a check doesn't restart the phone's
-                // accessibility daemon either, that is for actions to decide
-                let check =
-                    BACKGROUND.scope(true, Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)));
+                // The driver read is safe to drop. Accessibility reopens a partially read stream.
+                let check = BACKGROUND.scope(true, Box::pin(work));
                 tokio::select! {
                     r = check => r,
                     () = action => gave_way(),
                 }
             }
         } else {
-            let acted = req.is_device_action();
-            if acted {
-                // what an earlier swipe read is no starting point after this action (a tap right after a swipe would
-                // be found settled on the screen before the tap); a swipe sets it again as it ends
-                g.ios.dev.core.stopped = None;
-                g.ios.dev.core.text_readback = None;
-                g.ios.dev.settled_frame = None;
-            }
-            // boxed, like the request in `handle`: two of its large state machine on the stack overflowed a test thread
-            let r = match g.selected_platform() {
-                Platform::Ios if super::ios::selected(&req) => {
-                    Box::pin(self.dispatch_ios_core(
-                        g,
-                        &req,
-                        admission,
-                        super::ios::DispatchOptions { unknown_approved, view, watched: ctx.watched },
-                        &mut may_continue,
-                    ))
-                    .await
-                }
-                Platform::Ios | Platform::Android | Platform::Harmony => {
-                    Box::pin(self.dispatch(g, req, view, ctx.watched, &mut may_continue)).await
-                }
-            };
+            // Keep the large request state machine off the stack.
+            let response = Box::pin(work).await;
             if acted {
                 *self.last_action.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
             }
-            r
-        };
-        if let Some(wda) = g.ios.wda.as_mut() {
-            wda.guard_input_generation(false);
+            response
         }
-        let session_changed = session_generation
-            .filter(|generation| *generation != 0)
-            .zip(g.ios.wda.as_ref().map(|w| w.session_generation()))
-            .is_some_and(|(before, after)| before != after);
-        if session_changed {
-            if acted
-                || !fresh_read
-                || self.tasks.fence.snapshot().phase != ictl_execution_core::control::ControlPhase::NeedsReconciliation
-            {
-                self.wda_lost(g, "WDA session changed; observe after recovery");
-            }
-            g.ios.dev.core.invalidate();
-        }
-        if invalidates || session_changed {
-            g.elements_cache = None;
-        }
-        self.publish(g);
-        response
     }
 
-    pub(super) fn wda_blocks_input(&self, g: &Inner, req: &Request) -> bool {
-        let cleanup = matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. });
-        let hid_fallback = hid_supported(g.info.as_ref())
-            && matches!(
-                req,
-                Request::Tap { .. }
-                    | Request::TapSequence { .. }
-                    | Request::LongPress { .. }
-                    | Request::Swipe { .. }
-                    | Request::PressButton { .. }
-                    | Request::Touch { .. }
-                    | Request::TypeText { .. }
-            );
-        g.is_ios_selected()
-            && !self.native(g)
-            && req.is_device_action()
-            && !cleanup
-            && !hid_fallback
-            && !matches!(
-                g.ios.wda_supervisor.phase(),
-                ictl_execution_core::wda_supervisor::Phase::Ready | ictl_execution_core::wda_supervisor::Phase::Missing
-            )
-    }
-
-    async fn dispatch(
-        &self,
-        g: &mut Inner,
-        req: Request,
-        view: Option<&str>,
-        watched: bool,
-        may_continue: &mut dyn FnMut(&Request) -> bool,
-    ) -> Response {
-        match g.selected_platform() {
-            Platform::Ios => {}
-            Platform::Android | Platform::Harmony if matches!(req, Request::ListDevices) => {}
-            Platform::Android | Platform::Harmony => {
-                if let Err(e) = g.require_request(&req) {
-                    return e.response();
-                }
-                let id = &g.non_ios_selected().expect("peer platform selected").id;
-                let Some(device) = g.peers.get(id) else {
-                    return Response::error(ictl_l10n::tr!("手机未连接", "Phone not connected"))
-                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
-                };
-                if device.identity.state != "device" {
-                    return Response::error(device.identity.hint())
-                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
-                }
-                let Some(actor) = device.actor.clone() else {
-                    return Response::error(device.identity.hint())
-                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
-                };
-                let pass = match self.gate.admit(None) {
-                    Ok(p) => p,
-                    Err(e) => return Response::error(e).with_failure(Delivery::NotSent, FailureStage::Preflight),
-                };
-                let check = req.clone();
-                let request = actor.handle_leased(req, Some(pass));
-                tokio::pin!(request);
-                let mut ticks = tokio::time::interval(Duration::from_millis(50));
-                loop {
-                    tokio::select! {
-                        biased;
-                        _ = ticks.tick() => {
-                            if !may_continue(&check) {
-                                return Response::error(ictl_l10n::tr!("请求已中断，请重新查看屏幕后继续", "Request interrupted; inspect the screen before continuing"))
-                                    .with_failure(Delivery::Unknown, FailureStage::Reply);
-                            }
-                        }
-                        response = &mut request => return response,
-                    }
-                }
+    /// Host requests shared by every selected platform.
+    pub(crate) fn dispatch_host(&self, g: &Inner, req: Request) -> Response {
+        match req {
+            Request::ListDevices => {
+                Response::text_data(self.list_devices_text(g), crate::protocol::Outcome::default(), None)
             }
+            _ => unreachable!("device driver request"),
         }
-        // what the text reports, for clients that act on it (Response::Text.outcome)
-        let mut outcome = crate::protocol::Outcome::default();
-        // the same facts as data, for programs (Response::Text.data)
-        let mut data = None;
-        g.ios.dev.unlocked = None;
-        let r = match req {
-            Request::Observe { limit, snapshot_timeout_ms } => {
-                return self
-                    .observe(g, limit, snapshot_timeout_ms)
-                    .await
-                    .map(Response::text)
-                    .unwrap_or_else(crate::error::Error::response);
-            }
-            Request::Status => {
-                let (mut text, status) = self.status(g).await;
-                if !g.adb_available {
-                    text.push_str(&format!("\n{}", crate::platform::adb_hint()));
-                }
-                data = Some(crate::protocol::Data::Status(status));
-                Ok(text)
-            }
-            // streams on its own connection (`lib::serve_conn` hands it to `screen::stream`); never queued here
-            Request::ScreenStream => {
-                Err("screen_stream is a streaming request: open it with open_screen_stream".into())
-            }
-            Request::MjpegStream => Err("mjpeg_stream is a streaming request: open it with open_mjpeg_stream".into()),
-            Request::Screenshot { region } => {
-                let r = self.screenshot(g, region).await.unwrap_or_else(crate::error::Error::response);
-                return with_unlock_note(r, g.ios.dev.unlocked.take());
-            }
-            Request::ListElements { filter, limit, max_age_ms, keep_locked } => self
-                .list_elements(g, &filter, limit, Duration::from_millis(max_age_ms), keep_locked)
-                .await
-                .map(|(text, elements)| {
-                    data = Some(elements);
-                    text
-                }),
-
-            Request::Tap { .. }
-            | Request::TapSequence { .. }
-            | Request::LongPress { .. }
-            | Request::Swipe { .. }
-            | Request::TapElement { .. }
-            | Request::ScrollCollect(_)
-            | Request::TypeText { .. }
-            | Request::ReplaceText { .. }
-            | Request::WaitFor { .. }
-            | Request::WaitForDisappearance { .. }
-            | Request::Settle { .. } => unreachable!("iOS execution core owns this request"),
-
-            Request::PressButton { button } => self.press_button(g, &button, watched).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
-                t
-            }),
-            Request::Touch { phase, x, y } => {
-                return self
-                    .touch(g, phase, x, y, view)
-                    .await
-                    .map(|()| Response::text_with("", outcome))
-                    .unwrap_or_else(|e| e);
-            }
-            Request::ListApps { include_system } => self.list_apps(g, include_system).await.map(|a| {
-                let apps = a
-                    .iter()
-                    .map(|a| crate::protocol::AppData { name: a.name.clone(), bundle_id: a.bundle_id.clone() })
-                    .collect();
-                data = Some(crate::protocol::Data::Apps { apps });
-                a.iter().map(|a| format!("{}\t{}", a.name, a.bundle_id)).collect::<Vec<_>>().join("\n")
-            }),
-            Request::LaunchApp { app } => self.launch_app(g, &app).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
-                t
-            }),
-            Request::TerminateApp { app } => self.terminate_app(g, &app).await,
-            Request::OpenUrl { url } => self.open_url(g, &url).await.map(|(t, alert)| {
-                outcome.alert_reported = alert;
-                t
-            }),
-            Request::AlertCheck => self.alert_check(g).await.map(|(text, alert)| {
-                data = Some(crate::protocol::Data::Alert { text: alert });
-                text
-            }),
-
-            // answered before the device lock is waited for (`Daemon::unlock_reset_now`)
-            Request::UnlockReset | Request::UnlockResetDevice { .. } => unreachable!("unlock_reset_now"),
-            Request::ListDevices => Ok(self.list_devices_text(g)),
-            // its own lane: a switch lets go of the device lock while it waits ([`crate::switch`])
-            Request::AppLogs { process, grep, since_secs, limit, errors_only } => {
-                self.app_logs(g, &process, &grep, Duration::from_secs(since_secs), limit, errors_only).await
-            }
-            Request::Daemon
-            | Request::Resign { .. }
-            | Request::InstallApp { .. }
-            | Request::Doctor
-            | Request::CrashReports { .. }
-            | Request::UninstallApp { .. }
-            | Request::WebTargets
-            | Request::WebEval { .. }
-            | Request::TaskOpen { .. }
-            | Request::TaskEvents { .. }
-            | Request::TaskList
-            | Request::TaskControl { .. }
-            | Request::TaskAgent
-            | Request::TaskCheck
-            | Request::TaskStep { .. }
-            | Request::TaskStepDone { .. }
-            | Request::TaskConfirm { .. }
-            | Request::TaskNote { .. }
-            | Request::TaskFinish { .. }
-            | Request::SelectDevice { .. }
-            | Request::SetupStep { .. }
-            | Request::WdaForward { .. }
-            | Request::PinCurrent { .. } => unreachable!("other lanes"),
-        };
-        let r = r.map(|t| Response::text_data(t, outcome, data)).unwrap_or_else(crate::error::Error::response);
-        with_unlock_note(r, g.ios.dev.unlocked.take())
     }
 }
 
@@ -1166,7 +949,7 @@ pub(super) fn lane(req: &Request) -> Lane {
 /// Says in a request's answer that the phone was unlocked for it first, and how long that took: on the first line,
 /// like the other notes about what was done. An action that had to unlock took seconds longer than usual (14-15 s
 /// on an iPad through WDA, 8-9 s natively on an iPhone), and nothing in the answer said why
-pub(super) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Response {
+pub(crate) fn with_unlock_note(r: Response, unlocked: Option<Duration>) -> Response {
     let Some(took) = unlocked else { return r };
     let note = ictl_l10n::trf!(
         "(手机锁着,先自动解锁了,用时 {:.1} 秒)",

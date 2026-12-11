@@ -124,11 +124,48 @@ To opt back in explicitly, add `--features ios-signing`.
 Move iOS-only fields of `Inner` / `PerDevice` (usbmuxd, mux, health_*, wda*, runner, tunnel, `dev.ios_*`, …) into
 `platform::ios::IosState`, held as `Inner.ios`. Pure move/rename; no logic change. Enables Phase E.
 
-### Phase E — (later, needs a separate decision) iOS behind the same driver interface; control-plane convergence
+### Phase E — one driver boundary; converge the two control planes
 
-* Run iOS through the same `Executor`-style driver boundary as Android/HarmonyOS.
-* Converge local Viewer (8200) and Gateway (8787) on one session protocol (`ictl-protocol`), local devices joining
-  via the node path. Design doc to be written after Phase D lands.
+Facts that shape this phase (mapped 2026-12-11 on `736f3b5`):
+
+* Android/HarmonyOS run as `platform::Actor`s (own OS thread, current-thread runtime + `LocalSet`, mpsc in, oneshot
+  out). iOS runs on the daemon's `LocalSet` and is **not** Send-clean (`LocalFuture` without `Send`,
+  `spawn_local` handles in `IosState`); `docs/architecture.md` records that moving the daemon to multi-thread was
+  rejected for this reason. So iOS is **not** moved to its own thread.
+* iOS requests are split between `dispatch_ios_core` (gestures, text, wait, settle, scroll_collect, tap_element) and
+  the legacy `Daemon::dispatch` match (status, screenshot, list_elements, observe, press_button, touch, apps, open_url,
+  alert, app_logs) plus iOS-only pre/post steps in `handle_admitted` (dead-runner recovery, `restart_stalled_wda`,
+  `wda_blocks_input`, input-generation guard, session-generation check → `wda_lost`).
+* The two planes share `ictl-protocol` (Request/Response + relay frames), the `ictl-mcp` contract/schemas and the
+  executors, but duplicate: MCP server + batch (`ictl_mcp::McpServer` vs `GatewayMcp`), UI action → Request mapping
+  (viewer `actions.rs` by hand vs `command_request` vs `to_request`), tasks/confirm/takeover, agent runners, auth,
+  device selection, activity logs, HTTP servers and web UIs. The local daemon never connects to a gateway; only
+  `phone-use-node` (Android via adb) does, speaking the same relay protocol as a browser tab.
+
+Sub-phases (one PR each):
+
+**E1 — one driver boundary in the daemon.** A `platform::Driver` dispatch point: after common admission (tasks,
+fence, gate, lease, scope) `dispatch.rs` calls exactly one of `ios::IosDriver` (in-process, borrows `&Daemon` +
+`&mut Inner`) or the peer `Actor`. All iOS request handling (the `dispatch_ios_core` routing *and* the iOS arms of
+`Daemon::dispatch` *and* the iOS-only pre/post steps of `handle_admitted`) moves behind `IosDriver` with explicit
+`before`/`handle`/`after` hooks; `core/dispatch.rs` keeps only platform-neutral admission, lanes and host requests
+(Daemon, Status assembly, ListDevices, Select, Tasks, Doctor shell). Behaviour-preserving.
+
+**E2 — the daemon can join a gateway as a node.** `phone-use node --gateway URL` (token from env) registers every
+device the local daemon can drive (iOS included) as a gateway session and serves relay REQUEST/CANCEL by forwarding
+to the daemon socket. `phone-use-node`'s relay loop becomes a library (`RelayBackend` trait: `handle_json`,
+`cancel`) shared by the Android-direct node and the daemon-backed node. Result: the remote console/MCP can drive a
+locally attached iPhone without WebUSB.
+
+**E3 — one MCP core.** `ictl-mcp` gains a `ToolBackend` trait (call Request → Response, list/select devices,
+takeover hook); local `McpServer` and gateway `GatewayMcp` both use one batch/dispatch/result implementation.
+Policy differences stay in `TrustPolicy`.
+
+**E4 — one UI action mapping.** Viewer `/api/{tap,swipe,…}` and gateway `/command` both go through
+`ictl_mcp::contract` (UI trust profile); delete the hand-written viewer mapping.
+
+Not in scope without a further decision: merging the task/confirm models (agent-driven vs gateway model loop),
+auth systems, or the two web UIs.
 
 ## Verification list (every phase)
 
