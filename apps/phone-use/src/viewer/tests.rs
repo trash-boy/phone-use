@@ -419,7 +419,22 @@ async fn every_request_needs_the_login() {
             "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nContent-Type: application/json\r\n{auth}Content-Length: 2\r\n\r\n{{}}"
         )
     };
-    for p in ["/api/button", "/api/agent/tasks", "/api/agent/tasks/abc/pause", "/api/select"] {
+    for p in [
+        "/api/tap",
+        "/api/long_press",
+        "/api/swipe",
+        "/api/type",
+        "/api/button",
+        "/api/touch",
+        "/api/launch_app",
+        "/api/terminate_app",
+        "/api/open_url",
+        "/api/tap_element",
+        "/api/wait_for",
+        "/api/agent/tasks",
+        "/api/agent/tasks/abc/pause",
+        "/api/select",
+    ] {
         let r = exchange(&ctx, post(p, &tv)).await;
         assert!(status(&r) == "403" && (r.contains("只读") || r.contains("read-only")), "{p}: {r}");
     }
@@ -1022,6 +1037,7 @@ fn reads_from_other_sites_are_refused() {
 
 #[test]
 fn page_actions_map_to_daemon_requests() {
+    let action = |name: &str, body: &Value| super::actions::action(name, body).transpose().unwrap();
     assert_eq!(action("wda-retry", &json!({})), None);
     assert_eq!(action("wda-retry", &json!({"generation":-1})), None);
     assert_eq!(action("wda-retry", &json!({"generation":7})), None);
@@ -1086,6 +1102,213 @@ fn page_actions_map_to_daemon_requests() {
     assert_eq!(action("touch", &json!({"phase": "hover", "x": 1, "y": 1})), None);
     assert_eq!(action("tap", &json!({"x": 1})), None);
     assert_eq!(action("uninstall_app", &json!({"app": "x"})), None);
+}
+
+/// Frozen before E4: these are the old mapper's wire requests, including its permissive edges.
+fn action_goldens() -> Vec<(&'static str, Value, Value)> {
+    vec![
+        (
+            "tap",
+            json!({"x":10.25,"y":20,"count":9,"view":"v","then":"screenshot","tool":"phone_select_device"}),
+            json!({"op":"tap","x":10.25,"y":20.0,"count":1}),
+        ),
+        ("long_press", json!({"x":1,"y":2,"seconds":0}), json!({"op":"long_press","x":1.0,"y":2.0,"seconds":0.3})),
+        ("long_press", json!({"x":1,"y":2,"seconds":99}), json!({"op":"long_press","x":1.0,"y":2.0,"seconds":5.0})),
+        (
+            "swipe",
+            json!({"x1":1,"y1":2,"x2":3,"y2":4,"seconds":0,"hold":2}),
+            json!({"op":"swipe","from":[1.0,2.0],"to":[3.0,4.0],"seconds":0.05,"hold":0.0}),
+        ),
+        (
+            "swipe",
+            json!({"x1":1,"y1":2,"x2":3,"y2":4,"seconds":99}),
+            json!({"op":"swipe","from":[1.0,2.0],"to":[3.0,4.0],"seconds":3.0,"hold":0.0}),
+        ),
+        (
+            "type",
+            json!({"text":"你好\n","submit":true,"replace":true}),
+            json!({"op":"type_text","text":"你好\n","submit":true}),
+        ),
+        ("type", json!({"text":"","submit":"true"}), json!({"op":"type_text","text":"","submit":false})),
+        ("button", json!({"button":"home"}), json!({"op":"press_button","button":"home"})),
+        ("launch_app", json!({"app":" 设置 "}), json!({"op":"launch_app","app":"设置"})),
+        ("terminate_app", json!({"app":" com.example.app "}), json!({"op":"terminate_app","app":"com.example.app"})),
+        ("open_url", json!({"url":" prefs:root=General "}), json!({"op":"open_url","url":"prefs:root=General"})),
+        (
+            "tap_element",
+            json!({"text":"设置","index":2,"scroll":"down","max_age_ms":9}),
+            json!({"op":"tap_element","text":"设置","index":2,"max_age_ms":0}),
+        ),
+        (
+            "tap_element",
+            json!({"kind":" Button ","id":" id ","match":"exact"}),
+            json!({"op":"tap_element","text":"","index":0,"max_age_ms":0,"selector":{"kind":"Button","id":" id ","mode":"exact"}}),
+        ),
+        (
+            "tap_element",
+            json!({"text":null,"kind":" Button ","index":-1,"match":"invalid"}),
+            json!({"op":"tap_element","text":"","index":0,"max_age_ms":0,"selector":{"kind":"Button"}}),
+        ),
+        (
+            "wait_for",
+            json!({"text":"x","timeout":0,"state":"disappeared"}),
+            json!({"op":"wait_for","text":"x","timeout_ms":500}),
+        ),
+        ("wait_for", json!({"text":"x","timeout":99}), json!({"op":"wait_for","text":"x","timeout_ms":30000})),
+        (
+            "wait_for",
+            json!({"id":"spinner","match":"contains","timeout":"1"}),
+            json!({"op":"wait_for","text":"","timeout_ms":5000,"selector":{"id":"spinner","mode":"contains"}}),
+        ),
+        ("touch", json!({"phase":"prepare"}), json!({"op":"touch","phase":"prepare","x":0.0,"y":0.0})),
+        ("touch", json!({"phase":"down","x":1.5,"y":2}), json!({"op":"touch","phase":"down","x":1.5,"y":2.0})),
+        ("touch", json!({"phase":"move","x":"3","y":null}), json!({"op":"touch","phase":"move","x":0.0,"y":0.0})),
+        ("touch", json!({"phase":"up","x":-1,"y":4}), json!({"op":"touch","phase":"up","x":-1.0,"y":4.0})),
+    ]
+}
+
+/// Old mapper forwarded these values; Local MCP validation intentionally rejects them now.
+fn rejected_action_bodies() -> Vec<(&'static str, Value, &'static str)> {
+    vec![
+        ("tap", json!({"x":-1,"y":100001}), "Invalid x"),
+        ("type", json!({"text":"a\u{0}b"}), "Invalid text"),
+        ("type", json!({"text":"字".repeat(10001)}), "Invalid text"),
+        ("launch_app", json!({"app":" "}), "Invalid app"),
+        ("terminate_app", json!({"app":"x".repeat(513)}), "Invalid app"),
+        ("open_url", json!({"url":" not a URL "}), "Invalid url"),
+        ("open_url", json!({"url":" "}), "Invalid url"),
+        ("open_url", json!({"url":format!("custom:{}", "x".repeat(4096))}), "Invalid url"),
+        ("tap_element", json!({"text":"","kind":false,"id":"","match":4,"index":"3"}), "Invalid text"),
+        ("tap_element", json!({"text":"x","index":18446744073709551614_u64}), "Invalid index"),
+        ("wait_for", json!({"text":"","timeout":null}), "Invalid text"),
+        ("button", json!({"button":" vendor-button "}), "Invalid button"),
+        ("button", json!({"button":""}), "Invalid button"),
+        ("tap", json!({"x":1,"y":100001}), "Invalid y"),
+        ("long_press", json!({"x":-1,"y":2,"seconds":1}), "Invalid x"),
+        ("swipe", json!({"x1":1,"y1":2,"x2":100001,"y2":4,"seconds":1}), "Invalid to_x"),
+        ("button", json!({"button":"a\u{0}b"}), "Invalid button"),
+        ("button", json!({"button":"x".repeat(10001)}), "Invalid button"),
+        ("launch_app", json!({"app":"a\u{0}b"}), "Invalid app"),
+        ("terminate_app", json!({"app":" "}), "Invalid app"),
+        ("open_url", json!({"url":"https://"}), "Invalid url"),
+        ("open_url", json!({"url":"custom:a\u{0}b"}), "Invalid url"),
+        ("tap_element", json!({"kind":"x".repeat(10001)}), "Invalid kind"),
+        ("wait_for", json!({"id":"a\u{0}b"}), "Invalid id"),
+        ("tap_element", json!({"text":"x","index":10001}), "Invalid index"),
+    ]
+}
+
+#[tokio::test]
+async fn page_actions_reject_legacy_forwarded_values_before_dispatch() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    // No daemon: these must fail preflight, never try to connect to this socket.
+    let ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    for (name, body, message) in rejected_action_bodies() {
+        let error = action(name, &body).expect(name).unwrap_err();
+        assert_eq!(error.code, protocol::ErrorCode::InvalidArgument, "{name}");
+        assert_eq!(error.message, message, "{name}");
+        let (status, result) = post(&ctx, name, &body, Some("phone"), routes::Caller::default()).await;
+        assert_eq!(status, 400, "{name}");
+        let expected = action_result(
+            &Request::Tap { x: 1., y: 2., count: 1 },
+            Ok::<_, String>(Response::execution_error(error.envelope(protocol::TraceContext::default()))),
+        );
+        assert_eq!(result, expected, "{name}");
+        assert_eq!(result["failure"], json!({"delivery":"not_sent","stage":"preflight"}));
+        assert_eq!(result["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(result["error"]["delivery"], "not_sent");
+        assert_eq!(result["error"]["stage"], "preflight");
+        assert_eq!(result["message"], message);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["retry_as_gesture"], false);
+    }
+}
+
+#[test]
+fn page_action_wire_goldens() {
+    for (name, body, expected) in action_goldens() {
+        let expected: Request = serde_json::from_value(expected).unwrap();
+        assert_eq!(action(name, &body).transpose().unwrap(), Some(expected), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn page_action_goldens_preserve_http_results_and_fences() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let ctx = test_ctx(temp.path(), &socket);
+    for (name, mut body, expected) in action_goldens() {
+        body["view"] = json!("display-v");
+        let ((status, result), wire) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                post(&ctx, name, &body, Some("phone"), routes::Caller::default()),
+                reply_to_action(&daemon, Response::text("ok"))
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!((status, result), (200, json!({"ok":true,"message":"ok"})), "{name}");
+        assert_eq!(wire["expect_udid"], "phone", "{name}");
+        assert_eq!(wire["watched"], true, "{name}");
+        let positional =
+            matches!(name, "tap" | "long_press" | "swipe") || (name == "touch" && body["phase"] != "prepare");
+        assert_eq!(wire.get("expect_view"), positional.then(|| &body["view"]), "{name}");
+        let request: Request = serde_json::from_value(wire).unwrap();
+        assert_eq!(request, serde_json::from_value(expected).unwrap(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn invalid_page_actions_keep_bad_action_status_and_body() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    let rows = [
+        ("tap", json!({"x":"1","y":2})),
+        ("tap", json!({"x":1})),
+        ("long_press", json!({"x":1,"y":2})),
+        ("long_press", json!({"x":1,"y":2,"seconds":null})),
+        ("swipe", json!({"x1":1,"y1":2,"x2":3,"y2":4,"seconds":"1"})),
+        ("swipe", json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":1})),
+        ("type", json!({"text":null})),
+        ("button", json!({"button":3})),
+        ("launch_app", json!({"app":false})),
+        ("terminate_app", json!({})),
+        ("open_url", json!({"url":null})),
+        ("tap_element", json!({"kind":" ","id":""})),
+        ("wait_for", json!({"text":3})),
+        ("touch", json!({"phase":"hover"})),
+        ("uninstall_app", json!({"app":"x"})),
+        ("phone_tap", json!({"x":1,"y":2})),
+        ("phone_select_device", json!({"device":"other"})),
+    ];
+    for (name, body) in rows {
+        assert_eq!(
+            post(&ctx, name, &body, Some("phone"), routes::Caller::default()).await,
+            (400, json!({"ok":false,"message":"bad action"})),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_positional_actions_still_require_device_and_view() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    for (name, body, _) in action_goldens().into_iter().filter(|(name, body, _)| {
+        matches!(*name, "tap" | "long_press" | "swipe") || (*name == "touch" && body["phase"] != "prepare")
+    }) {
+        let mut missing_view = body.clone();
+        missing_view.as_object_mut().unwrap().remove("view");
+        let mut with_view = body.clone();
+        with_view["view"] = json!("v");
+        for (body, device) in [(&missing_view, Some("phone")), (&with_view, None)] {
+            let (status, result) = post(&ctx, name, body, device, routes::Caller::default()).await;
+            assert_eq!(status, 409, "{name}");
+            assert_eq!(result["ok"], false);
+            assert!(result["message"].is_string());
+        }
+    }
 }
 
 #[test]

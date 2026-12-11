@@ -41,6 +41,8 @@ impl Args<'_> {
     pub(crate) fn u_or(&self, k: &str, d: usize) -> Result<usize, String> {
         match self.get(k) {
             None => Ok(d),
+            // Preserve native unsigned integer precision before compatible numeric parsing.
+            Some(v) if v.as_u64().is_some() => Ok(v.as_u64().unwrap() as usize),
             Some(v) => number(v).filter(|x| *x >= 0.0 && x.fract() == 0.0).map(|x| x as usize).ok_or_else(|| {
                 ictl_l10n::trf!("参数 {k} 要是非负整数", "parameter {k} must be a non-negative integer")
             }),
