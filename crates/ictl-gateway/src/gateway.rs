@@ -19,6 +19,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::StreamExt;
+use ictl_auth::same as equal;
+use ictl_auth::{Auth, Entry, Role, Scope, TokenStore, Verdict};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -30,7 +32,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -50,6 +51,12 @@ const FLEET_MCP_EVENTS: usize = 6;
 
 pub struct Config {
     pub token: String,
+    /// Optional named credentials, alongside CONTROL_ACCESS_TOKEN.
+    pub tokens_file: Option<PathBuf>,
+    /// Explicit TLS/proxy policy. Never inferred from untrusted forwarding headers.
+    pub cookie_secure: bool,
+    /// The listening port binds cookies to this gateway.
+    pub port: u16,
     pub origins: HashSet<String>,
     pub public_url: Option<reqwest::Url>,
     pub runtime: PathBuf,
@@ -62,6 +69,7 @@ pub struct Config {
 pub struct Gateway {
     pub config: Config,
     pub model: Model,
+    auth: Auth,
     registry: Mutex<Registry>,
     services: Services,
     apple: Arc<crate::apple::Apple>,
@@ -204,9 +212,6 @@ pub struct Session {
 fn id() -> String {
     Uuid::new_v4().to_string()
 }
-fn equal(a: &str, b: &str) -> bool {
-    a.as_bytes().ct_eq(b.as_bytes()).into()
-}
 fn native_error(error: anyhow::Error) -> ApiError {
     if crate::error::recoverable_wda_error(&error.to_string()) {
         return ApiError::unavailable("Device response unavailable; action result is uncertain");
@@ -242,9 +247,20 @@ impl Gateway {
             std::mem::take(&mut config.apple),
         ));
         let services = Services::new(&config.runtime, &config.token, config.ddi_url.as_ref(), apple.clone())?;
+        let auth = Auth::from_store(
+            config.tokens_file.clone().map(TokenStore::new),
+            vec![Entry {
+                name: "CONTROL_ACCESS_TOKEN".into(),
+                role: Role::Owner,
+                token: config.token.clone(),
+                created: 0,
+            }],
+            Scope { instance: "gateway".into(), id: Services::scope(&config.token), port: config.port },
+        )?;
         let cancel = CancellationToken::new();
         Ok(Arc::new_cyclic(|weak| Self {
             config,
+            auth,
             model,
             registry: Mutex::new(Registry::default()),
             services,
@@ -383,6 +399,9 @@ impl Gateway {
         if registry.owners.contains_key(&namespace) {
             return Err(ApiError::new(409, "Device already has an active session"));
         }
+        let token = ictl_auth::new_token().map_err(|_| ApiError::unavailable("Could not issue credentials"))?;
+        let approval_token =
+            ictl_auth::new_token().map_err(|_| ApiError::unavailable("Could not issue credentials"))?;
         let sid = id();
         let socket_dir = std::env::temp_dir().join(format!("ictl-{}", &Uuid::new_v4().simple().to_string()[..12]));
         tokio::fs::create_dir(&socket_dir)
@@ -396,8 +415,8 @@ impl Gateway {
             id: sid.clone(),
             device,
             namespace: namespace.clone(),
-            token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-            approval_token: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
+            token,
+            approval_token,
             gateway: Arc::downgrade(self),
             cancel: session_cancel.clone(),
             hello: CancellationToken::new(),
@@ -1572,6 +1591,52 @@ fn relay_token(headers: &axum::http::HeaderMap, url: &reqwest::Url) -> (String, 
     }
     (url.query_pairs().find(|(k, _)| k == "token").map(|(_, v)| v.into_owned()).unwrap_or_default(), false)
 }
+/// Required authority is server policy; tokens and scoped capabilities stay in ictl-auth.
+fn role_allows(role: Role, required: Role) -> bool {
+    role == Role::Owner || role == required || required == Role::View
+}
+
+/// This whitelist is bounded by the pre-F1 CONTROL_ACCESS_TOKEN overrides.
+/// A named role never substitutes for a session-only execution or approval capability.
+fn session_role_allowed(role: Role, method: &Method, route: &[&str]) -> bool {
+    let required = match (method, route) {
+        (&Method::GET, ["frame.jpg"]) => Role::View,
+        (&Method::POST, ["tasks", _, "stop"]) => Role::Operate,
+        (&Method::POST, ["tasks", _, "confirm"] | ["takeover", _, "resume" | "reconcile"]) => Role::Owner,
+        _ => return false,
+    };
+    role_allows(role, required)
+}
+
+fn require_role(who: Option<&ictl_auth::Who>, required: Role) -> Result<()> {
+    match who {
+        Some(who) if role_allows(who.role, required) => Ok(()),
+        Some(_) => Err(ApiError::new(403, "Role denied")),
+        None => Err(ApiError::new(401, "Authentication required")),
+    }
+}
+
+/// autoConfirm pre-approves sensitive actions, so an operator cannot opt into it.
+/// Scoped execution capabilities retain their existing task semantics.
+fn require_auto_confirm_authority(who: Option<&ictl_auth::Who>, input: &Value) -> Result<()> {
+    if input["autoConfirm"] == true && who.is_some_and(|w| w.role != Role::Owner) {
+        return Err(ApiError::new(403, "Owner required to pre-approve task actions"));
+    }
+    Ok(())
+}
+
+fn login_host_allowed(g: &Gateway, headers: &http::HeaderMap) -> bool {
+    let authorities: Vec<String> = g
+        .config
+        .origins
+        .iter()
+        .filter_map(|o| reqwest::Url::parse(o).ok())
+        .chain(g.config.public_url.iter().cloned())
+        .filter_map(|u| u.as_str().parse::<http::Uri>().ok()?.authority().map(|a| a.as_str().to_owned()))
+        .collect();
+    ictl_auth::host_allowed(headers, &authorities)
+}
+
 async fn handle(State(gateway): State<Arc<Gateway>>, request: Request<Body>) -> Response {
     let origin = request.headers().get("origin").and_then(|h| h.to_str().ok()).map(str::to_owned);
     if origin.as_ref().is_some_and(|o| !gateway.config.origins.contains(o)) {
@@ -1645,6 +1710,42 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         config["build"] = json!(BUILD);
         return Ok(reply(200, config));
     }
+    if path == "/login" && matches!(method, Method::GET | Method::POST) {
+        if !login_host_allowed(&g, request.headers())
+            || !ictl_auth::origin_allowed(request.headers(), |o| g.config.origins.contains(o), method == Method::POST)
+        {
+            return Err(ApiError::new(403, "Login origin denied"));
+        }
+        let verdict = if method == Method::POST {
+            if !request
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.split(';').next() == Some("application/x-www-form-urlencoded"))
+            {
+                return Err(ApiError::new(415, "Login form required"));
+            }
+            let bytes = tokio::time::timeout(Duration::from_secs(15), to_bytes(request.into_body(), 4096))
+                .await
+                .map_err(|_| ApiError::new(408, "Login form timeout"))?
+                .map_err(|_| ApiError::new(413, "Login form too large"))?;
+            ictl_auth::form_token(&bytes)
+                .filter(|t| !t.trim().is_empty())
+                .map_or(Verdict::Missing, |t| g.auth.try_token(&t))
+        } else {
+            Verdict::Missing
+        };
+        let mut response = ictl_auth::login_response_with_command(
+            &g.auth,
+            verdict,
+            g.config.cookie_secure,
+            "iphone-control-gateway token show <name>",
+        );
+        if method == Method::GET {
+            *response.status_mut() = StatusCode::OK;
+        }
+        return Ok(response.map(Body::from));
+    }
     if let Some(response) = crate::static_files::serve(&g.config.web_dist, &method, &path).await {
         return Ok(response);
     }
@@ -1655,35 +1756,51 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_owned();
+    let identity = g.auth.identify_headers(request.headers());
+    // The existing console tests its Bearer login at GET /api/sessions. Count wrong global
+    // credentials too, while leaving scoped execution/approval requests out of the login bucket.
+    let global_route =
+        matches!(path.as_str(), "/mcp" | "/api/fleet" | "/api/fleet/tasks" | "/api/sessions" | "/api/apple")
+            || path.starts_with("/api/apple/");
+    if global_route && matches!(identity, Verdict::Wrong) && matches!(g.auth.failed(), Verdict::Limited) {
+        return Err(ApiError::new(429, "Too many wrong tokens; try again in a minute"));
+    }
+    let who = match &identity {
+        Verdict::Ok(who) => Some(who),
+        _ => None,
+    };
+    if who.is_some_and(|w| !w.bearer)
+        && (!login_host_allowed(&g, request.headers())
+            || !ictl_auth::origin_allowed(
+                request.headers(),
+                |o| g.config.origins.contains(o),
+                !matches!(method, Method::GET | Method::HEAD),
+            ))
+    {
+        return Err(ApiError::new(403, "Cookie origin denied"));
+    }
     if path == "/mcp" && matches!(method, Method::GET | Method::POST | Method::DELETE) {
-        if !equal(&token, &g.config.token) {
-            return Err(ApiError::new(401, "Authentication required"));
-        }
+        require_role(who, Role::Operate)?;
         return crate::mcp::serve_http(&g.mcp, request).await;
     }
     if path == "/api/fleet" || path == "/api/fleet/tasks" {
-        if !equal(&token, &g.config.token) {
-            return Err(ApiError::new(401, "Authentication required"));
-        }
+        require_role(who, if method == Method::GET && path == "/api/fleet" { Role::View } else { Role::Operate })?;
         return match (method, path.as_str()) {
             (Method::GET, "/api/fleet") => Ok(reply(200, g.fleet().await)),
             (Method::POST, "/api/fleet/tasks") => {
                 let input = body_with_limit(request, 32 * 1024).await?;
+                require_auto_confirm_authority(who, &input)?;
                 Ok(reply(200, g.fleet_tasks(input).await?))
             }
             _ => Err(ApiError::new(404, "Route not found")),
         };
     }
     if method == Method::GET && path == "/api/sessions" {
-        if !equal(&token, &g.config.token) {
-            return Err(ApiError::new(401, "Authentication required"));
-        }
+        require_role(who, Role::Owner)?;
         return Ok(reply(200, json!({"sessions": g.list_sessions().await})));
     }
     if method == Method::POST && path == "/api/sessions" {
-        if !equal(&token, &g.config.token) {
-            return Err(ApiError::new(401, "Authentication required"));
-        }
+        require_role(who, Role::Owner)?;
         let host = request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1").to_owned();
         let input = body(request).await?;
         let device = validate_device(&input["device"]).map_err(|_| ApiError::new(400, "Invalid device identity"))?;
@@ -1708,9 +1825,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         ));
     }
     if path == "/api/apple" || path.starts_with("/api/apple/") {
-        if !equal(&token, &g.config.token) {
-            return Err(ApiError::new(401, "Authentication required"));
-        }
+        require_role(who, Role::Owner)?;
         return match (method, path.as_str()) {
             (Method::GET, "/api/apple") => Ok(reply(200, g.apple.status().await)),
             (Method::POST, "/api/apple/login") => {
@@ -1744,21 +1859,15 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return s.attachments.serve(key).await;
     }
-    // The trusted controller (fleet console) may watch a device and approve or stop its task.
-    // External MCP agents receive only the execution token, never approval_token.
-    let admin_access = equal(&token, &g.config.token)
-        && matches!(
-            (&method, route),
-            (&Method::POST, ["takeover", _, "resume" | "reconcile"])
-                | (&Method::GET, ["frame.jpg"])
-                | (&Method::POST, ["tasks", _, "stop" | "confirm"])
-        );
+    // Global credentials retain only the legacy frame/task/approval overrides.
+    // All other session routes require their existing scoped capability.
+    let global_access = who.is_some_and(|w| session_role_allowed(w.role, &method, route));
     let approval_route =
         matches!((&method, route), (&Method::POST, ["takeover", _, "resume" | "reconcile"] | ["tasks", _, "confirm"]));
     let command_route = matches!((&method, route), (&Method::POST, ["command"]));
     let human_authorized = equal(&token, &s.approval_token);
     let browser_approval = (approval_route || command_route) && equal(&token, &s.approval_token);
-    if approval_route && !admin_access && !browser_approval {
+    if approval_route && !global_access && !browser_approval {
         return Err(ApiError::new(
             403,
             ictl_l10n::tr!(
@@ -1767,7 +1876,10 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             ),
         ));
     }
-    if s.cancel.is_cancelled() || (!admin_access && !browser_approval && !equal(&token, &s.token)) {
+    if s.cancel.is_cancelled() {
+        return Err(ApiError::new(401, "Authentication required"));
+    }
+    if !global_access && !browser_approval && !equal(&token, &s.token) {
         return Err(ApiError::new(401, "Authentication required"));
     }
     match (method, route) {
@@ -2005,6 +2117,9 @@ pub(crate) mod boundary_tests {
         let gateway = Gateway::new(
             Config {
                 token: "fixture".into(),
+                tokens_file: Some(dir.path().join("gateway-tokens.json")),
+                cookie_secure: false,
+                port: 8787,
                 origins: HashSet::from(["http://localhost".into()]),
                 public_url: None,
                 runtime: dir.path().into(),
@@ -2066,7 +2181,13 @@ pub(crate) mod boundary_tests {
         });
         (gateway, session, sent, dir)
     }
-    async fn call(g: &Arc<Gateway>, method: Method, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+    pub(crate) async fn call(
+        g: &Arc<Gateway>,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+    ) -> (u16, Value) {
         let mut request = Request::builder().method(method).uri(path);
         if !token.is_empty() {
             request = request.header("authorization", format!("Bearer {token}"));
@@ -2083,6 +2204,352 @@ pub(crate) mod boundary_tests {
         let status = response.status().as_u16();
         let bytes = http_body_util::BodyExt::collect(response.into_body()).await.unwrap().to_bytes();
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    pub(crate) fn role_tokens(g: &Gateway) -> Vec<Entry> {
+        let store = TokenStore::new(g.config.tokens_file.clone().unwrap());
+        let mut entries: Vec<_> = [Role::Owner, Role::Operate, Role::View]
+            .into_iter()
+            .map(|role| store.add(role.name(), role).unwrap())
+            .collect();
+        entries.push(Entry { name: "bootstrap".into(), role: Role::Owner, token: "fixture".into(), created: 0 });
+        entries
+    }
+
+    #[tokio::test]
+    async fn named_roles_read_fleet_and_cached_frames_only() {
+        let (g, session, sent, _dir) = fixture().await;
+        session.cache_screen(Value::Null, Some(Arc::from(&b"\xff\xd8\xfffixture"[..]))).await;
+        for entry in role_tokens(&g) {
+            assert_eq!(call(&g, Method::GET, "/api/fleet", &entry.token, None).await.0, 200, "{} fleet", entry.name);
+            let response = dispatch(
+                g.clone(),
+                Request::get(format!("/api/sessions/{}/frame.jpg", session.id))
+                    .header("authorization", format!("Bearer {}", entry.token))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{} cached frame", entry.name);
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "global reads never ask the device for a fresh observation");
+        assert_eq!(session.token.len(), 64);
+        assert_eq!(session.approval_token.len(), 64);
+        assert!(!equal(&session.token, &session.approval_token));
+        g.close().await;
+    }
+
+    async fn wait_for_task_release(session: &Session) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.control.task_owned() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("stopped task releases its execution lease");
+    }
+
+    #[tokio::test]
+    async fn named_roles_are_refused_on_all_session_only_routes() {
+        let (g, session, sent, _dir) = fixture().await;
+        let base = format!("/api/sessions/{}", session.id);
+        let routes = [
+            (Method::GET, ""),
+            (Method::DELETE, ""),
+            (Method::GET, "screen"),
+            (Method::GET, "screen.jpg"),
+            (Method::GET, "preview"),
+            (Method::GET, "wda.ipa"),
+            (Method::POST, "command"),
+            (Method::GET, "mcp"),
+            (Method::POST, "mcp"),
+            (Method::DELETE, "mcp"),
+            (Method::POST, "tasks"),
+            (Method::POST, "messages"),
+            (Method::POST, "tasks/missing/instruction"),
+            (Method::POST, "attachments"),
+            (Method::DELETE, "attachments/missing"),
+            (Method::POST, "diagnostics"),
+            (Method::POST, "client-log"),
+        ];
+        for entry in role_tokens(&g) {
+            let who = g.auth.verify_token(&entry.token).unwrap();
+            let cookie = g.auth.cookie_for(&who, false);
+            let pair = cookie.split(';').next().unwrap();
+            for (method, route) in &routes {
+                let path = if route.is_empty() { base.clone() } else { format!("{base}/{route}") };
+                for bearer in [true, false] {
+                    let request = Request::builder()
+                        .method(method.clone())
+                        .uri(&path)
+                        .header("host", "localhost")
+                        .header("origin", "http://localhost")
+                        .header("content-type", "application/json");
+                    let request = if bearer {
+                        request.header("authorization", format!("Bearer {}", entry.token))
+                    } else {
+                        request.header("cookie", pair)
+                    }
+                    .body(Body::from("{}"))
+                    .unwrap();
+                    assert_eq!(
+                        handle(State(g.clone()), request).await.status().as_u16(),
+                        401,
+                        "{} {method} {route}, bearer={bearer}: global roles cannot replace scoped capabilities",
+                        entry.name
+                    );
+                }
+            }
+        }
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "reject before dispatch or body validation");
+        // Possession of the execution/approval capabilities keeps its pre-F1 meaning.
+        assert_eq!(call(&g, Method::GET, &base, &session.token, None).await.0, 200);
+        assert_eq!(
+            call(&g, Method::POST, &format!("{base}/command"), &session.token, Some(tap("scoped"))).await.0,
+            200
+        );
+        assert_eq!(
+            call(&g, Method::POST, &format!("{base}/command"), &session.approval_token, Some(tap("human"))).await.0,
+            200
+        );
+        assert_eq!(call(&g, Method::DELETE, &base, &session.token, None).await.0, 200);
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_start_fleet_tasks() {
+        let (g, session, _, _dir) = fixture().await;
+        for entry in role_tokens(&g) {
+            let (status, result) = call(
+                &g,
+                Method::POST,
+                "/api/fleet/tasks",
+                &entry.token,
+                Some(json!({"sessions":[session.id], "instruction":"Inspect the phone"})),
+            )
+            .await;
+            assert_eq!(status, if entry.role == Role::View { 403 } else { 200 }, "{} fleet tasks", entry.name);
+            if entry.role != Role::View {
+                assert_eq!(result["results"][0]["ok"], true, "{result}");
+                let task = result["results"][0]["task"]["id"].as_str().unwrap();
+                assert_eq!(
+                    call(
+                        &g,
+                        Method::POST,
+                        &format!("/api/sessions/{}/tasks/{task}/stop", session.id),
+                        &entry.token,
+                        Some(json!({}))
+                    )
+                    .await
+                    .0,
+                    200
+                );
+                wait_for_task_release(&session).await;
+            }
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_reserve_session_registration_for_owner_and_deletion_for_capabilities() {
+        let (g, session, _, _dir) = fixture().await;
+        for entry in role_tokens(&g) {
+            let owner = entry.role == Role::Owner;
+            assert_eq!(
+                call(&g, Method::GET, "/api/sessions", &entry.token, None).await.0,
+                if owner { 200 } else { 403 },
+                "{} list sessions",
+                entry.name
+            );
+            let mut device = session.device.clone();
+            device.serial_number = format!("android:registration-{}", entry.name);
+            let (status, created) =
+                call(&g, Method::POST, "/api/sessions", &entry.token, Some(json!({"device":device}))).await;
+            assert_eq!(status, if owner { 201 } else { 403 }, "{} create session", entry.name);
+            let id = created["id"].as_str().unwrap_or(&session.id);
+            let route = format!("/api/sessions/{id}");
+            assert_eq!(
+                call(&g, Method::DELETE, &route, &entry.token, None).await.0,
+                401,
+                "{} cannot delete with a global credential",
+                entry.name
+            );
+            if owner {
+                assert_eq!(call(&g, Method::DELETE, &route, created["token"].as_str().unwrap(), None).await.0, 200);
+            }
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_reserve_apple_admin_for_owner() {
+        let (g, _, _, _dir) = fixture().await;
+        for entry in role_tokens(&g) {
+            for (method, path, input) in [
+                (Method::GET, "/api/apple", None),
+                (Method::POST, "/api/apple/login", Some(json!({}))),
+                (Method::POST, "/api/apple/code", Some(json!({}))),
+                (Method::POST, "/api/apple/logout", Some(json!({}))),
+            ] {
+                let status = call(&g, method, path, &entry.token, input).await.0;
+                if entry.role == Role::Owner {
+                    assert!(![401, 403].contains(&status), "{} {path}", entry.name);
+                } else {
+                    assert_eq!(status, 403, "{} {path}", entry.name);
+                }
+            }
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_reserve_human_approval_and_reconciliation_for_owner() {
+        let (g, session, _, _dir) = fixture().await;
+        let base = format!("/api/sessions/{}", session.id);
+        for entry in role_tokens(&g) {
+            let (status, _) = call(
+                &g,
+                Method::POST,
+                &format!("{base}/tasks/missing/confirm"),
+                &entry.token,
+                Some(json!({"actionId":"pending", "approved":true})),
+            )
+            .await;
+            assert_eq!(status, if entry.role == Role::Owner { 409 } else { 403 }, "{} task confirm", entry.name);
+            for route in ["resume", "reconcile"] {
+                let status =
+                    call(&g, Method::POST, &format!("{base}/takeover/missing/{route}"), &entry.token, Some(json!({})))
+                        .await
+                        .0;
+                assert_eq!(
+                    status,
+                    if entry.role == Role::Owner { 400 } else { 403 },
+                    "{} takeover {route}",
+                    entry.name
+                );
+            }
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_cannot_preapprove_task_actions_without_owner() {
+        let (g, _, _, _dir) = fixture().await;
+        for entry in role_tokens(&g) {
+            let status =
+                call(&g, Method::POST, "/api/fleet/tasks", &entry.token, Some(json!({"autoConfirm":true}))).await.0;
+            assert_eq!(status, if entry.role == Role::Owner { 400 } else { 403 }, "{} fleet pre-approval", entry.name);
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_do_not_replace_scoped_relay_credentials() {
+        let (g, _, _, _dir) = fixture().await;
+        for entry in role_tokens(&g) {
+            let request = Request::get("/device/ws")
+                .header("origin", "http://localhost")
+                .header("authorization", format!("Bearer {}", entry.token))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(dispatch(g.clone(), request).await.err().unwrap().status, 401, "{} relay", entry.name);
+        }
+        g.close().await;
+    }
+
+    fn login_request(token: &str) -> Request<Body> {
+        Request::post("/login")
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(format!("token={token}")))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cookie_login_revocation_and_csrf_checks() {
+        let (g, session, _, _dir) = fixture().await;
+        let store = TokenStore::new(g.config.tokens_file.clone().unwrap());
+        let view = store.add("screen", Role::View).unwrap();
+        let page =
+            handle(State(g.clone()), Request::get("/login").header("host", "localhost").body(Body::empty()).unwrap())
+                .await;
+        assert_eq!(page.status(), 200);
+        let page = to_bytes(page.into_body(), 100_000).await.unwrap();
+        assert!(String::from_utf8_lossy(&page).contains("iphone-control-gateway token show"));
+        let response = handle(State(g.clone()), login_request(&view.token)).await;
+        assert_eq!(response.status(), 303);
+        assert_eq!(response.headers()["location"], "/");
+        let cookie = response.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        assert!(!cookie.contains("Secure") && !cookie.contains(&view.token));
+        let cookie = cookie.split(';').next().unwrap().to_owned();
+        let read = || {
+            Request::get("/api/fleet")
+                .header("host", "localhost")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(handle(State(g.clone()), read()).await.status(), 200);
+        let write = Request::post("/api/fleet/tasks")
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .body(Body::from("{}"))
+            .unwrap();
+        assert_eq!(handle(State(g.clone()), write).await.status(), 403, "cookies need Origin on writes");
+        let foreign = Request::get("/api/fleet")
+            .header("host", "localhost")
+            .header("cookie", &cookie)
+            .header("sec-fetch-site", "cross-site")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(handle(State(g.clone()), foreign).await.status(), 403);
+        // An explicit scoped bearer retains its meaning even with an ambient, less privileged cookie.
+        let scoped = Request::get(format!("/api/sessions/{}", session.id))
+            .header("authorization", format!("Bearer {}", session.token))
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(handle(State(g.clone()), scoped).await.status(), 200);
+        store.renew("screen").unwrap();
+        assert_eq!(handle(State(g.clone()), read()).await.status(), 401);
+        for (host, origin, site) in [
+            ("evil.example", "http://localhost", "same-origin"),
+            ("localhost", "https://evil.example", "same-origin"),
+            ("localhost", "http://localhost", "cross-site"),
+        ] {
+            let mut request = login_request("fixture");
+            request.headers_mut().insert("host", host.parse().unwrap());
+            request.headers_mut().insert("origin", origin.parse().unwrap());
+            request.headers_mut().insert("sec-fetch-site", site.parse().unwrap());
+            assert_eq!(handle(State(g.clone()), request).await.status(), 403);
+        }
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn login_rate_limit_preserves_valid_bootstrap_and_named_logins() {
+        let (g, _, _, _dir) = fixture().await;
+        let named = TokenStore::new(g.config.tokens_file.clone().unwrap()).add("operator", Role::Operate).unwrap();
+        for _ in 0..20 {
+            assert_eq!(handle(State(g.clone()), login_request("wrong")).await.status(), 401);
+        }
+        let limited = handle(State(g.clone()), login_request("wrong")).await;
+        assert_eq!(limited.status(), 429);
+        assert_eq!(limited.headers()["retry-after"], "60");
+        for token in ["fixture", &named.token] {
+            assert_eq!(handle(State(g.clone()), login_request(token)).await.status(), 303);
+        }
+        assert_eq!(
+            call(&g, Method::GET, "/api/sessions", "wrong", None).await.0,
+            429,
+            "the existing console Bearer login uses the same limiter"
+        );
+        // Scoped clients do not consume the login attempt allowance.
+        assert_eq!(call(&g, Method::GET, "/api/fleet", "fixture", None).await.0, 200);
+        g.close().await;
     }
 
     #[tokio::test]

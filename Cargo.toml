@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/ictl-auth",
     "crates/ictl-rt",
     "crates/ictl-execution-core",
     "crates/ictl-ax",
@@ -110,6 +111,7 @@ plume_core = { path = "vendor/plume_core" }
 plume_store = { path = "vendor/plume_store" }
 omnisette = { path = "vendor/omnisette", default-features = false, features = ["remote-anisette", "remote-anisette-v3"] }
 
+ictl-auth = { path = "crates/ictl-auth" }
 ictl-rt = { path = "crates/ictl-rt" }
 ictl-execution-core = { path = "crates/ictl-execution-core" }
 ictl-ax = { path = "crates/ictl-ax" }

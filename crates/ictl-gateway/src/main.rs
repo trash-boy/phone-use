@@ -21,6 +21,10 @@ fn start() -> anyhow::Result<()> {
     {
         anyhow::bail!("Invalid .env configuration");
     }
+    let cli = <Cli as clap::Parser>::parse();
+    if let Some(Command::Token { action }) = cli.command {
+        return manage_token(action);
+    }
     // A copy of stderr in daily files, started before any other thread writes to it
     if let Some(dir) = std::env::var_os(ictl_protocol::env::EVENT_LOG_DIR).filter(|d| !d.is_empty()) {
         ictl_gateway::event_log::tee_stderr(PathBuf::from(dir))?;
@@ -51,6 +55,9 @@ async fn run() -> anyhow::Result<()> {
         if std::path::Path::new("browser-control/dist").is_dir() { "browser-control/dist" } else { "dist" };
     let config = Config {
         token: value("CONTROL_ACCESS_TOKEN", ""),
+        tokens_file: setting("GATEWAY_TOKENS_FILE").map(PathBuf::from),
+        cookie_secure: cookie_secure(&host, public_url.as_ref(), setting("GATEWAY_COOKIE_SECURE").as_deref())?,
+        port,
         origins,
         public_url,
         runtime: PathBuf::from(value("RUNTIME_DIR", ".runtime")),
@@ -75,4 +82,134 @@ async fn run() -> anyhow::Result<()> {
     println!("Gateway listening http://{}", listener.local_addr()?);
     // `serve` drains the gateway on SIGTERM before `main` finishes the log file.
     ictl_gateway::server::serve(listener, gateway).await
+}
+
+fn cookie_secure(host: &str, public_url: Option<&reqwest::Url>, setting: Option<&str>) -> anyhow::Result<bool> {
+    Ok(match setting {
+        Some("true" | "1") => true,
+        Some("false" | "0") => false,
+        Some(_) => anyhow::bail!("GATEWAY_COOKIE_SECURE must be true or false"),
+        None => {
+            public_url.is_some_and(|u| u.scheme() == "https")
+                || !(host.eq_ignore_ascii_case("localhost")
+                    || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+        }
+    })
+}
+
+#[derive(clap::Parser)]
+#[command(name = "iphone-control-gateway")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+#[derive(clap::Subcommand)]
+enum Command {
+    /// Manage named gateway login tokens (GATEWAY_TOKENS_FILE).
+    Token {
+        #[command(subcommand)]
+        action: TokenAction,
+    },
+}
+#[derive(clap::Subcommand)]
+enum TokenAction {
+    /// Make a named token; defaults to owner.
+    Add {
+        name: String,
+        #[arg(long, conflicts_with = "operate")]
+        read_only: bool,
+        #[arg(long)]
+        operate: bool,
+    },
+    /// List names, roles and creation times without revealing tokens.
+    List,
+    /// Show a token; --new replaces it and ends its browser sessions.
+    Show {
+        name: String,
+        #[arg(long)]
+        new: bool,
+    },
+    /// Remove a token and end its browser sessions.
+    Remove { name: String },
+}
+fn manage_token(action: TokenAction) -> anyhow::Result<()> {
+    use ictl_auth::{Role, TokenStore};
+    let path = std::env::var_os("GATEWAY_TOKENS_FILE")
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("GATEWAY_TOKENS_FILE required for token commands"))?;
+    let store = TokenStore::new(PathBuf::from(path));
+    let entry = match action {
+        TokenAction::Add { name, read_only, operate } => store.add(
+            &name,
+            if read_only {
+                Role::View
+            } else if operate {
+                Role::Operate
+            } else {
+                Role::Owner
+            },
+        )?,
+        TokenAction::List => {
+            for e in store.load()? {
+                println!("{} {} {}", e.name, e.role.name(), e.created);
+            }
+            println!("(kept in {})", store.path().display());
+            return Ok(());
+        }
+        TokenAction::Show { name, new } => {
+            if new {
+                store.renew(&name)?
+            } else {
+                store.get(&name)?
+            }
+        }
+        TokenAction::Remove { name } => {
+            store.remove(&name)?;
+            println!("Removed {name}: browsers and programs logged in with it are out now.");
+            return Ok(());
+        }
+    };
+    // Explicit token CLI output only; the gateway event-log tee has not been started.
+    println!("Token   {} ({})\n        {}", entry.name, entry.role.name(), entry.token);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn tls_proxy_cookie_policy_defaults_secure_except_loopback_http() {
+        for host in ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "::1", "[::1]"] {
+            assert!(!cookie_secure(host, None, None).unwrap());
+            assert!(cookie_secure(host, Some(&reqwest::Url::parse("https://console.example").unwrap()), None).unwrap());
+            assert!(cookie_secure(host, None, Some("true")).unwrap());
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.2", "console.example"] {
+            assert!(cookie_secure(host, None, None).unwrap());
+            assert!(!cookie_secure(host, None, Some("false")).unwrap());
+        }
+        assert!(cookie_secure("localhost", None, Some("yes")).is_err());
+    }
+
+    #[test]
+    fn token_cli_selects_roles_and_rotation_without_changing_server_invocation() {
+        assert!(Cli::try_parse_from(["iphone-control-gateway"]).unwrap().command.is_none());
+        for flags in [vec![], vec!["--operate"], vec!["--read-only"]] {
+            let args: Vec<_> = ["iphone-control-gateway", "token", "add", "desk"].into_iter().chain(flags).collect();
+            assert!(matches!(
+                Cli::try_parse_from(args).unwrap().command,
+                Some(Command::Token { action: TokenAction::Add { .. } })
+            ));
+        }
+        assert!(
+            Cli::try_parse_from(["iphone-control-gateway", "token", "add", "desk", "--operate", "--read-only"])
+                .is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["iphone-control-gateway", "token", "show", "desk", "--new"]).unwrap().command,
+            Some(Command::Token { action: TokenAction::Show { new: true, .. } })
+        ));
+    }
 }

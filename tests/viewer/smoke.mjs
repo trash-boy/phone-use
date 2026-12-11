@@ -876,7 +876,7 @@ async function smoke_form_login_and_cookie_session(page, baseUrl, port, token) {
   const sessionCookie = cookies.find(c => c.name === `ictl_viewer_${port}`);
   assert.ok(sessionCookie, `Session cookie ictl_viewer_${port} must be set`);
   assert.equal(sessionCookie.httpOnly, true, 'Session cookie must be HttpOnly');
-  assert.equal(sessionCookie.sameSite, 'Lax', 'Session cookie must be SameSite=Lax');
+  assert.equal(sessionCookie.sameSite, 'Strict', 'Session cookie must be SameSite=Strict');
   assert.notEqual(sessionCookie.value, token, 'Session cookie value must be HMAC-derived, never the raw token');
 
   // Wait for live mode (/api/info, /api/daemon, /api/status) and /stream MJPEG frame using observable DOM only.

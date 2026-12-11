@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- 新增原生共享认证库 `ictl-auth`，统一 viewer 与网关认证：网关命名角色令牌（operate 使用全局 MCP/舰队任务，view 读取舰队/缓存画面，owner 保留原全局管理与审批权限；会话专属路由仍需会话凭据）及 CLI、兼容原控制令牌的 owner、限速 Cookie 登录与 256 位随机会话口令。保留 viewer 文件/迁移及控制台原令牌登录，新签发 Cookie 收紧为 `SameSite=Strict`。
+
 - Viewer 操作现在使用与 MCP 相同的契约校验；无效值会在到达设备前被拒绝。
 
 - 新增 `phone-use node --gateway URL`，把本地守护进程当前控制的 iOS、Android 或 HarmonyOS 设备接入网关。跟随设备切换、固定请求目标设备、关闭 socket 取消调用，并通过共用的 `phone-use-node::RelayBackend` 接口退避重连。令牌使用 `CONTROL_ACCESS_TOKEN`，远程网关必须使用 HTTPS。用穷尽匹配限定允许的请求，丢弃网关传入的任务/鉴权元数据；开发工具需显式开启 `--allow-dev-tools`，守护进程不可达时拒绝启动。

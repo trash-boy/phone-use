@@ -46,9 +46,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use actions::{SHORT, post, updates};
-use head::{
-    Head, Pass, TASK_PATHS, action_allowed, fetch_site_ok, https_location, keepable, percent_decode, task_events_id,
-};
+#[cfg(test)]
+use head::percent_decode;
+use head::{Head, Pass, TASK_PATHS, action_allowed, fetch_site_ok, https_location, keepable, task_events_id};
 use ictl_daemon::machine::DeviceState;
 use ictl_daemon::protocol::{self, Request, Response};
 use serde_json::{Value, json};

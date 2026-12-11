@@ -10,6 +10,7 @@ homepage.workspace = true
 description = "phone-use 命令行入口"
 
 [dependencies]
+ictl-auth.workspace = true
 phone-use-node = { path = "../phone-use-node" }
 ictl-l10n.workspace = true
 ictl-daemon.workspace = true

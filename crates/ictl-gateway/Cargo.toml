@@ -15,6 +15,7 @@ default = ["ios-signing"]
 ios-signing = ["dep:ictl-sign"]
 
 [dependencies]
+ictl-auth.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 serde.workspace = true
@@ -41,7 +42,7 @@ hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
 axum = { version = "=0.8.9", features = ["ws"] }
 futures-util = "=0.3.34"
 tokio-util = "=0.7.20"
-subtle = "=2.6.1"
+clap.workspace = true
 percent-encoding = "=2.3.2"
 dotenvy = "=0.15.7"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }

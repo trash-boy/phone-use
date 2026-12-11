@@ -46,6 +46,9 @@ async fn gateway_drives_android() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let gateway = Gateway::new(
         Config {
+            tokens_file: None,
+            cookie_secure: false,
+            port: listener.local_addr().unwrap().port(),
             token: "secret".into(),
             origins: HashSet::from([base.clone()]),
             public_url: None,

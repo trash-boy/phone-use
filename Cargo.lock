@@ -2389,6 +2389,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ictl-auth"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "http",
+ "ictl-l10n",
+ "libc",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
 name = "ictl-ax"
 version = "0.5.0"
 dependencies = [
@@ -2477,6 +2492,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "chrono",
+ "clap",
  "dotenvy",
  "futures-util",
  "hex",
@@ -2484,6 +2500,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ictl-auth",
  "ictl-execution-core",
  "ictl-l10n",
  "ictl-mcp",
@@ -2499,7 +2516,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
- "subtle",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -4041,6 +4057,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ictl-auth",
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",

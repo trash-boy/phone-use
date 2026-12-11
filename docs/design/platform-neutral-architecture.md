@@ -246,6 +246,93 @@ No task/auth/UI consolidation is included.
 Not in scope without a further decision: merging the task/confirm models (agent-driven vs gateway model loop),
 auth systems, or the two web UIs.
 
+### Phase F — one console, one auth (decided 2026-12-11)
+
+Decisions: the task models stay as they are (local agent-driven tasks and the gateway's model loop both remain);
+authentication is unified; the two web UIs merge, **keeping the gateway console (Leptos/wasm, `crates/ictl-web`)**.
+The local viewer's plain-JS UI is retired once its features exist in the console.
+
+**F1 — one auth library.** New crate `ictl-auth`: named tokens with roles (`owner` / `operate` / `view`) in a token
+store file, constant-time verification, HMAC-signed HttpOnly session cookies, login page + rate limiting, Origin /
+Host checks. The viewer's `viewer/auth.rs` moves into it unchanged in behaviour. The gateway adopts it:
+`CONTROL_ACCESS_TOKEN` keeps working as the bootstrap `owner` token, named tokens can be added (CLI), and routes
+map existing global grants to roles: registration/Apple/approval admin = owner, global MCP/fleet task start and
+stop = operate, fleet/cached-frame reads = view. Roles are bounded by the pre-F1 global credential grants;
+session-only routes remain session-only. Relay `token` and `approval_token` stay scoped capabilities issued by
+the same crate.
+
+F1 implementation (native only): `ictl-auth` owns `TokenStore` (explicit file path), `Entry` / `Role`,
+`Auth` / `Scope` / `Who` / `Verdict`, 256-bit `new_token`, constant-time `same`, HMAC cookies,
+`form_token`, login page/HTTP-response helpers, and Host/Origin/Fetch-Site helpers. It depends on `http`,
+not hyper or axum. The viewer's small `auth.rs` re-exports the crate; its CLI and transport adapters stay in
+`phone-use`. The viewer JSON format, `viewer-token` migration, first `owner` entry with role `operate`,
+0600 atomic writes/locking, hot reload, instance/port cookie scope and legacy v1 cookies are preserved.
+One intentional security change: newly issued cookies use `SameSite=Strict` instead of `Lax` in both servers.
+F2–F4 are not part of F1; `ictl-web` and the existing browser token flow stay unchanged.
+
+Gateway global role grants (Bearer or cookie; `CONTROL_ACCESS_TOKEN` is always owner). A role never
+substitutes for a session-only capability; the owner ceiling is the pre-F1 global credential's route access.
+
+| Route class | owner | operate | view |
+| --- | --- | --- | --- |
+| `GET /api/fleet`; `GET /api/sessions/:id/frame.jpg` (cached frame only) | yes | yes | yes |
+| Global `/mcp` device tools and pool selection | yes | yes | no |
+| `POST /api/fleet/tasks` | yes | yes | no |
+| `POST /api/sessions/:id/tasks/:task/stop` (existing global override) | yes | yes | no |
+| `GET` / `POST /api/sessions` (collection: list/register) | yes | no | no |
+| `/api/apple` and children | yes | no | no |
+| Task `confirm`; takeover `resume` / `reconcile` (existing global approval overrides) | yes | no | no |
+| Fleet task creation with `autoConfirm:true` (pre-approval of sensitive actions) | yes | no | no |
+| Session `GET` / `DELETE /api/sessions/:id` | capability only | capability only | capability only |
+| Session `screen`, `screen.jpg`, `preview`, `wda.ipa`; session `/mcp` | capability only | capability only | capability only |
+| Session `command`, task/message create, task `instruction`, attachments, diagnostic/client-log uploads | capability only | capability only | capability only |
+| Relay attachment | capability only | capability only | capability only |
+
+The session override whitelist is exactly the pre-F1 global whitelist: cached `frame.jpg`, task `stop` / `confirm`,
+and takeover `resume` / `reconcile`. Operators may use global MCP (including pool selection), start tasks through
+`/api/fleet/tasks`, and stop them through the existing stop override. View tokens read the fleet and cached frames;
+they do not invoke MCP or request fresh session screens. Owners list/register sessions, administer Apple services,
+and use the existing approval overrides; they cannot bypass session capabilities for commands, WDA packages,
+session MCP, state/screen/preview reads, task/message creation, steering, uploads or session deletion. Supplying a
+valid global role on these session-only routes returns 401 before body validation or device dispatch. This rule
+applies equally to named roles, bootstrap credentials and cookies.
+
+Scoped capabilities retain their pre-F1 permissions independently of roles. The session execution `token` grants
+ordinary session routes, including pinned MCP and deletion, but cannot confirm tasks or resolve/reconcile a human
+takeover. `approval_token` grants command and approval routes only; it does not grant arbitrary session access.
+The existing takeover `resume` takes `approved:true/false` and is itself a human approval, so only its scoped
+approval capability or the owner override can resolve it. Existing control fences and scoped task `autoConfirm`
+semantics are unchanged. Only named owners can enable `autoConfirm:true` through the global fleet task route.
+
+Token management remains a local CLI operation requiring access to the token file; no remote token-admin route is
+introduced. Relay Bearer/subprotocol/query precedence is unchanged. Capability generation (256 random bits instead
+of two UUIDs) and constant-time comparison live in the shared crate. Public config, static assets and existing
+attachment media URL capabilities retain their policies. Session diagnostic reads remain session-scoped; the
+`diagnostics` endpoint is POST-only telemetry upload, so no new diagnostics read route is introduced.
+
+`GATEWAY_TOKENS_FILE` optionally supplies named tokens, hot-reloaded without a restart; its absence leaves only the
+required `CONTROL_ACCESS_TOKEN` bootstrap owner. Named token add/list/show/remove (show `--new` rotates) are managed
+with `iphone-control-gateway token`; add defaults to owner, `--operate` and `--read-only` select lower roles.
+The bootstrap credential is never written into the named-token file and remains valid when it is removed or empty.
+`GET /login` serves the shared page and `POST /login` accepts a bounded form, validates Host/Origin/Fetch-Site and
+issues an HttpOnly, Strict cookie. Cookie API writes require an allowed Origin; a supplied Bearer credential takes
+precedence over ambient cookies. Each server counts at most 20 wrong login tokens per rolling minute, then returns
+429 for wrong tokens; valid logins and cookies remain usable. `GATEWAY_COOKIE_SECURE` explicitly configures proxy TLS;
+its default is Secure unless the listening HOST is loopback, and an HTTPS `PUBLIC_BASE_URL` also defaults to Secure.
+Forwarded headers cannot disable Secure. See [gateway deployment settings](../../deploy/README.md#gateway-authentication).
+
+**F2 — the gateway is embeddable; `phone-use viewer` hosts it.** `ictl_gateway` exposes a library entry
+(`serve(config, listener)`); `phone-use viewer` runs it in-process on its port with `ictl-auth`, serves the console
+assets, and attaches the local daemon's device through the E2 `DaemonBackend` over an in-process relay (no network
+hop, no extra token). Old viewer routes keep working during the transition.
+
+**F3 — port the viewer's unique features into the console**, one PR each as needed: live H.264/HEVC screen from the
+daemon (gateway route + console player), app list / element panel / alert, local agent tasks (the viewer's
+`/api/agent/*` task API, unchanged model), update check, LAN/TLS setup.
+
+**F4 — retire the old viewer UI** (`apps/phone-use/web/**`, viewer HTML routes) once F3 is complete; `/` serves the
+console. CHANGELOG + migration notes.
+
 ## Verification list (every phase)
 
 ```

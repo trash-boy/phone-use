@@ -1989,6 +1989,47 @@ fn inference_result(result: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn named_roles_cannot_resolve_a_pending_confirmation_without_owner() {
+        use crate::gateway::boundary_tests::{call, fixture, role_tokens};
+        use axum::http::Method;
+        use ictl_auth::Role;
+        let (gateway, session, _, _dir) = fixture().await;
+        let mut entries = role_tokens(&gateway);
+        entries.sort_by_key(|entry| entry.role == Role::Owner);
+        for entry in entries {
+            let task_id = format!("confirmation-{}", entry.name);
+            let mut state = TaskState::new(task_id.clone(), "Sensitive action", None, vec![], false);
+            state.state = TaskPhase::AwaitingConfirmation;
+            state.confirmation = Some(ConfirmationView {
+                action_id: "action".into(),
+                tool: json!("phone_tap"),
+                args: json!({"x":1,"y":2}),
+                reason: json!("Confirm this action"),
+            });
+            session.tasks.install(&session.id, state, CancellationToken::new(), None, &[]).await.unwrap();
+            let (sender, mut receiver) = oneshot::channel();
+            session.tasks.task.lock().await.as_mut().unwrap().confirmation = Some(sender);
+            let route = format!("/api/sessions/{}/tasks/{task_id}/confirm", session.id);
+            let payload = json!({"actionId":"action", "approved":true});
+            let (status, _) = call(&gateway, Method::POST, &route, &entry.token, Some(payload.clone())).await;
+            if entry.role == Role::Owner {
+                assert_eq!(status, 200);
+            } else {
+                assert_eq!(status, 403);
+                assert!(matches!(receiver.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+                assert_eq!(session.tasks.snapshot().await["state"], "awaiting_confirmation");
+                assert_eq!(
+                    call(&gateway, Method::POST, &route, session.approval_token_for_test(), Some(payload)).await.0,
+                    200
+                );
+            }
+            receiver.await.unwrap();
+            session.tasks.stop(&task_id).await.unwrap();
+        }
+        gateway.close().await;
+    }
+
     async fn manager() -> Arc<TaskManager> {
         let manager = Arc::new(TaskManager::new());
         *manager.task.lock().await = Some(Task {

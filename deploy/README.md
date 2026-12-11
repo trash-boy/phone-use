@@ -53,6 +53,49 @@ sudo docker compose -f /opt/stacks/iphone-control/compose.yaml up -d --no-build 
 
 Avoid deploying concurrently through another administrator tool. CI detects Compose changes during its image pull and aborts rather than overwriting them. Manual deployment tooling should honor the same `.ci-deploy.lock` file.
 
+## Gateway authentication
+
+| Environment | Purpose |
+| --- | --- |
+| `CONTROL_ACCESS_TOKEN` | Required bootstrap owner; existing Bearer clients keep working. Never copied into the named-token file. |
+| `GATEWAY_TOKENS_FILE` | Optional full path to a persistent named-token JSON file (same format as viewer tokens); mount its directory read/write so atomic replacement and the adjacent lock work. Missing files start with no named tokens. |
+| `GATEWAY_COOKIE_SECURE` | `true`/`1` or `false`/`0`. Set `true` behind a TLS proxy. Defaults to true for non-loopback `HOST` or HTTPS `PUBLIC_BASE_URL`, false for loopback HTTP. Forwarded headers are not trusted for this decision. |
+| `ALLOWED_ORIGINS` | Exact comma-separated HTTP(S) origins. Also supplies accepted login/cookie Host authorities. Keep this aligned with the public console URL. |
+| `PUBLIC_BASE_URL` | External URL for relay links; its authority also permits login Host. Its origin must be in `ALLOWED_ORIGINS` for browser writes. |
+| `HOST`, `PORT` | Listen address and port; default `127.0.0.1:8787`. Port scopes the session cookie. |
+
+Run token commands with the same `GATEWAY_TOKENS_FILE` as the service (or in the same `.env` directory):
+
+```bash
+iphone-control-gateway token add admin
+iphone-control-gateway token add operator --operate
+iphone-control-gateway token add wall --read-only
+iphone-control-gateway token list
+iphone-control-gateway token show wall
+iphone-control-gateway token show wall --new
+iphone-control-gateway token remove wall
+```
+
+`list` prints names/roles/creation times, never secrets. Only explicit `add`/`show` output reveals a token, before
+server event logging starts. Keep that output private. Files use 0600 permissions, locked updates and atomic writes;
+changes and removals take effect on subsequent authentication without restart. Removing the last named owner is
+allowed because the required bootstrap owner remains available.
+
+`GET /login` and `POST /login` provide shared cookie login. Cookies are HMAC values scoped to the gateway/port,
+HttpOnly, `SameSite=Strict`, and last 30 days in the browser. Token rotation/removal revokes them. Cookie writes
+require an allowed Origin; wrong form and global Bearer logins share a limit of 20 per rolling minute, and valid credentials still work
+after the limit. The existing console token-in-browser-memory/opt-in-localStorage login remains unchanged in F1;
+its UI still uses its existing token gate. Cookie authentication is available to same-origin HTTP clients.
+Owners retain the pre-F1 global credential grants: session list/registration, Apple services, global MCP/fleet
+tasks and existing frame/task/approval overrides. Operate tokens use global MCP, fleet task creation and task stop;
+view tokens read only the fleet and cached frames. All roles, including owners, still need scoped capabilities on
+session-only routes (commands, state/screens/previews, WDA packages, pinned MCP, task/message creation/instruction,
+uploads and session deletion). Operate tokens cannot confirm actions or enable fleet `autoConfirm:true`. The
+existing takeover `resume` resolves human approval and requires an owner or the session approval capability.
+Role grants and scoped session capability rules are listed in the
+[architecture auth table](../docs/design/platform-neutral-architecture.md#phase-f--one-console-one-auth-decided-2026-12-11).
+The proxy must preserve the public Host and must not log Authorization, cookies, login bodies or relay query strings.
+
 ## Claude Code on the VPS
 
 The gateway uses the host Claude Code CLI by default. Magpie/OpenAI-compatible endpoints require explicit `LLM_BACKEND=openai`. CC plans one action from the current screenshot and bounded task history. The Rust task loop still owns the phone lease, command validation, confirmation, cancellation, and execution. CC has no built-in tools or native phone socket access. Model errors never fall back to another provider.
