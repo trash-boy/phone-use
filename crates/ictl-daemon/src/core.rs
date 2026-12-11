@@ -128,6 +128,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub adb_available: bool,
     #[serde(default)]
+    pub hdc_available: bool,
+    #[serde(default)]
     pub display: Option<DisplayGeometry>,
     /// 选定的设备：`IPHONE_UDID` 或运行中选的；None 是自动选
     #[serde(default)]
@@ -270,6 +272,7 @@ pub(crate) struct Inner {
     pub peers: std::collections::BTreeMap<String, crate::platform::Device>,
     pub selected: Option<crate::platform::DeviceRef>,
     pub adb_available: bool,
+    pub hdc_available: bool,
     /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
     pub lease: Option<crate::lease::Lease>,
     /// 每次 USB 接入的设备信息；字段不齐时限制重试频率
@@ -487,6 +490,7 @@ impl Daemon {
             peers: Default::default(),
             selected: None,
             adb_available: false,
+            hdc_available: false,
             lease: None,
             infos: HashMap::new(),
             list_errors: 0,
@@ -509,6 +513,7 @@ impl Daemon {
             devices: Vec::new(),
             peer_devices: Vec::new(),
             adb_available: false,
+            hdc_available: false,
             display: None,
             pinned: cfg.udid.clone().or_else(|| inner.persisted.selected_udid.clone()),
             pinned_by_env: cfg.udid.is_some(),
@@ -788,6 +793,7 @@ impl Daemon {
             devices,
             peer_devices: g.peers.values().map(|d| d.identity.clone()).collect(),
             adb_available: g.adb_available,
+            hdc_available: g.hdc_available,
             display: g.ios.dev.display.clone(),
             pinned,
             pinned_by_env: self.cfg.udid.is_some(),

@@ -89,7 +89,12 @@ pub async fn execute_request(
     cx: &CallCx<'_>,
 ) -> CallToolResult {
     if let Err(e) = backend.validate(req) {
-        return to_result(Response::error(e));
+        let response = Response::error(e);
+        return to_result(if matches!(req, Request::SelectDevice { .. }) {
+            response.with_select_device_failure()
+        } else {
+            response
+        });
     }
     let resp = backend.execute(req.clone(), cx).await;
     finish_response(req, resp, then, cx.alert_checks, cx.udid, |read| backend.execute(read, cx)).await

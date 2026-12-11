@@ -383,7 +383,7 @@ fn admin_requests() -> Vec<Request> {
         Request::TaskConfirm { action: "approve".into(), detail: String::new() },
         Request::TaskNote { text: "note".into() },
         Request::TaskFinish { ok: true, summary: String::new() },
-        Request::SelectDevice { device: "other-phone".into() },
+        Request::SelectDevice { device: "other-phone".into(), exact: false },
         Request::PinCurrent { udid: "phone".into(), expect_token: "local-token".into() },
         Request::Daemon,
         Request::Doctor,

@@ -309,6 +309,20 @@ impl Response {
         self
     }
 
+    /// Only SelectDevice may normalize both primary failure representations unconditionally:
+    /// selection changes host state and never sends input. Keep any side-effect evidence intact.
+    /// Other requests must retain the structured error's original delivery and stage.
+    pub fn with_select_device_failure(mut self) -> Self {
+        if let Self::Error { failure, error, .. } = &mut self {
+            *failure = Some(ActionFailure { delivery: Delivery::NotSent, stage: FailureStage::Preflight });
+            if let Some(error) = error {
+                error.delivery = Delivery::NotSent;
+                error.stage = FailureStage::Preflight;
+            }
+        }
+        self
+    }
+
     pub fn failure_stage(&self) -> Option<FailureStage> {
         match self {
             Self::Error { failure, .. } => failure.map(|f| f.stage),
@@ -331,6 +345,9 @@ impl Response {
 
     /// For callers reporting a device action. Older daemons have no error classification.
     pub fn delivery(&self, req: &Request) -> Delivery {
+        if matches!(req, Request::SelectDevice { .. }) {
+            return Delivery::NotSent;
+        }
         match self {
             Self::Text { data: Some(Data::ScrollCollection { scrolls, .. }), .. } => {
                 if *scrolls == 0 {

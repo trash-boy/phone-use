@@ -28,7 +28,7 @@ pub fn route_allowed(route: &str, write: bool) -> bool {
 
 // Gateway iOS IDs are canonical; daemon history may retain the original casing/hyphenation.
 // Android/Harmony serials are case-sensitive and must never be folded.
-fn same_device(raw: &str, device: &str) -> bool {
+pub(crate) fn same_device(raw: &str, device: &str) -> bool {
     match (crate::identity::canonical_uid(raw), crate::identity::canonical_uid(device)) {
         (Ok(raw), Ok(device)) => raw == device,
         _ => raw == device,

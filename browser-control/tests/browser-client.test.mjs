@@ -923,3 +923,60 @@ test("the static /iphone deployment keeps origin-root APIs", async t => {
   await client.config();
   assert.deepEqual(urls, ["/api/config"]);
 });
+
+test('F3c-2 embedded attachment follows fleet replacement, fences commands and never deletes local sessions', async t => {
+  embeddedPage(t, '/console/session/local-old');
+  const calls = [];
+  let current = {id:'local-old',deviceId:UID,localAttached:true,platform:'ios',ready:true,state:'connected',canOperate:true};
+  const client = new mod.BrowserClient({uuid:()=> 'request-id',fetchImpl:async (url,options) => {
+    calls.push({url,options});
+    if (url === '/console/api/fleet') return new Response(JSON.stringify({devices:[current]}));
+    return new Response(JSON.stringify(current));
+  }});
+  t.after(()=>client.disconnect());
+  await client.openSession('local-old');
+  current={...current,id:'local-new',deviceId:'android:SECOND',platform:'android'};
+  await client.refresh();
+  assert.equal(client.snapshot().session.id,'local-new');
+  assert.equal(client.snapshot().session.deviceId,'android:SECOND');
+  await client.command('phone_press_button',{button:'home'});
+  const command=calls.find(c=>c.url.endsWith('/command'));
+  assert.equal(command.url,'/console/api/sessions/local-new/command');
+  assert.equal(JSON.parse(command.options.body).deviceId,'android:SECOND');
+  const fleet=calls.find(c=>c.url==='/console/api/fleet');
+  assert.equal(fleet.options.credentials,'same-origin');
+  assert.equal(fleet.options.redirect,'error');
+  assert.equal(fleet.options.headers['X-Ictl-Device'],UID);
+  assert.ok(calls.every(c=>!c.options.headers?.Authorization));
+  await client.disconnect();
+  assert.ok(!calls.some(c=>c.options.method==='DELETE'));
+});
+
+test('F3c-2 a local attachment survives the detach/register gap and stale fleet responses cannot replace a newer session', async t => {
+  embeddedPage(t);
+  let fleet = [];
+  let hold;
+  const old={id:'local-old',deviceId:UID,localAttached:true,platform:'ios',ready:true,state:'connected'};
+  const next={...old,id:'local-new',deviceId:'harmony:SECOND',platform:'harmony'};
+  const client = new mod.BrowserClient({fetchImpl:async(url)=> {
+    if(url==='/console/api/fleet') {
+      if(hold) return hold.promise;
+      return new Response(JSON.stringify({devices:fleet}));
+    }
+    if(url.endsWith('/local-old')) return fleet.length ? new Response('{}',{status:404}) : new Response(JSON.stringify({...old,ready:false,state:'disconnected'}));
+    return new Response(JSON.stringify(next));
+  }});
+  t.after(()=>client.disconnect());
+  await client.openSession('local-old');
+  await client.refresh();
+  assert.equal(client.snapshot().session.id,'local-old','no registration yet, keep polling the local attachment');
+  hold=deferred();
+  const stale=client.refresh();
+  await new Promise(resolve=>setImmediate(resolve));
+  const pending=hold;hold=null;fleet=[next];
+  await client.refresh();
+  assert.equal(client.snapshot().session.id,'local-new');
+  pending.resolve(new Response(JSON.stringify({devices:[{...next,id:'stale-local'}]})));
+  await stale;
+  assert.equal(client.snapshot().session.id,'local-new');
+});

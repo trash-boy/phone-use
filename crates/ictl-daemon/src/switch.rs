@@ -59,7 +59,7 @@ async fn lock_or_gone<'a, T>(
 impl Daemon {
     /// `select <device>` or `select auto`: what to tell the caller
     /// `gone`: the caller going away, checked while waiting and before anything is written
-    pub(crate) async fn select(&self, query: &str, gone: &mut Gone) -> Result<String> {
+    pub(crate) async fn select(&self, query: &str, exact: bool, gone: &mut Gone) -> Result<String> {
         let _latch = lock_or_gone(&self.select_latch, gone).await?;
         // checked again under the latch: the task check before it was made without
         if let Some(why) = self.tasks.switch_refused() {
@@ -72,7 +72,7 @@ impl Daemon {
             self.note_connected(&mut g, d).await;
         }
         let q = query.trim();
-        if q.eq_ignore_ascii_case("auto") || q == ictl_l10n::tr!("自动", "automatic") {
+        if !exact && (q.eq_ignore_ascii_case("auto") || q == ictl_l10n::tr!("自动", "automatic")) {
             // gone while the devices were listed: the selection stays as it is
             if left(gone) {
                 return Err(cancelled());
@@ -80,7 +80,15 @@ impl Daemon {
             return self.select_auto(&mut g);
         }
         let infos = self.connected_infos(&g);
-        let target = infos[resolve_device(&infos, q)?].clone();
+        let index = if exact {
+            infos
+                .iter()
+                .position(|d| d.udid == q)
+                .ok_or_else(|| ictl_l10n::trf!("设备「{q}」未连接", "Device “{q}” is not connected"))?
+        } else {
+            resolve_device(&infos, q)?
+        };
+        let target = infos[index].clone();
         if let Some(u) = &self.cfg.udid
             && !u.eq_ignore_ascii_case(&target.udid)
         {
@@ -484,6 +492,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn select_device_not_connected_is_preflight_and_never_selects_a_name_collision() {
+        use crate::protocol::{Delivery, ExecutionResponse, FailureStage, Request, Response};
+        local(async {
+            let (d, dir, inputs) = with_android("select-not-connected").await;
+            // A disconnected full ID must not fall back to another device's name.
+            d.inner.lock().await.peers.get_mut(ANDROID).unwrap().identity.name = "android:MISSING".into();
+            for exact in [false, true] {
+                let target = if exact { "android:MISSING" } else { "NOT-CONNECTED" };
+                let req = Request::SelectDevice { device: target.into(), exact };
+                let response = request(&d, req.clone()).await;
+                assert!(
+                    matches!(&response, Response::Error { message, .. } if message.contains("not connected")),
+                    "{response:?}"
+                );
+                assert_eq!(response.delivery(&req), Delivery::NotSent);
+                assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+                let wire = serde_json::to_value(ExecutionResponse::new(response, &req, Default::default())).unwrap();
+                assert_eq!(wire["error"]["delivery"], "not_sent");
+                assert_eq!(wire["error"]["stage"], "preflight");
+                assert_eq!(d.controlled_udid().as_deref(), Some(A));
+            }
+            assert_eq!(inputs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_device_task_admission_and_stale_queue_fail_not_sent_preflight() {
+        use crate::protocol::{Delivery, ExecutionResponse, FailureStage, Request, Response};
+        use std::time::{Duration, Instant};
+        local(async {
+            let (d, dir, inputs) = with_android("select-task-admission").await;
+            let task = d.tasks.open("owned device", "other-agent", Some(A), vec![], None).unwrap();
+            for (device, exact) in [("auto", false), (ANDROID, true)] {
+                let req = Request::SelectDevice { device: device.into(), exact };
+                assert!(req.is_device_action());
+                assert!(req.requires_control());
+                // Test admission directly so a later refusal inside select cannot hide a bypass.
+                for token in [None, Some(crate::tasks::Tasks::token_of(&task))] {
+                    assert!(d.tasks.admit(&req, token, &mut None, &mut None).await.is_err());
+                    let response = d
+                        .handle(
+                            req.clone(),
+                            Instant::now(),
+                            crate::core::CallCtx { task: token.map(str::to_owned), ..Default::default() },
+                        )
+                        .await;
+                    assert!(matches!(&response, Response::Error { .. }), "{response:?}");
+                    assert_eq!(response.delivery(&req), Delivery::NotSent);
+                    assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+                    let wire = ExecutionResponse::new(response, &req, Default::default());
+                    let error = wire.error.unwrap();
+                    assert_eq!(error.delivery, Delivery::NotSent);
+                    assert_eq!(error.stage, FailureStage::Preflight);
+                    assert_eq!(d.controlled_udid().as_deref(), Some(A));
+                }
+            }
+            task.end(crate::tasks::End::Completed, "done");
+            let req = Request::SelectDevice { device: ANDROID.into(), exact: true };
+            let response = ictl_l10n::scope(
+                ictl_l10n::Lang::En,
+                d.handle(req.clone(), Instant::now() - crate::core::STALE - Duration::from_secs(1), Default::default()),
+            )
+            .await;
+            assert!(matches!(&response, Response::Error { message, .. } if message.contains("queue")), "{response:?}");
+            assert_eq!(response.delivery(&req), Delivery::NotSent);
+            assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+            assert_eq!(d.controlled_udid().as_deref(), Some(A));
+            assert_eq!(inputs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
     async fn select_device_leaves_a_dead_ios_backend_while_reobserving() {
         use crate::protocol::{Request, Response};
         use ictl_execution_core::control::ControlPhase;
@@ -493,7 +579,7 @@ mod tests {
             assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
             let old_observation = d.tasks.fence.observation();
             let generation = d.tasks.fence.snapshot().generation;
-            let response = request(&d, Request::SelectDevice { device: ANDROID.into() }).await;
+            let response = request(&d, Request::SelectDevice { device: ANDROID.into(), exact: false }).await;
             assert!(matches!(&response, Response::Text { text, .. } if text.contains("Switched")), "{response:?}");
             assert_eq!(d.controlled_udid().as_deref(), Some(ANDROID));
             assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
@@ -502,7 +588,7 @@ mod tests {
             assert!(!old_observation.observed(), "the old device's read cannot authorize the new one");
             // The exemption does not bypass task admission.
             let task = d.tasks.open("busy", "test", Some(ANDROID), vec![], None).unwrap();
-            let response = request(&d, Request::SelectDevice { device: A.into() }).await;
+            let response = request(&d, Request::SelectDevice { device: A.into(), exact: false }).await;
             assert!(
                 matches!(&response, Response::Error { message, .. } if message.contains("stop it first")),
                 "{response:?}"
@@ -526,7 +612,7 @@ mod tests {
                 d.tasks.fence.start(&lease).unwrap().finish(Delivery::Unknown, release);
                 let generation = d.tasks.fence.snapshot().generation;
                 assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
-                let req = Request::SelectDevice { device: ANDROID.into() };
+                let req = Request::SelectDevice { device: ANDROID.into(), exact: false };
                 let response = request(&d, req.clone()).await;
                 let expected = format!("Previous input or contact release is unknown; confirm the executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe; this input was not sent");
                 assert!(matches!(&response, Response::Error { message, .. } if message == &expected), "{response:?}");
@@ -552,7 +638,7 @@ mod tests {
             let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
             let flight = d.tasks.fence.start(&lease).unwrap();
             let response = {
-                let pending = request(&d, Request::SelectDevice { device: ANDROID.into() });
+                let pending = request(&d, Request::SelectDevice { device: ANDROID.into(), exact: false });
                 tokio::pin!(pending);
                 assert!(tokio::time::timeout(std::time::Duration::from_millis(30), &mut pending).await.is_err());
                 assert!(d.gate.check_open().is_err(), "the switch waits for known work to drain");
@@ -580,7 +666,7 @@ mod tests {
             for reobserving in [false, true] {
                 let (d, dir, inputs) = with_android(if reobserving { "select-new-view-lost" } else { "select-new-view-owned" }).await;
                 if reobserving { d.tasks.fence.backend_lost(); }
-                assert!(matches!(request(&d, Request::SelectDevice { device: ANDROID.into() }).await, Response::Text { .. }));
+                assert!(matches!(request(&d, Request::SelectDevice { device: ANDROID.into(), exact: false }).await, Response::Text { .. }));
                 assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
                 let tap = Request::Tap { x: 10., y: 20., count: 1 };
                 let response = request(&d, tap.clone()).await;
@@ -616,16 +702,16 @@ mod tests {
             d.inner.lock().await.persisted.selected_udid = Some(A.into());
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(()).unwrap();
-            assert!(d.select("auto", &mut Some(rx)).await.is_err());
+            assert!(d.select("auto", false, &mut Some(rx)).await.is_err());
             assert_eq!(d.inner.lock().await.persisted.selected_udid.as_deref(), Some(A));
             d.inner.lock().await.persisted.selected_udid = None;
             // a caller gone while it waited: nothing switched, nothing written
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(()).unwrap();
-            assert!(d.select(B, &mut Some(rx)).await.is_err());
+            assert!(d.select(B, false, &mut Some(rx)).await.is_err());
             assert_eq!(d.inner.lock().await.persisted.selected_udid, None);
             assert!(free(&d, B));
-            let said = d.select(B, &mut None).await.unwrap();
+            let said = d.select(B, false, &mut None).await.unwrap();
             assert!(said.contains(B), "{said}");
             // the snapshot says B as the answer comes back: a task or a stream opened right after goes by it
             assert_eq!(d.controlled_udid().as_deref(), Some(B));
@@ -700,12 +786,12 @@ mod tests {
         local(async {
             let (d, dir) = controlling_a("switch-busy").await;
             let resign = d.gate.admit(Some(crate::admission::Long::Resign)).unwrap();
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(crate::admission::Long::Resign.describe()), "{e}");
             drop(resign);
             let short = d.gate.admit(None).unwrap();
             let t = std::time::Instant::now();
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(t.elapsed() >= super::DRAIN, "waited for it first");
             assert!(e.contains('1'), "{e}");
             assert!(short.current(), "the old lease is still the one held");
@@ -729,12 +815,12 @@ mod tests {
             let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
                 panic!()
             };
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
             drop(theirs);
             // state.json can't be replaced: a directory where its temporary file goes
             std::fs::create_dir_all(d.cfg.state_file().with_extension("json.tmp")).unwrap();
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("state.json"), "{e}");
             let g = d.inner.lock().await;
             assert!(g.lease.as_ref().is_some_and(|l| l.is_for(A)));
@@ -777,8 +863,8 @@ mod tests {
             // gone: none other is chosen
             g.ios.device = None;
             drop(g);
-            assert!(d.select("auto", &mut None).await.is_err());
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            assert!(d.select("auto", false, &mut None).await.is_err());
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
             let mut g = d.inner.lock().await;
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Held));
@@ -903,9 +989,9 @@ mod tests {
             assert_eq!(s.elsewhere.get(B), Some(&Elsewhere::Registered("ipad".into())));
             assert!(!s.elsewhere.contains_key(C) && s.no_auto, "{:?}", s.elsewhere);
             // what the hints say is what select does
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains("ipad"), "{e}");
-            assert!(d.select("auto", &mut None).await.is_err());
+            assert!(d.select("auto", false, &mut None).await.is_err());
             // its daemon up: controlling it, not only registered
             let Claim::Got(theirs) = try_claim(&d.cfg.devices_dir(), B, Holder::instance("ipad")).unwrap() else {
                 panic!("free")
@@ -951,7 +1037,7 @@ mod tests {
                 };
             assert!(s.elsewhere.is_empty(), "whose it is isn't known: {:?}", s.elsewhere);
             assert!(s.no_switch && s.no_auto);
-            let e = d.select(B, &mut None).await.unwrap_err().to_string();
+            let e = d.select(B, false, &mut None).await.unwrap_err().to_string();
             assert!(e.contains(&d.cfg.registry.display().to_string()), "refused, saying why: {e}");
             std::fs::remove_dir_all(dir).unwrap();
         })

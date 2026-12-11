@@ -173,7 +173,28 @@ records per device, with deletion tombstones so daemon history does not immediat
 Clear/delete affect only this browser's records. Reconciliation is an explicit human action that
 reads a fresh daemon generation before POSTing `/api/reconcile`; it never runs on a timer.
 
-## Viewer feature inventory (F3b)
+F3c-2 adds **本机设备设置** to the embedded local device tab. Reads use the host's
+`/api/daemon`, `/api/status` and `/api/info`; the status request now carries the device
+header through to daemon admission. Only selected-device facts are rendered, and late
+results are discarded after identity changes/unmount. The daemon JSON exposes explicit
+profile/native/ADB/HDC facts; no persisted account or unlock credentials are sent.
+
+Selection POSTs `/api/select` with the full device ID and `exact:true`, or `device:"auto"`.
+The additive daemon `SelectDevice.exact` field defaults to false, preserving CLI/MCP name
+matching; exact mode resolves only the full ID under the daemon's selection latch and never
+falls back to a different phone's name. All selection failures are `not_sent/preflight`;
+selection has no input delivery/readback hints. Existing selection task, control, lease and
+fixed-device checks still apply. The open workbench polls the mounted fleet to follow a new
+trusted local attachment (including CLI/MCP/automatic switches), updates its URL, and uses
+F3a's session-change cleanup/start for media. Browser-owned and remote sessions do not follow.
+
+Signing uses the existing `/api/sign` request timeout and reports pending/result text; retry
+reads a fresh `/api/daemon` generation before `/api/wda-retry`. Both carry the original
+attachment's device header, same-origin cookies and redirect refusal. The existing viewer
+operate/owner grants, daemon caller admission and task fences remain authoritative. Signing
+requires a configured host account; the console offers the host setup command when needed.
+
+## Viewer feature inventory (through F3c-2)
 
 Audited all `apps/phone-use/web/js/*.js`, `index.html` and the handlers in
 `apps/phone-use/src/viewer/{routes,api,actions,stream,events,server,console,head,lan,tls,mcp}.rs`.
@@ -183,9 +204,9 @@ UI paths below are relative to `apps/phone-use/web/`; viewer routes are origin-r
 | Feature | Old UI file / viewer route (handler) | Console status |
 | --- | --- | --- |
 | Cookie login, logout, read-only role | `index.html`, `info.js`, `screen.js`; `/login`, `/logout`, GET `/api/info` (`server.rs`, `routes.rs`, `head.rs`) | **Exists** — shared F1 auth, F2 local role grants and logout; mutations remain server-checked. |
-| Local device identity, connection/readiness, dimensions and diagnostics | `device.js`, `info.js`; GET `/api/daemon`, `/api/status`, `/api/info`, `/api/devices`, SSE `/api/events` (`api.rs`, `events.rs`, `stream.rs`) | **Exists** — fleet, device tab, session health and live-screen metadata. Detailed local foreground/lock/auto-unlock facts and setup checklist are **deferred to F3c**: gateway health is not the complete viewer checklist. |
-| Select physical daemon device / automatic selection | `device.js`, `index.html`; POST `/api/select` (`actions.rs`) | **Deferred to F3c** — fleet opens the current trusted attachment; choosing another attached session does not select the daemon's physical device. Needs a device-pinned host selection flow. |
-| Local WDA signing/install and recovery retry | `device.js`, `info.js`; POST `/api/sign`, `/api/wda-retry` (`actions.rs`) | **Deferred to F3c** — gateway Apple/setup controls target browser-owned USB sessions, not daemon setup; hidden for local attachments. Needs daemon generation/caller admission. |
+| Local device identity, connection/readiness, dimensions and diagnostics | `device.js`, `info.js`; GET `/api/daemon`, `/api/status`, `/api/info`, `/api/devices`, SSE `/api/events` (`api.rs`, `events.rs`, `stream.rs`) | **Exists** — fleet, device tab, session health and live-screen metadata. **Ported in F3c-2** — the embedded local device tab adds foreground app, lock state, auto-unlock configured (boolean only), native/WDA setup checklist, profile status/expiry and host ADB/HDC availability. |
+| Select physical daemon device / automatic selection | `device.js`, `index.html`; POST `/api/select` (`actions.rs`) | **Ported in F3c-2** — the embedded local device tab selects an exact attached ID or automatic mode; the daemon follower updates fleet and open local workbenches follow the replacement attachment, restarting media. Environment-fixed selection is disabled. |
+| Local WDA signing/install and recovery retry | `device.js`, `info.js`; POST `/api/sign`, `/api/wda-retry` (`actions.rs`) | **Ported in F3c-2** — local device tab uses pinned viewer sign/install and fresh-generation recovery retry, progress/results and existing operate/owner caller admission; browser-owned Apple/setup UI is unchanged. |
 | Native/host H.264/HEVC video, MJPEG, reconnect and screenshot fallback | `video.js`, `screen.js`, `info.js`; `/video`, `/stream`, POST `/api/video/ack`, GET `/api/info?feed=…` (`stream.rs`, `api.rs`, `actions.rs`) | **Exists** — F3a shared player, rotation/crop, ACKs, bounded failover, retry button and pinned media. |
 | Tap, long press, swipe/drag, hardware buttons | `screen.js`; POST `/api/tap`, `/api/long_press`, `/api/swipe`, `/api/touch`, `/api/button` (`actions.rs`) | **Exists** — screen interactions and hardware toolbar through pinned session commands. |
 | Type text and submit | `screen.js`, `index.html`; POST `/api/type` (`actions.rs`) | **Exists** — text input via session commands; the separate Enter key and submit-with-text shortcut are **deferred to F3c** as interaction polish. |

@@ -193,7 +193,7 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
         "phone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
         "phone_open_url" => Request::OpenUrl { url: a.s("url")? },
         "phone_list_devices" => Request::ListDevices,
-        "phone_select_device" => Request::SelectDevice { device: a.s("device")? },
+        "phone_select_device" => Request::SelectDevice { device: a.s("device")?, exact: false },
         "phone_app_logs" => Request::AppLogs {
             process: a.s_or("process", "")?,
             grep: a.s_or("grep", "")?,

@@ -218,3 +218,53 @@ fn a_reset_for_one_device_is_refused_by_older_daemons() {
         Ok(OldRequest::UnlockReset)
     ));
 }
+
+#[test]
+fn selection_is_not_input_and_exact_mode_preserves_legacy_wire() {
+    let old = r#"{"op":"select_device","device":"test"}"#;
+    let req: Request = serde_json::from_str(old).unwrap();
+    assert_eq!(serde_json::to_string(&req).unwrap(), old);
+    assert!(req.is_device_action(), "selection must retain action admission and queue expiry");
+    assert!(req.requires_control(), "selection must retain gateway control ownership");
+    assert!(!req.reports_delivery());
+    assert_eq!(Response::text("Selected").delivery(&req), Delivery::NotSent);
+    assert_eq!(Response::error("Not connected").delivery(&req), Delivery::NotSent);
+    let exact = Request::SelectDevice { device: "test".into(), exact: true };
+    assert!(exact.is_device_action());
+    assert!(exact.requires_control());
+    assert_eq!(serde_json::to_value(exact).unwrap()["exact"], true);
+}
+
+#[test]
+fn generic_failure_override_preserves_stronger_structured_evidence() {
+    let req = Request::Tap { x: 1.0, y: 2.0, count: 1 };
+    for (delivery, stage) in [
+        (Delivery::Unknown, FailureStage::Send),
+        (Delivery::Unknown, FailureStage::Reply),
+        (Delivery::Sent, FailureStage::Readback),
+        (Delivery::NotSent, FailureStage::Connect),
+    ] {
+        let error = ExecutionError::new(ErrorCode::Internal, delivery, stage, TraceContext::default());
+        let response =
+            Response::execution_error(error.clone()).with_failure(Delivery::NotSent, FailureStage::Preflight);
+        let wire = ExecutionResponse::new(response, &req, TraceContext::default());
+        assert_eq!(wire.error, Some(error), "generic with_failure must preserve existing structured evidence");
+    }
+}
+
+#[test]
+fn only_selection_normalizes_primary_error_without_dropping_side_effect_evidence() {
+    let req = Request::SelectDevice { device: "missing".into(), exact: true };
+    for (delivery, stage) in [(Delivery::Unknown, FailureStage::Reply), (Delivery::Sent, FailureStage::Readback)] {
+        let mut error = ExecutionError::new(ErrorCode::Internal, delivery, stage, TraceContext::default());
+        error.side_effect_delivery = Some(Delivery::Sent);
+        let response = Response::execution_error(error).with_select_device_failure();
+        assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+        let wire = ExecutionResponse::new(response, &req, TraceContext::default());
+        assert_eq!(wire.delivery, Delivery::NotSent);
+        let error = wire.error.unwrap();
+        assert_eq!(error.delivery, Delivery::NotSent);
+        assert_eq!(error.stage, FailureStage::Preflight);
+        assert_eq!(error.side_effect_delivery, Some(Delivery::Sent));
+    }
+}

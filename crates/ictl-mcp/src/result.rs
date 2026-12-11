@@ -147,7 +147,6 @@ pub fn reports_input(name: &str) -> bool {
             | "phone_launch_app"
             | "phone_terminate_app"
             | "phone_open_url"
-            | "phone_select_device"
             | "phone_scroll_collect"
             | "phone_batch"
     )
@@ -160,6 +159,11 @@ pub(crate) fn input_error(
     stage: Option<FailureStage>,
 ) -> CallToolResult {
     let mut message = message.into();
+    let stage = if matches!(name, "phone_select_device" | "iphone_select_device") {
+        Some(FailureStage::Preflight)
+    } else {
+        stage
+    };
     let delivery = if reports_input(name) { delivery } else { Delivery::NotSent };
     if delivery == Delivery::Unknown {
         message += ictl_l10n::tr!(
@@ -214,7 +218,9 @@ where
     F: FnMut(Request) -> Fut,
     Fut: std::future::Future<Output = Response>,
 {
-    if matches!(req, Request::ScrollCollect(_)) || !req.is_device_action() {
+    // Selection is host administration, never input/readback (also for legacy daemons).
+    let resp = if matches!(req, Request::SelectDevice { .. }) { resp.with_select_device_failure() } else { resp };
+    if matches!(req, Request::SelectDevice { .. } | Request::ScrollCollect(_)) || !req.is_device_action() {
         let delivery = resp.delivery(req);
         let mut result = to_result(resp);
         result.structured_content.get_or_insert_with(|| json!({}))["delivery"] = json!(delivery);
@@ -472,6 +478,36 @@ pub fn contract_error_result(error: &contract::ToolContractError, trace: &protoc
 #[cfg(test)]
 mod p0a_tests {
     use super::*;
+    #[tokio::test]
+    async fn select_device_failure_is_never_input_even_from_legacy_daemon() {
+        let req = Request::SelectDevice { device: "missing".into(), exact: false };
+        let result = finish_response(
+            &req,
+            Response::error("Device missing is not connected"),
+            parse_then(&serde_json::Map::new()).unwrap(),
+            true,
+            None,
+            |_| async { panic!("Selection must never read back another device") },
+        )
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        let wire = serde_json::to_value(&result).unwrap();
+        let text = wire["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not connected"));
+        assert!(!text.contains("Input") && !text.contains("输入") && !text.contains("screen"));
+        let data = with_execution_result(result, &Default::default(), None).structured_content.unwrap();
+        assert_eq!(data["delivery"], "not_sent");
+        assert_eq!(data["stage"], "preflight");
+        assert_eq!(data["error"]["delivery"], "not_sent");
+        assert_eq!(data["error"]["stage"], "preflight");
+        for name in ["phone_select_device", "iphone_select_device"] {
+            let transport = input_error("cancelled", name, Delivery::Unknown, None);
+            let data = with_execution_result(transport, &Default::default(), None).structured_content.unwrap();
+            assert_eq!(data["delivery"], "not_sent");
+            assert_eq!(data["error"]["stage"], "preflight");
+        }
+    }
+
     #[test]
     fn p0a_preflight_metadata_survives_all_tool_names() {
         for name in [
@@ -520,7 +556,6 @@ mod p0a_tests {
             json!({"op":"launch_app","app":"com.test"}),
             json!({"op":"terminate_app","app":"com.test"}),
             json!({"op":"open_url","url":"https://example.com"}),
-            json!({"op":"select_device","device":"test"}),
         ] {
             let req: Request = serde_json::from_value(value).unwrap();
             assert_eq!(Response::text("ok").delivery(&req), Delivery::Sent, "{req:?}");

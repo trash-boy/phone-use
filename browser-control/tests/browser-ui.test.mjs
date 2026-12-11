@@ -1511,7 +1511,13 @@ test('F3a embedded local screen uses viewer fallbacks and session commands in di
 async function attachedPanelPage(t, role = 'operate') {
   const page = await pageFor(t);
   await page.addInitScript(role => { window.fixtureRole = role; }, role);
-  await page.route('**/api/info*', route => route.fulfill({json:{udid:'00008140-001234567890ABCD',width:100,height:200,video:null,device_video:false}}));
+  await page.route('**/api/info*', async route => {
+    const udid = await page.evaluate(headers => {
+      (fixture.mediaInfo ||= []).push(headers['x-ictl-device']);
+      return fixture.state.deviceId;
+    },route.request().headers());
+    await route.fulfill({json:{udid,width:100,height:200,video:null,device_video:false}});
+  });
   await page.route('**/stream?*', route => route.fulfill({status:404,body:'fixture'}));
   await page.goto(base + '/console/session/fixture-local');
   await waitForStatus(page, '可以控制');
@@ -1750,4 +1756,83 @@ test('F3c embedded non-local browser session keeps its gateway model and mounted
   await page.waitForFunction(() => fixture.calls.some(c=>c.url==='/console/api/sessions/session-1/messages'));
   assert.equal(await page.locator('#local-task-backend').count(),0);
   assert.equal(await page.evaluate(() => fixture.calls.some(c=>c.url?.startsWith('/api/agent/') || c.url==='/api/reconcile')),false);
+});
+
+test('F3c-2 local checklist and setup preserve role, cookies, fresh generation and device fences', async t => {
+  const page = await attachedPanelPage(t);
+  await openTab(page,'设备');
+  const setup = page.getByRole('region',{name:'本机设备设置',exact:true});
+  await setup.getByText('Fixture App',{exact:true}).waitFor();
+  assert.match(await setup.textContent(), /自动解锁已配置是/);
+  assert.match(await setup.textContent(), /Android ADB 可用是/);
+  assert.match(await setup.textContent(), /HarmonyOS HDC 可用否/);
+  assert.match(await setup.textContent(), /2033-/);
+  await page.evaluate(() => { fixture.holdSign=true; });
+  await setup.getByRole('button',{name:'签名并安装 WDA',exact:true}).click();
+  await setup.getByText(/正在签名并安装 WebDriverAgent/).waitFor();
+  assert.equal(await setup.getByRole('button',{name:'重试 WDA',exact:true}).isDisabled(),true);
+  await page.evaluate(() => fixture.releaseSign());
+  await setup.getByText('WDA installed',{exact:true}).waitFor();
+  // The rendered generation was 7; a retry reads the daemon again at click time.
+  await page.evaluate(() => { fixture.localDaemon={...fixture.localDaemon, state:'WdaFailed', device:{udid:fixture.state.deviceId},wda_supervisor:{phase:'failed'},control:{generation:99}}; });
+  await setup.getByRole('button',{name:'重试 WDA',exact:true}).click();
+  await setup.getByText('WDA recovery requested',{exact:true}).waitFor();
+  const calls = await page.evaluate(() => fixture.calls.filter(c => /^\/api\/(sign|wda-retry|daemon|status|info)$/.test(c.url)));
+  assert.deepEqual(calls.find(c=>c.url==='/api/wda-retry').body,{generation:99});
+  for (const call of calls) {
+    assert.equal(call.headers['X-Ictl-Device'],'00008140-001234567890ABCD');
+    assert.equal(call.credentials,'same-origin');
+    assert.equal(call.redirect,'error');
+    assert.equal(call.headers.Authorization,undefined);
+  }
+});
+
+test('F3c-2 selection follows the new attachment and restarts the pinned live screen; auto and rejection stay explicit', async t => {
+  const page = await attachedPanelPage(t);
+  await openTab(page,'设备');
+  const setup = page.getByRole('region',{name:'本机设备设置',exact:true});
+  await setup.getByText('Fixture App',{exact:true}).waitFor();
+  await page.evaluate(() => { fixture.rejectSetup=true; });
+  await page.locator('#local-device-select').selectOption('android:SECOND');
+  await setup.getByText('Device is not connected',{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>fixture.state.id),'fixture-local');
+  await page.evaluate(() => { fixture.rejectSetup=false; });
+  await page.locator('#local-device-select').selectOption('');
+  await page.locator('#local-device-select').selectOption('android:SECOND');
+  await page.waitForFunction(()=>document.querySelector('.info-list')?.textContent.includes('fixture-local-next'));
+  assert.match(page.url(),/\/console\/session\/fixture-local-next$/);
+  await page.waitForFunction(()=>fixture.calls.some(c=>c.url==='/api/status'&&c.headers['X-Ictl-Device']==='android:SECOND'));
+  // viewer-live uses the real fetch; its info request must also move to the new ID.
+  await page.waitForFunction(()=>fixture.mediaInfo?.includes('android:SECOND'));
+  await setup.getByRole('button',{name:'自动选择',exact:true}).click();
+  await page.waitForFunction(()=>fixture.calls.some(c=>c.url==='/api/select'&&c.body.device==='auto'));
+  const calls = await page.evaluate(()=>fixture.calls.filter(c=>c.url==='/api/select'));
+  assert.deepEqual(calls[1].body,{device:'android:SECOND',exact:true});
+  assert.equal(calls.at(-1).headers['X-Ictl-Device'],'android:SECOND');
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.choose).length),0);
+});
+
+test('F3c-2 view checklist is readable but selection, signing and recovery stay disabled', async t => {
+  const page = await attachedPanelPage(t,'view');
+  await openTab(page,'设备');
+  const setup=page.getByRole('region',{name:'本机设备设置',exact:true});
+  await setup.getByText('Fixture App',{exact:true}).waitFor();
+  for (const name of ['自动选择','签名并安装 WDA','重试 WDA']) assert.equal(await setup.getByRole('button',{name,exact:true}).isDisabled(),true);
+  assert.equal(await page.locator('#local-device-select').isDisabled(),true);
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>/^\/api\/(select|sign|wda-retry)$/.test(c.url||'')).length),0);
+});
+
+test('F3c-2 fixed host selection and delayed setup reads do not leak across devices', async t => {
+  const page = await attachedPanelPage(t);
+  await page.evaluate(()=>{fixture.holdSetupStatus=true;});
+  await openTab(page,'设备');
+  await page.waitForFunction(()=>fixture.releaseSetupStatus);
+  await page.evaluate(()=>{fixture.state.deviceId='android:SECOND';fixture.state.id='fixture-local-next';fixture.holdSetupStatus=false;});
+  await page.waitForFunction(()=>document.querySelector('.info-list')?.textContent.includes('fixture-local-next'));
+  await page.evaluate(()=>fixture.releaseSetupStatus());
+  await page.getByRole('region',{name:'本机设备设置',exact:true}).getByText('Fixture App',{exact:true}).waitFor();
+  assert.equal(await page.getByText('STALE FOREGROUND',{exact:true}).count(),0);
+  await page.evaluate(()=>{fixture.localDaemon={device:{udid:fixture.state.deviceId},fixed:true,devices:[],control:{generation:8}};});
+  await page.getByText('设备已由主机配置固定，不能切换。',{exact:true}).waitFor();
+  assert.equal(await page.locator('#local-device-select').isDisabled(),true);
 });

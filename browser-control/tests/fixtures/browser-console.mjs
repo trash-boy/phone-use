@@ -126,7 +126,36 @@ const fetchImpl = async (url, options = {}) => {
     new Response(JSON.stringify(data), {
       headers: { "Content-Type": "application/json" },
     });
-  if (url === '/api/daemon') return reply(fixture.localDaemon || {control:{phase:'ActorOwned',generation:7,inFlight:0,contactHeld:false}});
+  const localDaemon = () => fixture.localDaemon || {state:'NeedsSigning',state_text:'Needs WDA setup',device:{udid:fixture.state.deviceId,name:'Local fixture'},
+    devices:[{udid:fixture.state.deviceId,name:'Local fixture',controlled:true},{udid:'android:SECOND',name:'Second phone',controlled:false}],
+    auto:false,fixed:false,auto_unlock:true,adb_available:true,hdc_available:false,native:false,signed_in:true,
+    device_profile:{Expires:2000000000},profile_expires:2000000000,wda_supervisor:{phase:'failed'},control:{phase:'ActorOwned',generation:7,inFlight:0,contactHeld:false}};
+  if (url === '/api/daemon') return reply(localDaemon());
+  if (url === '/api/status') {
+    if (fixture.holdSetupStatus) return new Promise(resolve => { fixture.releaseSetupStatus=()=>resolve(reply({foreground:'STALE FOREGROUND',locked:true})); });
+    return reply({foreground:'Fixture App',locked:false,route:'wda',wda_ready:false});
+  }
+  if (url === '/api/info') return reply({udid:fixture.state.deviceId,width:100,height:200});
+  if (url.endsWith('/api/fleet')) return reply({devices:fixture.state.localAttached ? [fixture.state] : []});
+  if (url === '/api/select') {
+    if (fixture.rejectSetup) return reply({ok:false,message:'Device is not connected',failure:{delivery:'not_sent',stage:'preflight'}});
+    if (body.device !== 'auto') {
+      fixture.state.deviceId=body.device;
+      fixture.state.id='fixture-local-next';
+      fixture.state.platform=body.device.startsWith('android:')?'android':'ios';
+    }
+    fixture.localDaemon=null;
+    return reply({ok:true,message:'Selection updated'});
+  }
+  if (url === '/api/sign') {
+    if (fixture.rejectSetup) return reply({ok:false,message:'Fixture setup refused'});
+    if (fixture.holdSign) return new Promise(resolve => { fixture.releaseSign=()=>resolve(reply({ok:true,message:'WDA installed'})); });
+    return reply({ok:true,message:'WDA installed'});
+  }
+  if (url === '/api/wda-retry') {
+    if (body.generation !== localDaemon().control.generation) return reply({ok:false,message:'generation mismatch'});
+    return reply({ok:true,message:'WDA recovery requested'});
+  }
   if (url === '/api/agent/backends') return reply({backends:[{id:'claude',name:'Claude Code',available:true},{id:'codex',name:'Codex',available:true},{id:'future',name:'Future agent',available:true}]});
   if (url === '/api/agent/tasks') {
     if (options.method === 'POST') {

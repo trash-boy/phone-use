@@ -306,6 +306,8 @@ impl Daemon {
                 let mut g = d.inner.lock().await;
                 let before: Vec<_> = g.peers.values().map(|d| d.identity.clone()).collect();
                 let available = g.adb_available;
+                let hdc_available = g.hdc_available;
+                g.hdc_available = harmony.is_ok();
                 d.note_android(&mut g, &server, found);
                 // Enumeration failure is not evidence that every HDC device disconnected.
                 match harmony {
@@ -313,6 +315,7 @@ impl Daemon {
                     Err(e) => tracing::debug!("HarmonyOS discovery: {e}"),
                 }
                 let changed = available != g.adb_available
+                    || hdc_available != g.hdc_available
                     || before != g.peers.values().map(|d| d.identity.clone()).collect::<Vec<_>>();
                 if changed {
                     d.publish(&g);

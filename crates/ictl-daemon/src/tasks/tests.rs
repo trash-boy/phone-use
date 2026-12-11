@@ -42,7 +42,7 @@ fn message(r: Result<(Admission, bool), Response>) -> String {
 async fn without_a_task_everything_goes_as_before() {
     let ts = tasks();
     assert!(matches!(admit(&ts, &tap(), None).await, Ok((Admission::Free, false))));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), exact: false };
     assert!(matches!(admit(&ts, &select, None).await, Ok((Admission::Free, _))));
 }
 
@@ -70,7 +70,7 @@ async fn others_may_look_but_not_act_until_the_user_takes_over() {
     assert!(admit(&ts, &up, None).await.is_ok(), "a finger that was down can always be lifted");
     let prepare = Request::Touch { phase: TouchPhase::Prepare, x: 0.0, y: 0.0 };
     assert!(matches!(admit(&ts, &prepare, None).await, Ok((Admission::Free, _))), "getting ready touches nothing");
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), exact: false };
     assert!(admit(&ts, &select, None).await.is_err());
 
     t.control("takeover", None, false, None).unwrap();
@@ -86,7 +86,7 @@ async fn the_task_goes_to_its_own_device() {
     let r = ts.admit(&tap(), Some(&t.token), &mut udid, &mut None).await;
     assert!(matches!(r, Ok((Admission::Actor(_), false))));
     assert_eq!(udid.as_deref(), Some(PHONE));
-    let select = Request::SelectDevice { device: "auto".into() };
+    let select = Request::SelectDevice { device: "auto".into(), exact: false };
     assert!(admit(&ts, &select, Some(&t.token)).await.is_err());
 }
 
@@ -905,4 +905,23 @@ async fn m6a_daemon_unknown_cannot_be_cleared_by_read_or_agent_reconciliation() 
     assert!(admit(&ts, &tap(), Some(&task.token)).await.is_err());
     task.observed();
     assert!(admit(&ts, &tap(), Some(&task.token)).await.is_ok());
+}
+
+#[tokio::test]
+async fn select_device_retains_task_action_admission() {
+    let ts = tasks();
+    let task = open(&ts);
+    for (device, exact) in [("auto", false), ("another-device", true)] {
+        let req = Request::SelectDevice { device: device.into(), exact };
+        assert!(req.is_device_action());
+        assert!(req.requires_control());
+        assert!(acts(&req), "selection must remain an action for task admission");
+        for token in [None, Some(task.token.as_str())] {
+            assert!(
+                admit(&ts, &req, token).await.is_err(),
+                "an outside caller and the task itself must both be refused"
+            );
+        }
+    }
+    task.end(End::Completed, "done");
 }

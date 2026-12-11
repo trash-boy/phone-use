@@ -296,6 +296,9 @@ pub enum Request {
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
+        /// Require a full attached ID; never fall back to matching a device name.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exact: bool,
     },
     /// Developer tools: the phone's unified log. `process` is an app (name or bundle ID) or a process name, empty for
     /// all; `grep` matches message or subsystem; only lines from the last `since_secs` seconds
@@ -444,7 +447,6 @@ impl Request {
                 | Self::LaunchApp { .. }
                 | Self::TerminateApp { .. }
                 | Self::OpenUrl { .. }
-                | Self::SelectDevice { .. }
                 | Self::ScrollCollect(_)
         )
     }

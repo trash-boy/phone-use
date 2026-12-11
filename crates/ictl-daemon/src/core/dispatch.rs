@@ -9,6 +9,7 @@ impl Daemon {
     /// 处理一个控制请求。`queued_at`：请求到达的时间，用来放弃排队太久的操作
     pub async fn handle(self: &Arc<Self>, req: Request, queued_at: Instant, ctx: CallCtx) -> Response {
         let trace = ctx.trace.clone();
+        let selecting = matches!(req, Request::SelectDevice { .. });
         use tracing::Instrument;
         let scope = tracing::info_span!(
             "execution",
@@ -16,6 +17,8 @@ impl Daemon {
             operation_id = trace.as_ref().map(|t| t.operation_id.as_str()).unwrap_or("")
         );
         let response = Box::pin(self.handle_traced(req, queued_at, ctx)).instrument(scope).await;
+        // Host selection never sends device input, including admission and drain failures.
+        let response = if selecting { response.with_select_device_failure() } else { response };
         if let Some(trace) = trace {
             tracing::info!(event = "execution_complete", trace_id = %trace.trace_id, operation_id = %trace.operation_id, error = matches!(response, Response::Error { .. }));
         }
@@ -515,12 +518,12 @@ impl Daemon {
                 return text(self.pin_current(udid, expect_token).await);
             }
             Lane::Select => {
-                let Request::SelectDevice { device } = &req else { unreachable!("lane") };
+                let Request::SelectDevice { device, exact } = &req else { unreachable!("lane") };
                 let controlled = self.inner.lock().await.current_id().map(str::to_owned);
                 if let Err(r) = admit(&req, queued_at, &ctx, controlled.as_deref()) {
                     return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
                 }
-                return text(self.select(device, &mut ctx.gone).await);
+                return text(self.select(device, *exact, &mut ctx.gone).await);
             }
             // 重签自己分段持锁：签名、安装要几十秒，期间不挡住别的请求
             Lane::Resign => {
