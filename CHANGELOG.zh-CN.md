@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- MCP 工具统一从 `iphone_*` 改名为跨平台的 `phone_*`。旧名称永久作为输入别名保留，批量步骤也兼容。`tools/list` 默认只列出新名称；在 MCP 服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。Claude Code 权限白名单请将 `mcp__phone__iphone_tap` 迁移到 `mcp__phone__phone_tap`（迁移期间可同时保留两者）；中间的 `phone` 是注册的服务名。也可用该环境变量继续配合原白名单使用旧名称。
+
 ## [0.5.0] - 2026-12-11
 
 - 修复 iOS 26.3.1 真机回归（#56）：`scroll_collect` 过滤无文本行，以内容锚点判断重叠，避免重复结构子节点提前终止扫描；滚动后回读失败仍保留 `CONTACT_RELEASED`。`then=elements` 仅等待树落定，像素锚点允许 `VISUAL_STILL` 容差；按阶段本地化控制栅栏提示，并在错误及 `phone-use status` 中显示协调代次。

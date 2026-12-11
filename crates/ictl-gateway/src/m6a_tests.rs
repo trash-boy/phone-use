@@ -17,7 +17,7 @@ async fn m6a_http_status_bypasses_unknown_write_barrier_during_task_recovery() {
         .unwrap();
     let route = format!("/api/sessions/{}/command", s.id);
     let status =
-        json!({"deviceId":"android:fixture","requestId":"status-during-recovery","tool":"iphone_status","args":{}});
+        json!({"deviceId":"android:fixture","requestId":"status-during-recovery","tool":"phone_status","args":{}});
     let (code, body) = call(&g, Method::POST, &route, &s.token, Some(status)).await;
     assert_eq!(code, 200, "{body}");
     assert!(body["text"].is_string(), "read-only status must return its text: {body}");
@@ -164,7 +164,7 @@ async fn m6a_supervisor_failed_keeps_http_and_mcp_status_readable() {
         &json!({"deviceId":"android:fixture","event":{"type":"state","state":"failed","message":"WDA manual Retry required"}}))).unwrap();
     let route = format!("/api/sessions/{}/command", s.id);
     let (code, body) = call(&g, Method::POST, &route, &s.token,
-        Some(json!({"deviceId":"android:fixture","requestId":"failed-status","tool":"iphone_status","args":{}}))).await;
+        Some(json!({"deviceId":"android:fixture","requestId":"failed-status","tool":"phone_status","args":{}}))).await;
     assert_eq!(code, 200, "{body}");
     assert_eq!(body["kind"], "text");
     assert!(matches!(s.execute_mcp_request(&ictl_protocol::Request::Status, s.cancel.clone()).await.unwrap(), ictl_protocol::Response::Text { .. }));
@@ -207,7 +207,7 @@ async fn m6a_first_ios_status_waits_for_browser_ready_without_dispatching() {
                 Method::POST,
                 &format!("/api/sessions/{}/command", s.id),
                 &s.token,
-                Some(json!({"deviceId":serial,"requestId":"waits-for-browser","tool":"iphone_status","args":{}})),
+                Some(json!({"deviceId":serial,"requestId":"waits-for-browser","tool":"phone_status","args":{}})),
             )
             .await
         })
@@ -268,7 +268,7 @@ async fn p0a_old_mcp_screenshot_cannot_clear_backend_loss() {
 async fn p0a_human_owned_execution_token_can_read_commands() {
     let (g, s, _, _dir) = fixture().await;
     let (_id, _wait) = s.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
-    for tool in ["iphone_status", "iphone_screenshot", "iphone_list_elements", "iphone_list_apps"] {
+    for tool in ["phone_status", "phone_screenshot", "phone_list_elements", "phone_list_apps"] {
         let (code, body) = call(&g, Method::POST, &format!("/api/sessions/{}/command", s.id), &s.token,
             Some(json!({"deviceId":"android:fixture","requestId":tool,"tool":tool,"args":{}}))).await;
         assert_eq!(code, 200, "{body}");
@@ -282,7 +282,7 @@ async fn p0a_shared_observation_releases_stopped_task_ownership() {
     let (g, s, sent, _dir) = fixture().await;
     let task = s.claim_task().await.unwrap();
     let read = { let s = s.clone(); let task = task.clone(); tokio::spawn(async move {
-        s.run_task_command(json!({"deviceId":"android:fixture","requestId":"slow","tool":"iphone_screenshot","args":{}}), s.cancel.clone(), &task).await
+        s.run_task_command(json!({"deviceId":"android:fixture","requestId":"slow","tool":"phone_screenshot","args":{}}), s.cancel.clone(), &task).await
     }) };
     while sent.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
     task.cancel();

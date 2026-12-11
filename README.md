@@ -22,7 +22,7 @@
 Give your agent a task you can watch unfold on the phone:
 
 - **Walk through mobile QA:** “Open the shopping app, find a product, and walk through checkout. Capture each screen and stop before payment.”
-- **Collect information across apps:** “Read the event listings in these two apps. Use `iphone_scroll_collect` to gather the visible text rows, then summarize dates and locations.”
+- **Collect information across apps:** “Read the event listings in these two apps. Use `phone_scroll_collect` to gather the visible text rows, then summarize dates and locations.”
 - **Debug an iOS app:** “Start capturing app logs, reproduce this error, then inspect the WebView for clues.” Use the local route with `PHONE_USE_DEV_TOOLS=1`; WebViews must be inspectable.
 - **Let a remote agent use the phone on your desk:** “Check this flow while I watch the live preview. Ask me to take over for passwords, Face ID, or CAPTCHAs, then continue when I hand it back.” The browser gateway provides `phone_request_human_takeover`.
 
@@ -31,7 +31,7 @@ Give your agent a task you can watch unfold on the phone:
 - **One toolset for iPhone, Android, and HarmonyOS NEXT.** iOS 27+ uses native control without WDA or an Apple ID; iOS 17–26 uses WDA. Android 8+ uses ADB (plus scrcpy in the browser); HarmonyOS NEXT uses built-in USB HDC, with no DevEco Studio.
 - **A browser tab or an always-on daemon.** Chrome/Edge runs the USB stack through Rust/WASM without a Phone Use daemon on the phone's host. For persistent local access, run the macOS/Linux daemon as a launchd/systemd user service.
 - **Read the UI tree; use vision where the tree ends.** Select by text, kind, or ID, and scroll to find a target. For games, maps, and canvases, use screenshot coordinates and zoomed crops.
-- **Fewer calls between seeing and doing.** `then=elements` or `then=screenshot` requests settling and returns the resulting screen in the action call. `iphone_batch` validates up to 20 steps before running them in order, stopping on failure.
+- **Fewer calls between seeing and doing.** `then=elements` or `then=screenshot` requests settling and returns the resulting screen in the action call. `phone_batch` validates up to 20 steps before running them in order, stopping on failure.
 - **Checks at the input boundary.** A shared Rust core, `ictl-execution-core`, tracks `NotSent` / `Sent` / `Unknown` and never blindly replays `Unknown`. Tree/pixel settle checks tolerate small changes such as blinking carets and clocks; `ControlFence` guards control handoffs.
 - **Keep a hand on the controls.** Pause tasks, take over, and hand them back from the browser console or local Viewer; local tasks can also ask for approval before sensitive steps. Claude Code, Codex, Cursor, and any MCP client use the same device tools and execution contract.
 
@@ -66,7 +66,7 @@ Windows is browser-only; check the host's USB driver compatibility. The gateway 
 
 | Endpoint | Authentication | Scope |
 | --- | --- | --- |
-| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | Connected-session pool; `iphone_select_device` can switch sessions |
+| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | Connected-session pool; `phone_select_device` can switch sessions |
 | `/api/sessions/{id}/mcp` | `Authorization: Bearer <session token>` | One session; cannot switch devices; revoked when the session ends |
 
 To share just one phone, copy the session endpoint and token offered by the page. All clients use the same protocol and permissions; client-specific copy buttons are configuration helpers.
@@ -130,13 +130,13 @@ Replace the executable and socket placeholders below with those actual paths.
 **Claude Code:**
 
 ```bash
-claude mcp add iphone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+claude mcp add phone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
 ```
 
 **Codex:**
 
 ```bash
-codex mcp add iphone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+codex mcp add phone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
 ```
 
 **Cursor and other MCP clients (JSON):**
@@ -144,7 +144,7 @@ codex mcp add iphone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp -
 ```json
 {
   "mcpServers": {
-    "iphone": {
+    "phone": {
       "command": "/absolute/path/phone-use",
       "args": ["--socket", "/actual/ctl.sock", "mcp", "--local"]
     }
@@ -219,7 +219,11 @@ Secure fields, protected screens, and inaccessible UI can limit observation. Use
 
 ## MCP Tools & CLI
 
-The `iphone_*` tool names work across all three platforms. Available tools depend on the backend and connection route.
+The `phone_*` tool names work across all three platforms. Available tools depend on the backend and connection route.
+
+MCP tools use canonical `phone_*` names. All `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment (local or gateway) to advertise only legacy names. Batch schemas continue to show canonical step names.
+
+For Claude Code, update permissions such as `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`, or keep both during migration. Replace the middle `phone` with your registered server name (for example `iphone` for an existing registration). The legacy listing switch lets existing permission examples and allowlists keep working. phone-use does not rewrite your saved permission allowlists.
 
 - **Inspect & wait:** readiness, screenshots and zoomed crops, UI elements, text waits, and scroll collection.
 - **Tap & gesture:** coordinates or selectors, automatic scroll search, long press, swipe, and drag.
@@ -231,44 +235,44 @@ The `iphone_*` tool names work across all three platforms. Available tools depen
 <summary>Full MCP tool catalog (26 tools)</summary>
 
 This catalog follows the names in `crates/ictl-mcp/src/schema.rs`, the task tool and the takeover
-entry; remote exclusions come from `contract.rs`. The `iphone_*` prefix is shared by all platforms.
+entry; remote exclusions come from `contract.rs`. The `phone_*` prefix is shared by all platforms.
 The remote column describes **gateway** MCP. Local developer tools require `PHONE_USE_DEV_TOOLS=1`
-and an iOS device; `iphone_confirm` is listed only for local task calls.
+and an iOS device; `phone_confirm` is listed only for local task calls.
 
 | Tool | Purpose | Local stdio | Gateway remote MCP |
 | --- | --- | --- | --- |
-| `iphone_status` | Read device readiness and control state. | Yes | Yes |
-| `iphone_screenshot` | Capture the screen or a zoomed region. | Yes | Yes |
-| `iphone_list_elements` | Read visible UI elements and their bounds. | Yes | Yes |
-| `iphone_scroll_collect` | Scroll and collect text rows, optionally stopping at a match. | Yes | Yes |
-| `iphone_tap` | Tap screenshot coordinates, optionally more than once. | Yes | Yes |
-| `iphone_tap_element` | Find and tap an element by selector, optionally scrolling. | Yes | Yes |
-| `iphone_long_press` | Press and hold at a screen coordinate. | Yes | Yes |
-| `iphone_swipe` | Swipe or drag between two coordinates. | Yes | Yes |
-| `iphone_type_text` | Insert or replace focused-field text; optionally submit. | Yes | Yes |
-| `iphone_press_button` | Press Home, Back, volume or lock, where supported. | Yes | Yes |
-| `iphone_list_apps` | List installed apps and their identifiers. | Yes | Yes |
-| `iphone_launch_app` | Launch an app by identifier. | Yes | Yes |
-| `iphone_terminate_app` | Terminate an app by identifier. | Yes | Yes |
-| `iphone_open_url` | Open a URL using the device. | Yes | Yes |
-| `iphone_wait_for` | Wait for matching text to appear or disappear. | Yes | Yes |
-| `iphone_list_devices` | List connected devices or gateway sessions. | Yes | Yes |
-| `iphone_select_device` | Select the device used by subsequent calls. | Yes | `/mcp` only |
-| `iphone_batch` | Validate and run up to 20 ordered steps, stopping on failure. | Yes | Yes |
-| `iphone_app_logs` | Read iOS app/device logs. | Developer tools | Disabled |
-| `iphone_crash_reports` | List or read iOS crash reports. | Developer tools | Disabled |
-| `iphone_install_app` | Install a local IPA on iOS. | Developer tools | Disabled |
-| `iphone_uninstall_app` | Uninstall an iOS app. | Developer tools | Disabled |
-| `iphone_web_targets` | List inspectable iOS browser/WebView targets. | Developer tools | Disabled |
-| `iphone_web_eval` | Evaluate JavaScript in an inspectable iOS web target. | Developer tools | Disabled |
-| `iphone_confirm` | Wait for approval of a sensitive action in a local task. | In tasks only | Disabled |
+| `phone_status` | Read device readiness and control state. | Yes | Yes |
+| `phone_screenshot` | Capture the screen or a zoomed region. | Yes | Yes |
+| `phone_list_elements` | Read visible UI elements and their bounds. | Yes | Yes |
+| `phone_scroll_collect` | Scroll and collect text rows, optionally stopping at a match. | Yes | Yes |
+| `phone_tap` | Tap screenshot coordinates, optionally more than once. | Yes | Yes |
+| `phone_tap_element` | Find and tap an element by selector, optionally scrolling. | Yes | Yes |
+| `phone_long_press` | Press and hold at a screen coordinate. | Yes | Yes |
+| `phone_swipe` | Swipe or drag between two coordinates. | Yes | Yes |
+| `phone_type_text` | Insert or replace focused-field text; optionally submit. | Yes | Yes |
+| `phone_press_button` | Press Home, Back, volume or lock, where supported. | Yes | Yes |
+| `phone_list_apps` | List installed apps and their identifiers. | Yes | Yes |
+| `phone_launch_app` | Launch an app by identifier. | Yes | Yes |
+| `phone_terminate_app` | Terminate an app by identifier. | Yes | Yes |
+| `phone_open_url` | Open a URL using the device. | Yes | Yes |
+| `phone_wait_for` | Wait for matching text to appear or disappear. | Yes | Yes |
+| `phone_list_devices` | List connected devices or gateway sessions. | Yes | Yes |
+| `phone_select_device` | Select the device used by subsequent calls. | Yes | `/mcp` only |
+| `phone_batch` | Validate and run up to 20 ordered steps, stopping on failure. | Yes | Yes |
+| `phone_app_logs` | Read iOS app/device logs. | Developer tools | Disabled |
+| `phone_crash_reports` | List or read iOS crash reports. | Developer tools | Disabled |
+| `phone_install_app` | Install a local IPA on iOS. | Developer tools | Disabled |
+| `phone_uninstall_app` | Uninstall an iOS app. | Developer tools | Disabled |
+| `phone_web_targets` | List inspectable iOS browser/WebView targets. | Developer tools | Disabled |
+| `phone_web_eval` | Evaluate JavaScript in an inspectable iOS web target. | Developer tools | Disabled |
+| `phone_confirm` | Wait for approval of a sensitive action in a local task. | In tasks only | Disabled |
 | `phone_request_human_takeover` | Ask a human to take over a gateway session, then resume. | Not listed | Yes |
 
-Prefer selectors from `iphone_list_elements` when a target has accessible text.
-`iphone_tap_element` supports `text`, `kind`, `id`, `match` and optional `scroll`/`max_scrolls`;
-`iphone_wait_for` uses `state=appeared|disappeared`.
+Prefer selectors from `phone_list_elements` when a target has accessible text.
+`phone_tap_element` supports `text`, `kind`, `id`, `match` and optional `scroll`/`max_scrolls`;
+`phone_wait_for` uses `state=appeared|disappeared`.
 Action tools can request `then=screenshot|elements|none` and `then_settle` for follow-up observation.
-`iphone_type_text` uses `replace=true` for replacement and `submit=true` for Return.
+`phone_type_text` uses `replace=true` for replacement and `submit=true` for Return.
 Use the current advertised schemas for full arguments and bounds; see [tools](docs/tools.md).
 
 </details>

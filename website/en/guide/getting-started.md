@@ -42,9 +42,9 @@ sudo udevadm control --reload-rules
 
 ### Selecting a device
 
-`phone-use devices` and the MCP tool `iphone_list_devices` list all three platforms. iPhone/iPad IDs remain their UDIDs; Android uses `android:<serial>` and HarmonyOS NEXT uses `harmony:<serial>`. Select with `phone-use select android:<serial>` or `phone-use select harmony:<serial>` (or `iphone_select_device`). Pin one in `~/.config/phone-use/env`, for example `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>`, then restart the service. The variable keeps its name for all platforms; pinning disables switching.
+`phone-use devices` and the MCP tool `phone_list_devices` list all three platforms. iPhone/iPad IDs remain their UDIDs; Android uses `android:<serial>` and HarmonyOS NEXT uses `harmony:<serial>`. Select with `phone-use select android:<serial>` or `phone-use select harmony:<serial>` (or `phone_select_device`). Pin one in `~/.config/phone-use/env`, for example `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>`, then restart the service. The variable keeps its name for all platforms; pinning disables switching.
 
-Signing/WDA, automatic unlock, Web Inspector, app logs, crash reports, and app install/uninstall are **iPhone/iPad only**. Android and HarmonyOS use the same `iphone_*` MCP tool names for the shared screen, input and app operations.
+Signing/WDA, automatic unlock, Web Inspector, app logs, crash reports, and app install/uninstall are **iPhone/iPad only**. Android and HarmonyOS use the same `phone_*` MCP tool names for the shared screen, input and app operations.
 
 ## 2. Start and connect {#first-run}
 
@@ -59,7 +59,7 @@ phone-use select android:<serial>   # harmony:<serial> for HarmonyOS; replace wi
 phone-use mcp-config        # use the output to register MCP with your AI client
 ```
 
-Use `phone-use status` and `phone-use doctor` to check authorization. MCP tool names remain `iphone_*`. You can use `phone-use setup --reconfigure` to configure language, proxy, notifications or MCP registration individually; skip the iPhone/iPad device setup and auto-unlock sections.
+Use `phone-use status` and `phone-use doctor` to check authorization. MCP tool names remain `phone_*`. You can use `phone-use setup --reconfigure` to configure language, proxy, notifications or MCP registration individually; skip the iPhone/iPad device setup and auto-unlock sections.
 
 ### iPhone / iPad: setup wizard
 
@@ -106,7 +106,7 @@ Open a new Claude Code or Codex session and say:
 
 > Open Settings on the iPhone and tell me which iOS version it runs.
 
-The agent will use `iphone_launch_app`, `iphone_tap_element`, `iphone_screenshot` and friends. Other clients: [Connect an AI Client](./mcp-clients).
+The agent will use `phone_launch_app`, `phone_tap_element`, `phone_screenshot` and friends. Other clients: [Connect an AI Client](./mcp-clients).
 
 You can also watch and control the phone in a browser, or hand tasks to a local Claude Code or Codex there:
 

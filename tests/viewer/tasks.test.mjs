@@ -155,7 +155,7 @@ test('a step mark is drawn once however often the stream replays it', () => {
   const context = { ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop, refreshStatusSoon: noop,
     drawMark: (...a) => marks.push(a), finish: noop, streamClosed: noop };
   const { follow } = handlers(['upsertStep', 'follow'], context);
-  const tap = { id: 1, tool: 'iphone_tap', status: 'running', gesture: { kind: 'tap', x: 1, y: 2 } };
+  const tap = { id: 1, tool: 'phone_tap', status: 'running', gesture: { kind: 'tap', x: 1, y: 2 } };
   follow(task, 'abc');
   made[0].emit('step', tap);
   follow(task, 'abc');                       // reconnected: the same step replayed
@@ -172,7 +172,7 @@ test('a mark drawn before a reload is not drawn again after it', () => {
   const context = { S, MAX_TASKS: 50, ACTIVE, EventSource: FakeES, tr: String, show: noop, renderAll: noop, renderTurns: noop, scrollConvo: noop,
     refreshStatusSoon: noop, drawMark: (...a) => marks.push(a), finish: noop, streamClosed: noop };
   const { follow, serializeTasks } = handlers(['upsertStep', 'follow', 'serializeTasks'], context);
-  const tap = { id: 1, tool: 'iphone_tap', status: 'ok', gesture: { kind: 'tap', x: 1, y: 2 } };
+  const tap = { id: 1, tool: 'phone_tap', status: 'ok', gesture: { kind: 'tap', x: 1, y: 2 } };
   follow(S.tasks[0], 'abc');
   made[0].emit('step', tap);
   assert.equal(marks.length, 1);

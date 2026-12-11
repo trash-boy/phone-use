@@ -19,7 +19,7 @@ flowchart LR
 
 浏览器使用固定版本的 Tango WebADB SDK，与设备直接认证。每个浏览器独立生成并保存调试私钥，私钥不会上传服务器；撤销授权可在手机的 USB 调试设置中完成。临时推送并启动官方 scrcpy 3.3.3 server（约 90 KB、Apache-2.0、SHA-256 校验），建立输入和画面通道，不安装 APK、不传音频、不自动同步手机剪贴板。中文输入使用「设置剪贴板并粘贴」，会覆盖手机剪贴板，部分安全输入框或厂商系统可能拒绝粘贴。官方来源和许可证位于 `web/android/vendor/NOTICE`，构建产物的 `licenses/` 也包含许可证。
 
-手动与 AI 操作共用同一会话队列：截图、点按、长按、滑动、中文输入、主屏幕/返回/锁屏/音量、列出/启动/结束应用、打开 URL、查询和等待界面元素。兼容 API 仍使用 `iphone_*` 工具名；Android 应用参数必须是 `list_apps` 返回的 Android package ID。时钟等厂商可变包名不走 iOS 快捷指令。旋转或显示尺寸无法核实时，坐标动作会报错，要求刷新截图。多显示器暂不支持。受保护的画面可能无法截图。
+手动与 AI 操作共用同一会话队列：截图、点按、长按、滑动、中文输入、主屏幕/返回/锁屏/音量、列出/启动/结束应用、打开 URL、查询和等待界面元素。兼容 API 仍使用 `phone_*` 工具名；Android 应用参数必须是 `list_apps` 返回的 Android package ID。时钟等厂商可变包名不走 iOS 快捷指令。旋转或显示尺寸无法核实时，坐标动作会报错，要求刷新截图。多显示器暂不支持。受保护的画面可能无法截图。
 
 `/device/ws` 沿用现有 origin 校验、短期会话令牌、1 MiB 帧上限与单连接所有权。Android 设备 ID 使用区分大小写的 `android:` 命名空间，同一设备不能被多个服务端会话同时占用。动作不自动重试，取消会丢弃尚未派发的动作。支持 WebCodecs 时优先由设备编码 H.264（最长边 1280 像素、上限 10 fps / 2 Mbps），浏览器解码后取新画面转为 JPEG 上传；通道不可用时退回系统 PNG 截图并在浏览器缩放。连续视频只在设备和浏览器之间传输。采图核对原生显示方向，方向或尺寸变化后等待新的编码配置和画面；坐标与元素边框统一换算。手动界面观察并行采图和限时查询元素树，AI 任务观察跳过元素树查询。截图与元素查询耗时分别记录；手动界面查询保留可聚焦输入控件，AI 规划使用截图的 OCR 结果。
 
@@ -161,11 +161,11 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 ## 外部 AI / Remote MCP 接入
 
-网关直接提供 Streamable-HTTP MCP 端点，供 Claude Code、Codex、Cursor、飞书机器人或自动化脚本远程驱动当前通过浏览器接入的 iPhone / Android 真机（复用网关的控制准入锁、队列与网页画面同步；不包含读服务器本地文件的开发者工具，并限制 `iphone_open_url` 仅允许 `http/https/tel/sms/mailto`）：
+网关直接提供 Streamable-HTTP MCP 端点，供 Claude Code、Codex、Cursor、飞书机器人或自动化脚本远程驱动当前通过浏览器接入的 iPhone / Android 真机（复用网关的控制准入锁、队列与网页画面同步；不包含读服务器本地文件的开发者工具，并限制 `phone_open_url` 仅允许 `http/https/tel/sms/mailto`）：
 
 1. **全局设备池入口 `/mcp`**（一次配置，手机重连免改）
    - 鉴权：`Authorization: Bearer <CONTROL_ACCESS_TOKEN>`
-   - 单台手机在线时自动路由；多台在线时使用 `iphone_list_devices` 查看并调用 `iphone_select_device`（按 `deviceId` / session ID / `auto`）切换，或在请求头传 `X-Phone-Session: <session_id>` 指定设备。
+   - 单台手机在线时自动路由；多台在线时使用 `phone_list_devices` 查看并调用 `phone_select_device`（按 `deviceId` / session ID / `auto`）切换，或在请求头传 `X-Phone-Session: <session_id>` 指定设备。
    ```bash
    claude mcp add --transport http phone https://phone.example.com/mcp \
      --header "Authorization: Bearer <CONTROL_ACCESS_TOKEN>"

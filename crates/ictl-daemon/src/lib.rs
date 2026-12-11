@@ -789,7 +789,7 @@ mod tests {
                     .await
                     .unwrap();
                 assert!(matches!(&r, Response::Error { message, .. } if !message.contains(&opened.id)), "{r:?}");
-                let step = Request::TaskStep { tool: "iphone_tap".into(), args: serde_json::json!({"x": 1, "y": 2}) };
+                let step = Request::TaskStep { tool: "phone_tap".into(), args: serde_json::json!({"x": 1, "y": 2}) };
                 let r = protocol::as_task(Some(opened.token.clone()), None, protocol::call(&socket, &step, None))
                     .await
                     .unwrap();
@@ -963,7 +963,7 @@ mod tests {
         };
         let (tap, _, ctx, _) = parse_request(payload(serde_json::json!({"op":"tap","x":1,"y":2})).as_bytes()).unwrap();
         assert!(matches!(daemon.handle(tap, Instant::now(), ctx).await, Response::Error { .. }));
-        let line = payload(serde_json::json!({"op":"task_step","tool":"iphone_tap","args":{"x":1,"y":2}}));
+        let line = payload(serde_json::json!({"op":"task_step","tool":"phone_tap","args":{"x":1,"y":2}}));
         let (step, _, ctx, _) = parse_request(line.as_bytes()).unwrap();
         assert!(matches!(step, Request::TaskStep { .. }));
         assert_eq!(ctx.task.as_deref(), Some(token.as_str()));
@@ -979,7 +979,7 @@ mod tests {
             operation_id: "c".repeat(32),
             ..Default::default()
         };
-        let payload = serde_json::json!({"tool":"iphone_type_text","args":{"text":"type_text_SECRET"},"trace":trace,"diagnostic_id":42});
+        let payload = serde_json::json!({"tool":"phone_type_text","args":{"text":"type_text_SECRET"},"trace":trace,"diagnostic_id":42});
         let (req, _, ctx, _) = parse_request(payload.to_string().as_bytes()).unwrap();
         assert!(matches!(req, protocol::Request::TypeText { text, .. } if text == "type_text_SECRET"));
         assert_eq!(ctx.trace, Some(trace));

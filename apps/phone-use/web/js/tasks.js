@@ -30,29 +30,29 @@ function classify(prompt) {
   return 'unknown';
 }
 function buildScript(task) {
-  const look = { thought: tr('先看一下设备现在的界面。'), tool: 'iphone_screenshot', args: {}, exec: shot };
-  const launch = (name, fn) => ({ thought: `${tr('打开「')}${name}${tr('」。')}`, tool: 'iphone_launch_app', args: { app: name }, exec: () => { fn(); return { text: `${tr('「')}${name}${tr('」已在前台')}` }; }, think: 900 });
+  const look = { thought: tr('先看一下设备现在的界面。'), tool: 'phone_screenshot', args: {}, exec: shot };
+  const launch = (name, fn) => ({ thought: `${tr('打开「')}${name}${tr('」。')}`, tool: 'phone_launch_app', args: { app: name }, exec: () => { fn(); return { text: `${tr('「')}${name}${tr('」已在前台')}` }; }, think: 900 });
   switch (classify(task.prompt)) {
     case 'version': return { steps: [
       look, launch(tr('设置'), () => { D.setPage = 'root'; demoOpen('settings'); }),
-      { thought: tr('系统版本在「通用 › 关于本机」里，先点「通用」。'), tool: 'iphone_tap_element', args: { text: tr('通用') }, exec: () => aiTap('[data-act="set:general"]', tr('通用')) },
-      { thought: tr('再点「关于本机」。'), tool: 'iphone_tap_element', args: { text: tr('关于本机') }, exec: () => aiTap('[data-act="set:about"]', tr('关于本机')) },
-      { thought: tr('读出「iOS 版本」这一行。'), tool: 'iphone_list_elements', args: { filter: tr('iOS 版本') }, exec: () => { const l = labelsMatching(tr('iOS 版本')); return l.length ? { text: l[0], thumb: true } : { error: true, text: tr('没找到「iOS 版本」') }; } }
+      { thought: tr('系统版本在「通用 › 关于本机」里，先点「通用」。'), tool: 'phone_tap_element', args: { text: tr('通用') }, exec: () => aiTap('[data-act="set:general"]', tr('通用')) },
+      { thought: tr('再点「关于本机」。'), tool: 'phone_tap_element', args: { text: tr('关于本机') }, exec: () => aiTap('[data-act="set:about"]', tr('关于本机')) },
+      { thought: tr('读出「iOS 版本」这一行。'), tool: 'phone_list_elements', args: { filter: tr('iOS 版本') }, exec: () => { const l = labelsMatching(tr('iOS 版本')); return l.length ? { text: l[0], thumb: true } : { error: true, text: tr('没找到「iOS 版本」') }; } }
     ], summary: () => tr('这台设备的系统版本是 iOS 18.1。') };
     case 'alarms': return { steps: [
       look, launch(tr('时钟'), () => demoOpen('clock')),
-      { thought: tr('底部有「闹钟」标签，点它。'), tool: 'iphone_tap_element', args: { text: tr('闹钟') }, exec: () => aiTap('[data-act="tab:alarm"]', tr('闹钟')) },
-      { thought: tr('读一下列表里的闹钟。'), tool: 'iphone_list_elements', args: { filter: tr('闹钟') }, exec: () => { const n = labelsMatching(tr('闹钟 ')).length; return n ? { text: `${tr('找到')} ${n} ${tr('个闹钟')}`, thumb: true } : { error: true, text: tr('列表里没有闹钟') }; } }
+      { thought: tr('底部有「闹钟」标签，点它。'), tool: 'phone_tap_element', args: { text: tr('闹钟') }, exec: () => aiTap('[data-act="tab:alarm"]', tr('闹钟')) },
+      { thought: tr('读一下列表里的闹钟。'), tool: 'phone_list_elements', args: { filter: tr('闹钟') }, exec: () => { const n = labelsMatching(tr('闹钟 ')).length; return n ? { text: `${tr('找到')} ${n} ${tr('个闹钟')}`, thumb: true } : { error: true, text: tr('列表里没有闹钟') }; } }
     ], summary: () => `${tr('一共')} ${ALARMS.length} ${tr('个闹钟：')}${ALARMS.map(a => `${a.time} ${a.note}${tr('（')}${a.on ? tr('开') : tr('关')}${tr('）')}`).join(tr('，'))}${tr('。')}` };
     case 'stopwatch': return { steps: [
       look, launch(tr('时钟'), () => demoOpen('clock')),
-      { thought: tr('点底部的「秒表」。'), tool: 'iphone_tap_element', args: { text: tr('秒表') }, exec: () => aiTap('[data-act="tab:stopwatch"]', tr('秒表')) },
-      { thought: tr('点「启动」。'), tool: 'iphone_tap_element', args: { text: tr('启动') }, exec: () => D.sw.running ? { text: tr('秒表已经在计时') } : aiTap('[data-act="sw:toggle"]', tr('启动')) },
-      { thought: tr('确认秒表在走。'), tool: 'iphone_screenshot', args: {}, exec: () => D.sw.running ? { text: `${tr('秒表正在计时：')}${fmtSw(swElapsed())}`, thumb: true } : { error: true, text: tr('秒表没有在计时'), thumb: true }, think: 1200 }
+      { thought: tr('点底部的「秒表」。'), tool: 'phone_tap_element', args: { text: tr('秒表') }, exec: () => aiTap('[data-act="tab:stopwatch"]', tr('秒表')) },
+      { thought: tr('点「启动」。'), tool: 'phone_tap_element', args: { text: tr('启动') }, exec: () => D.sw.running ? { text: tr('秒表已经在计时') } : aiTap('[data-act="sw:toggle"]', tr('启动')) },
+      { thought: tr('确认秒表在走。'), tool: 'phone_screenshot', args: {}, exec: () => D.sw.running ? { text: `${tr('秒表正在计时：')}${fmtSw(swElapsed())}`, thumb: true } : { error: true, text: tr('秒表没有在计时'), thumb: true }, think: 1200 }
     ], summary: () => tr('秒表已经开始计时。') };
     case 'home': return { steps: [
-      { thought: tr('按一下主屏幕键。'), tool: 'iphone_press_button', args: { button: 'home' }, exec: () => ({ text: demoKey('home') }) },
-      { thought: tr('确认已经在主屏幕。'), tool: 'iphone_screenshot', args: {}, exec: () => D.screen === 'home' ? shot() : { error: true, text: `${tr('还停在「')}${screenName()}${tr('」')}`, thumb: true } }
+      { thought: tr('按一下主屏幕键。'), tool: 'phone_press_button', args: { button: 'home' }, exec: () => ({ text: demoKey('home') }) },
+      { thought: tr('确认已经在主屏幕。'), tool: 'phone_screenshot', args: {}, exec: () => D.screen === 'home' ? shot() : { error: true, text: `${tr('还停在「')}${screenName()}${tr('」')}`, thumb: true } }
     ], summary: () => tr('已回到主屏幕。') };
     case 'message': {
       const who = Object.keys(D.chats).find(n => task.prompt.includes(n)) || tr('妈妈');
@@ -60,15 +60,15 @@ function buildScript(task) {
       const text = (m ? m[1] : tr('我晚点到')).trim() || tr('我晚点到');
       return { steps: [
         look, launch(tr('信息'), () => demoOpen('messages')),
-        { thought: `${tr('点开和「')}${who}${tr('」的对话。')}`, tool: 'iphone_tap_element', args: { text: who }, exec: () => aiTap(`[data-act="open-chat:${who}"]`, who) },
-        { thought: tr('点一下底部的输入框。'), tool: 'iphone_tap', argsFrom: () => elPoint('[data-act="chat:focus"]').p || {}, exec: () => aiTap('[data-act="chat:focus"]', tr('输入框')) },
-        { thought: tr('输入要发的内容。'), tool: 'iphone_type_text', args: { text }, exec: () => { const r = demoType(text, false); return r.ok ? { text: r.message } : { error: true, text: r.message }; } },
-        { thought: tr('内容填好了。发消息需要你先确认。'), tool: 'iphone_tap_element', args: { text: tr('发送') }, confirm: { action: tr('发送消息'), detail: `${tr('发给「')}${who}${tr('」：')}${text}` }, rejectSummary: tr('你拒绝了发送。消息还留在输入框里，没有发出。'), exec: () => aiTap('[data-act="chat:send"]', tr('发送')) }
+        { thought: `${tr('点开和「')}${who}${tr('」的对话。')}`, tool: 'phone_tap_element', args: { text: who }, exec: () => aiTap(`[data-act="open-chat:${who}"]`, who) },
+        { thought: tr('点一下底部的输入框。'), tool: 'phone_tap', argsFrom: () => elPoint('[data-act="chat:focus"]').p || {}, exec: () => aiTap('[data-act="chat:focus"]', tr('输入框')) },
+        { thought: tr('输入要发的内容。'), tool: 'phone_type_text', args: { text }, exec: () => { const r = demoType(text, false); return r.ok ? { text: r.message } : { error: true, text: r.message }; } },
+        { thought: tr('内容填好了。发消息需要你先确认。'), tool: 'phone_tap_element', args: { text: tr('发送') }, confirm: { action: tr('发送消息'), detail: `${tr('发给「')}${who}${tr('」：')}${text}` }, rejectSummary: tr('你拒绝了发送。消息还留在输入框里，没有发出。'), exec: () => aiTap('[data-act="chat:send"]', tr('发送')) }
       ], summary: () => `${tr('已把「')}${text}${tr('」发给「')}${who}${tr('」。')}` };
     }
     case 'look': return { steps: [
       look,
-      { thought: tr('读一下界面上带文字的元素。'), tool: 'iphone_list_elements', args: { limit: 150 }, exec: () => ({ text: `${tr('找到')} ${$$('[data-label]', demoEl).length} ${tr('个带文字的元素')}` }), think: 1100 }
+      { thought: tr('读一下界面上带文字的元素。'), tool: 'phone_list_elements', args: { limit: 150 }, exec: () => ({ text: `${tr('找到')} ${$$('[data-label]', demoEl).length} ${tr('个带文字的元素')}` }), think: 1100 }
     ], summary: () => { const l = [...new Set($$('[data-label]', demoEl).map(e => e.dataset.label))]; return `${tr('现在在「')}${screenName()}${tr('」，能看到：')}${l.slice(0, 8).join(tr('、'))}${l.length > 8 ? tr(' 等') : ''}${tr('。')}`; } };
     default: return { steps: [
       look,
@@ -82,7 +82,7 @@ async function gate(task) {
 }
 async function runStep(task, spec) {
   await gate(task);
-  if (task.recheck) { task.recheck = false; await runStep(task, { thought: tr('你刚才接管过设备，先重新看一下界面再继续。'), tool: 'iphone_screenshot', args: {}, exec: shot }); }
+  if (task.recheck) { task.recheck = false; await runStep(task, { thought: tr('你刚才接管过设备，先重新看一下界面再继续。'), tool: 'phone_screenshot', args: {}, exec: shot }); }
   const step = { n: task.steps.length + 1, thought: spec.thought, tool: spec.tool, args: spec.argsFrom ? spec.argsFrom() : spec.args, status: 'running' };
   task.steps.push(step); renderTurns(true);
   const t0 = performance.now();
@@ -339,23 +339,23 @@ function describeStep(s) {
   // 中文「」紧挨着前面的字，英文用 “” 并空一格
   const a = s.args || {}, sp = LANG === 'en' ? ' ' : '', q = v => sp + (LANG === 'en' ? `“${String(v ?? '')}”` : `「${String(v ?? '')}」`);
   switch (s.tool) {
-    case 'iphone_screenshot': return tr('看一下屏幕');
-    case 'iphone_list_elements': return tr('读取屏幕上的内容');
-    case 'iphone_status': return tr('查看手机状态');
-    case 'iphone_tap': return tr('点击屏幕');
-    case 'iphone_tap_element': return tr('点击') + q(a.text);
-    case 'iphone_long_press': return tr('长按屏幕');
-    case 'iphone_swipe': return tr('滑动屏幕');
-    case 'iphone_type_text': return tr('输入') + q(a.text);
-    case 'iphone_press_button': return ({ home: tr('按主屏幕键'), lock: tr('锁屏'), volume_up: tr('音量加'), volume_down: tr('音量减') })[a.button] || tr('按键');
-    case 'iphone_launch_app': return tr('打开 App') + q(appLabel(a.app));
-    case 'iphone_terminate_app': return tr('关闭') + q(appLabel(a.app));
-    case 'iphone_open_url': return tr('打开链接') + ' ' + String(a.url || '');
-    case 'iphone_wait_for': return tr('等待') + q(a.text) + sp + tr('出现');
-    case 'iphone_list_apps': return tr('查看已安装的 App');
-    case 'iphone_list_devices': return tr('查看已连接的设备');
-    case 'iphone_batch': return tr('连续执行几步操作');
-    case 'iphone_confirm': return tr('请你确认') + q(a.action);
+    case 'phone_screenshot': return tr('看一下屏幕');
+    case 'phone_list_elements': return tr('读取屏幕上的内容');
+    case 'phone_status': return tr('查看手机状态');
+    case 'phone_tap': return tr('点击屏幕');
+    case 'phone_tap_element': return tr('点击') + q(a.text);
+    case 'phone_long_press': return tr('长按屏幕');
+    case 'phone_swipe': return tr('滑动屏幕');
+    case 'phone_type_text': return tr('输入') + q(a.text);
+    case 'phone_press_button': return ({ home: tr('按主屏幕键'), lock: tr('锁屏'), volume_up: tr('音量加'), volume_down: tr('音量减') })[a.button] || tr('按键');
+    case 'phone_launch_app': return tr('打开 App') + q(appLabel(a.app));
+    case 'phone_terminate_app': return tr('关闭') + q(appLabel(a.app));
+    case 'phone_open_url': return tr('打开链接') + ' ' + String(a.url || '');
+    case 'phone_wait_for': return tr('等待') + q(a.text) + sp + tr('出现');
+    case 'phone_list_apps': return tr('查看已安装的 App');
+    case 'phone_list_devices': return tr('查看已连接的设备');
+    case 'phone_batch': return tr('连续执行几步操作');
+    case 'phone_confirm': return tr('请你确认') + q(a.action);
     default: return tr('操作手机');
   }
 }

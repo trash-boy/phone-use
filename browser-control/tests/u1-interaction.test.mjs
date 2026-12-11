@@ -17,13 +17,13 @@ test('Dpt classification is invariant under zoom, letterbox and DPR; Moving neve
     const m = machine(); begin(m, zoom);
     for (let i = 0; i < 100; i++) { move(m, 8.1, zoom); move(m, 7.9, zoom); }
     end(m, 0, zoom);
-    assert.equal(m.state.queue[0].command.tool, 'iphone_swipe');
+    assert.equal(m.state.queue[0].command.tool, 'phone_swipe');
     const tap = machine(); begin(tap, zoom); move(tap, 7.9, zoom); end(tap, 7.9, zoom);
-    assert.equal(tap.state.queue[0].command.tool, 'iphone_tap');
+    assert.equal(tap.state.queue[0].command.tool, 'phone_tap');
   }
 });
 test('500ms long press, 6 Dpt eligibility, hold then drag and a single semantic operation', () => {
-  for (const [ms, dx, tool] of [[499, 0, 'iphone_tap'], [500, 6, 'iphone_long_press'], [501, 6.1, 'iphone_tap'], [501, 8.1, 'iphone_swipe']]) {
+  for (const [ms, dx, tool] of [[499, 0, 'phone_tap'], [500, 6, 'phone_long_press'], [501, 6.1, 'phone_tap'], [501, 8.1, 'phone_swipe']]) {
     const m = machine(); begin(m); move(m, dx); m.tick(ms); end(m, dx);
     assert.equal(m.state.queue[0].command.tool, tool);
     assert.equal(m.state.queue.length, 1);
@@ -108,7 +108,7 @@ test('verified density changes native units without changing Dpt slop; crop offs
   m.step('begin', { id: 1, primary: true, x: 160, y: 220, geometry: g, mode: 'auto' });
   m.step('move', { id: 1, x: 175.8, y: 220, geometry: g });
   m.step('end', { id: 1, x: 175.8, y: 220, geometry: g });
-  assert.equal(m.state.queue[0].command.tool, 'iphone_tap');
+  assert.equal(m.state.queue[0].command.tool, 'phone_tap');
   assert.deepEqual(m.state.queue[0].command.args, { x: 170, y: 260 });
 });
 test('Unknown reconciliation requires an explicit new frame and never replays the old operation', () => {

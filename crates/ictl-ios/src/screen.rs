@@ -21,7 +21,7 @@ use ictl_look::observe;
 const VIDEO_RETRY: Duration = Duration::from_secs(60);
 
 impl IosExecutor {
-    /// `iphone_status`, natively
+    /// `phone_status`, natively
     pub(crate) async fn status_text(&mut self) -> (String, StatusData) {
         let mut data = StatusData { native: true, ..Default::default() };
         let mut lines = vec![

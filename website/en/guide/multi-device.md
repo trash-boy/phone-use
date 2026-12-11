@@ -12,19 +12,19 @@ phone-use select <UDID or name>    # control this one
 phone-use select auto              # back to automatic choice
 ```
 
-Agents use `iphone_list_devices` and `iphone_select_device`, which do the same and list all platforms. iPhone/iPad use UDIDs, Android uses `android:<serial>`, and HarmonyOS uses `harmony:<serial>`, e.g. `phone-use select harmony:<serial>`. Pin with `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>` in the settings file and restart the service.
+Agents use `phone_list_devices` and `phone_select_device`, which do the same and list all platforms. iPhone/iPad use UDIDs, Android uses `android:<serial>`, and HarmonyOS uses `harmony:<serial>`, e.g. `phone-use select harmony:<serial>`. Pin with `IPHONE_UDID=android:<serial>` or `IPHONE_UDID=harmony:<serial>` in the settings file and restart the service.
 
 Android needs `adb start-server`, USB debugging and RSA authorization, and shares its server with adb tools. HarmonyOS needs USB debugging and 「允许 USB 调试」, using a local key separate from the browser. While the daemon holds its exclusive HDC interface, the browser route, hdc and DevEco cannot use it; stop the daemon before handing it over. Linux udev rule installation: [Getting Started](./getting-started). Signing/WDA, auto-unlock, Web Inspector, logs, crash reports and app install/uninstall are iPhone/iPad only.
 
 - Only devices connected over USB can be selected. It tries the UDID, then the device name, then a part of the name that matches exactly one device. If it matches several, you get an error and need the UDID.
-- After switching, wait for the device to be ready: a few seconds with native control (iOS 27 and later) or when re-attaching to a device whose WDA is still running in the background, and 10–60 seconds for a WDA cold start. Check with `status` (or `iphone_status`). A device on iOS 26 or earlier that has never had WDA needs [installing](#install-on-a-new-device) first.
+- After switching, wait for the device to be ready: a few seconds with native control (iOS 27 and later) or when re-attaching to a device whose WDA is still running in the background, and 10–60 seconds for a WDA cold start. Check with `status` (or `phone_status`). A device on iOS 26 or earlier that has never had WDA needs [installing](#install-on-a-new-device) first.
 - The control page, `phone-use viewer`, can switch too; see [Switching on the control page](#control-page).
 
 ## Switching on the control page {#control-page}
 
 The device picker at the top of the `phone-use viewer` page switches the controlled device.
 
-- **The page follows the daemon.** When the device is switched elsewhere (another tab, `phone-use select`, the `iphone_select_device` tool, or automatically after an unplug), the page notices within about 10 seconds, says so, and moves its live picture and panels (apps, elements) to the new device.
+- **The page follows the daemon.** When the device is switched elsewhere (another tab, `phone-use select`, the `phone_select_device` tool, or automatically after an unplug), the page notices within about 10 seconds, says so, and moves its live picture and panels (apps, elements) to the new device.
 - **Actions only go to the device the page shows.** Every action the page sends carries that device; if the daemon no longer controls it, the action is refused, never sent to another phone.
 - **When the new device isn't ready**, the picture area says why:
   - Not connected: plug it in with a cable that carries data.
@@ -41,12 +41,12 @@ The device picker at the top of the `phone-use viewer` page switches the control
 | Priority | Source | Behaviour |
 |---|---|---|
 | 1 | The `IPHONE_UDID` environment variable | Pins this device; `select` can't switch away |
-| 2 | Selected with `select` or `iphone_select_device` | Saved in `state.json`, so it survives a restart |
+| 2 | Selected with `select` or `phone_select_device` | Saved in `state.json`, so it survives a restart |
 | 3 | Automatic (nothing selected, or `select auto`) | The controlled device is kept until it disconnects, then another connected one takes over |
 
 **When the selected device isn't connected**, the state is 手机未连接 (phone not connected). It does not switch to another device, so actions and auto-unlock can't land on the wrong one. After `OFFLINE_ALERT_MIN` minutes you also get an offline notification. The `选设备` line of `status` shows which device is selected, and `select auto` goes back to automatic choice.
 
-**With automatic choice**, if the controlled device changes during an `iphone_batch` (for example it was unplugged and another took over), the batch stops with an error.
+**With automatic choice**, if the controlled device changes during an `phone_batch` (for example it was unplugged and another took over), the batch stops with an error.
 
 ## Install on a new iPhone/iPad {#install-on-a-new-device}
 
@@ -82,6 +82,6 @@ A notification's title names the device (the name set on the phone), so the titl
 - **Touch ID models:** swiping up on the lock screen shows a Touch ID prompt, and the keypad only appears after tapping *Use Passcode*. The daemon does that itself during auto-unlock.
 - **Landscape:** coordinates follow the current orientation, and auto-unlock and the HID fallback convert them back to the device's native orientation. For the HID fallback's landscape limits, see [Tools](./tools#when-wda-is-down-the-hid-fallback).
 - **No HID fallback on iOS 26:** actions fail while WDA restarts, the same as on an iPhone.
-- **The screen isn't 430×932:** an iPad mini 5 is 768×1024 in portrait. Go by the screenshot and `iphone_status`.
+- **The screen isn't 430×932:** an iPad mini 5 is 768×1024 in portrait. Go by the screenshot and `phone_status`.
 
 Verified on: iPad mini 5, iOS 26.6.1 / 26.7.3 (Linux).

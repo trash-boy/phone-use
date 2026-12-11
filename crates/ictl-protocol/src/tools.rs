@@ -13,9 +13,9 @@ pub const MAX_INDEX: u64 = 10_000;
 pub const MAX_TEXT: usize = 10_000;
 pub const MAX_APP: usize = 512;
 pub const MAX_URL: usize = 4096;
-/// `iphone_wait_for` 的 timeout 上限（秒）
+/// `phone_wait_for` 的 timeout 上限（秒）
 pub const MAX_WAIT_SECONDS: f64 = (crate::MAX_WAIT_MS / 1000) as f64;
-/// `iphone_press_button` 能按的键。`back` 只有安卓有，网关自己转过去；守护进程收到会报错
+/// `phone_press_button` 能按的键。`back` 只有安卓有，网关自己转过去；守护进程收到会报错
 pub const BUTTONS: [&str; 5] = ["home", "back", "volume_up", "volume_down", "lock"];
 /// [`ArgPolicy::Strict`] 下能打开的网址
 pub const REMOTE_URL_SCHEMES: [&str; 5] = ["http", "https", "tel", "sms", "mailto"];

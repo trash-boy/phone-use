@@ -107,7 +107,7 @@ fn one() -> u32 {
 fn is_one(n: &u32) -> bool {
     *n == 1
 }
-/// [`Request::TapSequence`] 一个手势最多点几个点（同 `iphone_batch` 最多几步）
+/// [`Request::TapSequence`] 一个手势最多点几个点（同 `phone_batch` 最多几步）
 pub const MAX_SEQUENCE_POINTS: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +122,7 @@ pub enum TouchPhase {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    /// MCP 的 iphone_status：与 toolkit 相同的文字
+    /// MCP 的 phone_status：与 toolkit 相同的文字
     Status,
     /// The phone's own screen video (CoreDevice screen media stream, HEVC, iOS 27 and later) for the control page.
     /// Streaming: the daemon answers one line ([`Response::Text`] when it streams, [`Response::Error`] when it
@@ -163,7 +163,7 @@ pub enum Request {
         #[serde(default = "one", skip_serializing_if = "is_one")]
         count: u32,
     },
-    /// 依次点几个点，一个手势（`iphone_batch` 的 `one_gesture`）：同一个键盘上连按。旧版本守护进程不认识，报错，不会只点一部分
+    /// 依次点几个点，一个手势（`phone_batch` 的 `one_gesture`）：同一个键盘上连按。旧版本守护进程不认识，报错，不会只点一部分
     TapSequence {
         points: Vec<(f64, f64)>,
     },

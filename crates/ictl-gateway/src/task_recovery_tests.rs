@@ -19,10 +19,10 @@ fn ok() -> Value {
     json!({"kind":"text","text":"ok"})
 }
 fn tap() -> Value {
-    act("iphone_tap", json!({"x":20,"y":50}), "Focus the draft field")
+    act("phone_tap", json!({"x":20,"y":50}), "Focus the draft field")
 }
 fn typing() -> Value {
-    act("iphone_type_text", json!({"text":"draft", "submit":false}), "Type a draft")
+    act("phone_type_text", json!({"text":"draft", "submit":false}), "Type a draft")
 }
 fn done() -> Value {
     json!({"type":"done","message":"verified"})
@@ -189,7 +189,7 @@ async fn uncertain_action_reconciles_with_fresh_observation_without_replaying() 
     let next = f
         .session
         .run_task_command(
-            json!({"deviceId":SERIAL,"requestId":"later","tool":"iphone_tap","args":{"x":2,"y":3}}),
+            json!({"deviceId":SERIAL,"requestId":"later","tool":"phone_tap","args":{"x":2,"y":3}}),
             f.cancel.clone(),
             f.lease.as_ref().unwrap(),
         )
@@ -305,12 +305,12 @@ async fn recovery_retains_task_ownership_and_stop_releases_it_without_erasing_un
     })
     .await
     .unwrap();
-    let command = |id: &str| json!({"deviceId":SERIAL,"requestId":id,"tool":"iphone_tap","args":{"x":3,"y":4}});
+    let command = |id: &str| json!({"deviceId":SERIAL,"requestId":id,"tool":"phone_tap","args":{"x":3,"y":4}});
     assert_eq!(f.session.run_command(command("during"), CancellationToken::new()).await.unwrap_err().status, 409);
     let status = tokio::time::timeout(
         Duration::from_secs(1),
         f.session.run_command(
-            json!({"deviceId":SERIAL,"requestId":"recovery-status","tool":"iphone_status"}),
+            json!({"deviceId":SERIAL,"requestId":"recovery-status","tool":"phone_status"}),
             CancellationToken::new(),
         ),
     )
@@ -328,7 +328,7 @@ async fn recovery_retains_task_ownership_and_stop_releases_it_without_erasing_un
     assert_eq!(f.input_ops(), ["tap"]);
     f.session
         .run_command(
-            json!({"deviceId":SERIAL,"requestId":"check-screen","tool":"iphone_screenshot"}),
+            json!({"deviceId":SERIAL,"requestId":"check-screen","tool":"phone_screenshot"}),
             CancellationToken::new(),
         )
         .await
@@ -340,7 +340,7 @@ async fn recovery_retains_task_ownership_and_stop_releases_it_without_erasing_un
 
 #[tokio::test]
 async fn two_recovery_episodes_replan_three_distinct_uncertain_steps() {
-    let replies = (1..=3).map(|x| act("iphone_tap", json!({"x":x,"y":7}), "Inspect a different target")).collect();
+    let replies = (1..=3).map(|x| act("phone_tap", json!({"x":x,"y":7}), "Inspect a different target")).collect();
     let f = LiveFixture::new(replies, Script { actions: vec![unknown(); 3].into(), ..Default::default() }).await;
     assert!(f.task().run().await.unwrap_err().message.contains("恢复次数上限"));
     let state = f.session.tasks.snapshot().await;
@@ -356,7 +356,7 @@ async fn two_recovery_episodes_replan_three_distinct_uncertain_steps() {
 
 #[tokio::test]
 async fn android_unicode_submit_waits_for_confirmation_then_sends_once() {
-    let action = act("iphone_type_text", json!({"text":"你好，安卓 👋","submit":true}), "输入用户指定的中文并提交");
+    let action = act("phone_type_text", json!({"text":"你好，安卓 👋","submit":true}), "输入用户指定的中文并提交");
     let f = LiveFixture::new_on(Platform::Android, vec![action, done()], Script::default()).await;
     f.session.tasks.update("task", |t| t.state.auto_confirm = false).await.unwrap();
     let approve = async {
@@ -505,7 +505,7 @@ async fn same_holder_waits_for_ready_then_observes_without_advancing_generation(
         assert_eq!(
             f.session
                 .run_command(
-                    json!({"deviceId":SERIAL,"requestId":"other","tool":"iphone_tap","args":{"x":1,"y":2}}),
+                    json!({"deviceId":SERIAL,"requestId":"other","tool":"phone_tap","args":{"x":1,"y":2}}),
                     CancellationToken::new()
                 )
                 .await

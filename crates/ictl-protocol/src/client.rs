@@ -138,7 +138,7 @@ pub async fn open_screen_stream(
 /// 放在请求对象里而不是改协议格式：旧版本守护进程会忽略这个多出来的键
 pub const CANCEL_ON_CLOSE: &str = "cancel_on_close";
 
-/// 请求里带上这个键（值为 UDID）：守护进程正在控制的不是这台就不执行。`iphone_batch` 用它防止中途换了设备
+/// 请求里带上这个键（值为 UDID）：守护进程正在控制的不是这台就不执行。`phone_batch` 用它防止中途换了设备
 /// （自动选设备时拔掉正在控制的那台，会改控另一台）后，剩下的步骤落到另一台上
 pub const EXPECT_UDID: &str = "expect_udid";
 /// The live view whose geometry was used to calculate a coordinate.

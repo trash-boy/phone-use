@@ -30,7 +30,7 @@ const MAX_DONE_QUESTIONS: u32 = 1;
 /// arguments, Back on iOS) never reach the device. Report them to the model
 /// and re-plan, at most this many times in a row.
 const MAX_REJECTED_ACTIONS: u32 = 2;
-/// A timed-out iphone_wait_for is read-only, so it is reported back to the
+/// A timed-out phone_wait_for is read-only, so it is reported back to the
 /// model instead of halting, at most this many times in a row.
 const MAX_WAIT_MISSES: u32 = 3;
 /// Consecutive successful actions that left the screen unchanged before the
@@ -48,7 +48,7 @@ const CHANGED_PIXELS: usize = 10;
 const DETAILED_HISTORY: usize = 8;
 /// Most earlier steps repeated to the model in the step log.
 const STEP_LOG_ENTRIES: usize = 20;
-/// Longest iphone_wait_for a task may request; long waits for text that never
+/// Longest phone_wait_for a task may request; long waits for text that never
 /// appears were the slowest steps in on-device testing.
 const MAX_TASK_WAIT_SECONDS: f64 = 10.0;
 /// Goal updates accepted while one task runs.
@@ -56,10 +56,10 @@ const MAX_INSTRUCTION_UPDATES: usize = 20;
 /// Earlier goals repeated to the model after the user changes the goal.
 const EARLIER_GOALS: usize = 3;
 /// Coordinates come from the observation the model saw; only a plan's first action may use them.
-const COORDINATE_TOOLS: [&str; 3] = ["iphone_tap", "iphone_swipe", "iphone_long_press"];
+const COORDINATE_TOOLS: [&str; 3] = ["phone_tap", "phone_swipe", "phone_long_press"];
 /// Read-only results become the next observation, so they end a plan.
 const QUERY_TOOLS: [&str; 5] =
-    ["iphone_screenshot", "iphone_list_elements", "iphone_status", "iphone_list_apps", "iphone_list_devices"];
+    ["phone_screenshot", "phone_list_elements", "phone_status", "phone_list_apps", "phone_list_devices"];
 
 struct TaskStage<'a> {
     session_id: &'a str,
@@ -270,7 +270,7 @@ struct Task {
     confirmation: Option<oneshot::Sender<()>>,
     lease: Option<crate::control::TaskLease>,
     /// Armed only while a goal update may safely abandon the current phase:
-    /// model planning, a confirmation wait or a read-only iphone_wait_for.
+    /// model planning, a confirmation wait or a read-only phone_wait_for.
     interrupt: Option<CancellationToken>,
     pending_images: Vec<crate::attachments::ReferenceImage>,
     image_urls: Vec<String>,
@@ -690,7 +690,7 @@ static SETTINGS_WORDS: LazyLock<Regex> = LazyLock::new(|| {
 /// One element of `elementsText`: `Kind "label" … @(cx,cy) wxh`.
 static ELEMENT_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?P<text>.*) @\((?P<x>-?\d+),(?P<y>-?\d+)\) (?P<w>\d+)x(?P<h>\d+)$").unwrap());
-/// Foreground app reported by iphone_status or app launches.
+/// Foreground app reported by phone_status or app launches.
 static FOREGROUND: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)(?:Foreground app|前台 App|前台)[:：]?\s*(?P<app>[A-Za-z0-9._-]+)").unwrap());
 
@@ -1477,7 +1477,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         mut timings: Value,
         planned: bool,
     ) -> Result<()> {
-        if action["tool"] == "iphone_wait_for"
+        if action["tool"] == "phone_wait_for"
             && action["args"]["timeout"].as_f64().is_some_and(|timeout| timeout > MAX_TASK_WAIT_SECONDS)
         {
             action["args"]["timeout"] = json!(MAX_TASK_WAIT_SECONDS);
@@ -1572,7 +1572,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         let executing = Instant::now();
         let action_stage = TaskStage::start(self.session_id, self.id, observation_id, "action");
         // A wait only reads the screen, so a goal update may abandon it safely.
-        let interruptible = action["tool"] == "iphone_wait_for";
+        let interruptible = action["tool"] == "phone_wait_for";
         let action_cancel = if interruptible {
             self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?
         } else {
@@ -1622,7 +1622,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         };
         let failed = result["kind"] == "error";
         let recoverable = failed && ios && recoverable_wda_error(result["message"].as_str().unwrap_or(""));
-        let missed = action["tool"] == "iphone_tap_element" && missed;
+        let missed = action["tool"] == "phone_tap_element" && missed;
         let not_sent = result["failure"]["delivery"] == "not_sent";
         let state = if recoverable && !not_sent {
             StepState::Uncertain
@@ -1644,7 +1644,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         let tool = action["tool"].as_str().unwrap_or("");
         if state == StepState::Succeeded {
             self.counters.succeeded();
-            if !QUERY_TOOLS.contains(&tool) && tool != "iphone_wait_for" {
+            if !QUERY_TOOLS.contains(&tool) && tool != "phone_wait_for" {
                 self.awaiting_effect = true;
             }
         }
@@ -1654,13 +1654,13 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             self.next_observation = Some(Observation::from_value(
                 json!({"deviceId":self.device.device_id(),"imageBase64":result["jpeg_base64"],"caption":result["caption"],"coordinateMapping":crate::gateway::coordinate_mapping(&result),"elementsText":""}),
             ));
-        } else if matches!(tool, "iphone_status" | "iphone_list_apps" | "iphone_list_devices" | "iphone_list_elements")
+        } else if matches!(tool, "phone_status" | "phone_list_apps" | "phone_list_devices" | "phone_list_elements")
             && !failed
         {
             self.next_observation =
                 Some(Observation::from_value(json!({"deviceId":self.device.device_id(),"queryOnly":true,
                 "caption":"Fresh read-only tool result in recentHistory; no current image or coordinate evidence.",
-                "elementsText":if tool == "iphone_list_elements" { result["text"].clone() } else { Value::Null }})));
+                "elementsText":if tool == "phone_list_elements" { result["text"].clone() } else { Value::Null }})));
         }
         self.set_step(state, Some(timings), Some(json!({"kind":result["kind"]}))).await?;
         // The rest of a plan assumed this action succeeded and needed no review.
@@ -1671,7 +1671,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             // Nothing reached the device; observe again and let the model re-plan.
             return Ok(());
         }
-        if failed && !recoverable && tool == "iphone_wait_for" && self.counters.wait_misses < MAX_WAIT_MISSES {
+        if failed && !recoverable && tool == "phone_wait_for" && self.counters.wait_misses < MAX_WAIT_MISSES {
             // A wait that timed out only read the screen; let the model look again.
             self.counters.wait_misses += 1;
             return Ok(());
@@ -1720,7 +1720,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
     }
 }
 
-const NO_EFFECT_WARNING: &str = "Warning from the gateway: the last actions did not change the screen (screenChanged:false). Do not repeat them unchanged. Try a different target, iphone_tap_element with an exact label from iphone_list_elements, a swipe or scroll, dismissing a dialog or keyboard, or reply done explaining what blocks the task.";
+const NO_EFFECT_WARNING: &str = "Warning from the gateway: the last actions did not change the screen (screenChanged:false). Do not repeat them unchanged. Try a different target, phone_tap_element with an exact label from phone_list_elements, a swipe or scroll, dismissing a dialog or keyboard, or reply done explaining what blocks the task.";
 
 /// A screen identity: a grayscale thumbnail of the screenshot and a hash of the UI element text.
 struct ScreenFingerprint {
@@ -1867,7 +1867,7 @@ fn plan_prefix(actions: &[Value]) -> Vec<Value> {
             if COORDINATE_TOOLS.contains(&tool)
                 || QUERY_TOOLS.contains(&previous_tool)
                 || previous["requiresConfirmation"] == true
-                || (tool == "iphone_type_text" && !["iphone_tap", "iphone_tap_element"].contains(&previous_tool))
+                || (tool == "phone_type_text" && !["phone_tap", "phone_tap_element"].contains(&previous_tool))
             {
                 break;
             }
@@ -1922,10 +1922,10 @@ fn direct_command(instruction: &str) -> Option<Value> {
     let text = instruction.trim().trim_end_matches(['。', '.', '!', '！']).to_lowercase();
     let (tool, args) = match text.as_str() {
         "回到主屏幕" | "返回主屏幕" | "回到桌面" | "go home" | "go to home screen" => {
-            ("iphone_press_button", json!({"button":"home"}))
+            ("phone_press_button", json!({"button":"home"}))
         }
-        "打开设置" | "open settings" => ("iphone_launch_app", json!({"app":"com.apple.Preferences"})),
-        "打开时钟" | "open clock" => ("iphone_launch_app", json!({"app":"com.apple.mobiletimer"})),
+        "打开设置" | "open settings" => ("phone_launch_app", json!({"app":"com.apple.Preferences"})),
+        "打开时钟" | "open clock" => ("phone_launch_app", json!({"app":"com.apple.mobiletimer"})),
         _ => return None,
     };
     Some(
@@ -2084,7 +2084,7 @@ mod tests {
         state.push_step(StepView {
             id: "step".into(),
             number: 0,
-            tool: json!("iphone_tap"),
+            tool: json!("phone_tap"),
             args: json!({}),
             reason: json!("Open settings"),
             state: StepState::Pending,
@@ -2127,9 +2127,9 @@ mod tests {
     fn only_the_newest_history_result_keeps_its_full_text() {
         let long = "x".repeat(5000);
         let mut history = History::default();
-        history.push(json!({"tool":"iphone_list_apps","result":{"kind":"text","text":long}}), None);
-        history.push(json!({"tool":"iphone_tap","result":{"kind":"text","text":"Tapped"}}), Some(1));
-        history.push(json!({"tool":"iphone_list_elements","result":{"kind":"text","text":long}}), None);
+        history.push(json!({"tool":"phone_list_apps","result":{"kind":"text","text":long}}), None);
+        history.push(json!({"tool":"phone_tap","result":{"kind":"text","text":"Tapped"}}), Some(1));
+        history.push(json!({"tool":"phone_list_elements","result":{"kind":"text","text":long}}), None);
         history.trim();
         let history: Vec<Value> = history.entries.into_iter().map(|e| e.value).collect();
         assert_eq!(history[0]["result"]["text"].as_str().unwrap().len(), OLDER_RESULT_CHARS);
@@ -2142,20 +2142,20 @@ mod tests {
 
     #[test]
     fn rejected_actions_are_reported_as_not_dispatched() {
-        let action = json!({"tool":"iphone_press_button","args":{"button":"back"},"reason":"Go back"});
+        let action = json!({"tool":"phone_press_button","args":{"button":"back"},"reason":"Go back"});
         let entry = rejected_history(&action, &ApiError::new(400, "Back is supported on Android only"));
         assert_eq!(entry["state"], "rejected");
-        assert_eq!(entry["tool"], "iphone_press_button");
+        assert_eq!(entry["tool"], "phone_press_button");
         let message = entry["result"]["message"].as_str().unwrap();
         assert!(
             message.contains("before reaching the device") && message.ends_with("Back is supported on Android only")
         );
-        assert!(command_request("iphone_unknown", &json!({})).unwrap_err().status == 400);
+        assert!(command_request("phone_unknown", &json!({})).unwrap_err().status == 400);
     }
 
     #[test]
     fn typing_before_a_focus_tap_is_returned_to_the_model_without_dispatch() {
-        let action = json!({"tool":"iphone_type_text","args":{"text":"bilibili"},"reason":"Search"});
+        let action = json!({"tool":"phone_type_text","args":{"text":"bilibili"},"reason":"Search"});
         let entry = rejected_history(&action, &ApiError::new(409, FOCUS_FIRST));
         assert_eq!(entry["state"], "rejected");
         let message = entry["result"]["message"].as_str().unwrap();
@@ -2178,11 +2178,11 @@ mod tests {
             let request = command_request(action["tool"].as_str().unwrap(), &action["args"]).unwrap();
             confirmation_required(action, &request, &GateContext::default(), auto)
         };
-        let search = action("iphone_type_text", json!({"text":"天气","submit":true}), "搜索天气");
-        let message = action("iphone_type_text", json!({"text":"你好","submit":true}), "发送消息");
-        let delete = action("iphone_tap", json!({"x":1,"y":2}), "点击删除");
-        let pay = action("iphone_tap", json!({"x":1,"y":2}), "点击立即支付");
-        let open = action("iphone_tap", json!({"x":1,"y":2}), "打开设置");
+        let search = action("phone_type_text", json!({"text":"天气","submit":true}), "搜索天气");
+        let message = action("phone_type_text", json!({"text":"你好","submit":true}), "发送消息");
+        let delete = action("phone_tap", json!({"x":1,"y":2}), "点击删除");
+        let pay = action("phone_tap", json!({"x":1,"y":2}), "点击立即支付");
+        let open = action("phone_tap", json!({"x":1,"y":2}), "打开设置");
         assert!(!needs(&search, false));
         assert!(needs(&message, false));
         assert!(needs(&delete, false));
@@ -2239,11 +2239,11 @@ mod tests {
 
     #[test]
     fn step_log_precedes_detailed_history_only_after_it_was_trimmed() {
-        let action = json!({"tool":"iphone_type_text","args":{"text":"x".repeat(100)},"reason":"r".repeat(200)});
+        let action = json!({"tool":"phone_type_text","args":{"text":"x".repeat(100)},"reason":"r".repeat(200)});
         let entry = step_summary(1, &action, "succeeded");
         assert_eq!(entry["args"]["text"].as_str().unwrap().len(), 40);
         assert_eq!(entry["reason"].as_str().unwrap().len(), 80);
-        let entry = |step: Option<usize>| HistoryEntry { step, value: json!({"tool":"iphone_tap","step":step}) };
+        let entry = |step: Option<usize>| HistoryEntry { step, value: json!({"tool":"phone_tap","step":step}) };
         let short: Vec<Value> = (1..=3).map(|n| step_summary(n, &action, "succeeded")).collect();
         let history: Vec<HistoryEntry> = (1..=3).map(|n| entry(Some(n))).collect();
         assert_eq!(with_step_log(&short, &history).len(), 3, "every step is still detailed");
@@ -2257,7 +2257,7 @@ mod tests {
 
     #[test]
     fn step_log_covers_exactly_the_steps_the_trimmed_history_no_longer_details() {
-        let action = json!({"tool":"iphone_tap","args":{"x":1,"y":2},"reason":"r"});
+        let action = json!({"tool":"phone_tap","args":{"x":1,"y":2},"reason":"r"});
         let log: Vec<Value> = (1..=12).map(|n| step_summary(n, &action, "succeeded")).collect();
         let entry = |step: Option<usize>| HistoryEntry { step, value: json!({"tool":"gateway","step":step}) };
         // Warnings and rejections are history entries without steps; the size cap
@@ -2280,7 +2280,7 @@ mod tests {
         let snapshot = json!({
             "instruction": "打开时钟", "state": "completed", "message": "已打开时钟", "error": null,
             "instructionUpdates": [{"instruction": "改为打开秒表"}],
-            "steps": (0..12).map(|n| json!({"tool":"iphone_tap","state":"succeeded","reason":format!("step {n}")})).collect::<Vec<_>>(),
+            "steps": (0..12).map(|n| json!({"tool":"phone_tap","state":"succeeded","reason":format!("step {n}")})).collect::<Vec<_>>(),
         });
         let summary = task_summary(&snapshot);
         assert_eq!(summary["result"], "已打开时钟");
@@ -2288,7 +2288,7 @@ mod tests {
         assert_eq!(summary["steps"], 12);
         assert_eq!(summary["lastSteps"].as_array().unwrap().len(), 5);
         assert_eq!(summary["lastSteps"][0]["reason"], "step 7");
-        let history = vec![HistoryEntry { step: None, value: json!({"tool":"iphone_tap"}) }];
+        let history = vec![HistoryEntry { step: None, value: json!({"tool":"phone_tap"}) }];
         assert_eq!(model_history(&[], &[], &history), vec![history[0].value.clone()]);
         let sent = model_history(std::slice::from_ref(&summary), &[], &history);
         assert_eq!(sent[0]["previousTasks"], json!([summary]));
@@ -2358,48 +2358,48 @@ mod tests {
             plan_prefix(&plan).iter().map(|v| v["tool"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
         assert_eq!(
-            tools(vec![a("iphone_tap"), a("iphone_type_text"), a("iphone_wait_for"), a("iphone_press_button")]),
-            ["iphone_tap", "iphone_type_text", "iphone_wait_for", "iphone_press_button"]
+            tools(vec![a("phone_tap"), a("phone_type_text"), a("phone_wait_for"), a("phone_press_button")]),
+            ["phone_tap", "phone_type_text", "phone_wait_for", "phone_press_button"]
         );
         // Later coordinates would come from a stale observation.
-        assert_eq!(tools(vec![a("iphone_tap"), a("iphone_swipe")]), ["iphone_tap"]);
+        assert_eq!(tools(vec![a("phone_tap"), a("phone_swipe")]), ["phone_tap"]);
         // Typing must directly follow the tap that focuses its field.
-        assert_eq!(tools(vec![a("iphone_launch_app"), a("iphone_type_text")]), ["iphone_launch_app"]);
+        assert_eq!(tools(vec![a("phone_launch_app"), a("phone_type_text")]), ["phone_launch_app"]);
         // A read-only result becomes the next observation.
-        assert_eq!(tools(vec![a("iphone_screenshot"), a("iphone_press_button")]), ["iphone_screenshot"]);
-        let mut sensitive = a("iphone_tap_element");
+        assert_eq!(tools(vec![a("phone_screenshot"), a("phone_press_button")]), ["phone_screenshot"]);
+        let mut sensitive = a("phone_tap_element");
         sensitive["requiresConfirmation"] = json!(true);
-        assert_eq!(tools(vec![sensitive, a("iphone_press_button")]), ["iphone_tap_element"]);
-        assert_eq!(tools(vec![a("iphone_press_button"); 6]).len(), crate::model::MAX_PLAN_ACTIONS);
+        assert_eq!(tools(vec![sensitive, a("phone_press_button")]), ["phone_tap_element"]);
+        assert_eq!(tools(vec![a("phone_press_button"); 6]).len(), crate::model::MAX_PLAN_ACTIONS);
         assert!(plan_prefix(&[]).is_empty());
     }
 
     #[test]
     fn validated_plans_normalize_actions_and_reject_unsafe_shapes() {
         let plan = validate_reply(json!({"type":"plan","actions":[
-            {"tool":"iphone_tap","args":{"x":1,"y":2},"reason":"Focus"},
-            {"tool":"iphone_type_text","args":{"text":"hi","submit":false},"reason":"Type"}
+            {"tool":"phone_tap","args":{"x":1,"y":2},"reason":"Focus"},
+            {"tool":"phone_type_text","args":{"text":"hi","submit":false},"reason":"Type"}
         ]}))
         .unwrap();
         assert_eq!(plan["type"], "plan");
         assert_eq!(plan["actions"][0]["type"], "action");
         assert_eq!(plan["actions"][1]["requiresConfirmation"], false);
         let single = validate_reply(json!({"type":"plan","actions":[
-            {"tool":"iphone_press_button","args":{"button":"home"},"reason":"Home"}
+            {"tool":"phone_press_button","args":{"button":"home"},"reason":"Home"}
         ]}))
         .unwrap();
         assert_eq!(single["type"], "action");
-        let five = Value::Array(vec![json!({"tool":"iphone_status","args":{},"reason":"Status"}); 5]);
+        let five = Value::Array(vec![json!({"tool":"phone_status","args":{},"reason":"Status"}); 5]);
         for (reply, detail) in [
             (json!({"type":"plan","actions":[]}), "nonempty"),
             (
-                json!({"type":"plan","actions":[{"tool":"iphone_status","args":{},"reason":"r"}],"reason":"x"}),
+                json!({"type":"plan","actions":[{"tool":"phone_status","args":{},"reason":"r"}],"reason":"x"}),
                 "only accepts",
             ),
             (json!({"type":"plan","actions":[{"type":"done","message":"ok"}]}), "must be an action"),
             (json!({"type":"plan","actions":[{"type":"plan","actions":[]}]}), "must be an action"),
             (
-                json!({"type":"plan","actions":[{"tool":"iphone_tap","args":{"x":"bad","y":1},"reason":"r"}]}),
+                json!({"type":"plan","actions":[{"tool":"phone_tap","args":{"x":"bad","y":1},"reason":"r"}]}),
                 "plan action 1: args:",
             ),
             (json!({"type":"plan","actions":five}), "at most"),
@@ -2494,7 +2494,7 @@ mod tests {
         json!({"type":"action","tool":tool,"args":args,"reason":reason,"requiresConfirmation":false})
     }
     fn missed_element(text: &str) -> Value {
-        act("iphone_tap_element", json!({"text":text}), "Tap the tile")
+        act("phone_tap_element", json!({"text":text}), "Tap the tile")
     }
     const NOT_FOUND: &str = "Not found: no element matches";
     struct Fixture {
@@ -2538,7 +2538,7 @@ mod tests {
         let replies = vec![
             missed_element("A"),
             missed_element("B"),
-            act("iphone_press_button", json!({"button":"home"}), "Reset the view"),
+            act("phone_press_button", json!({"button":"home"}), "Reset the view"),
             missed_element("C"),
             missed_element("D"),
             json!({"type":"done","message":"finished"}),
@@ -2561,11 +2561,11 @@ mod tests {
 
     #[tokio::test]
     async fn rejected_actions_are_consecutive_too() {
-        let invalid = || act("iphone_press_button", json!({"button":"back"}), "Go back");
+        let invalid = || act("phone_press_button", json!({"button":"back"}), "Go back");
         let replies = vec![
             invalid(),
             invalid(),
-            act("iphone_press_button", json!({"button":"home"}), "Home"),
+            act("phone_press_button", json!({"button":"home"}), "Home"),
             invalid(),
             invalid(),
             json!({"type":"done","message":"finished"}),
@@ -2609,8 +2609,8 @@ mod tests {
     #[tokio::test]
     async fn bridge_follow_ups_carry_only_what_happened_since_the_previous_plan() {
         let replies = vec![
-            act("iphone_press_button", json!({"button":"home"}), "Home"),
-            act("iphone_launch_app", json!({"app":"com.apple.Preferences"}), "Open Settings"),
+            act("phone_press_button", json!({"button":"home"}), "Home"),
+            act("phone_launch_app", json!({"app":"com.apple.Preferences"}), "Open Settings"),
             json!({"type":"done","message":"finished"}),
         ];
         let f = fixture(replies, vec![], None, false).await;
@@ -2621,9 +2621,9 @@ mod tests {
         assert!(follow_ups[0].steps.is_empty());
         assert_eq!(follow_ups[1].instruction, None, "the thread already has the goal");
         assert_eq!(follow_ups[1].steps.len(), 1);
-        assert_eq!(follow_ups[1].steps[0]["tool"], "iphone_press_button");
+        assert_eq!(follow_ups[1].steps[0]["tool"], "phone_press_button");
         assert_eq!(follow_ups[2].steps.len(), 1);
-        assert_eq!(follow_ups[2].steps[0]["tool"], "iphone_launch_app");
+        assert_eq!(follow_ups[2].steps[0]["tool"], "phone_launch_app");
     }
 
     #[tokio::test]
@@ -2676,7 +2676,7 @@ mod tests {
     async fn model_history_never_loses_a_step_between_the_step_log_and_detailed_entries() {
         let count = 15;
         let mut replies: Vec<Value> =
-            (0..count).map(|_| act("iphone_press_button", json!({"button":"home"}), "Home again")).collect();
+            (0..count).map(|_| act("phone_press_button", json!({"button":"home"}), "Home again")).collect();
         replies.push(json!({"type":"done","message":"finished"}));
         // Long results make the size cap, not the entry count, decide what history keeps.
         let results = (0..count).map(|_| json!({"kind":"text","text":"x".repeat(5000)})).collect();
@@ -2687,7 +2687,7 @@ mod tests {
                 history.first().filter(|first| first.get("stepLog").is_some()).map_or((0, 0), |first| {
                     (first["stepLog"].as_array().unwrap().len(), first["omittedSteps"].as_u64().unwrap() as usize)
                 });
-            let detailed = history.iter().filter(|entry| entry["tool"] == "iphone_press_button").count();
+            let detailed = history.iter().filter(|entry| entry["tool"] == "phone_press_button").count();
             assert_eq!(logged + omitted + detailed, done, "plan {done}: {history:?}");
         }
     }
@@ -2696,8 +2696,8 @@ mod tests {
     async fn the_gate_asks_for_a_tap_on_a_payment_control_whatever_the_model_says() {
         let elements = "Button \"Details\" @(100,400) 80x40\nButton \"Pay now\" @(100,200) 80x40";
         let replies = vec![
-            act("iphone_tap", json!({"x":100,"y":400}), "Open details"),
-            act("iphone_tap", json!({"x":100,"y":200}), "Open details"),
+            act("phone_tap", json!({"x":100,"y":400}), "Open details"),
+            act("phone_tap", json!({"x":100,"y":200}), "Open details"),
             json!({"type":"done","message":"finished"}),
         ];
         // autoConfirm pre-approves sensitive steps, never payments.
@@ -2736,31 +2736,31 @@ mod tests {
             "Cell \"Inbox\" @(200,500) 390x600\nButton \"Delete\" @(200,520) 80x40\nButton \"Get ¥6\" @(300,100) 60x30";
         let screen = context(elements, None);
         // Innocuous model descriptions do not hide what the tapped control is.
-        assert_eq!(class(&act("iphone_tap", json!({"x":200,"y":520}), "Open the message"), &screen), Gate::Sensitive);
-        assert_eq!(class(&act("iphone_tap", json!({"x":200,"y":700}), "Open the message"), &screen), Gate::None);
-        assert_eq!(class(&act("iphone_tap", json!({"x":300,"y":100}), "Open app page"), &screen), Gate::Payment);
-        assert_eq!(class(&act("iphone_tap", json!({"x":30,"y":20}), "Continue"), &screen), Gate::Payment, "OCR label");
-        assert_eq!(class(&act("iphone_tap_element", json!({"text":"Delete"}), "Continue"), &screen), Gate::Sensitive);
-        assert_eq!(class(&act("iphone_tap_element", json!({"text":"Get"}), "Open"), &screen), Gate::Payment);
+        assert_eq!(class(&act("phone_tap", json!({"x":200,"y":520}), "Open the message"), &screen), Gate::Sensitive);
+        assert_eq!(class(&act("phone_tap", json!({"x":200,"y":700}), "Open the message"), &screen), Gate::None);
+        assert_eq!(class(&act("phone_tap", json!({"x":300,"y":100}), "Open app page"), &screen), Gate::Payment);
+        assert_eq!(class(&act("phone_tap", json!({"x":30,"y":20}), "Continue"), &screen), Gate::Payment, "OCR label");
+        assert_eq!(class(&act("phone_tap_element", json!({"text":"Delete"}), "Continue"), &screen), Gate::Sensitive);
+        assert_eq!(class(&act("phone_tap_element", json!({"text":"Get"}), "Open"), &screen), Gate::Payment);
         // Foreground apps: anything that touches a wallet pays; a submit in a messenger sends.
         let wallet = context("", Some("com.apple.Passbook"));
-        assert_eq!(class(&act("iphone_tap", json!({"x":5,"y":5}), "Open card"), &wallet), Gate::Payment);
+        assert_eq!(class(&act("phone_tap", json!({"x":5,"y":5}), "Open card"), &wallet), Gate::Payment);
         let messages = context("", Some("com.apple.MobileSMS"));
-        let submit = act("iphone_type_text", json!({"text":"hello","submit":true}), "Type the text");
+        let submit = act("phone_type_text", json!({"text":"hello","submit":true}), "Type the text");
         assert_eq!(class(&submit, &messages), Gate::Sensitive);
         assert_eq!(class(&submit, &none), Gate::None);
         let settings = context("Button \"Reset All Settings\" @(100,100) 300x40", Some("com.apple.Preferences"));
-        assert_eq!(class(&act("iphone_tap", json!({"x":100,"y":100}), "Open"), &settings), Gate::Sensitive);
+        assert_eq!(class(&act("phone_tap", json!({"x":100,"y":100}), "Open"), &settings), Gate::Sensitive);
         // The model's flag only adds confirmation; it cannot lower a derived class.
-        let mut flagged = act("iphone_tap", json!({"x":200,"y":700}), "Open");
+        let mut flagged = act("phone_tap", json!({"x":200,"y":700}), "Open");
         flagged["requiresConfirmation"] = json!(true);
         assert_eq!(class(&flagged, &screen), Gate::Sensitive);
-        let mut unflagged = act("iphone_tap", json!({"x":300,"y":100}), "Open");
+        let mut unflagged = act("phone_tap", json!({"x":300,"y":100}), "Open");
         unflagged["requiresConfirmation"] = json!(false);
         assert_eq!(class(&unflagged, &screen), Gate::Payment);
-        let request = command_request("iphone_tap", &json!({"x":300,"y":100})).unwrap();
+        let request = command_request("phone_tap", &json!({"x":300,"y":100})).unwrap();
         assert!(confirmation_required(&unflagged, &request, &screen, true), "payments ask even with autoConfirm");
-        let request = command_request("iphone_tap", &json!({"x":200,"y":520})).unwrap();
+        let request = command_request("phone_tap", &json!({"x":200,"y":520})).unwrap();
         assert!(!confirmation_required(&unflagged, &request, &screen, true));
         assert!(confirmation_required(&unflagged, &request, &screen, false));
     }
@@ -2768,13 +2768,13 @@ mod tests {
     #[test]
     fn the_foreground_app_follows_launches_home_and_status_results() {
         let mut context = GateContext::default();
-        let launch = command_request("iphone_launch_app", &json!({"app":"com.tencent.xin"})).unwrap();
+        let launch = command_request("phone_launch_app", &json!({"app":"com.tencent.xin"})).unwrap();
         context.after_action(&launch, &json!({"kind":"text","text":"Launched"}));
         assert_eq!(context.foreground_app.as_deref(), Some("com.tencent.xin"));
-        let home = command_request("iphone_press_button", &json!({"button":"home"})).unwrap();
+        let home = command_request("phone_press_button", &json!({"button":"home"})).unwrap();
         context.after_action(&home, &json!({"kind":"text","text":"Pressed home"}));
         assert_eq!(context.foreground_app, None);
-        let status = command_request("iphone_status", &json!({})).unwrap();
+        let status = command_request("phone_status", &json!({})).unwrap();
         context.after_action(
             &status,
             &json!({"kind":"text","text":"WDA ready: yes\nForeground app: com.apple.Passbook\n"}),
@@ -2790,7 +2790,7 @@ mod tests {
             state.push_step(StepView {
                 id: "s".into(),
                 number: 0,
-                tool: json!("iphone_tap"),
+                tool: json!("phone_tap"),
                 args: json!({}),
                 reason: json!("r"),
                 state: StepState::Succeeded,

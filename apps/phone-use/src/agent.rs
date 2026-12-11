@@ -467,7 +467,7 @@ impl Agents {
         match backend {
             Backend::Claude => {
                 let args = ["--socket", &socket, "mcp", "--local", "--task-token-file", &token_file];
-                let mcp = json!({"mcpServers": {"iphone": {"command": exe, "args": args, "env": env}}});
+                let mcp = json!({"mcpServers": {"phone": {"command": exe, "args": args, "env": env}}});
                 vec![
                     s("-p"),
                     s("--output-format"),
@@ -480,7 +480,7 @@ impl Agents {
                     s("--tools"),
                     s(""),
                     s("--allowedTools"),
-                    s("mcp__iphone"),
+                    s("mcp__phone"),
                     s("--permission-mode"),
                     s("dontAsk"),
                     s("--no-session-persistence"),
@@ -505,10 +505,10 @@ impl Agents {
                     s("-C"),
                     self.workdir.to_string_lossy().into_owned(),
                     s("-c"),
-                    format!("mcp_servers.iphone.command={}", q(&exe)),
+                    format!("mcp_servers.phone.command={}", q(&exe)),
                     s("-c"),
                     format!(
-                        "mcp_servers.iphone.args=[{},{},{},{},{},{}]",
+                        "mcp_servers.phone.args=[{},{},{},{},{},{}]",
                         q("--socket"),
                         q(&socket),
                         q("mcp"),
@@ -517,13 +517,13 @@ impl Agents {
                         q(&token_file)
                     ),
                     s("-c"),
-                    format!("mcp_servers.iphone.env={{{env_toml}}}"),
+                    format!("mcp_servers.phone.env={{{env_toml}}}"),
                     s("-c"),
-                    s("mcp_servers.iphone.tool_timeout_sec=86400"),
-                    // the task gate asks the user where it matters (iphone_confirm); Codex's own approval for
+                    s("mcp_servers.phone.tool_timeout_sec=86400"),
+                    // the task gate asks the user where it matters (phone_confirm); Codex's own approval for
                     // tools marked destructive would refuse every tap in a non-interactive run
                     s("-c"),
-                    s("mcp_servers.iphone.default_tools_approval_mode=\"approve\""),
+                    s("mcp_servers.phone.default_tools_approval_mode=\"approve\""),
                     s("-c"),
                     s("suppress_unstable_features_warning=true"),
                     s("--"),
@@ -583,16 +583,16 @@ fn parse_line(backend: Backend, v: &Value) -> Option<Out> {
 /// What the agent is told, besides the task, in the task's language
 fn instructions() -> &'static str {
     ictl_l10n::tr!(
-        "你在通过 iphone_* 工具操作用户的一台真实 iPhone 或 iPad，完成用户在网页上交给你的任务。用户在网页上实时看着你的每一步。\n\
-- 只用 iphone_* 工具。先看清屏幕（iphone_screenshot 或 iphone_list_elements）再操作，每步之后确认结果。\n\
+        "你在通过 phone_* 工具操作用户的一台真实 iPhone 或 iPad，完成用户在网页上交给你的任务。用户在网页上实时看着你的每一步。\n\
+- 只用 phone_* 工具。先看清屏幕（phone_screenshot 或 phone_list_elements）再操作，每步之后确认结果。\n\
 - 每次调用工具之前，用一句简短的中文说明这一步要做什么。\n\
-- 付款、购买、下单、转账；删除或清空数据；发送消息、邮件、评论、帖子；修改账号、密码、隐私或安全设置；其他不可撤销的操作：在真正执行那一步之前，先调用 iphone_confirm 等用户同意。用户拒绝就停下，不要换别的方式去做。\n\
+- 付款、购买、下单、转账；删除或清空数据；发送消息、邮件、评论、帖子；修改账号、密码、隐私或安全设置；其他不可撤销的操作：在真正执行那一步之前，先调用 phone_confirm 等用户同意。用户拒绝就停下，不要换别的方式去做。\n\
 - 工具说用户接管过手机时，先截图重新看界面；工具说任务已停止时，立即结束，不要再调用任何工具。\n\
 - 做完后用一两句中文总结结果；没能完成就说明卡在哪一步、为什么。",
-        "You are operating the user's real iPhone or iPad through the iphone_* tools, to carry out a task the user gave you on a web page. The user watches every step live on that page.\n\
-- Use only the iphone_* tools. Look at the screen first (iphone_screenshot or iphone_list_elements), then act, and check the result after each step.\n\
+        "You are operating the user's real iPhone or iPad through the phone_* tools, to carry out a task the user gave you on a web page. The user watches every step live on that page.\n\
+- Use only the phone_* tools. Look at the screen first (phone_screenshot or phone_list_elements), then act, and check the result after each step.\n\
 - Before each tool call, say in one short sentence what the step does.\n\
-- Payments, purchases, orders, transfers; deleting or clearing data; sending messages, emails, comments, posts; changing account, password, privacy or security settings; anything else that can't be undone: call iphone_confirm right before that step and wait for the user to agree. If the user rejects it, stop; don't do it another way.\n\
+- Payments, purchases, orders, transfers; deleting or clearing data; sending messages, emails, comments, posts; changing account, password, privacy or security settings; anything else that can't be undone: call phone_confirm right before that step and wait for the user to agree. If the user rejects it, stop; don't do it another way.\n\
 - When a tool says the user took over the phone, take a screenshot and look again first; when a tool says the task was stopped, finish at once without calling any more tools.\n\
 - When done, sum up the result in a sentence or two; if you couldn't finish, say at which step and why."
     )

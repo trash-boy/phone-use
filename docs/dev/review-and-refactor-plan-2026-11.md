@@ -229,7 +229,7 @@ GitHub Pages（`website/`）中英文 16 个页面结构严密对齐，SVG 架�
 | 5 | **触发遗漏** | `website/troubleshoot/faq.md:102`<br>`website/en/troubleshoot/faq.md:103`<br>`docs/troubleshooting.md:47` | 灵动岛「配对的电脑」只提了 HID 后备和控制台视频 | 补充 iOS 27 默认原生控制的点击/滑动/按键同样会开启屏幕媒体流（空闲 30 秒关闭） |
 | 6 | **安全漏更** | `website/guide/security.md:19`<br>`website/en/guide/security.md:19`<br>`SECURITY.md:16,31,36-39` | 仍只写安装脚本核对 sha256；`SECURITY.md` 未体现手机侧 WDA 回环限制（PR #180）、iOS 27 免 Apple ID/Anisette、scoped tasks | 更新为 Ed25519 签名清单 + sha256 校验；在 `SECURITY.md` 补齐 `USE_IP=127.0.0.1`、原生控制差异及任务范围说明 |
 | 7 | **平台差异漏写** | `website/guide/remote.md:95,120`<br>`website/en/guide/remote.md` | 未说明本机 HTTP 控制台请求的进程识别（`viewer/peer.rs`）仅限 Linux | 补充说明：Unix socket 上的 `SO_PEERCRED` 跨平台生效，但经 HTTP 控制台 API 的本机进程识别目前仅在 Linux 生效 |
-| 8 | **工具文档脱节** | `docs/tools.md:11,14,77,83` | `iphone_wait_for` 漏了 `state: "disappeared"`；第 77 行错写无 WDA 不能自动解锁；缺原生控制说明 | 补齐 `state` 参数、更新自动解锁说明、补齐原生控制章节并与 `website/en/guide/tools.md` 对齐 |
+| 8 | **工具文档脱节** | `docs/tools.md:11,14,77,83` | `phone_wait_for` 漏了 `state: "disappeared"`；第 77 行错写无 WDA 不能自动解锁；缺原生控制说明 | 补齐 `state` 参数、更新自动解锁说明、补齐原生控制章节并与 `website/en/guide/tools.md` 对齐 |
 | 9 | **架构图严重过时** | `docs/architecture.md:5-30,158,161` | ASCII 图漏 `ictl-ax`/`ictl-webinspector`/`ictl-l10n`/`viewer`，仍写 `XCUITestService` 启动 WDA 且无原生路线；`state.json` 漏新字段 | 重绘架构图对齐 `website/public/architecture-light.svg`；更新 `state.json` 字段列表（`detached_wdas`, `loopback_wdas`, `button_ways`, `resign_result`） |
 | 10 | **排错文档滞后** | `docs/troubleshooting.md` | 几乎全按 WDA 时代撰写，缺少原生控制排查节 | 同步 `website/en/troubleshoot/faq.md` 的原生控制排查章节 |
 | 11 | **内部自相矛盾** | `docs/dev/ios27-native.md:15,44` | 第 15 行说「已装 WDA 照常重签」，第 44 行说「重签与会话检查只对 WDA 设备做」 | 与 Phase 0 的代码修复保持同一口径 |

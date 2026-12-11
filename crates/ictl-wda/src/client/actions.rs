@@ -25,7 +25,7 @@ impl<T: Transport> WdaClient<T> {
     }
 
     /// 同一点连点 `count` 下（双击、「短时间内连点 N 下」的隐藏入口），一个 actions 手势，每下之间停
-    /// [`MULTI_TAP_GAP_MS`]。分开点每下都要等界面空闲（约 0.6 秒），`iphone_batch` 连点 5 下约 2.9 秒，赶不上这类入口的时间窗
+    /// [`MULTI_TAP_GAP_MS`]。分开点每下都要等界面空闲（约 0.6 秒），`phone_batch` 连点 5 下约 2.9 秒，赶不上这类入口的时间窗
     pub async fn multi_tap(&mut self, x: f64, y: f64, count: u32) -> Result<()> {
         let steps = multi_tap_steps(x, y, count, TAP_PRESS_MS, MULTI_TAP_GAP_MS);
         self.quick_gesture(&steps, IdleSettings::NO_COOL_OFF).await

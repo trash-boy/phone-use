@@ -145,7 +145,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 ## 6. 对 Agent 和用户可见的差别
 
-- 经 Wi-Fi 时每一步都比 USB 慢，建会话、截图、读界面尤其明显；画面帧率随网络波动。工具结果不变，`iphone_status` 写明经 Wi-Fi。
+- 经 Wi-Fi 时每一步都比 USB 慢，建会话、截图、读界面尤其明显；画面帧率随网络波动。工具结果不变，`phone_status` 写明经 Wi-Fi。
 - 换线那几秒内的操作失败，Agent 照常看一次屏幕再继续。
 - 手机锁屏休眠时可能连不上；按一下电源键或插线即可。
 - 第一次配对、打开开发者模式、显示开发者模式开关仍要接线。

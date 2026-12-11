@@ -7,8 +7,8 @@ MCP 服务由客户端按需拉起，命令是 `phone-use --socket <路径> mcp`
 引导找到 PATH 里的 `claude` 或 `codex` 时，会问要不要注册，相当于运行：
 
 ```bash
-claude mcp add iphone -s user -- /path/to/phone-use --socket <路径> mcp
-codex mcp add iphone -- /path/to/phone-use --socket <路径> mcp
+claude mcp add phone -s user -- /path/to/phone-use --socket <路径> mcp
+codex mcp add phone -- /path/to/phone-use --socket <路径> mcp
 ```
 
 注册完开一个新的会话就能用。`-s user` 让 Claude Code 的所有项目都能用。程序路径用的是升级后不变的那个：Homebrew 装的用 `opt` 下的链接，`brew upgrade` 后不用重新注册。
@@ -24,7 +24,7 @@ MCP 服务每次调用都重新连守护进程，守护进程重启（`service r
 ```json
 {
   "mcpServers": {
-    "iphone": {
+    "phone": {
       "command": "/home/you/.local/bin/phone-use",
       "args": ["--socket", "/run/user/1000/phone-use/ctl.sock", "mcp"]
     }
@@ -32,7 +32,7 @@ MCP 服务每次调用都重新连守护进程，守护进程重启（`service r
 }
 ```
 
-要开启[开发者工具](./tools#开发者工具-显式开启)或英文界面，在 `iphone` 这一项里加 `"env": {"PHONE_USE_DEV_TOOLS": "1", "PHONE_USE_LANG": "en"}`。
+要开启[开发者工具](./tools#开发者工具-显式开启)或英文界面，在 `phone` 这一项里加 `"env": {"PHONE_USE_DEV_TOOLS": "1", "PHONE_USE_LANG": "en"}`。
 
 macOS 上没有 `XDG_RUNTIME_DIR`，socket 在 `~/.local/share/phone-use/ctl.sock`，同样以 `mcp-config` 打印的为准。Claude Desktop 的配置文件在 `~/Library/Application Support/Claude/claude_desktop_config.json`。
 
@@ -45,9 +45,9 @@ MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑
 控制台（`phone-use viewer`，或装成服务的 `service viewer install`）在同一个端口上还提供 MCP over HTTP（Streamable HTTP），路径是 `/mcp`，工具和上面的 stdio 方式完全一样。适合只能填 URL 的客户端，以及另一台电脑上的 agent。
 
 - **登录**：和控制台一样要令牌，请求头 `Authorization: Bearer <令牌>`。`phone-use viewer token` 显示令牌和下面这条命令。
-- **本机**：`http://127.0.0.1:8200/mcp`（端口跟着控制台）。Claude Code：`claude mcp add --transport http iphone http://127.0.0.1:8200/mcp --header "Authorization: Bearer <令牌>"`；配置文件里写 `{"type": "http", "url": "http://127.0.0.1:8200/mcp", "headers": {"Authorization": "Bearer <令牌>"}}`。
+- **本机**：`http://127.0.0.1:8200/mcp`（端口跟着控制台）。Claude Code：`claude mcp add --transport http phone http://127.0.0.1:8200/mcp --header "Authorization: Bearer <令牌>"`；配置文件里写 `{"type": "http", "url": "http://127.0.0.1:8200/mcp", "headers": {"Authorization": "Bearer <令牌>"}}`。
 - **局域网里另一台电脑**：控制台要开 `--lan`（`PHONE_USE_VIEWER_LAN=1`），地址是 `https://<这台机器的 IP>:8200/mcp`。证书是本机生成的自签证书时，客户端要信任它：把那台机器上的 `~/.local/share/phone-use/viewer-tls/cert.pem` 拷过来，Node 写的客户端（Claude Code 等）用 `NODE_EXTRA_CA_CERTS=cert.pem` 启动；也可以用 `--tls-cert`/`--tls-key` 换成自己的证书。客户端配了代理时，把这台机器的 IP 加进 `NO_PROXY`。
-- **在任务里**：agent 平台用 `task run` 开任务时，让 agent 的 MCP 请求带上请求头 `Phone-Use-Task-Token: <PHONE_USE_TASK_TOKEN 的值>`，作用和 stdio 方式下的环境变量一样（每一步显示在控制台上，暂停时等待，多出 `iphone_confirm`）。**只带这个请求头、不带登录令牌也行**：任务进行中，`/mcp` 认这个任务口令，agent 只能为这个任务操作手机，碰不到暂停、确认这些控制接口。跨机器时就该这样：登录令牌留在平台手里，agent 只拿任务口令。
+- **在任务里**：agent 平台用 `task run` 开任务时，让 agent 的 MCP 请求带上请求头 `Phone-Use-Task-Token: <PHONE_USE_TASK_TOKEN 的值>`，作用和 stdio 方式下的环境变量一样（每一步显示在控制台上，暂停时等待，多出 `phone_confirm`）。**只带这个请求头、不带登录令牌也行**：任务进行中，`/mcp` 认这个任务口令，agent 只能为这个任务操作手机，碰不到暂停、确认这些控制接口。跨机器时就该这样：登录令牌留在平台手里，agent 只拿任务口令。
 - **另一台机器上的平台**：`phone-use task run --url https://<IP>:8200 -- <命令>` 替你开任务并持有租约。命令里的 agent 照常配置 stdio 方式的 `phone-use mcp` 就行（它看到 `PHONE_USE_URL` 会自动转接、只带任务口令），也可以用 `$PHONE_USE_MCP_URL` 和 `$PHONE_USE_TASK_TOKEN` 直接走 HTTP。不装 phone-use 的平台直接调接口：`POST /api/agent/tasks/open`（`Authorization: Bearer <登录令牌>`，JSON `{title, owner?, apps?}`）返回事件流，第一条 `opened` 带 `{id, token}`，连接保持着就是租约，断开任务就记为 abandoned；暂停、继续、接管、交还、停止、确认是 `POST /api/agent/tasks/<id>/<动作>`（确认带 `{"approve": true}`），事件是 `GET /api/agent/tasks/<id>/events`，任务列表是 `GET /api/agent/tasks`；agent 自己结束任务用 `POST /api/agent/tasks/finish`（带任务口令，`{ok, summary}`）。
 - **关掉**：`viewer --mcp off`（`PHONE_USE_VIEWER_MCP=off`）。
 
@@ -61,3 +61,9 @@ MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑
 
 - 涉及付款、删除、发消息、改账号或隐私设置的操作，先问你。
 - 能按文字点就别按坐标点；游戏、地图只能看截图操作。
+
+## 工具名迁移
+
+MCP 工具统一使用 `phone_*` 名称。所有 `iphone_*` 名称永久作为输入别名保留，`phone_batch` 的步骤也兼容。`tools/list` 默认只列出新名称；在本地 MCP 或网关服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。批量步骤的 schema 仍显示新名称。
+
+Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`，迁移期间也可同时保留。中间的 `phone` 要换成实际注册的服务名（已有注册可能为 `iphone`）。旧白名单和权限示例可配合旧名称开关继续使用。phone-use 不会重写用户保存的权限白名单。

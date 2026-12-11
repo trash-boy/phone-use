@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Rename MCP tools from `iphone_*` to canonical `phone_*` names across all platforms. The old names remain permanent input aliases, including in batch steps. `tools/list` advertises only canonical names by default; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment to advertise legacy names instead. Migrate Claude Code permissions such as `mcp__phone__iphone_tap` to `mcp__phone__phone_tap` (or keep both during migration); the middle `phone` is your registered server name. Existing allowlists can keep using legacy advertised names with the environment switch.
+
 ## [0.5.0] - 2026-12-11
 
 - Fix real-device iOS 26.3.1 regressions (#56): filter textless `scroll_collect` rows and use content-anchor overlap so repeated structural children do not stop scans; preserve `CONTACT_RELEASED` after post-scroll readback errors. Scope `then=elements` to tree settle with `VISUAL_STILL` pixel-anchor tolerance; localize phase-specific control-fence messages and expose reconciliation generation in errors and `phone-use status`.

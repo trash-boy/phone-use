@@ -791,7 +791,7 @@ fn capabilities_preserve_actor_request_support_for_every_variant() {
         },
         Request::TaskAgent,
         Request::TaskCheck,
-        Request::TaskStep { tool: "iphone_status".into(), args: serde_json::Value::Null },
+        Request::TaskStep { tool: "phone_status".into(), args: serde_json::Value::Null },
         Request::TaskStepDone { step: 1, ok: true, ms: 0, text: String::new() },
         Request::TaskConfirm { action: "action".into(), detail: String::new() },
         Request::TaskNote { text: String::new() },

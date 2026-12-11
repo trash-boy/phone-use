@@ -124,17 +124,17 @@ async fn gateway_drives_android() {
         result["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
     };
 
-    let shot = call("iphone_screenshot", json!({})).await;
+    let shot = call("phone_screenshot", json!({})).await;
     assert!(shot["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"));
     assert!(texts(&shot).contains("576x1280"), "{}", texts(&shot));
 
-    call("iphone_tap", json!({"x": 288, "y": 640})).await;
+    call("phone_tap", json!({"x": 288, "y": 640})).await;
     assert!(phone.0.lock().unwrap().iter().any(|c| c.starts_with("input tap 540 1200")));
 
-    let elements = call("iphone_list_elements", json!({})).await;
+    let elements = call("phone_list_elements", json!({})).await;
     assert!(texts(&elements).contains("Network & internet"), "{elements}");
 
-    let by_name = call("iphone_tap_element", json!({"text": "network"})).await;
+    let by_name = call("phone_tap_element", json!({"text": "network"})).await;
     assert!(texts(&by_name).contains("Network"), "{by_name}");
     assert!(phone.0.lock().unwrap().iter().any(|c| c.starts_with("input tap 540 460")));
 

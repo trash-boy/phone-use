@@ -20,7 +20,7 @@ Scenarios (the numbers are regression cases):
            and wait for a visible Clock tab to disappear (#161)
   fresh    a tap right after a cold start isn't swallowed (#13); then=elements shows the page after the tap,
            not the one before (#125)
-  batch    iphone_batch runs its steps in order and answers for each; a tap that found nothing stops it and
+  batch    phone_batch runs its steps in order and answers for each; a tap that found nothing stops it and
            the rest is not done
   menu     a long press on a home-screen icon takes about as long as it was asked to (#34); Home closes the menu
            and an app started right afterwards stays in front (#130)
@@ -114,14 +114,14 @@ class Phone:
         return text
 
     async def home(self, case: str):
-        await self.ok(case, "iphone_press_button", {"button": "home"})
+        await self.ok(case, "phone_press_button", {"button": "home"})
 
     async def front(self) -> str:
-        return (await self.call("iphone_status"))[1]
+        return (await self.call("phone_status"))[1]
 
     async def clock_tabs(self, case: str) -> list[dev.Element]:
         """Clock's tab bar, as it is now (Clock in front)"""
-        _, text, _, _ = await self.call("iphone_list_elements")
+        _, text, _, _ = await self.call("phone_list_elements")
         tabs = dev.tabs(text)
         if not tabs:
             front = next((ln for ln in (await self.front()).splitlines() if dev.SPRINGBOARD in ln or "com." in ln), "")
@@ -132,7 +132,7 @@ class Phone:
         d = self.d
         await self.home(case)
         cx = round(d.w / 2)
-        await self.ok(case, "iphone_swipe", {"from_x": cx, "from_y": round(d.h * 0.43), "to_x": cx, "to_y": round(d.h * 0.75)})
+        await self.ok(case, "phone_swipe", {"from_x": cx, "from_y": round(d.h * 0.43), "to_x": cx, "to_y": round(d.h * 0.75)})
 
 
 def selected(text: str, label: str) -> bool:
@@ -145,60 +145,60 @@ def selected(text: str, label: str) -> bool:
 async def tools(p: Phone):
     c, d = "tools", p.d
     await p.home(c)
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     if tabs:
         other = next(t for t in tabs if t.value != "1")
-        err, text, dt, _ = await p.call("iphone_tap", {"x": other.x, "y": other.y, "then": "elements", "then_filter": "Button"})
-        check(c, f"iphone_tap at a tab's coordinates selects that tab ({dt:.2f}s)", not err and selected(text, other.label), text)
+        err, text, dt, _ = await p.call("phone_tap", {"x": other.x, "y": other.y, "then": "elements", "then_filter": "Button"})
+        check(c, f"phone_tap at a tab's coordinates selects that tab ({dt:.2f}s)", not err and selected(text, other.label), text)
         was = next(t for t in tabs if t.value == "1")
-        err, text, dt, sizes = await p.call("iphone_tap", {"x": was.x, "y": was.y, "then": "screenshot"})
+        err, text, dt, sizes = await p.call("phone_tap", {"x": was.x, "y": was.y, "then": "screenshot"})
         check(c, f"then=screenshot returns the screen's picture ({dt:.2f}s)", not err and sizes[:1] == [(round(d.w), round(d.h))], f"{sizes} {text}")
     # 区域输出保留原始像素，只有长边不足下限才额外放大；iPad 的 2 倍原图无需再次放大。
     # 检查是否确实大于点数尺寸且保持长宽比，而不是要求所有设备都超过 2 倍。
     rw, rh = round(d.w / 3), 40
-    err, text, dt, sizes = await p.call("iphone_screenshot", {"x": 7, "y": 55, "width": rw, "height": rh})
+    err, text, dt, sizes = await p.call("phone_screenshot", {"x": 7, "y": 55, "width": rw, "height": rh})
     got = sizes[0] if sizes else None
     check(c, f"a region of {rw}x{rh} comes back enlarged and in shape ({dt:.2f}s)",
           not err and dev.enlarged_region(got, rw, rh), f"{got} {text}")
-    err, text, _, _ = await p.call("iphone_screenshot", {"x": 10, "y": 10})
+    err, text, _, _ = await p.call("phone_screenshot", {"x": 10, "y": 10})
     check(c, "a region without width and height is refused", err, text)
-    err, text, dt, _ = await p.call("iphone_terminate_app", {"app": dev.CLOCK})
+    err, text, dt, _ = await p.call("phone_terminate_app", {"app": dev.CLOCK})
     front = await p.front()
-    check(c, f"iphone_terminate_app ends Clock: the home screen is in front ({dt:.2f}s)", not err and dev.CLOCK in text and dev.SPRINGBOARD in front, f"{text} / {front}")
-    err, text, dt, _ = await p.call("iphone_list_apps", {"include_system": True})
-    check(c, f"iphone_list_apps with system apps lists Settings and Clock ({dt:.2f}s)", not err and dev.SETTINGS in text and dev.CLOCK in text, text)
-    err, text, _, _ = await p.call("iphone_list_apps")
+    check(c, f"phone_terminate_app ends Clock: the home screen is in front ({dt:.2f}s)", not err and dev.CLOCK in text and dev.SPRINGBOARD in front, f"{text} / {front}")
+    err, text, dt, _ = await p.call("phone_list_apps", {"include_system": True})
+    check(c, f"phone_list_apps with system apps lists Settings and Clock ({dt:.2f}s)", not err and dev.SETTINGS in text and dev.CLOCK in text, text)
+    err, text, _, _ = await p.call("phone_list_apps")
     check(c, "without them it doesn't list Settings", not err and dev.SETTINGS not in text, text)
-    err, text, _, _ = await p.call("iphone_launch_app", {"app": "没有这个App-xyz"})
+    err, text, _, _ = await p.call("phone_launch_app", {"app": "没有这个App-xyz"})
     check(c, "launching an app that doesn't exist is refused", err, text)
-    err, text, _, _ = await p.call("iphone_list_devices")
-    check(c, "iphone_list_devices names the device being controlled", not err and d.udid in text, text)
+    err, text, _, _ = await p.call("phone_list_devices")
+    check(c, "phone_list_devices names the device being controlled", not err and d.udid in text, text)
     if says(await p.front(), PINNED) or text.count("iOS") == 1:
         # the device already selected (or the only one): nothing changes hands
-        err, text, dt, _ = await p.call("iphone_select_device", {"device": d.udid})
-        now = dev.controlled((await p.call("iphone_list_devices"))[1])
+        err, text, dt, _ = await p.call("phone_select_device", {"device": d.udid})
+        now = dev.controlled((await p.call("phone_list_devices"))[1])
         check(c, f"selecting the device already controlled keeps it ({dt:.2f}s)", not err and now[2] == d.udid, text)
     else:
-        print(f"SKIP [{c}] iphone_select_device: several devices and none selected (selecting would pin one)", flush=True)
-    err, text, _, _ = await p.call("iphone_select_device", {"device": "没有这台设备-xyz"})
+        print(f"SKIP [{c}] phone_select_device: several devices and none selected (selecting would pin one)", flush=True)
+    err, text, _, _ = await p.call("phone_select_device", {"device": "没有这台设备-xyz"})
     check(c, "selecting a device that isn't there is refused", err, text)
 
 
 async def typing(p: Phone):
     c, d = "typing", p.d
     await p.home(c)
-    err, text, dt, _ = await p.call("iphone_type_text", {"text": "x"})
+    err, text, dt, _ = await p.call("phone_type_text", {"text": "x"})
     check(c, f"#32 typing on the home screen (no keyboard) is refused ({dt:.2f}s)", err and says(text, dev.NO_KEYBOARD), text)
     word = d.name(dev.CLOCK)
     for nth in ("first", "second"):
         await p.spotlight(c)
-        err, text, dt, _ = await p.call("iphone_type_text", {"text": word})
+        err, text, dt, _ = await p.call("phone_type_text", {"text": word})
         why = "" if nth == "first" else " (#143: Spotlight still holds it, selected)"
         check(c, f"typing {word!r} into Spotlight the {nth} time counts as typed{why} ({dt:.2f}s)", not err, text)
-        err, text, dt, _ = await p.call("iphone_wait_for", {"text": word, "timeout": 5})
+        err, text, dt, _ = await p.call("phone_wait_for", {"text": word, "timeout": 5})
         check(c, f"…and it is on screen ({dt:.2f}s)", not err and says(text, dev.APPEARED), text)
-    err, text, dt, _ = await p.call("iphone_wait_for", {"text": MISSING, "timeout": 2})
+    err, text, dt, _ = await p.call("phone_wait_for", {"text": MISSING, "timeout": 2})
     check(c, f"waiting for text that never comes gives up after its timeout ({dt:.2f}s)", 1.5 < dt < 6 and not says(text, dev.APPEARED), text)
     await p.home(c)
 
@@ -213,36 +213,36 @@ async def editing(p: Phone):
     c = "editing"
     try:
         await p.spotlight(c)
-        await p.ok(c, "iphone_type_text", {"text": "wifi"})
-        before = await p.ok(c, "iphone_list_elements", {"filter": "SearchField"})
+        await p.ok(c, "phone_type_text", {"text": "wifi"})
+        before = await p.ok(c, "phone_list_elements", {"filter": "SearchField"})
         if not check("#159", "Spotlight query is wifi before replacement",
                      spotlight_queries(before) == ["wifi"], before):
             return
         for wanted in ("wi", "蓝牙"):
-            res, answer = await p.result("iphone_type_text", {"text": wanted, "replace": True})
+            res, answer = await p.result("phone_type_text", {"text": wanted, "replace": True})
             data = res.structured_content or {}
-            readback = await p.ok(c, "iphone_list_elements", {"filter": "SearchField"})
+            readback = await p.ok(c, "phone_list_elements", {"filter": "SearchField"})
             if not check("#159", f"replace the focused Spotlight query with {wanted!r} and verify its field",
                          not res.is_error and data.get("delivery") == "sent" and data.get("readback", {}).get("field") == "verified"
                          and spotlight_queries(readback) == [wanted], f"delivery={data.get('delivery')} readback={data.get('readback')} {answer}"):
                 return
         # empty text empties it; the empty field reads its placeholder as its value
-        err, answer, dt, _ = await p.call("iphone_type_text", {"text": "", "replace": True})
-        readback = await p.ok(c, "iphone_list_elements", {"filter": "SearchField"})
+        err, answer, dt, _ = await p.call("phone_type_text", {"text": "", "replace": True})
+        readback = await p.ok(c, "phone_list_elements", {"filter": "SearchField"})
         check("#159", f"replace with empty text empties the Spotlight query ({dt:.2f}s)",
               not err and says(answer, dev.T("已清空", "Emptied")) and "蓝牙" not in readback,
               answer if err else readback)
     finally:
         await p.home(c)
-    err, answer, _, _ = await p.call("iphone_type_text", {"text": "蓝牙", "replace": True, "submit": True})
+    err, answer, _, _ = await p.call("phone_type_text", {"text": "蓝牙", "replace": True, "submit": True})
     check("#159", "replacement without a keyboard is refused", err and says(answer, dev.NO_KEYBOARD), answer)
 
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     if not tabs:
         return
     for limit in (1, 500):
-        res = await asyncio.wait_for(p.s.call_tool("iphone_list_elements", {"limit": limit}), 30)
+        res = await asyncio.wait_for(p.s.call_tool("phone_list_elements", {"limit": limit}), 30)
         data = res.structured_content or {}
         count = len(data.get("elements", []))
         matched = data.get("matched_count")
@@ -253,39 +253,39 @@ async def editing(p: Phone):
               f"returned={count} matched={matched} truncated={data.get('truncated')}")
 
     target = {"text": tabs[0].label, "state": "disappeared", "timeout": 2}
-    err, answer, dt, _ = await p.call("iphone_wait_for", target)
+    err, answer, dt, _ = await p.call("phone_wait_for", target)
     check("#161", f"still-visible Clock tab times out ({dt:.2f}s)",
           err and says(answer, dev.T("没消失", "did not disappear")), answer)
     await p.home(c)
-    err, answer, dt, _ = await p.call("iphone_wait_for", target)
+    err, answer, dt, _ = await p.call("phone_wait_for", target)
     check("#161", f"Clock tab is gone after leaving the app ({dt:.2f}s)",
           not err and says(answer, dev.T("已消失", "Disappeared")), answer)
 
 
 async def delivery(p: Phone):
     c = "delivery"
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     if not tabs:
         return
     was = next(t for t in tabs if t.value == "1")
     target = next(t for t in tabs if t.value != "1")
     try:
-        res, text = await p.result("iphone_tap", {"x": target.x, "y": target.y, "then": "elements", "then_filter": "Button"})
+        res, text = await p.result("phone_tap", {"x": target.x, "y": target.y, "then": "elements", "then_filter": "Button"})
         data = res.structured_content or {}
         check(c, "one tap reports sent, reads the screen and selects the requested Clock tab",
               not res.is_error and data.get("delivery") == "sent" and data.get("readback", {}).get("screen") == "ok"
               and any(e.get("label") == target.label for e in data.get("elements", []))
               and selected(text, target.label), f"delivery={data.get('delivery')} readback={data.get('readback')} {text}")
 
-        res, text = await p.result("iphone_tap_element", {"text": MISSING})
+        res, text = await p.result("phone_tap_element", {"text": MISSING})
         data = res.structured_content or {}
         now = await p.clock_tabs(c)
         check(c, "a missing tap target reports not_sent and leaves the tab selected",
               not res.is_error and says(text, dev.NOT_FOUND) and data.get("delivery") == "not_sent"
               and any(t.label == target.label and t.value == "1" for t in now), f"delivery={data.get('delivery')} {text}")
     finally:
-        await p.ok(c, "iphone_tap_element", {"text": was.label})
+        await p.ok(c, "phone_tap_element", {"text": was.label})
         await p.home(c)
 
 
@@ -298,13 +298,13 @@ def list_rows(items: list[dict]) -> set[tuple[str, str]]:
 async def collect(p: Phone):
     c = "collect"
     try:
-        await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+        await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
         tabs = await p.clock_tabs(c)
         if not tabs:
             return
         was = next(t for t in tabs if t.value == "1")
         target = next(t for t in tabs if t.value != "1")
-        res, text = await p.result("iphone_scroll_collect", {"until": target.label})
+        res, text = await p.result("phone_scroll_collect", {"until": target.label})
         data = res.structured_content or {}
         check(c, "a visible Clock tab is found on the first screen",
               not res.is_error and data.get("stop_reason") == "found" and data.get("scrolls") == 0
@@ -313,11 +313,11 @@ async def collect(p: Phone):
         check(c, "finding the tab leaves the original tab selected",
               any(t.label == was.label and t.value == "1" for t in now))
 
-        await p.ok(c, "iphone_launch_app", {"app": dev.SETTINGS})
+        await p.ok(c, "phone_launch_app", {"app": dev.SETTINGS})
         for direction in ("down", "up"):
-            before, _ = await p.result("iphone_list_elements", {"limit": 500})
-            res, text = await p.result("iphone_scroll_collect", {"scroll": direction, "until": MISSING, "max_scrolls": 1})
-            after, _ = await p.result("iphone_list_elements", {"limit": 500})
+            before, _ = await p.result("phone_list_elements", {"limit": 500})
+            res, text = await p.result("phone_scroll_collect", {"scroll": direction, "until": MISSING, "max_scrolls": 1})
+            after, _ = await p.result("phone_list_elements", {"limit": 500})
             data = res.structured_content or {}
             if not check(c, f"one scroll {direction} stops at the bound or the list end with no match",
                          not res.is_error and data.get("stop_reason") in ("max_scrolls", "end")
@@ -345,20 +345,20 @@ async def collect(p: Phone):
 async def fresh(p: Phone):
     c = "fresh"
     await p.home(c)
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     if not tabs:
         return
     for n in range(3):
-        await p.ok(c, "iphone_terminate_app", {"app": dev.CLOCK})
-        await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
-        err, before, _, _ = await p.call("iphone_list_elements")
+        await p.ok(c, "phone_terminate_app", {"app": dev.CLOCK})
+        await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
+        err, before, _, _ = await p.call("phone_list_elements")
         # 冷启动后各系统恢复的标签不同，每次从实际页面选一个尚未选中的标签，不能靠固定轮换。
         current = dev.tabs(before)
         if not check(c, "冷启动后读到时钟标签栏", not err and bool(current), before):
             return
         target = next(t for t in reversed(current) if t.value != "1")
-        err, text, dt, _ = await p.call("iphone_tap_element", {"text": target.label, "then": "elements"})
+        err, text, dt, _ = await p.call("phone_tap_element", {"text": target.label, "then": "elements"})
         after = text.split("---")[-1]
         check(c, f"#13 a tap right after a cold start takes effect, {n + 1} of 3 ({dt:.2f}s)",
               not err and selected(after, target.label) and not says(text, dev.UNCHANGED), text)
@@ -378,7 +378,7 @@ async def idle(p: Phone):
         # page showing the screen, when this passes either way
         await asyncio.sleep(HID_IDLE + 5)
         await p.home(c)
-        await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+        await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
         await asyncio.sleep(1.5)
         status = await p.front()
         check(c, f"#157 Home with the HID session idle, then an app started: it stays in front, {n + 1} of 2",
@@ -390,34 +390,34 @@ async def batch(p: Phone):
     c = "batch"
     await p.home(c)
     steps = [
-        {"tool": "iphone_launch_app", "app": dev.CLOCK},
+        {"tool": "phone_launch_app", "app": dev.CLOCK},
         {"tool": "wait", "seconds": 0.5},
-        {"tool": "iphone_wait_for", "text": "", "timeout": 3},
-        {"tool": "iphone_press_button", "button": "home"},
+        {"tool": "phone_wait_for", "text": "", "timeout": 3},
+        {"tool": "phone_press_button", "button": "home"},
     ]
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     await p.home(c)
     if not tabs:
         return
     steps[2]["text"] = tabs[0].label
-    err, text, dt, _ = await p.call("iphone_batch", {"steps": steps, "then": "elements"})
+    err, text, dt, _ = await p.call("phone_batch", {"steps": steps, "then": "elements"})
     lines = [ln for ln in text.splitlines() if ln[:2] in ("1.", "2.", "3.", "4.")]
     check(c, f"a batch of 4 steps answers for each of them, in order ({dt:.2f}s)", not err and len(lines) == 4 and dev.CLOCK in lines[0], text)
     check(c, "its then=elements shows the screen after the last step (the home screen)", "Icon " in text.split("---")[-1], text.split("---")[-1])
     check(c, "the home screen is in front", dev.SPRINGBOARD in await p.front())
     # a tap that found nothing stops the batch: Clock is started, but Home (the step after) is not pressed
     steps = [
-        {"tool": "iphone_launch_app", "app": dev.CLOCK},
-        {"tool": "iphone_tap_element", "text": MISSING},
-        {"tool": "iphone_press_button", "button": "home"},
+        {"tool": "phone_launch_app", "app": dev.CLOCK},
+        {"tool": "phone_tap_element", "text": MISSING},
+        {"tool": "phone_press_button", "button": "home"},
     ]
-    err, text, dt, _ = await p.call("iphone_batch", {"steps": steps})
+    err, text, dt, _ = await p.call("phone_batch", {"steps": steps})
     front = await p.front()
     check(c, f"a tap that found nothing stops the batch with an error ({dt:.2f}s)", err and says(text, dev.NOT_FOUND) and "3." not in text, text)
     check(c, "…and the step after it was not done (Clock is still in front)", dev.CLOCK in front, front)
-    for bad, why in (([{"tool": "iphone_screenshot"}], "a tool that isn't an action"), ([{"tool": "iphone_tap", "x": 1}], "a step missing an argument")):
-        err, text, _, _ = await p.call("iphone_batch", {"steps": [{"tool": "iphone_press_button", "button": "home"}, *bad]})
+    for bad, why in (([{"tool": "phone_screenshot"}], "a tool that isn't an action"), ([{"tool": "phone_tap", "x": 1}], "a step missing an argument")):
+        err, text, _, _ = await p.call("phone_batch", {"steps": [{"tool": "phone_press_button", "button": "home"}, *bad]})
         front = await p.front()
         check(c, f"a batch with {why} is refused before anything runs (Clock still in front)", err and dev.CLOCK in front, text)
     await p.home(c)
@@ -426,18 +426,18 @@ async def batch(p: Phone):
 async def menu(p: Phone):
     c = "menu"
     await p.home(c)
-    _, text, _, _ = await p.call("iphone_list_elements")
+    _, text, _, _ = await p.call("phone_list_elements")
     icons = [e for e in dev.elements(text) if e.kind == "Icon" and e.h < 130 and e.w < 130]
     if not check(c, "the home screen lists app icons", bool(icons), text):
         return
     icon = icons[0]
     for n in range(3):
-        err, text, dt, _ = await p.call("iphone_long_press", {"x": icon.x, "y": icon.y, "seconds": 1.2, "then": "elements"})
+        err, text, dt, _ = await p.call("phone_long_press", {"x": icon.x, "y": icon.y, "seconds": 1.2, "then": "elements"})
         check(c, f"#34 a 1.2 s long press on an icon takes seconds, not ten ({dt:.2f}s incl. settling)", not err and dt < 6, text.splitlines()[0])
         if n == 0:
             check(c, "…and its menu is up (the screen changed)", not says(text, dev.UNCHANGED), short(text, 300))
         await p.home(c)
-        err, text, dt, _ = await p.call("iphone_launch_app", {"app": dev.CLOCK})
+        err, text, dt, _ = await p.call("phone_launch_app", {"app": dev.CLOCK})
         await asyncio.sleep(1.5)  # the menu's closing animation used to send the app back about now
         front = await p.front()
         check(c, f"#130 Clock started right after Home closed the menu stays in front, {n + 1} of 3", not err and dev.CLOCK in front, f"{text} / {front}")
@@ -447,9 +447,9 @@ async def menu(p: Phone):
 async def url(p: Phone):
     c = "url"
     await p.home(c)
-    await p.ok(c, "iphone_launch_app", {"app": dev.SAFARI})
-    await p.ok(c, "iphone_terminate_app", {"app": dev.SAFARI})
-    err, text, dt, _ = await p.call("iphone_open_url", {"url": "https://example.com"})
+    await p.ok(c, "phone_launch_app", {"app": dev.SAFARI})
+    await p.ok(c, "phone_terminate_app", {"app": dev.SAFARI})
+    err, text, dt, _ = await p.call("phone_open_url", {"url": "https://example.com"})
     # iPad 的过渡动画中回答可能暂时写 DockFolderViewService；用实际前台状态核对启动结果。
     front = await p.front()
     # natively a web link always opens in Safari; through WDA the system opens it in the default browser, which may be
@@ -463,19 +463,19 @@ async def url(p: Phone):
         print(f"NOTE [{c}] 打开链接的回答和随后查询的前台 App 不一致：{short(text)}", flush=True)
     # a word of the page's English paragraph (the page has no heading in the tree, and its first paragraph follows
     # the phone's language)
-    err, text, dt, _ = await p.call("iphone_wait_for", {"text": "documentation", "timeout": 15})
+    err, text, dt, _ = await p.call("phone_wait_for", {"text": "documentation", "timeout": 15})
     check(c, f"#133 text on the web page can be waited for ({dt:.2f}s)", not err and says(text, dev.APPEARED), text)
     names = {t.name for t in (await p.s.list_tools()).tools}
-    if "iphone_web_targets" in names:
+    if "phone_web_targets" in names:
         times = []
         for _ in range(4):
-            err, text, dt, _ = await p.call("iphone_web_targets")
+            err, text, dt, _ = await p.call("phone_web_targets")
             times.append(dt)
-        check(c, f"#51 iphone_web_targets finds the page, and fast after the first time ({', '.join(f'{t:.2f}' for t in times)} s)",
+        check(c, f"#51 phone_web_targets finds the page, and fast after the first time ({', '.join(f'{t:.2f}' for t in times)} s)",
               not err and "example" in text.lower() and max(times[1:]) < 3, text)
     else:
-        print(f"SKIP [{c}] #51 iphone_web_targets: the developer tools are off (PHONE_USE_DEV_TOOLS=1)", flush=True)
-    err, text, _, _ = await p.call("iphone_open_url", {"url": "not a url"})
+        print(f"SKIP [{c}] #51 phone_web_targets: the developer tools are off (PHONE_USE_DEV_TOOLS=1)", flush=True)
+    err, text, _, _ = await p.call("phone_open_url", {"url": "not a url"})
     check(c, "something that isn't a link is refused", err, text)
     await p.home(c)
 
@@ -483,13 +483,13 @@ async def url(p: Phone):
 async def lock(p: Phone):
     c = "lock"
     await p.home(c)
-    await p.ok(c, "iphone_launch_app", {"app": dev.CLOCK})
+    await p.ok(c, "phone_launch_app", {"app": dev.CLOCK})
     tabs = await p.clock_tabs(c)
     if not tabs:
         return
     times = []
     for n in range(3):
-        err, text, dt, _ = await p.call("iphone_press_button", {"button": "lock"})
+        err, text, dt, _ = await p.call("phone_press_button", {"button": "lock"})
         # the status may still say unlocked for a moment after the button's answer (seen: about 0.3 s)
         t0, locked, status = time.time(), False, ""
         while not locked and time.time() - t0 < 3:
@@ -508,7 +508,7 @@ async def lock(p: Phone):
         # right after it locked, the daemon doesn't unlock (3 s): not what is measured here
         await asyncio.sleep(4)
         target = next(t for t in tabs if t.value != "1") if n % 2 == 0 else next(t for t in tabs if t.value == "1")
-        err, text, dt, _ = await p.call("iphone_tap_element", {"text": target.label, "then": "elements", "then_filter": "Button"}, timeout=120)
+        err, text, dt, _ = await p.call("phone_tap_element", {"text": target.label, "then": "elements", "then_filter": "Button"}, timeout=120)
         took = dev.unlock_seconds(text)
         check(c, f"#144 the next action unlocks first and says how long it took ({took:.1f}s of {dt:.1f}s)", not err and 0 < took < 30, text.splitlines()[0])
         check(c, "#127 the tap right after unlocking takes effect", selected(text, target.label), text)
@@ -573,7 +573,7 @@ async def main() -> int:
             except Exception as e:  # noqa: BLE001 - a scenario that blew up is a failure, the next one still runs
                 traceback.print_exc()
                 check(name, f"scenario raised {type(e).__name__}", False, str(e))
-            now = dev.controlled((await p.call("iphone_list_devices"))[1])[2]
+            now = dev.controlled((await p.call("phone_list_devices"))[1])[2]
             if now != d.udid:
                 check(name, "the same device is still controlled", False, f"it was {d.udid}, now {now or 'none'}")
                 break

@@ -77,9 +77,9 @@ sudo udevadm control --reload-rules
 
 ### 选择设备
 
-`phone-use devices` 和 MCP 工具 `iphone_list_devices` 列出三个平台的设备。iPhone/iPad 仍用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`。用 `phone-use select android:<serial>`、`phone-use select harmony:<serial>` 或 `iphone_select_device` 切换。也可在 `~/.config/phone-use/env` 中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>`，然后重启服务来固定设备。各平台沿用这个变量名；固定后不能切换。
+`phone-use devices` 和 MCP 工具 `phone_list_devices` 列出三个平台的设备。iPhone/iPad 仍用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`。用 `phone-use select android:<serial>`、`phone-use select harmony:<serial>` 或 `phone_select_device` 切换。也可在 `~/.config/phone-use/env` 中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>`，然后重启服务来固定设备。各平台沿用这个变量名；固定后不能切换。
 
-签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App **仅支持 iPhone/iPad**。安卓和鸿蒙共用屏幕、输入和 App 操作的 `iphone_*` MCP 工具名。
+签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App **仅支持 iPhone/iPad**。安卓和鸿蒙共用屏幕、输入和 App 操作的 `phone_*` MCP 工具名。
 
 完整启动步骤见[快速开始](./getting-started)，设备设置引导目前仅适用于 iPhone/iPad。
 

@@ -267,7 +267,7 @@ impl Task {
             return refuse(ended_message());
         }
         let id = self.begin_step(&mut st, tool, args, gesture(tool, args, ""), "running");
-        if tool == "iphone_tap_element" {
+        if tool == "phone_tap_element" {
             st.taps_by_text.push(id);
         }
         Response::text(id.to_string())
@@ -290,10 +290,10 @@ impl Task {
             (false, false) => "error",
         };
         let mut d = json!({"id": id, "status": status, "ms": ms, "result": first_lines(text)});
-        // where iphone_tap_element tapped is only known now, from its result
+        // where phone_tap_element tapped is only known now, from its result
         let by_text = st.taps_by_text.iter().position(|&s| s == id).map(|i| st.taps_by_text.swap_remove(i));
         let g = gesture_now
-            .or_else(|| (ok && by_text.is_some()).then(|| gesture("iphone_tap_element", &Value::Null, text)).flatten());
+            .or_else(|| (ok && by_text.is_some()).then(|| gesture("phone_tap_element", &Value::Null, text)).flatten());
         if let Some(g) = g {
             d["gesture"] = g;
         }
@@ -316,7 +316,7 @@ impl Task {
                 _ => continue,
             }
             let args = json!({"action": action, "detail": detail});
-            let id = self.begin_step(&mut st, "iphone_confirm", &args, None, "waiting");
+            let id = self.begin_step(&mut st, "phone_confirm", &args, None, "waiting");
             self.emit(&mut st, "confirm", json!({"step": id, "action": action, "detail": detail}));
             let (tx, rx) = oneshot::channel();
             st.confirm = Some((id, tx));
@@ -496,16 +496,16 @@ impl Task {
 }
 
 /// Where a step touches the screen, for the mark on the page: `{ kind, x, y, x2?, y2? }`.
-/// For `iphone_tap_element` it comes from the result text (`… @(x,y) WxH`)
+/// For `phone_tap_element` it comes from the result text (`… @(x,y) WxH`)
 pub(super) fn gesture(tool: &str, args: &Value, result: &str) -> Option<Value> {
     let f = |k: &str| args.get(k).and_then(Value::as_f64);
     match tool {
-        "iphone_tap" => Some(json!({"kind": "tap", "x": f("x")?, "y": f("y")?})),
-        "iphone_long_press" => Some(json!({"kind": "long_press", "x": f("x")?, "y": f("y")?})),
-        "iphone_swipe" => {
+        "phone_tap" => Some(json!({"kind": "tap", "x": f("x")?, "y": f("y")?})),
+        "phone_long_press" => Some(json!({"kind": "long_press", "x": f("x")?, "y": f("y")?})),
+        "phone_swipe" => {
             Some(json!({"kind": "swipe", "x": f("from_x")?, "y": f("from_y")?, "x2": f("to_x")?, "y2": f("to_y")?}))
         }
-        "iphone_tap_element" if !result.is_empty() => {
+        "phone_tap_element" if !result.is_empty() => {
             let first = result.lines().next()?;
             let at = &first[first.find(" @(")? + 3..];
             let (x, rest) = at.split_once(',')?;

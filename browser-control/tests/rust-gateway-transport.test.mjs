@@ -97,7 +97,7 @@ contract('executor calls carry the plain request, retire on timeout with a cance
   usb.send(F.DeviceEvent, { deviceId: s.deviceId, event: { type: 'ready' } });
   await ready(app, s);
   const route = `/api/sessions/${s.id}/command`;
-  const pending = app.api(route, s.token, { requestId: 'tap', deviceId: s.deviceId, tool: 'iphone_tap', args: { x: 1, y: 2 } });
+  const pending = app.api(route, s.token, { requestId: 'tap', deviceId: s.deviceId, tool: 'phone_tap', args: { x: 1, y: 2 } });
   const call = await usb.next();
   assert.equal(call.type, F.Request);
   const envelope = parsePayload(call.payload);
@@ -108,7 +108,7 @@ contract('executor calls carry the plain request, retire on timeout with a cance
   const status = await (await app.api(`/api/sessions/${s.id}`, s.token)).json();
   assert.equal(status.daemon.state.state, 'ready'); assert.equal(status.daemon.state.platform, 'ios');
   // A result for another device is a protocol error that ends the session.
-  const second = app.api(route, s.token, { requestId: 'shot', deviceId: s.deviceId, tool: 'iphone_screenshot', args: {} });
+  const second = app.api(route, s.token, { requestId: 'shot', deviceId: s.deviceId, tool: 'phone_screenshot', args: {} });
   const shot = await usb.next();
   usb.send(F.Result, { deviceId: '00008110-00123456789000FF', result: { kind: 'text', text: 'x' } }, shot.requestId);
   await once(usb.ws, 'close');
@@ -123,13 +123,13 @@ contract('identical screenshots queued behind a slow one share its single device
   usb.send(F.DeviceEvent, { deviceId: s.deviceId, event: { type: 'ready' } });
   await ready(app, s);
   const route = `/api/sessions/${s.id}/command`;
-  const shots = ['a', 'b', 'c'].map(id => app.api(route, s.token, { requestId: `shot-${id}`, deviceId: s.deviceId, tool: 'iphone_screenshot', args: {} }));
+  const shots = ['a', 'b', 'c'].map(id => app.api(route, s.token, { requestId: `shot-${id}`, deviceId: s.deviceId, tool: 'phone_screenshot', args: {} }));
   const call = await usb.next();
   assert.equal(call.type, F.Request);
   await new Promise(resolve => setTimeout(resolve, 300));
   usb.send(F.Result, { deviceId: s.deviceId, result: { kind: 'image', jpeg_base64: '/9j/', caption: 'slow' } }, call.requestId);
   for (const response of await Promise.all(shots)) assert.equal((await response.json()).caption, 'slow');
-  const status = app.api(route, s.token, { requestId: 'after', deviceId: s.deviceId, tool: 'iphone_status' });
+  const status = app.api(route, s.token, { requestId: 'after', deviceId: s.deviceId, tool: 'phone_status' });
   const next = await usb.next();
   assert.equal(parsePayload(next.payload).request.op, 'status', 'the duplicates never reached the browser');
   usb.send(F.Result, { deviceId: s.deviceId, result: { kind: 'text', text: 'ok' } }, next.requestId);

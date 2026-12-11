@@ -1,16 +1,16 @@
 use super::*;
 pub(super) fn tool_label(name: &str) -> String {
     match name {
-        "iphone_tap" => "点按屏幕",
-        "iphone_swipe" => "滑动屏幕",
-        "iphone_long_press" => "长按",
-        "iphone_press_button" => "按下设备按键",
-        "iphone_type_text" => "输入文字",
-        "iphone_tap_element" => "点按界面元素",
-        "iphone_launch_app" => "打开应用",
-        "iphone_open_url" => "打开链接",
-        "iphone_terminate_app" => "关闭应用",
-        "iphone_wait_for" => "等待界面",
+        "phone_tap" => "点按屏幕",
+        "phone_swipe" => "滑动屏幕",
+        "phone_long_press" => "长按",
+        "phone_press_button" => "按下设备按键",
+        "phone_type_text" => "输入文字",
+        "phone_tap_element" => "点按界面元素",
+        "phone_launch_app" => "打开应用",
+        "phone_open_url" => "打开链接",
+        "phone_terminate_app" => "关闭应用",
+        "phone_wait_for" => "等待界面",
         other => other,
     }
     .to_string()

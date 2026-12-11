@@ -164,8 +164,8 @@ impl Daemon {
         if !name.is_empty() {
             if name.contains('/') || name.contains("..") {
                 return Err(ictl_l10n::tr!(
-                    "name 要是 iphone_crash_reports 列出的文件名",
-                    "name must be a file name listed by iphone_crash_reports"
+                    "name 要是 phone_crash_reports 列出的文件名",
+                    "name must be a file name listed by phone_crash_reports"
                 )
                 .into());
             }
@@ -308,8 +308,8 @@ fn uninstall_target(app: &str, apps: &[AppInfo]) -> Result<String, String> {
                 apps.iter().filter(|a| a.name.to_lowercase().contains(&needle)).take(5).map(|a| line(&a)).collect();
             Err(if similar.is_empty() {
                 ictl_l10n::trf!(
-                    "没有装 \"{app}\"(卸载要用 Bundle ID 或完整的 App 名字),用 iphone_list_apps 查看",
-                    "\"{app}\" is not installed (uninstalling needs the bundle ID or the full app name); see iphone_list_apps"
+                    "没有装 \"{app}\"(卸载要用 Bundle ID 或完整的 App 名字),用 phone_list_apps 查看",
+                    "\"{app}\" is not installed (uninstalling needs the bundle ID or the full app name); see phone_list_apps"
                 )
             } else {
                 ictl_l10n::trf!(

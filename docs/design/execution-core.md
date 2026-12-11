@@ -1021,7 +1021,7 @@ M6a 分步实现记录（2026-12-09）：范围 1 控制 fence 已合入；范�
 
 | 边界 | 策略 |
 |---|---|
-| MCP 工具名与参数 | 保留 iphone_* 和 phone_request_human_takeover 名称、现有参数、selector/wait 默认值，将 REST 缺失参数补齐。Strict/Compatible 类型策略保留，trust 显式拆开。不依赖客户端 `_meta.operationId`；服务端生成关联 ID，普通 MCP 新调用无跨调用幂等保证。语义要求由宿主／relay 能力及工具说明表达，不假设主流客户端支持自定义协商。 |
+| MCP 工具名与参数 | 保留 phone_* 和 phone_request_human_takeover 名称、现有参数、selector/wait 默认值，将 REST 缺失参数补齐。Strict/Compatible 类型策略保留，trust 显式拆开。不依赖客户端 `_meta.operationId`；服务端生成关联 ID，普通 MCP 新调用无跨调用幂等保证。语义要求由宿主／relay 能力及工具说明表达，不假设主流客户端支持自定义协商。 |
 | MCP 返回 | 保留 content、structuredContent 中既有 delivery/readback/stage/elements/screenshot/ScrollCollection 字段及含义；新增 operationId、error.code/recovery、capabilityRevision、execution 副作用事实均为可选。默认 message 文案可改，不能继续被内部恢复逻辑解析。单动作继续使用共享 finish_response，batch 增逐步事实同时保留旧文本摘要。 |
 | 执行语义变化 | v2 影响见下表，按能力迁移；M2a 不宣布完整 v2。安全门槛不能因旧客户端缺协商放宽；无法满足的旧调用明确 NotSent/Unsupported，不暗中换 legacy 机制。 |
 | 旧浏览器 → 新网关 | 无新 hello 字段视为 legacy/v1，使用保守能力映射；现有健康事件继续读取。可只开放无需新保证的读取／诊断；依赖新取消、fence、提交门控的自动动作拒绝并提示刷新。保留一版 legacy wire payload，不宣称旧页面有新安全保证。 |

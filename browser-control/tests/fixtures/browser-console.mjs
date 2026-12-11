@@ -199,7 +199,7 @@ const fetchImpl = async (url, options = {}) => {
       steps: [
         {
           id: "step",
-          tool: "iphone_type_text",
+          tool: "phone_type_text",
           reason: "Explicit fixture confirmation",
           state: "awaiting_confirmation",
         },
@@ -207,7 +207,7 @@ const fetchImpl = async (url, options = {}) => {
       timings: { observationMs: 100, modelMs: 200, actionMs: 300 },
       confirmation: {
         actionId: "action",
-        tool: "iphone_type_text",
+        tool: "phone_type_text",
         args: { text: "消息", submit: true },
         reason: "发送前确认",
       },

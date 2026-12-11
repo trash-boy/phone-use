@@ -64,7 +64,7 @@ WDA 自己只是沙盒里的普通 App，没有任何特权。**真正有权限�
 服务是 `com.apple.accessibility.axAuditDaemon.remoteAXService`，走 DTX：发 `clientNeedsAccessibility:`，手机用 `processDataFromRemoteDevice:` 推两层 NSKeyedArchive，里面是 `AXPTranslatorResponse` 的 `treeDump`。属性是没公开的数字编号，按真机数据反推出来：33 是标签，25 是 identifier，53、54、64 是值，21、43、48 是边框。
 
 - 坐标准：同名元素中心差的中位数约 0.2pt。
-- 慢：新连接拿到第一棵树要 0.9～1.2 秒，WDA 的 `iphone_list_elements` 只要 0.1～0.4 秒。
+- 慢：新连接拿到第一棵树要 0.9～1.2 秒，WDA 的 `phone_list_elements` 只要 0.1～0.4 秒。
 - 不全：只列可见、没被挡住的元素，没有容器和屏幕外的行，没有元素类型。
 - **小组件这类跨进程视图的坐标是错的**，边框是相对小组件自身的，和 WDA 最多差 141pt。
 - 锁屏时照样能用。画面变化后约 0.5～0.7 秒手机会主动推新树。
@@ -164,7 +164,7 @@ iPad 上那次失败和启动方式无关：手机端 amfid 报 `AppleMobileFile
 | 场景 | 结果 |
 |---|---|
 | 锁屏时用开关启动 | 10 秒就绪（日志「已在后台启动 WDA（进程 N，不持有 XCTest 会话）」），记录写进 `state.json` |
-| 截图（触发自动解锁）、`iphone_launch_app` 时钟 + `then=elements`、`iphone_tap_element`、`iphone_press_button lock` 后再截图 | 全部正常，锁屏后经 WDA 自动解锁 |
+| 截图（触发自动解锁）、`phone_launch_app` 时钟 + `then=elements`、`phone_tap_element`、`phone_press_button lock` 后再截图 | 全部正常，锁屏后经 WDA 自动解锁 |
 | 重启守护进程 | **接上同一个进程**（进程号不变），没有重新启动。就绪要等下一轮巡检（10 秒） |
 | 同一个二进制关掉开关 | 先结束后台 WDA，再用 XCTest 会话启动，11 秒就绪，记录清掉 |
 | 开着开关退出，直接换回 0.2.0 | 0.2.0 的 runner 替换掉了后台 WDA（进程号变了），11 秒就绪。旧版保存 `state.json` 时丢掉了这个字段。降级是安全的 |

@@ -110,7 +110,7 @@ test("chooser synchronous; canonical identity and session token reach SDK pair e
   assert.equal(pair[0][1].token, "SESSION_SECRET");
   assert.equal(pair[0][1].registryApiUrl, "http://cloud");
   assert.ok(!JSON.stringify(client.snapshot()).includes("SECRET"));
-  await client.command("iphone_press_button", { button: "home" });
+  await client.command("phone_press_button", { button: "home" });
   assert.equal(
     JSON.parse(calls.filter((c) => c[0] === "fetch").at(-1)[2].body).deviceId,
     UID,
@@ -126,7 +126,7 @@ test("failed command sends once without automatic mutation retry", async () => {
     throw new Error("network lost");
   };
   await assert.rejects(
-    client.command("iphone_tap", { x: 1, y: 2 }),
+    client.command("phone_tap", { x: 1, y: 2 }),
     /network lost/,
   );
   assert.equal(calls.filter((c) => c[0] === "failed").length, 1);
@@ -833,7 +833,7 @@ test('U1 preserves explicit HTTP delivery facts while redacting the error messag
     }});
     t.after(() => client.disconnect());
     await client.connect({apiBase:'http://cloud',accessToken:'token'});
-    await assert.rejects(client.command('iphone_tap',{x:1,y:2}), error => error.status === 409 && error.delivery === delivery);
+    await assert.rejects(client.command('phone_tap',{x:1,y:2}), error => error.status === 409 && error.delivery === delivery);
   }
 });
 

@@ -35,7 +35,7 @@ iphone-control instance list
 #   ipad     iPad             00008020-…  已认领 就绪   控制台 :8203
 iphone-control --instance ipad status
 iphone-control --instance ipad mcp-config
-#   claude mcp add iphone-ipad -s user -- /…/iphone-control --socket /run/user/1000/iphone-control/instances/ipad/ctl.sock mcp --local
+#   claude mcp add phone-ipad -s user -- /…/iphone-control --socket /run/user/1000/iphone-control/instances/ipad/ctl.sock mcp --local
 iphone-control instance remove ipad      # 停服务并确认停下后才删登记；实例数据目录保留，--purge 才删
 ```
 
@@ -177,7 +177,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 - 旁读放在后台任务里，不进主队列，也不挡正在控制那台的第一个动作。
 - 认领方碰到 `probe:` 持有的锁时，在后台每 200 毫秒重试一次，最多 2 秒，不挡主队列。
 
-`devices` 和 `iphone_list_devices` 的默认格式不变（D10，#35 仍列出全部设备）。被认领的设备在行尾追加「（由实例 X 控制）」。
+`devices` 和 `phone_list_devices` 的默认格式不变（D10，#35 仍列出全部设备）。被认领的设备在行尾追加「（由实例 X 控制）」。
 
 ### 4.2 账号锁、凭据代次和每日会话检查
 

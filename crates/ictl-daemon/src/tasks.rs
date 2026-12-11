@@ -172,8 +172,8 @@ pub enum Still {
 
 fn look_first() -> Response {
     refuse(ictl_l10n::tr!(
-        "用户刚才操作过手机，界面可能已经变了：先用 iphone_screenshot 或 iphone_list_elements 重新看一遍，再决定下一步",
-        "The user acted on the phone, so the screen may have changed: look again with iphone_screenshot or iphone_list_elements before the next step"
+        "用户刚才操作过手机，界面可能已经变了：先用 phone_screenshot 或 phone_list_elements 重新看一遍，再决定下一步",
+        "The user acted on the phone, so the screen may have changed: look again with phone_screenshot or phone_list_elements before the next step"
     ))
 }
 

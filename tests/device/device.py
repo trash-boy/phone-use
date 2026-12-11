@@ -3,7 +3,7 @@ what is expected of it, and a few texts in both languages.
 
 The tools answer in Chinese or English (PHONE_USE_LANG of the daemon and the MCP server), and the phone has
 its own language, so nothing here depends on either: an expected text is given in both languages (`T`), and app
-names are read from the phone (`iphone_list_apps`)."""
+names are read from the phone (`phone_list_apps`)."""
 
 import os
 import re
@@ -40,7 +40,7 @@ def manual_unlock_required(text: str, is_error: bool) -> bool:
 
 
 def ready(status_text: str) -> bool:
-    """Does iphone_status say the phone can be controlled (it then knows the screen's size)?"""
+    """Does phone_status say the phone can be controlled (it then knows the screen's size)?"""
     return bool(_SCREEN.search(status_text)) and not any(u in status_text for u in UNAVAILABLE)
 
 _UNLOCKED = re.compile(r"先自动解锁了,用时 ([\d.]+) 秒|unlocked first, which took ([\d.]+) s")
@@ -72,7 +72,7 @@ class Element:
 
 
 def elements(text: str) -> list[Element]:
-    """The elements in an answer of iphone_list_elements (or after `--- the screen after the action ---`)"""
+    """The elements in an answer of phone_list_elements (or after `--- the screen after the action ---`)"""
     out = []
     for line in text.splitlines():
         if m := _ELEMENT.match(line.strip()):
@@ -128,7 +128,7 @@ class Device:
 
 
 def controlled(devices_text: str, status_text: str = "") -> tuple[str, str, str]:
-    """(model, iOS version, UDID) of the device being controlled, from iphone_list_devices: the line with the arrow
+    """(model, iOS version, UDID) of the device being controlled, from phone_list_devices: the line with the arrow
     when several are connected, else the only one"""
     lines = [ln for ln in devices_text.splitlines() if "→" in ln] or devices_text.splitlines() + status_text.splitlines()
     for ln in lines:
@@ -157,7 +157,7 @@ def read_status(d: Device, text: str) -> Device:
 
 
 def is_locked(status_text: str) -> bool:
-    """Does iphone_status say the phone is locked? Its line reads `锁屏: 已锁屏(…)` / `Locked: locked (…)`"""
+    """Does phone_status say the phone is locked? Its line reads `锁屏: 已锁屏(…)` / `Locked: locked (…)`"""
     line = next((ln for ln in status_text.splitlines() if ln.startswith(("锁屏:", "Locked:"))), "")
     return line.partition(":")[2].strip().startswith(("已锁屏", "locked"))
 

@@ -197,7 +197,7 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
             <CommandBlock
                 c
                 title="全局入口（推荐）"
-                note="使用服务器访问令牌，手机重连后无需修改；多台设备时用 iphone_select_device 切换。"
+                note="使用服务器访问令牌，手机重连后无需修改；多台设备时用 phone_select_device 切换。"
                 display=Signal::derive(move || Some(c.global_mcp_command(false)))
                 copy=Callback::new(move |_| Some(c.global_mcp_command(true)))
             />

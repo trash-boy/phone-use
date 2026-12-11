@@ -47,7 +47,7 @@ contract('the fleet console lists phones, starts one task on several and stops t
   assert.equal(typeof fleet.devices.find(d => d.id === a.id).frameAgeMs, 'number');
   // the controller token still cannot act on a phone through its session routes
   assert.equal((await app.api(`/api/sessions/${a.id}/screen`)).status, 401);
-  assert.equal((await app.api(`/api/sessions/${a.id}/command`, token, { tool: 'iphone_press_button', args: { button: 'home' } })).status, 401);
+  assert.equal((await app.api(`/api/sessions/${a.id}/command`, token, { tool: 'phone_press_button', args: { button: 'home' } })).status, 401);
 
   // one task, two phones
   const sent = await app.api('/api/fleet/tasks', token, { sessions: [a.id, b.id], instruction: '打开设置，查看系统版本' });

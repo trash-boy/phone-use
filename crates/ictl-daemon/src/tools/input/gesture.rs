@@ -101,7 +101,7 @@ impl Daemon {
         Ok(ictl_l10n::trf!("已点击 {pos}{times}(经 HID)", "Tapped {pos}{times} (via HID)"))
     }
 
-    /// 依次点几个点（`iphone_batch` 的 `one_gesture`）：WDA 发一个手势（[`WdaClient::tap_sequence`]），HID 在同一个会话里连发。
+    /// 依次点几个点（`phone_batch` 的 `one_gesture`）：WDA 发一个手势（[`WdaClient::tap_sequence`]），HID 在同一个会话里连发。
     /// 和 [`Self::tap`] 一样只有连不上 WDA 才退到 HID
     pub(crate) async fn tap_sequence(&self, g: &mut Inner, points: &[(f64, f64)]) -> crate::error::Result<String> {
         if points.is_empty() || points.len() > crate::protocol::MAX_SEQUENCE_POINTS {

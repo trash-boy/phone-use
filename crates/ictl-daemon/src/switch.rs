@@ -221,7 +221,7 @@ impl Daemon {
         Ok(match g.info.as_ref().filter(|_| g.current_id().is_some()) {
             Some(i) => ictl_l10n::trf!("已改回自动选;正在控制 {},它断开时换成别的接着的设备", "Back to automatic; controlling {}, switches to another connected device when it disconnects", device_label(i)),
             None if g.connected.is_empty() => ictl_l10n::tr!("已改回自动选;现在没接设备,接上后自动控制它", "Back to automatic; no device connected now, it takes over the next one plugged in").into(),
-            None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 phone-use status 或 iphone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with phone-use status or iphone_status first").into(),
+            None => ictl_l10n::tr!("已改回自动选;10 秒内接管接着的设备,先用 phone-use status 或 phone_status 确认就绪", "Back to automatic; it takes over a connected device within 10 seconds, check readiness with phone-use status or phone_status first").into(),
         })
     }
 
@@ -383,8 +383,8 @@ impl Daemon {
             ictl_l10n::tr!("WDA 起来要 10~60 秒", "WDA takes 10-60 seconds to start")
         };
         ictl_l10n::trf!(
-            "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 phone-use status 或 iphone_status 确认就绪{pin}",
-            "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with phone-use status or iphone_status first{pin}",
+            "已切换到 {label},之后固定控制这台。状态:{};{wait},先用 phone-use status 或 phone_status 确认就绪{pin}",
+            "Switched to {label}; it stays selected from now on. State: {}; {wait}, check readiness with phone-use status or phone_status first{pin}",
             g.state.describe()
         )
     }
@@ -937,7 +937,7 @@ mod tests {
             g.persisted.selected_udid = Some(A.into());
             d.publish(&g);
             let line = with_lang(Lang::En, || d.devices_line(&g)).unwrap();
-            assert!(!line.contains("iphone_select_device") && !line.contains("registered"), "{line}");
+            assert!(!line.contains("phone_select_device") && !line.contains("registered"), "{line}");
             let listed = with_lang(Lang::En, || d.list_devices_text(&g));
             assert!(!listed.contains("Switch") && !listed.contains("registered"), "{listed}");
             assert!(listed.contains("registry can't be read"), "{listed}");

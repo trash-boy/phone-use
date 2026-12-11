@@ -560,6 +560,9 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
     if ictl_mcp::dev_tools_enabled() {
         env_args.push("PHONE_USE_DEV_TOOLS=1".into());
     }
+    if ictl_mcp::legacy_tool_names_enabled() {
+        env_args.push("PHONE_USE_LEGACY_TOOL_NAMES=1".into());
+    }
     let server = [exe.as_str(), "--socket", socket.as_str(), "mcp", "--local"];
     let mut any = false;
     for backend in crate::agent::Backend::ALL {
@@ -567,7 +570,8 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
         any = true;
         let name = backend.name();
         let registered = registered(backend);
-        if registered && !force {
+        let server_name = registered.unwrap_or("phone");
+        if registered.is_some() && !force {
             println!("{}", ictl_l10n::trf!("  {name}：已注册", "  {name}: already registered"));
             continue;
         }
@@ -578,22 +582,22 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
         match backend {
             crate::agent::Backend::Claude => {
                 let _ = std::process::Command::new(&program)
-                    .args(["mcp", "remove", "iphone", "-s", "user"])
+                    .args(["mcp", "remove", server_name, "-s", "user"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
-                cmd.args(["mcp", "add", "iphone", "-s", "user"]);
+                cmd.args(["mcp", "add", server_name, "-s", "user"]);
                 for e in &env_args {
                     cmd.args(["-e", e]);
                 }
             }
             crate::agent::Backend::Codex => {
                 let _ = std::process::Command::new(&program)
-                    .args(["mcp", "remove", "iphone"])
+                    .args(["mcp", "remove", server_name])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .status();
-                cmd.args(["mcp", "add", "iphone"]);
+                cmd.args(["mcp", "add", server_name]);
                 for e in &env_args {
                     cmd.args(["--env", e]);
                 }
@@ -630,19 +634,21 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether the client already has an `iphone` server: read from its config file, since asking the CLI also
-/// connects to every server and takes seconds
-fn registered(backend: crate::agent::Backend) -> bool {
+/// Preserve an existing registration's identity and permission namespace when reconfiguring.
+fn registered(backend: crate::agent::Backend) -> Option<&'static str> {
     let home = envfile::home();
     match backend {
-        crate::agent::Backend::Claude => std::fs::read_to_string(home.join(".claude.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-            .is_some_and(|v| v["mcpServers"]["iphone"].is_object()),
+        crate::agent::Backend::Claude => {
+            let value: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(home.join(".claude.json")).ok()?).ok()?;
+            ["phone", "iphone"].into_iter().find(|name| value["mcpServers"][*name].is_object())
+        }
         crate::agent::Backend::Codex => {
             let dir = std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".codex"));
-            std::fs::read_to_string(dir.join("config.toml"))
-                .is_ok_and(|t| t.lines().any(|l| l.trim() == "[mcp_servers.iphone]"))
+            let text = std::fs::read_to_string(dir.join("config.toml")).ok()?;
+            ["phone", "iphone"]
+                .into_iter()
+                .find(|name| text.lines().any(|line| line.trim() == format!("[mcp_servers.{name}]")))
         }
     }
 }

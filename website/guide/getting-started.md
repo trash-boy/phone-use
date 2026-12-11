@@ -42,9 +42,9 @@ sudo udevadm control --reload-rules
 
 ### 选择设备
 
-`phone-use devices` 和 MCP 工具 `iphone_list_devices` 列出三个平台的设备。iPhone/iPad 仍用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`。用 `phone-use select android:<serial>`、`phone-use select harmony:<serial>` 或 `iphone_select_device` 切换。也可在 `~/.config/phone-use/env` 中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>`，然后重启服务来固定设备。各平台沿用这个变量名；固定后不能切换。
+`phone-use devices` 和 MCP 工具 `phone_list_devices` 列出三个平台的设备。iPhone/iPad 仍用 UDID，安卓用 `android:<serial>`，HarmonyOS NEXT 用 `harmony:<serial>`。用 `phone-use select android:<serial>`、`phone-use select harmony:<serial>` 或 `phone_select_device` 切换。也可在 `~/.config/phone-use/env` 中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>`，然后重启服务来固定设备。各平台沿用这个变量名；固定后不能切换。
 
-签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App **仅支持 iPhone/iPad**。安卓和鸿蒙共用屏幕、输入和 App 操作的 `iphone_*` MCP 工具名。
+签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App **仅支持 iPhone/iPad**。安卓和鸿蒙共用屏幕、输入和 App 操作的 `phone_*` MCP 工具名。
 
 ## 2. 启动并连接 {#first-run}
 
@@ -59,7 +59,7 @@ phone-use select android:<serial>   # 鸿蒙用 harmony:<serial>；替换为实�
 phone-use mcp-config        # 按输出注册 MCP 到 AI 客户端
 ```
 
-接着运行 `phone-use status`、`phone-use doctor` 检查授权状态。MCP 工具名仍为 `iphone_*`。可用 `phone-use setup --reconfigure` 单独配置语言、代理、通知或注册 MCP；不要选择 iPhone/iPad 的设备设置和自动解锁。
+接着运行 `phone-use status`、`phone-use doctor` 检查授权状态。MCP 工具名仍为 `phone_*`。可用 `phone-use setup --reconfigure` 单独配置语言、代理、通知或注册 MCP；不要选择 iPhone/iPad 的设备设置和自动解锁。
 
 ### iPhone / iPad：设置引导
 
@@ -106,7 +106,7 @@ Apple ID 密码和验证码只在这个终端里输入，不会保存到磁盘�
 
 > 用 iPhone 打开设置，看看 iOS 版本是多少。
 
-agent 会调用 `iphone_launch_app`、`iphone_tap_element`、`iphone_screenshot` 等工具完成。其他客户端见[接入 AI 客户端](./mcp-clients)。
+agent 会调用 `phone_launch_app`、`phone_tap_element`、`phone_screenshot` 等工具完成。其他客户端见[接入 AI 客户端](./mcp-clients)。
 
 也可以在浏览器里看画面、直接操作手机，或把任务交给本机的 Claude Code、Codex 执行：
 

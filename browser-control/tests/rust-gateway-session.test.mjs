@@ -36,7 +36,7 @@ contract('preview avoids accessibility snapshots and observation bounds slow ele
   const preview = await app.api(route + '/preview', s.token);
   assert.equal(preview.status, 200);
   const frame = await preview.json(); assert.equal(frame.imageBase64, fixtureImageBase64);
-  const stats = await (await app.api(route + '/command', s.token, { requestId: 'counts', deviceId: s.deviceId, tool: 'iphone_status' })).json();
+  const stats = await (await app.api(route + '/command', s.token, { requestId: 'counts', deviceId: s.deviceId, tool: 'phone_status' })).json();
   assert.deepEqual(JSON.parse(stats.text).counts, { screenshot: 1, list_elements: 0, launch_app: 0, terminate_app: 0, press_button: 0 });
   const observation = await (await app.api(route + '/screen', s.token)).json();
   assert.equal(observation.imageBase64, fixtureImageBase64); assert.ok(observation.elementsError);
@@ -53,9 +53,13 @@ contract('Rust entry point preserves auth, normalized identities, setup, screens
   assert.equal(s.deviceId, device.serialNumber);
   const usb = await peer(t, s); await ready(app, s);
   const route = `/api/sessions/${s.id}`;
-  const command = { requestId: 'once', deviceId: s.deviceId, tool: 'iphone_tap', args: { x: 5, y: 7 } };
+  const command = { requestId: 'once', deviceId: s.deviceId, tool: 'phone_tap', args: { x: 5, y: 7 } };
   const responses = await Promise.all(Array.from({ length: 5 }, () => app.api(route + '/command', s.token, command).then(r => r.json())));
   assert.ok(responses.every(r => JSON.parse(r.text).taps === 1));
+  // Permanent input aliases share the canonical request fingerprint and cannot replay an action.
+  const legacy = await (await app.api(route + '/command', s.token, { ...command, tool: 'iphone_tap' })).json();
+  assert.deepEqual(legacy, responses[0]);
+  assert.equal(JSON.parse(legacy.text).taps, 1);
   const echo = JSON.parse(responses[0].text);
   assert.deepEqual(echo.request, { op: 'tap', x: 5, y: 7 }, 'the browser receives the plain protocol request');
   assert.equal(echo.envelope.lang, 'en'); assert.equal(echo.envelope.timeoutMs, 45000);
@@ -110,7 +114,7 @@ contract('command results remain retired after cache eviction', async t => {
   const app = await harness(t);
   const s = await app.session(); await peer(t, s); await ready(app, s);
   const route = `/api/sessions/${s.id}/command`;
-  const command = { deviceId: s.deviceId, tool: 'iphone_status' };
+  const command = { deviceId: s.deviceId, tool: 'phone_status' };
   assert.equal((await app.api(route, s.token, { ...command, requestId: 'original' })).status, 200);
   for (let i = 0; i < 256; i++) assert.equal((await app.api(route, s.token, { ...command, requestId: `evict-${i}` })).status, 200);
   const expired = await app.api(route, s.token, { ...command, requestId: 'original' });
@@ -151,12 +155,12 @@ contract('two sessions get isolated executors and tokens and close independently
   const first = await app.session(), second = await app.session({ device: otherDevice });
   const a = await peer(t, first), b = await peer(t, second, otherDevice);
   await ready(app, first); await ready(app, second);
-  assert.equal((await app.api(`/api/sessions/${second.id}/command`, second.token, { requestId: 'b-only', deviceId: second.deviceId, tool: 'iphone_status' })).status, 200);
+  assert.equal((await app.api(`/api/sessions/${second.id}/command`, second.token, { requestId: 'b-only', deviceId: second.deviceId, tool: 'phone_status' })).status, 200);
   assert.equal(a.requests.length, 0, 'commands reach only their own browser'); assert.equal(b.requests.length, 1);
   assert.equal(await rejectUpgrade(first.relayUrl), 409, 'a second relay for the same session is refused');
   assert.equal((await app.api(`/api/sessions/${first.id}`, second.token)).status, 401);
   const route = `/api/sessions/${first.id}/command`;
-  assert.equal((await app.api(route, first.token, { requestId: 'power', deviceId: first.deviceId, tool: 'iphone_press_button', args: { button: 'power' } })).status, 400);
+  assert.equal((await app.api(route, first.token, { requestId: 'power', deviceId: first.deviceId, tool: 'phone_press_button', args: { button: 'power' } })).status, 400);
   const screen = await (await app.api(`/api/sessions/${first.id}/screen`, first.token)).json();
   assert.equal(screen.imageBase64, fixtureImageBase64);
   assert.equal(screen.caption, 'fixture points 390×844');
@@ -164,7 +168,7 @@ contract('two sessions get isolated executors and tokens and close independently
   assert.equal(JSON.parse(screen.elementsText).request.limit, 80);
   a.ws.close(); await once(a.ws, 'close');
   await until(async () => (await app.api(`/api/sessions/${first.id}`, first.token)).status === 404);
-  assert.equal((await app.api(`/api/sessions/${second.id}/command`, second.token, { requestId: 'alive', deviceId: second.deviceId, tool: 'iphone_status' })).status, 200);
+  assert.equal((await app.api(`/api/sessions/${second.id}/command`, second.token, { requestId: 'alive', deviceId: second.deviceId, tool: 'phone_status' })).status, 200);
 });
 
 for (const padding of ['', '\0'.repeat(16)]) {
@@ -174,7 +178,7 @@ for (const padding of ['', '\0'.repeat(16)]) {
     const first = await app.session({ device: rawDevice });
     assert.equal(first.deviceId, device.serialNumber);
     const usb = await peer(t, first, rawDevice); await ready(app, first);
-    const command = await app.api(`/api/sessions/${first.id}/command`, first.token, { requestId: 'raw-device', deviceId: rawDevice.serialNumber, tool: 'iphone_status' });
+    const command = await app.api(`/api/sessions/${first.id}/command`, first.token, { requestId: 'raw-device', deviceId: rawDevice.serialNumber, tool: 'phone_status' });
     assert.equal(command.status, 200);
     assert.equal(usb.requests.length, 1);
     assert.equal((await app.api('/api/sessions', token, { device })).status, 409, 'the device has an active session');
@@ -197,7 +201,7 @@ contract('an iPhone is not ready until its browser reports it, and /api/sessions
   await until(async () => (await listed()).state === 'pairing');
   const snapshot = await (await app.api(`/api/sessions/${s.id}`, s.token)).json();
   assert.equal(snapshot.device.message, 'Tap Trust on the iPhone'); assert.equal(snapshot.ready, false);
-  const pending = app.api(`/api/sessions/${s.id}/command`, s.token, { requestId: 'waits', deviceId: s.deviceId, tool: 'iphone_status' });
+  const pending = app.api(`/api/sessions/${s.id}/command`, s.token, { requestId: 'waits', deviceId: s.deviceId, tool: 'phone_status' });
   await new Promise(resolve => setTimeout(resolve, 200));
   assert.equal(usb.requests.length, 0, 'nothing is sent before the device is ready');
   usb.event({ type: 'ready', detail: { model: 'iPhone fixture' } });
@@ -233,7 +237,7 @@ contract('unconfigured AI rejects tasks explicitly while manual control stays av
   const app = await harness(t), s = await app.session(); await peer(t, s); await ready(app, s);
   const result = await app.api(`/api/sessions/${s.id}/tasks`, s.token, { instruction: 'go' });
   assert.equal(result.status, 503); assert.match((await result.json()).error, /AI is not configured/);
-  assert.equal((await app.api(`/api/sessions/${s.id}/command`, s.token, { requestId: 'manual-no-ai', deviceId: s.deviceId, tool: 'iphone_status' })).status, 200);
+  assert.equal((await app.api(`/api/sessions/${s.id}/command`, s.token, { requestId: 'manual-no-ai', deviceId: s.deviceId, tool: 'phone_status' })).status, 200);
 });
 
 contract('static files serve the SPA through GET and HEAD and refuse symlinks, traversal and API paths', async t => {

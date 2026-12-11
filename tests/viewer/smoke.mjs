@@ -1128,7 +1128,8 @@ async function main() {
     if (chrome) { await killProcess(chrome.proc); chrome = null; }
     if (viewer) { await killProcess(viewer.proc); viewer = null; }
     if (mockDaemon) { await mockDaemon.close(); mockDaemon = null; }
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    // Chrome helpers can still be flushing the profile after the main process exits
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   };
 
   const onSignal = sig => {

@@ -56,7 +56,7 @@ fn lock_text(locked: bool, uncertain: bool) -> String {
 }
 
 impl<T: Transport + Clone + 'static> WdaExecutor<T> {
-    /// `iphone_status` through WDA
+    /// `phone_status` through WDA
     pub(super) async fn status_text(&mut self) -> (String, StatusData) {
         let name = if self.info.name.is_empty() { self.info.udid.clone() } else { self.info.name.clone() };
         let state = match &self.state {

@@ -55,7 +55,7 @@
 ## 5. 对 Agent 可见的细微差别
 
 - **元素粒度更粗**：无障碍服务常把列表一整行合并为单个元素（如「Wi-Fi、Home-WiFi」），输出比 WDA 更精简；按子串查找照常命中。
-- **屏幕外的行不列出**：长列表须先滚动（或使用 `iphone_scroll_collect` / `iphone_tap_element` + `scroll`）再点击。
+- **屏幕外的行不列出**：长列表须先滚动（或使用 `phone_scroll_collect` / `phone_tap_element` + `scroll`）再点击。
 - **粘贴输入**：输入框原本就是同一段文字（如 Spotlight 残留上次搜索词）时，结果会提示截图确认（#133）。
 
 ## 6. 风险与对策

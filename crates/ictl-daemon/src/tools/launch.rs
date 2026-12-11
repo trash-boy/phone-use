@@ -19,8 +19,8 @@ impl Daemon {
                 return Ok(app.to_owned());
             }
             return Err(ictl_l10n::tr!(
-                "Android / HarmonyOS App 请使用包名（iphone_list_apps）",
-                "Use an Android / HarmonyOS package name (iphone_list_apps)"
+                "Android / HarmonyOS App 请使用包名（phone_list_apps）",
+                "Use an Android / HarmonyOS package name (phone_list_apps)"
             )
             .into());
         }
@@ -34,8 +34,8 @@ impl Daemon {
         g.dev.apps.clear();
         self.resolve_cached(g, app).await.map_err(Error::preflight)?.ok_or_else(|| {
             Error::preflight(ictl_l10n::trf!(
-                "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
-                "No app named \"{app}\"; see iphone_list_apps"
+                "找不到名为 \"{app}\" 的 App,用 phone_list_apps 查看",
+                "No app named \"{app}\"; see phone_list_apps"
             ))
         })
     }

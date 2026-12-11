@@ -55,7 +55,7 @@
   const runner=new TaskRunner({model,session});
   const task=runner.start('open settings'); await new Promise(r=>setImmediate(r));
   assert.equal(typeof release,'function'); runner.stop(task.id);
-  release({type:'action',tool:'iphone_press_button',args:{button:'home'},reason:'home'});
+  release({type:'action',tool:'phone_press_button',args:{button:'home'},reason:'home'});
   await new Promise(r=>setTimeout(r,20)); assert.equal(calls.length,0);
   ```
 - [ ] Run the focused test and record RED before production code.

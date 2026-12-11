@@ -3,8 +3,8 @@
 //! Two authenticated endpoints share the same `GatewayMcp` handler:
 //! - `/mcp` (`Target::Pool`): authenticated with `CONTROL_ACCESS_TOKEN`. Routes to the
 //!   single connected device automatically, or lets the MCP client switch between
-//!   multiple connected iOS/Android sessions via `iphone_list_devices`,
-//!   `iphone_select_device`, or the `X-Phone-Session` request header.
+//!   multiple connected iOS/Android sessions via `phone_list_devices`,
+//!   `phone_select_device`, or the `X-Phone-Session` request header.
 //! - `/api/sessions/{id}/mcp` (`Target::Pinned`): authenticated with the per-session
 //!   Bearer token. Strictly scoped to one browser-connected device and revoked as soon
 //!   as the session disconnects or is deleted.
@@ -146,16 +146,16 @@ fn num_arg(args: &Map<String, Value>, key: &str) -> Option<f64> {
 
 fn extract_overlay(name: &str, args: &Map<String, Value>) -> Option<TouchOverlay> {
     match name {
-        "iphone_tap" | "iphone_long_press" => {
+        "phone_tap" | "phone_long_press" => {
             Some(TouchOverlay { x: num_arg(args, "x")?, y: num_arg(args, "y")?, to_x: None, to_y: None })
         }
-        "iphone_swipe" => Some(TouchOverlay {
+        "phone_swipe" => Some(TouchOverlay {
             x: num_arg(args, "from_x")?,
             y: num_arg(args, "from_y")?,
             to_x: Some(num_arg(args, "to_x")?),
             to_y: Some(num_arg(args, "to_y")?),
         }),
-        "iphone_batch" => args.get("steps").and_then(Value::as_array)?.iter().rev().find_map(|step| {
+        "phone_batch" => args.get("steps").and_then(Value::as_array)?.iter().rev().find_map(|step| {
             let obj = step.as_object()?;
             extract_overlay(obj.get("tool")?.as_str()?, obj)
         }),
@@ -172,25 +172,25 @@ fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
         out
     };
     match name {
-        "iphone_tap" => match (num_arg(args, "x"), num_arg(args, "y")) {
+        "phone_tap" => match (num_arg(args, "x"), num_arg(args, "y")) {
             (Some(x), Some(y)) => format!("点击 ({x:.0}, {y:.0})"),
             _ => "点击坐标".into(),
         },
-        "iphone_long_press" => match (num_arg(args, "x"), num_arg(args, "y")) {
+        "phone_long_press" => match (num_arg(args, "x"), num_arg(args, "y")) {
             (Some(x), Some(y)) => format!("长按 ({x:.0}, {y:.0})"),
             _ => "长按坐标".into(),
         },
-        "iphone_swipe" => {
+        "phone_swipe" => {
             match (num_arg(args, "from_x"), num_arg(args, "from_y"), num_arg(args, "to_x"), num_arg(args, "to_y")) {
                 (Some(x1), Some(y1), Some(x2), Some(y2)) => format!("滑动 ({x1:.0},{y1:.0})→({x2:.0},{y2:.0})"),
                 _ => "滑动屏幕".into(),
             }
         }
-        "iphone_tap_element" => {
+        "phone_tap_element" => {
             let text = args.get("text").and_then(Value::as_str).unwrap_or("");
             format!("按文字点击「{}」", short(text, 30))
         }
-        "iphone_type_text" => {
+        "phone_type_text" => {
             let len = args.get("text").and_then(Value::as_str).map(|s| s.chars().count()).unwrap_or(0);
             if args.get("replace").and_then(Value::as_bool) == Some(true) {
                 format!("替换输入 ({len} 字)")
@@ -198,22 +198,22 @@ fn summarize_tool(name: &str, args: &Map<String, Value>) -> String {
                 format!("输入文字 ({len} 字)")
             }
         }
-        "iphone_press_button" => format!("按键 {}", args.get("button").and_then(Value::as_str).unwrap_or("")),
-        "iphone_launch_app" => format!("打开「{}」", short(args.get("app").and_then(Value::as_str).unwrap_or(""), 30)),
-        "iphone_terminate_app" => {
+        "phone_press_button" => format!("按键 {}", args.get("button").and_then(Value::as_str).unwrap_or("")),
+        "phone_launch_app" => format!("打开「{}」", short(args.get("app").and_then(Value::as_str).unwrap_or(""), 30)),
+        "phone_terminate_app" => {
             format!("结束「{}」", short(args.get("app").and_then(Value::as_str).unwrap_or(""), 30))
         }
-        "iphone_open_url" => "打开链接".into(),
-        "iphone_screenshot" => "获取截图".into(),
-        "iphone_list_elements" => "读取界面元素".into(),
-        "iphone_scroll_collect" => "滚动收集元素".into(),
-        "iphone_wait_for" => format!("等待「{}」", short(args.get("text").and_then(Value::as_str).unwrap_or(""), 30)),
-        "iphone_batch" => {
+        "phone_open_url" => "打开链接".into(),
+        "phone_screenshot" => "获取截图".into(),
+        "phone_list_elements" => "读取界面元素".into(),
+        "phone_scroll_collect" => "滚动收集元素".into(),
+        "phone_wait_for" => format!("等待「{}」", short(args.get("text").and_then(Value::as_str).unwrap_or(""), 30)),
+        "phone_batch" => {
             let n = args.get("steps").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
             format!("批量执行 {n} 步")
         }
-        "iphone_status" => "查看设备状态".into(),
-        "iphone_list_apps" => "列出已安装 App".into(),
+        "phone_status" => "查看设备状态".into(),
+        "phone_list_apps" => "列出已安装 App".into(),
         TAKEOVER_TOOL => {
             let reason = args.get("reason").and_then(Value::as_str).unwrap_or("");
             format!("请求人工接管：{}", short(reason, 60))
@@ -407,18 +407,18 @@ impl ServerHandler for GatewayMcp {
         let extra = match &self.target {
             Target::Pool { .. } => {
                 "\n\nRemote Gateway Mode: connected phones (iOS, Android or HarmonyOS NEXT) are bridged from a browser session. \
-                 Use iphone_list_devices to inspect connected sessions and iphone_select_device (by deviceId, session ID, or 'auto') to switch. \
+                 Use phone_list_devices to inspect connected sessions and phone_select_device (by deviceId, session ID, or 'auto') to switch. \
                  When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover. \
-                 The iphone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
-                 iphone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
-                 typing needs a focused input and is read back; text inside an input doesn't satisfy iphone_wait_for."
+                 The phone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
+                 phone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
+                 typing needs a focused input and is read back; text inside an input doesn't satisfy phone_wait_for."
             }
             Target::Pinned(_) => {
                 "\n\nRemote Gateway Mode (Pinned Session): scoped to a single browser-connected phone (iOS, Android or HarmonyOS NEXT). \
                  When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover. \
-                 The iphone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
-                 iphone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
-                 typing needs a focused input and is read back; text inside an input doesn't satisfy iphone_wait_for."
+                 The phone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
+                 phone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
+                 typing needs a focused input and is read back; text inside an input doesn't satisfy phone_wait_for."
             }
         };
         InitializeResult::new(ServerCapabilities::builder().enable_tools().build())
@@ -431,7 +431,7 @@ impl ServerHandler for GatewayMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let include_select = matches!(self.target, Target::Pool { .. });
-        Ok(ListToolsResult::with_all_items(remote_tools(include_select)))
+        Ok(ListToolsResult::with_all_items(ictl_mcp::advertised_tool_names(remote_tools(include_select))))
     }
 
     async fn call_tool(
@@ -472,6 +472,8 @@ impl GatewayMcp {
         context: &RequestContext<RoleServer>,
         cancel: CancellationToken,
     ) -> CallToolResult {
+        let mut request = request;
+        ictl_mcp::canonicalize_tool_call(&mut request.name, request.arguments.get_or_insert_default());
         let name = request.name.as_ref();
         let args = request.arguments.unwrap_or_default();
         if let Err(error) = remote_invocation(name, &args, matches!(self.target, Target::Pool { .. })) {
@@ -481,7 +483,7 @@ impl GatewayMcp {
         if BLOCKED_TOOLS.contains(&name) {
             return to_result(Response::error(format!("Tool '{name}' is disabled on the remote gateway")));
         }
-        if matches!(self.target, Target::Pinned(_)) && name == "iphone_select_device" {
+        if matches!(self.target, Target::Pinned(_)) && name == "phone_select_device" {
             return to_result(Response::error(
                 "This MCP endpoint is pinned to a single session; switching devices is only available on /mcp",
             ));
@@ -500,8 +502,8 @@ impl GatewayMcp {
         }
 
         match name {
-            "iphone_list_devices" => return self.handle_list_devices(context).await,
-            "iphone_select_device" => return self.handle_select_device(&args).await,
+            "phone_list_devices" => return self.handle_list_devices(context).await,
+            "phone_select_device" => return self.handle_select_device(&args).await,
             _ => {}
         }
 
@@ -525,7 +527,7 @@ impl GatewayMcp {
             .scope(
                 control,
                 CALL_TRACE.scope(log.trace.clone(), async {
-                    if name == "iphone_batch" {
+                    if name == "phone_batch" {
                         self.handle_batch(&session, &args, then, cancel).await
                     } else {
                         match to_request(name, &args) {
@@ -778,7 +780,7 @@ impl GatewayMcp {
                     return g.get_session(&selected_id).await.filter(|s| !s.cancel.is_cancelled()).ok_or_else(|| {
                         format!(
                             "Selected session '{selected_id}' is no longer connected. \
-                             Call iphone_list_devices and iphone_select_device (or 'auto') to pick an active device."
+                             Call phone_list_devices and phone_select_device (or 'auto') to pick an active device."
                         )
                     });
                 }
@@ -796,7 +798,7 @@ impl GatewayMcp {
                             lines.push(format_session_line(&info, false));
                         }
                         Err(format!(
-                            "Multiple devices are connected; call iphone_select_device or set X-Phone-Session:\n{}",
+                            "Multiple devices are connected; call phone_select_device or set X-Phone-Session:\n{}",
                             lines.join("\n")
                         ))
                     }
@@ -961,9 +963,9 @@ mod tests {
         }
         for include_select in [false, true] {
             let listed = remote_tools(include_select);
-            let button = listed.iter().find(|tool| tool.name == "iphone_press_button").unwrap();
+            let button = listed.iter().find(|tool| tool.name == "phone_press_button").unwrap();
             assert_eq!(button.input_schema["properties"]["button"]["enum"], json!(ictl_protocol::tools::BUTTONS));
-            assert_eq!(listed.iter().any(|tool| tool.name == "iphone_select_device"), include_select);
+            assert_eq!(listed.iter().any(|tool| tool.name == "phone_select_device"), include_select);
         }
     }
 
@@ -1049,7 +1051,7 @@ mod tests {
             assert_eq!(data["stage"], "readback");
             assert_eq!(data["readback"]["field"], "failed");
         }
-        let scan = ictl_mcp::to_request("iphone_scroll_collect", &Map::new()).unwrap();
+        let scan = ictl_mcp::to_request("phone_scroll_collect", &Map::new()).unwrap();
         let data = ictl_protocol::Data::ScrollCollection {
             stop_reason: ictl_protocol::ScrollStop::MaxScrolls,
             scrolls: 2,
@@ -1088,7 +1090,7 @@ mod tests {
                     &sid,
                     &[],
                     json!({"jsonrpc":"2.0","id":2,
-                    "method":"tools/call","params":{"name":"iphone_screenshot","arguments":{}}}),
+                    "method":"tools/call","params":{"name":"phone_screenshot","arguments":{}}}),
                 )
                 .await
             }
@@ -1141,7 +1143,7 @@ mod tests {
             &sid,
             &[],
             json!({"jsonrpc":"2.0","id":3,
-            "method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":5,"y":7}}}),
+            "method":"tools/call","params":{"name":"phone_tap","arguments":{"x":5,"y":7}}}),
         )
         .await;
         assert_eq!(blocked["result"]["isError"], true);
@@ -1158,7 +1160,7 @@ mod tests {
             &sid,
             &[],
             json!({"jsonrpc":"2.0","id":4,
-            "method":"tools/call","params":{"name":"iphone_screenshot","arguments":{}}}),
+            "method":"tools/call","params":{"name":"phone_screenshot","arguments":{}}}),
         )
         .await;
         assert_ne!(fresh["result"]["isError"], true);
@@ -1169,7 +1171,7 @@ mod tests {
             &sid,
             &[],
             json!({"jsonrpc":"2.0","id":5,
-            "method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":5,"y":7,"then":"screenshot"}}}),
+            "method":"tools/call","params":{"name":"phone_tap","arguments":{"x":5,"y":7,"then":"screenshot"}}}),
         )
         .await;
         assert_ne!(tapped["result"]["isError"], true);
@@ -1183,7 +1185,7 @@ mod tests {
             &sid,
             &[],
             json!({"jsonrpc":"2.0","id":6,
-            "method":"tools/call","params":{"name":"iphone_type_text","arguments":{"text":"m0-readback-failure"}}}),
+            "method":"tools/call","params":{"name":"phone_type_text","arguments":{"text":"m0-readback-failure"}}}),
         )
         .await;
         assert_eq!(failed["result"]["isError"], true);
@@ -1204,7 +1206,7 @@ mod tests {
             &sid,
             &[],
             json!({"jsonrpc":"2.0","id":7,
-            "method":"tools/call","params":{"name":"iphone_scroll_collect","arguments":{}}}),
+            "method":"tools/call","params":{"name":"phone_scroll_collect","arguments":{}}}),
         )
         .await;
         assert_ne!(scan["result"]["isError"], true);
@@ -1221,7 +1223,7 @@ mod tests {
         let (gateway, _dir) = test_gateway().await;
         let (session, _, _rx) = gateway.create_test_android_session("android:barrier-result").await;
         let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
-        let scan = ictl_mcp::to_request("iphone_scroll_collect", &Map::new()).unwrap();
+        let scan = ictl_mcp::to_request("phone_scroll_collect", &Map::new()).unwrap();
         for req in [Request::PressButton { button: "home".into() }, scan] {
             let response = Response::error("Human takeover pending")
                 .with_failure(ictl_protocol::Delivery::NotSent, ictl_protocol::FailureStage::Preflight);
@@ -1435,7 +1437,8 @@ mod tests {
         });
         let path = format!("/api/sessions/{}/mcp", session.id);
         let sid = init_mcp(&g, &path, &token).await;
-        let payload = |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}});
+        let payload =
+            |id| json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"phone_status","arguments":{}}});
         let (a, b) = tokio::join!(
             mcp_post(&g, &path, &token, &sid, &[], payload(101)),
             mcp_post(&g, &path, &token, &sid, &[], payload(102))
@@ -1468,8 +1471,8 @@ mod tests {
             })
         };
 
-        let first = ToolCallLog::begin(&session, "iphone_status", &Map::new());
-        let second = ToolCallLog::begin(&session, "iphone_status", &Map::new());
+        let first = ToolCallLog::begin(&session, "phone_status", &Map::new());
+        let second = ToolCallLog::begin(&session, "phone_status", &Map::new());
         assert_eq!(first.since_prev, Some(None), "the session's first call has no previous one");
         assert_eq!(second.since_prev, None, "a call starting while another runs overlaps it");
         // interleaved: each counts only the requests made on its own behalf
@@ -1483,7 +1486,7 @@ mod tests {
         // a call dropped mid-flight (the client cancelled) still ends: it isn't counted as running any more
         drop(first);
         drop(second);
-        let next = ToolCallLog::begin(&session, "iphone_status", &Map::new());
+        let next = ToolCallLog::begin(&session, "phone_status", &Map::new());
         assert!(matches!(next.since_prev, Some(Some(_))));
         assert_eq!(next.trace.call, 3);
     }
@@ -1498,15 +1501,15 @@ mod tests {
         let path = format!("/api/sessions/{}/mcp", session.id);
         let sid = init_mcp(&g, &path, &token).await;
 
-        // tools/list excludes dev tools and iphone_select_device on pinned sessions.
+        // tools/list excludes dev tools and phone_select_device on pinned sessions.
         let (st, resp) =
             mcp_post(&g, &path, &token, &sid, &[], json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
         assert_eq!(st, 200);
         let names: Vec<&str> =
             resp["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"iphone_tap") && names.contains(&"iphone_screenshot"));
-        assert!(!names.contains(&"iphone_select_device"));
-        assert!(!names.contains(&"iphone_install_app"));
+        assert!(names.contains(&"phone_tap") && names.contains(&"phone_screenshot"));
+        assert!(!names.contains(&"phone_select_device"));
+        assert!(!names.contains(&"phone_install_app"));
 
         // Direct call to blocked dev tool or file:// URL is refused before hitting device.
         let (_, blocked) = mcp_post(
@@ -1515,7 +1518,7 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"iphone_install_app","arguments":{"path":"/etc/passwd"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_install_app","arguments":{"path":"/etc/passwd"}}}),
         )
         .await;
         assert_eq!(blocked["result"]["isError"], true);
@@ -1526,11 +1529,36 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"iphone_open_url","arguments":{"url":"file:///etc/passwd"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_open_url","arguments":{"url":"file:///etc/passwd"}}}),
         )
         .await;
         assert_eq!(bad_url["result"]["isError"], true);
         assert!(seen.lock().await.is_empty(), "refused calls must never reach the device");
+
+        // Aliases must pass the same policy checks before any device traffic, including batch preflight.
+        for (name, args) in [
+            ("iphone_install_app", json!({"path":"/etc/passwd"})),
+            ("iphone_select_device", json!({"device":"other"})),
+            ("iphone_confirm", json!({"action":"Send","detail":"test"})),
+            ("iphone_screenshot", json!({"x":1})),
+            (
+                "iphone_batch",
+                json!({"steps":[{"tool":"phone_tap","x":1,"y":2},{"tool":"iphone_open_url","url":"file:///etc/passwd"}]}),
+            ),
+            ("phone_batch", json!({"steps":[{"tool":"iphone_press_button","button":"power"}]})),
+        ] {
+            let (_, result) = mcp_post(
+                &g,
+                &path,
+                &token,
+                &sid,
+                &[],
+                json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":name,"arguments":args}}),
+            )
+            .await;
+            assert_eq!(result["result"]["isError"], true, "{name}: {result}");
+        }
+        assert!(seen.lock().await.is_empty(), "alias policy failures must never reach the device");
 
         // Screenshot returns an MCP ImageContent block.
         let (_, shot) = mcp_post(
@@ -1553,7 +1581,7 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":120,"y":240,"then":"screenshot","then_settle":0.05}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"phone_tap","arguments":{"x":120,"y":240,"then":"screenshot","then_settle":0.05}}}),
         )
         .await;
         assert_ne!(tap["result"]["isError"], true);
@@ -1567,7 +1595,7 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"iphone_batch","arguments":{"steps":[{"tool":"iphone_tap","x":10,"y":20},{"tool":"wait","seconds":0.01},{"tool":"iphone_open_url","url":"https://example.com"}]}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"iphone_batch","arguments":{"steps":[{"tool":"iphone_tap","x":10,"y":20},{"tool":"wait","seconds":0.01},{"tool":"phone_open_url","url":"https://example.com"}]}}}),
         )
         .await;
         assert_ne!(batch["result"]["isError"], true, "{batch}");
@@ -1585,7 +1613,7 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":1,"y":2}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"phone_tap","arguments":{"x":1,"y":2}}}),
         )
         .await;
         assert_eq!(busy["result"]["isError"], true);
@@ -1613,13 +1641,13 @@ mod tests {
             ADMIN_TOKEN,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
         )
         .await;
         assert_eq!(empty_status["result"]["isError"], true);
         assert!(empty_status["result"]["content"][0]["text"].as_str().unwrap().contains("No device connected"));
 
-        // 1 device: auto-selected without calling iphone_select_device.
+        // 1 device: auto-selected without calling phone_select_device.
         let (s1, _, rx1) = g.create_test_android_session("android:phone-a").await;
         let seen1 = Arc::new(Mutex::new(Vec::new()));
         spawn_fake_android(s1.clone(), rx1, seen1.clone());
@@ -1630,7 +1658,7 @@ mod tests {
             ADMIN_TOKEN,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
         )
         .await;
         assert_ne!(one_status["result"]["isError"], true);
@@ -1647,20 +1675,20 @@ mod tests {
             ADMIN_TOKEN,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
         )
         .await;
         assert_eq!(ambig["result"]["isError"], true);
         assert!(ambig["result"]["content"][0]["text"].as_str().unwrap().contains("Multiple devices"));
 
-        // Select phone-b via iphone_select_device.
+        // Select phone-b via phone_select_device.
         let (_, sel) = mcp_post(
             &g,
             "/mcp",
             ADMIN_TOKEN,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"iphone_select_device","arguments":{"device":"phone-b"}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"phone_select_device","arguments":{"device":"phone-b"}}}),
         )
         .await;
         assert_ne!(sel["result"]["isError"], true, "{sel}");
@@ -1671,7 +1699,7 @@ mod tests {
             ADMIN_TOKEN,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
         )
         .await;
         assert!(st2["result"]["content"][0]["text"].as_str().unwrap().contains("android:phone-b"), "{st2}");
@@ -1683,7 +1711,7 @@ mod tests {
             ADMIN_TOKEN,
             &sid,
             &[("X-Phone-Session", s1.id.as_str())],
-            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"iphone_status","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
         )
         .await;
         assert!(st1["result"]["content"][0]["text"].as_str().unwrap().contains("android:phone-a"), "{st1}");
@@ -1708,7 +1736,7 @@ mod tests {
             &token,
             &sid,
             &[],
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"iphone_tap","arguments":{"x":180,"y":360}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"phone_tap","arguments":{"x":180,"y":360}}}),
         )
         .await;
         assert_ne!(tap["result"]["isError"], true);
@@ -1725,7 +1753,7 @@ mod tests {
         let snap: Value = serde_json::from_str(&snap_body).unwrap();
         let events = snap["mcpActivity"]["events"].as_array().unwrap();
         assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["tool"], "iphone_tap");
+        assert_eq!(events[0]["tool"], "phone_tap");
         assert_eq!(events[0]["status"], "ok");
         assert_eq!(events[0]["point"]["x"], 180.0);
         assert_eq!(events[0]["point"]["y"], 360.0);
@@ -1767,7 +1795,7 @@ mod tests {
             Method::POST,
             &format!("/api/sessions/{}/command", session.id),
             &[("Authorization", &format!("Bearer {}", session.approval_token_for_test())), ("Content-Type", "application/json")],
-            &json!({"deviceId":"android:takeover-1","requestId":"manual-during-takeover","tool":"iphone_tap","args":{"x":50,"y":60}}).to_string(),
+            &json!({"deviceId":"android:takeover-1","requestId":"manual-during-takeover","tool":"phone_tap","args":{"x":50,"y":60}}).to_string(),
         )
         .await;
         assert_eq!(st, 200, "manual control during takeover failed: {cmd_body}");
@@ -1853,7 +1881,7 @@ mod p0a_batch_tests {
         let (g, s, _, _dir) = crate::gateway::boundary_tests::fixture().await;
         let handler = GatewayMcp { target: Target::Pinned(Arc::downgrade(&s)) };
         for (steps, expected) in
-            [(json!([{"tool":"wait","seconds":0}]), "not_sent"), (json!([{"tool":"iphone_tap","x":1,"y":2}]), "sent")]
+            [(json!([{"tool":"wait","seconds":0}]), "not_sent"), (json!([{"tool":"phone_tap","x":1,"y":2}]), "sent")]
         {
             let args = json!({"steps":steps});
             let result = handler

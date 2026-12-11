@@ -138,18 +138,18 @@ pub fn to_result(r: Response) -> CallToolResult {
 pub fn reports_input(name: &str) -> bool {
     matches!(
         name,
-        "iphone_tap"
-            | "iphone_tap_element"
-            | "iphone_type_text"
-            | "iphone_swipe"
-            | "iphone_long_press"
-            | "iphone_press_button"
-            | "iphone_launch_app"
-            | "iphone_terminate_app"
-            | "iphone_open_url"
-            | "iphone_select_device"
-            | "iphone_scroll_collect"
-            | "iphone_batch"
+        "phone_tap"
+            | "phone_tap_element"
+            | "phone_type_text"
+            | "phone_swipe"
+            | "phone_long_press"
+            | "phone_press_button"
+            | "phone_launch_app"
+            | "phone_terminate_app"
+            | "phone_open_url"
+            | "phone_select_device"
+            | "phone_scroll_collect"
+            | "phone_batch"
     )
 }
 
@@ -475,15 +475,15 @@ mod p0a_tests {
     #[test]
     fn p0a_preflight_metadata_survives_all_tool_names() {
         for name in [
-            "iphone_press_button",
-            "iphone_launch_app",
-            "iphone_terminate_app",
-            "iphone_open_url",
-            "iphone_select_device",
-            "iphone_scroll_collect",
-            "iphone_batch",
-            "iphone_screenshot",
-            "iphone_wait_for",
+            "phone_press_button",
+            "phone_launch_app",
+            "phone_terminate_app",
+            "phone_open_url",
+            "phone_select_device",
+            "phone_scroll_collect",
+            "phone_batch",
+            "phone_screenshot",
+            "phone_wait_for",
         ] {
             let result = with_execution_result(
                 input_error("denied", name, Delivery::NotSent, Some(FailureStage::Preflight)),

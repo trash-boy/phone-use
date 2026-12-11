@@ -19,7 +19,7 @@ fn stable_argument_errors_never_echo_content_or_unknown_keys() {
             (json!({"x":[],"y":2}), "INVALID_ARGUMENT"),
             (json!({"x":1,"y":2,secret:secret}), "UNSUPPORTED_PARAMETER"),
         ] {
-            let error = parse("iphone_tap", args, mode, TrustPolicy::Remote).unwrap_err();
+            let error = parse("phone_tap", args, mode, TrustPolicy::Remote).unwrap_err();
             assert_eq!(error.code.as_str(), code);
             assert!(!format!("{error:?} {error}").contains(secret));
         }
@@ -28,15 +28,15 @@ fn stable_argument_errors_never_echo_content_or_unknown_keys() {
 
 #[test]
 fn compatible_types_do_not_expand_remote_trust() {
-    assert!(parse("iphone_tap", json!({"x":"1","y":"2"}), ArgPolicy::Compatible, TrustPolicy::Remote).is_ok());
-    assert!(parse("iphone_tap", json!({"x":"1","y":2}), ArgPolicy::Strict, TrustPolicy::Local).is_err());
+    assert!(parse("phone_tap", json!({"x":"1","y":"2"}), ArgPolicy::Compatible, TrustPolicy::Remote).is_ok());
+    assert!(parse("phone_tap", json!({"x":"1","y":2}), ArgPolicy::Strict, TrustPolicy::Local).is_err());
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
-        assert!(parse("iphone_open_url", json!({"url":"prefs:root=General"}), mode, TrustPolicy::Remote).is_err());
-        assert!(parse("iphone_open_url", json!({"url":"prefs:root=General"}), mode, TrustPolicy::Local).is_ok());
-        assert!(parse("iphone_tap", json!({"x":null,"y":1}), mode, TrustPolicy::Local).is_err());
+        assert!(parse("phone_open_url", json!({"url":"prefs:root=General"}), mode, TrustPolicy::Remote).is_err());
+        assert!(parse("phone_open_url", json!({"url":"prefs:root=General"}), mode, TrustPolicy::Local).is_ok());
+        assert!(parse("phone_tap", json!({"x":null,"y":1}), mode, TrustPolicy::Local).is_err());
     }
-    assert!(parse("iphone_list_elements", json!({"limit":null}), ArgPolicy::Compatible, TrustPolicy::Local).is_ok());
-    assert!(parse("iphone_list_elements", json!({"limit":null}), ArgPolicy::Strict, TrustPolicy::Local).is_ok());
+    assert!(parse("phone_list_elements", json!({"limit":null}), ArgPolicy::Compatible, TrustPolicy::Local).is_ok());
+    assert!(parse("phone_list_elements", json!({"limit":null}), ArgPolicy::Strict, TrustPolicy::Local).is_ok());
 }
 
 fn sample(key: &str, schema: &Value) -> Value {
@@ -44,7 +44,7 @@ fn sample(key: &str, schema: &Value) -> Value {
         return values[0].clone();
     }
     match key {
-        "steps" => json!([{"tool":"iphone_tap","x":1,"y":2}]),
+        "steps" => json!([{"tool":"phone_tap","x":1,"y":2}]),
         "then_region" => json!([0, 0, 10, 10]),
         "button" => json!("home"),
         "url" => json!("https://example.com/"),
@@ -74,7 +74,7 @@ fn every_catalog_tool_and_advertised_field_has_a_parser_case() {
         for args in [minimal.clone(), full].into_iter().chain(properties.iter().map(|(key, schema)| {
             let mut args = minimal.clone();
             args.insert(key.clone(), sample(key, schema));
-            if ["x", "y", "width", "height"].contains(&key.as_str()) && tool.name == "iphone_screenshot" {
+            if ["x", "y", "width", "height"].contains(&key.as_str()) && tool.name == "phone_screenshot" {
                 args.extend(json!({"x":0,"y":0,"width":10,"height":10}).as_object().unwrap().clone());
             }
             args
@@ -93,12 +93,12 @@ fn every_catalog_tool_and_advertised_field_has_a_parser_case() {
 fn batch_nested_types_and_then_explicitness_are_preserved() {
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
         assert!(
-            parse("iphone_batch", json!({"steps":[{"tool":"wait","seconds":0}]}), mode, TrustPolicy::Remote).is_ok()
+            parse("phone_batch", json!({"steps":[{"tool":"wait","seconds":0}]}), mode, TrustPolicy::Remote).is_ok()
         );
         assert!(
             parse(
-                "iphone_batch",
-                json!({"steps":[{"tool":"iphone_open_url","url":"file:///secret"}]}),
+                "phone_batch",
+                json!({"steps":[{"tool":"phone_open_url","url":"file:///secret"}]}),
                 mode,
                 TrustPolicy::Remote
             )
@@ -106,17 +106,17 @@ fn batch_nested_types_and_then_explicitness_are_preserved() {
         );
         assert!(
             parse(
-                "iphone_batch",
-                json!({"steps":[{"tool":"iphone_tap","x":1,"y":2,"then":"elements"}]}),
+                "phone_batch",
+                json!({"steps":[{"tool":"phone_tap","x":1,"y":2,"then":"elements"}]}),
                 mode,
                 TrustPolicy::Local
             )
             .is_err()
         );
     }
-    let auto = parse("iphone_tap", json!({"x":1,"y":2}), ArgPolicy::Strict, TrustPolicy::Local).unwrap();
+    let auto = parse("phone_tap", json!({"x":1,"y":2}), ArgPolicy::Strict, TrustPolicy::Local).unwrap();
     let explicit =
-        parse("iphone_tap", json!({"x":1,"y":2,"then_settle":0}), ArgPolicy::Strict, TrustPolicy::Local).unwrap();
+        parse("phone_tap", json!({"x":1,"y":2,"then_settle":0}), ArgPolicy::Strict, TrustPolicy::Local).unwrap();
     assert_ne!(auto, explicit);
 }
 
@@ -125,7 +125,7 @@ fn legacy_wire_and_tool_payloads_converge_without_accepting_bad_types() {
     use ictl_mcp::contract::read_payload;
     let cx = ParseContext::new(ArgPolicy::Compatible, TrustPolicy::Remote);
     let native = json!({"op":"type_text","text":"secret","submit":false,"futureOptional":true});
-    let legacy_tool = json!({"tool":"iphone_type_text","args":{"text":"secret","submit":"false"}});
+    let legacy_tool = json!({"tool":"phone_type_text","args":{"text":"secret","submit":"false"}});
     assert_eq!(read_payload(native, &cx), read_payload(legacy_tool, &cx));
     assert!(read_payload(json!({"op":"tap","x":"1","y":2}), &cx).is_err());
     let err = read_payload(json!({"op":"type_text","text":{"token":"secret"}}), &cx).unwrap_err();
@@ -204,7 +204,7 @@ fn revoked_and_stale_capabilities_refuse_calls_and_unknown_does_not_claim_suppor
 #[test]
 fn compatible_remote_never_grants_host_developer_tools() {
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
-        for name in ["iphone_install_app", "iphone_uninstall_app", "iphone_web_eval", "iphone_app_logs"] {
+        for name in ["phone_install_app", "phone_uninstall_app", "phone_web_eval", "phone_app_logs"] {
             assert_eq!(
                 parse(name, json!({}), mode, TrustPolicy::Remote).unwrap_err().code.as_str(),
                 "UNSUPPORTED_CAPABILITY"
@@ -216,13 +216,13 @@ fn compatible_remote_never_grants_host_developer_tools() {
 #[test]
 fn plain_wire_cannot_silently_drop_mcp_composition_and_apps_need_a_name() {
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
-        assert!(parse("iphone_launch_app", json!({"app":"  "}), mode, TrustPolicy::Local).is_err());
+        assert!(parse("phone_launch_app", json!({"app":"  "}), mode, TrustPolicy::Local).is_err());
         let invocation =
-            parse("iphone_tap", json!({"x":1,"y":2,"then":"screenshot"}), mode, TrustPolicy::Remote).unwrap();
+            parse("phone_tap", json!({"x":1,"y":2,"then":"screenshot"}), mode, TrustPolicy::Remote).unwrap();
         assert_eq!(invocation.into_plain_request().unwrap_err().code.as_str(), "UNSUPPORTED_PARAMETER");
         assert!(
             ictl_mcp::contract::read_payload(
-                json!({"tool":"iphone_tap","args":{"x":1,"y":2,"then":"screenshot"}}),
+                json!({"tool":"phone_tap","args":{"x":1,"y":2,"then":"screenshot"}}),
                 &ParseContext::new(mode, TrustPolicy::Remote)
             )
             .is_err()
@@ -232,14 +232,14 @@ fn plain_wire_cannot_silently_drop_mcp_composition_and_apps_need_a_name() {
 
 #[test]
 fn native_host_request_discriminant_takes_precedence_over_tool_fields() {
-    let value = json!({"op":"task_step","tool":"iphone_tap","args":{"x":1,"y":2}});
+    let value = json!({"op":"task_step","tool":"phone_tap","args":{"x":1,"y":2}});
     let request =
         ictl_mcp::contract::read_payload(value.clone(), &ParseContext::new(ArgPolicy::Compatible, TrustPolicy::Local))
             .unwrap();
     assert_eq!(request, serde_json::from_value::<ictl_protocol::Request>(value).unwrap());
     assert!(
         ictl_mcp::contract::read_payload(
-            json!({"op":"unknown","tool":"iphone_tap","args":{"x":1,"y":2}}),
+            json!({"op":"unknown","tool":"phone_tap","args":{"x":1,"y":2}}),
             &ParseContext::new(ArgPolicy::Compatible, TrustPolicy::Local)
         )
         .is_err()
@@ -250,7 +250,7 @@ fn native_host_request_discriminant_takes_precedence_over_tool_fields() {
 fn known_fields_are_diagnostic_without_echoing_values_or_unknown_keys() {
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
         for args in [json!({"y":3}), json!({"x":[],"y":3}), json!({"x":-1,"y":3})] {
-            let error = parse("iphone_tap", args, mode, TrustPolicy::Remote).unwrap_err();
+            let error = parse("phone_tap", args, mode, TrustPolicy::Remote).unwrap_err();
             assert_eq!(error.to_string(), "Invalid x");
             #[cfg(feature = "server")]
             {
@@ -259,8 +259,8 @@ fn known_fields_are_diagnostic_without_echoing_values_or_unknown_keys() {
                 assert_eq!(error.envelope(Default::default()).message, "Invalid x");
             }
         }
-        let error = parse("iphone_batch", json!({"steps":[{"tool":"iphone_tap","x":1}]}), mode, TrustPolicy::Remote)
-            .unwrap_err();
+        let error =
+            parse("phone_batch", json!({"steps":[{"tool":"phone_tap","x":1}]}), mode, TrustPolicy::Remote).unwrap_err();
         assert_eq!(error.step, Some(1));
         assert!(error.to_string().contains("Invalid y"));
     }
@@ -270,18 +270,18 @@ fn known_fields_are_diagnostic_without_echoing_values_or_unknown_keys() {
 fn cross_field_and_legacy_unknown_parameter_diagnostics_remain_safe() {
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
         assert_eq!(
-            parse("iphone_open_url", json!({"url":"file:///secret"}), mode, TrustPolicy::Remote)
+            parse("phone_open_url", json!({"url":"file:///secret"}), mode, TrustPolicy::Remote)
                 .unwrap_err()
                 .to_string(),
             "Invalid url"
         );
-        let error = parse("iphone_batch", json!({"steps":[{"tool":"wait","seconds":6}]}), mode, TrustPolicy::Remote)
+        let error = parse("phone_batch", json!({"steps":[{"tool":"wait","seconds":6}]}), mode, TrustPolicy::Remote)
             .unwrap_err();
         assert_eq!(error.step, Some(1));
         assert!(error.to_string().contains("Invalid seconds"));
         for key in ["until", "secs", "approvalToken_SECRET"] {
             let error =
-                parse("iphone_tap", json!({"x":1,"y":2,key:"password_SECRET"}), mode, TrustPolicy::Remote).unwrap_err();
+                parse("phone_tap", json!({"x":1,"y":2,key:"password_SECRET"}), mode, TrustPolicy::Remote).unwrap_err();
             assert!(!error.to_string().contains(key));
             assert!(!error.to_string().contains("password_SECRET"));
         }
@@ -304,7 +304,7 @@ fn remote_must_reject_denied_boundary_table() {
                 let mut step = args.clone();
                 step.insert("tool".into(), json!(tool));
                 let batch = json!({"steps":[step]});
-                let error = convert_tool_call("iphone_batch", batch.as_object().unwrap(), &cx).unwrap_err();
+                let error = convert_tool_call("phone_batch", batch.as_object().unwrap(), &cx).unwrap_err();
                 assert_eq!(error.step, Some(1), "{}", row["label"]);
             }
             // Valid native payloads cannot bypass the same remote trust checks at relay/raw-request boundaries.
@@ -321,25 +321,25 @@ fn remote_must_reject_denied_boundary_table() {
 fn strict_optional_nulls_keep_contract_defaults_but_required_nulls_name_the_field() {
     let swipe = json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null,"hold":null});
     assert_eq!(
-        parse("iphone_swipe", swipe, ArgPolicy::Strict, TrustPolicy::Remote).unwrap().into_plain_request().unwrap(),
+        parse("phone_swipe", swipe, ArgPolicy::Strict, TrustPolicy::Remote).unwrap().into_plain_request().unwrap(),
         ictl_protocol::Request::Swipe { from: (1., 2.), to: (3., 4.), seconds: 0.3, hold: 0. }
     );
     for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
         assert_eq!(
-            parse("iphone_tap", json!({"x":null,"y":3}), mode, TrustPolicy::Remote).unwrap_err().to_string(),
+            parse("phone_tap", json!({"x":null,"y":3}), mode, TrustPolicy::Remote).unwrap_err().to_string(),
             "Invalid x"
         );
         assert_eq!(
-            parse("iphone_type_text", json!({"text":null}), mode, TrustPolicy::Remote).unwrap_err().to_string(),
+            parse("phone_type_text", json!({"text":null}), mode, TrustPolicy::Remote).unwrap_err().to_string(),
             "Invalid text"
         );
         assert_eq!(
-            parse("iphone_batch", json!({"steps":[{"tool":"wait","seconds":null}]}), mode, TrustPolicy::Remote)
+            parse("phone_batch", json!({"steps":[{"tool":"wait","seconds":null}]}), mode, TrustPolicy::Remote)
                 .unwrap_err()
                 .message,
             "Invalid seconds"
         );
-        assert!(parse("iphone_tap", json!({"x":1,"y":2,"unknown":null}), mode, TrustPolicy::Remote).is_err());
+        assert!(parse("phone_tap", json!({"x":1,"y":2,"unknown":null}), mode, TrustPolicy::Remote).is_err());
     }
     // Check every optional catalog field, including then_settle (null must remain Auto, not Explicit).
     for tool in ictl_mcp::contract::catalog() {
@@ -374,15 +374,15 @@ fn remote_pool_selection_is_an_explicit_host_grant_and_host_operations_stay_loca
         let pinned = ParseContext::new(mode, TrustPolicy::Remote);
         let pool = pinned.with_remote_scope(RemoteScope::Pool);
         let args = json!({"device":"auto"});
-        assert!(convert_tool_call("iphone_select_device", args.as_object().unwrap(), &pinned).is_err());
+        assert!(convert_tool_call("phone_select_device", args.as_object().unwrap(), &pinned).is_err());
         assert!(matches!(
-            convert_tool_call("iphone_select_device", args.as_object().unwrap(), &pool).unwrap(),
+            convert_tool_call("phone_select_device", args.as_object().unwrap(), &pool).unwrap(),
             ParsedInvocation::Host(HostCommand::SelectDevice(_))
         ));
         // Neither the argument mode nor client-supplied context-looking fields grant scope.
         assert!(
             parse(
-                "iphone_press_button",
+                "phone_press_button",
                 json!({"button":"power","trust":"Local","remote_scope":"Pool"}),
                 mode,
                 TrustPolicy::Remote
@@ -398,7 +398,7 @@ fn remote_pool_selection_is_an_explicit_host_grant_and_host_operations_stay_loca
             Request::TaskCheck,
             Request::TaskAgent,
             Request::TaskList,
-            Request::TaskStep { tool: "iphone_tap".into(), args: json!({"x":1,"y":2}) },
+            Request::TaskStep { tool: "phone_tap".into(), args: json!({"x":1,"y":2}) },
             Request::TaskConfirm { action: "send".into(), detail: "test".into() },
         ] {
             let wire = serde_json::to_value(request).unwrap();
@@ -406,23 +406,21 @@ fn remote_pool_selection_is_an_explicit_host_grant_and_host_operations_stay_loca
             assert!(read_payload(wire, &ParseContext::new(mode, TrustPolicy::Local)).is_ok());
         }
         let tools = advertised_tools(catalog(), &pool);
-        assert!(tools.iter().any(|tool| tool.name == "iphone_select_device"));
+        assert!(tools.iter().any(|tool| tool.name == "phone_select_device"));
         assert!(
-            !tools
-                .iter()
-                .any(|tool| tool.name == "iphone_confirm" || ictl_mcp::DEV_TOOLS.contains(&tool.name.as_ref()))
+            !tools.iter().any(|tool| tool.name == "phone_confirm" || ictl_mcp::DEV_TOOLS.contains(&tool.name.as_ref()))
         );
-        let buttons = tools.iter().find(|tool| tool.name == "iphone_press_button").unwrap();
+        let buttons = tools.iter().find(|tool| tool.name == "phone_press_button").unwrap();
         assert_eq!(
             buttons.input_schema["properties"]["button"]["enum"],
             json!(["home", "back", "volume_up", "volume_down", "lock"])
         );
     }
     for button in ictl_mcp::contract::REMOTE_BUTTONS {
-        assert!(parse("iphone_press_button", json!({"button":button}), ArgPolicy::Strict, TrustPolicy::Remote).is_ok());
+        assert!(parse("phone_press_button", json!({"button":button}), ArgPolicy::Strict, TrustPolicy::Remote).is_ok());
     }
     for url in ["https://example.com", "http://example.com", "tel:123", "sms:123", "mailto:test@example.com"] {
-        assert!(parse("iphone_open_url", json!({"url":url}), ArgPolicy::Strict, TrustPolicy::Remote).is_ok());
+        assert!(parse("phone_open_url", json!({"url":url}), ArgPolicy::Strict, TrustPolicy::Remote).is_ok());
     }
 }
 
@@ -442,7 +440,7 @@ fn p2_native_regions_and_local_payload_bounds() {
         }
         assert!(
             parse(
-                "iphone_tap",
+                "phone_tap",
                 json!({"x":1,"y":2,"then":"screenshot","then_region":[-1,0,2,2]}),
                 mode,
                 TrustPolicy::Local
@@ -450,7 +448,7 @@ fn p2_native_regions_and_local_payload_bounds() {
             .is_err()
         );
         assert!(
-            parse("iphone_screenshot", json!({"x":0,"y":0,"width":0,"height":1}), mode, TrustPolicy::Local).is_err()
+            parse("phone_screenshot", json!({"x":0,"y":0,"width":0,"height":1}), mode, TrustPolicy::Local).is_err()
         );
     }
 }
@@ -458,10 +456,10 @@ fn p2_native_regions_and_local_payload_bounds() {
 #[test]
 fn p2_invocation_debug_redacts_all_content() {
     for (name, args) in [
-        ("iphone_type_text", json!({"text":"SYNTHETIC_SECRET"})),
-        ("iphone_type_text", json!({"text":"SYNTHETIC_SECRET","replace":true})),
-        ("iphone_open_url", json!({"url":"https://example.com/SYNTHETIC_SECRET?token=SYNTHETIC_SECRET"})),
-        ("iphone_batch", json!({"steps":[{"tool":"iphone_type_text","text":"SYNTHETIC_SECRET"}]})),
+        ("phone_type_text", json!({"text":"SYNTHETIC_SECRET"})),
+        ("phone_type_text", json!({"text":"SYNTHETIC_SECRET","replace":true})),
+        ("phone_open_url", json!({"url":"https://example.com/SYNTHETIC_SECRET?token=SYNTHETIC_SECRET"})),
+        ("phone_batch", json!({"steps":[{"tool":"phone_type_text","text":"SYNTHETIC_SECRET"}]})),
     ] {
         let parsed = parse(name, args, ArgPolicy::Strict, TrustPolicy::Local).unwrap();
         assert!(!format!("{parsed:?}").contains("SYNTHETIC_SECRET"));
@@ -474,14 +472,14 @@ fn p2_remote_batch_button_schema_matches_trust() {
         ictl_mcp::contract::catalog(),
         &ParseContext::new(ArgPolicy::Strict, TrustPolicy::Remote),
     );
-    let batch = tools.iter().find(|t| t.name == "iphone_batch").unwrap();
+    let batch = tools.iter().find(|t| t.name == "phone_batch").unwrap();
     let button = batch.input_schema["properties"]["steps"]["items"]["oneOf"]
         .as_array()
         .unwrap()
         .iter()
         .find(|s| {
-            s["properties"]["tool"]["const"] == "iphone_press_button"
-                || s["properties"]["tool"]["enum"] == json!(["iphone_press_button"])
+            s["properties"]["tool"]["const"] == "phone_press_button"
+                || s["properties"]["tool"]["enum"] == json!(["phone_press_button"])
         })
         .unwrap();
     assert_eq!(button["properties"]["button"]["enum"], json!(ictl_mcp::contract::REMOTE_BUTTONS));
@@ -511,8 +509,8 @@ fn p2_basic_device_wda_and_then_capabilities_are_checked() {
     let mut cx = ParseContext::new(ArgPolicy::Strict, TrustPolicy::Local);
     cx.capabilities = Some(&snapshot);
     for (name, args) in [
-        ("iphone_press_button", json!({"button":"home","then":"elements"})),
-        ("iphone_batch", json!({"steps":[{"tool":"iphone_tap","x":1,"y":2}],"then":"elements"})),
+        ("phone_press_button", json!({"button":"home","then":"elements"})),
+        ("phone_batch", json!({"steps":[{"tool":"phone_tap","x":1,"y":2}],"then":"elements"})),
     ] {
         assert!(convert_tool_call(name, args.as_object().unwrap(), &cx).is_err());
     }
@@ -535,4 +533,102 @@ fn p2_independent_native_capabilities_do_not_inherit_a_wda_outage() {
     assert!(ictl_mcp::contract::check_capabilities(&request, &snapshot, 0).is_ok());
     snapshot.entries.get_mut("screenshot").unwrap().dependencies.push("wda".into());
     assert!(ictl_mcp::contract::check_capabilities(&request, &snapshot, 0).is_err());
+}
+
+#[test]
+fn permanent_aliases_cover_the_entire_catalog_and_batch_parser() {
+    use ictl_mcp::{TOOL_ALIASES, canonical_tool_name};
+    let catalog = ictl_mcp::contract::catalog();
+    assert_eq!(catalog.len(), TOOL_ALIASES.len() + 1);
+    for tool in catalog {
+        assert_eq!(canonical_tool_name(&tool.name), Some(tool.name.as_ref()));
+        if let Some(&(legacy, _)) = TOOL_ALIASES.iter().find(|&&(_, canonical)| canonical == tool.name) {
+            let props = tool.input_schema["properties"].as_object().unwrap();
+            let minimal = tool.input_schema["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|key| {
+                    let key = key.as_str().unwrap();
+                    (key.to_owned(), sample(key, &props[key]))
+                })
+                .collect();
+            for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
+                let cx = ParseContext::new(mode, TrustPolicy::Local);
+                let expected = convert_tool_call(&tool.name, &minimal, &cx).unwrap();
+                assert_eq!(convert_tool_call(legacy, &minimal, &cx).unwrap(), expected);
+            }
+        }
+    }
+    assert_eq!(canonical_tool_name("iphone_unknown"), None);
+    for (legacy, canonical) in TOOL_ALIASES {
+        assert_eq!(canonical_tool_name(legacy), Some(*canonical));
+    }
+    for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
+        let cx = ParseContext::new(mode, TrustPolicy::Local);
+        let args = json!({"x":12,"y":34});
+        assert_eq!(
+            convert_tool_call("iphone_tap", args.as_object().unwrap(), &cx),
+            convert_tool_call("phone_tap", args.as_object().unwrap(), &cx)
+        );
+        let canonical = json!({"steps":[{"tool":"phone_tap","x":12,"y":34},{"tool":"wait","seconds":0}]});
+        let mixed = json!({"steps":[{"tool":"iphone_tap","x":12,"y":34},{"tool":"wait","seconds":0}]});
+        for name in ["phone_batch", "iphone_batch"] {
+            assert_eq!(
+                convert_tool_call(name, mixed.as_object().unwrap(), &cx),
+                convert_tool_call("phone_batch", canonical.as_object().unwrap(), &cx)
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_aliases_cannot_bypass_remote_policy_directly_or_in_batch() {
+    use ictl_mcp::contract::{RemoteScope, tool_allowed};
+    let rows: Vec<Value> = serde_json::from_str(include_str!("fixtures/remote-denied.json")).unwrap();
+    for mode in [ArgPolicy::Strict, ArgPolicy::Compatible] {
+        for scope in [RemoteScope::Device, RemoteScope::Pool] {
+            let cx = ParseContext::new(mode, TrustPolicy::Remote).with_remote_scope(scope);
+            for row in &rows {
+                let canonical = row["tool"].as_str().unwrap();
+                let legacy = ictl_mcp::TOOL_ALIASES.iter().find(|&&(_, name)| name == canonical).unwrap().0;
+                let args = row["args"].as_object().unwrap();
+                assert_eq!(tool_allowed(legacy, &cx), tool_allowed(canonical, &cx));
+                assert_eq!(convert_tool_call(legacy, args, &cx), convert_tool_call(canonical, args, &cx));
+                let mut step = args.clone();
+                step.insert("tool".into(), json!(legacy));
+                let alias_batch = json!({"steps":[step]});
+                step.insert("tool".into(), json!(canonical));
+                let canonical_batch = json!({"steps":[step]});
+                for batch in ["phone_batch", "iphone_batch"] {
+                    let actual = convert_tool_call(batch, alias_batch.as_object().unwrap(), &cx).unwrap_err();
+                    let expected =
+                        convert_tool_call("phone_batch", canonical_batch.as_object().unwrap(), &cx).unwrap_err();
+                    assert_eq!(actual, expected);
+                    assert_eq!(actual.step, Some(1));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn advertised_names_switch_as_a_set_and_keep_canonical_schemas() {
+    let canonical = ictl_mcp::contract::catalog();
+    for legacy in [false, true] {
+        let listed = ictl_mcp::tool_names_with_legacy(canonical.clone(), legacy);
+        for (actual, original) in listed.iter().zip(&canonical) {
+            assert_eq!(actual.input_schema, original.input_schema);
+            assert_eq!(ictl_mcp::canonical_tool_name(&actual.name), Some(original.name.as_ref()));
+            if actual.name != "phone_request_human_takeover" {
+                assert!(actual.name.starts_with(if legacy { "iphone_" } else { "phone_" }));
+            }
+        }
+        let batch =
+            listed.iter().find(|tool| ictl_mcp::canonical_tool_name(&tool.name) == Some("phone_batch")).unwrap();
+        for step in batch.input_schema["properties"]["steps"]["items"]["oneOf"].as_array().unwrap() {
+            let name = step["properties"]["tool"]["const"].as_str().unwrap();
+            assert!(name == "wait" || name.starts_with("phone_"));
+        }
+    }
 }

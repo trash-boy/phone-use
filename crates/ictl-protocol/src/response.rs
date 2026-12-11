@@ -125,7 +125,7 @@ pub struct ActionFailure {
 /// Facts about a [`Response::Text`] that clients act on
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outcome {
-    /// `iphone_tap_element` tapped nothing: no match, index out of range, or the element is covered
+    /// `phone_tap_element` tapped nothing: no match, index out of range, or the element is covered
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tapped_nothing: bool,
     /// The text already reports a system alert blocking the screen

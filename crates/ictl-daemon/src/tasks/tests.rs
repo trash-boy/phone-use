@@ -328,9 +328,9 @@ async fn every_step_under_way_is_stopped_before_done() {
     let ts = Arc::new(tasks());
     let t = ts.open("改设置", "test", Some(PHONE), scope(&["com.apple.Preferences"]), None).unwrap();
     let req = |tool: &str| Request::TaskStep { tool: tool.into(), args: json!({}) };
-    let r = ts.handle(&req("iphone_screenshot"), Some(&t.token), None, &mut None).await;
+    let r = ts.handle(&req("phone_screenshot"), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("1")));
-    let r = ts.handle(&req("iphone_launch_app"), Some(&t.token), None, &mut None).await;
+    let r = ts.handle(&req("phone_launch_app"), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("2")));
     let asking = {
         let t = t.clone();
@@ -407,11 +407,11 @@ async fn steps_get_thoughts_results_and_marks() {
     let t = open(&ts);
     let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args };
     t.thought("先点「通用」");
-    let r = ts.handle(&req("iphone_tap_element", json!({"text": "通用"})), Some(&t.token), None, &mut None).await;
+    let r = ts.handle(&req("phone_tap_element", json!({"text": "通用"})), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("1")));
     t.step_done(1, true, 120, "已点击「通用」 @(200,300) 100x40", None);
     // a thought arriving just after its step started joins it
-    let r = ts.handle(&req("iphone_tap", json!({"x": 5, "y": 6})), Some(&t.token), None, &mut None).await;
+    let r = ts.handle(&req("phone_tap", json!({"x": 5, "y": 6})), Some(&t.token), None, &mut None).await;
     assert_eq!(r, Some(Response::text("2")));
     t.thought("点一下");
     let n = ts.auto_step(&t, &Request::Swipe { from: (1.0, 2.0), to: (3.0, 4.0), seconds: 0.3, hold: 0.0 });
@@ -430,15 +430,15 @@ async fn steps_get_thoughts_results_and_marks() {
 #[tokio::test]
 async fn only_a_tap_by_text_gets_a_mark_from_its_result() {
     let listed = "Button \"通用\" @(200,300) 100x40\nButton \"蓝牙\" @(200,350) 100x40";
-    assert_eq!(gesture("iphone_list_elements", &json!({}), listed), None);
-    assert_eq!(gesture("iphone_wait_for", &json!({"text": "通用"}), "已出现 Button \"通用\" @(200,300) 100x40"), None);
-    assert_eq!(gesture("iphone_tap_element", &json!({"text": "x"}), "没找到包含 \"x\" 的元素"), None);
+    assert_eq!(gesture("phone_list_elements", &json!({}), listed), None);
+    assert_eq!(gesture("phone_wait_for", &json!({"text": "通用"}), "已出现 Button \"通用\" @(200,300) 100x40"), None);
+    assert_eq!(gesture("phone_tap_element", &json!({"text": "x"}), "没找到包含 \"x\" 的元素"), None);
     let ts = tasks();
     let t = open(&ts);
     let req = |tool: &str, args: Value| Request::TaskStep { tool: tool.into(), args };
-    ts.handle(&req("iphone_list_elements", json!({})), Some(&t.token), None, &mut None).await;
+    ts.handle(&req("phone_list_elements", json!({})), Some(&t.token), None, &mut None).await;
     t.step_done(1, true, 80, listed, None);
-    ts.handle(&req("iphone_tap_element", json!({"text": "蓝牙"})), Some(&t.token), None, &mut None).await;
+    ts.handle(&req("phone_tap_element", json!({"text": "蓝牙"})), Some(&t.token), None, &mut None).await;
     t.step_done(2, true, 90, "已点击 Button \"蓝牙\" @(200,350) 100x40", None);
     let (log, _) = log_of(&t).await;
     let done: Vec<&Value> =

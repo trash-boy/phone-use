@@ -68,8 +68,8 @@ impl Daemon {
             .into());
         }
         let mut out = ictl_l10n::tr!(
-            "可检查的页面(id 用于 iphone_web_eval 的 target):",
-            "Inspectable pages (pass the id as target to iphone_web_eval):"
+            "可检查的页面(id 用于 phone_web_eval 的 target):",
+            "Inspectable pages (pass the id as target to phone_web_eval):"
         )
         .to_owned();
         for p in &pages {
@@ -91,8 +91,8 @@ impl Daemon {
         let (apps, pages) = web_pages(slot, device).await?;
         let page = pick(&pages, target).map_err(|e| match e {
             Pick::None => ictl_l10n::trf!(
-                "没有和「{target}」对应的页面,用 iphone_web_targets 查看",
-                "No page matches “{target}”; see iphone_web_targets"
+                "没有和「{target}」对应的页面,用 phone_web_targets 查看",
+                "No page matches “{target}”; see phone_web_targets"
             ),
             Pick::Several(c) => ictl_l10n::trf!(
                 "「{target}」对应多个页面,用 id 指定其中一个:\n{}",
@@ -215,8 +215,8 @@ fn page_in_scope(s: &Scope<'_>, app: String) -> Result<(), EvalError> {
         Some(_) => {
             let shown = if app.is_empty() { ictl_l10n::tr!("不明 App", "an unknown app") } else { &app };
             EvalError::Refused(crate::tasks::refuse(&ictl_l10n::trf!(
-                "页面所在的 App 刚变成了任务范围以外的「{shown}」，脚本没有执行。先用 iphone_web_targets 看看再继续",
-                "The page's app just became “{shown}”, outside the task's scope; the script wasn't run. Look with iphone_web_targets before going on"
+                "页面所在的 App 刚变成了任务范围以外的「{shown}」，脚本没有执行。先用 phone_web_targets 看看再继续",
+                "The page's app just became “{shown}”, outside the task's scope; the script wasn't run. Look with phone_web_targets before going on"
             )))
         }
     })

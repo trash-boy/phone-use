@@ -2385,7 +2385,7 @@ pub(crate) mod boundary_tests {
     }
 
     fn tap(id: &str) -> Value {
-        json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_tap","args":{"x":1,"y":2}})
+        json!({"deviceId":"android:fixture","requestId":id,"tool":"phone_tap","args":{"x":1,"y":2}})
     }
 
     #[tokio::test]
@@ -2461,7 +2461,7 @@ pub(crate) mod boundary_tests {
     #[tokio::test]
     async fn identical_queued_reads_share_one_device_call() {
         let (_gateway, session, sent, _dir) = fixture().await;
-        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_screenshot","args":{}});
+        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"phone_screenshot","args":{}});
         let (a, b, c) = tokio::join!(
             session.run_command(shot("shot-a"), session.cancel.clone()),
             session.run_command(shot("shot-b"), session.cancel.clone()),
@@ -2495,7 +2495,7 @@ pub(crate) mod boundary_tests {
     #[tokio::test]
     async fn a_cancelled_waiter_does_not_fail_the_shared_read() {
         let (_gateway, session, sent, _dir) = fixture().await;
-        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"iphone_screenshot","args":{}});
+        let shot = |id: &str| json!({"deviceId":"android:fixture","requestId":id,"tool":"phone_screenshot","args":{}});
         let cancel = CancellationToken::new();
         let first = {
             let session = session.clone();
