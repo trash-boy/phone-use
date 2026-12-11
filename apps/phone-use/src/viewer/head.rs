@@ -271,5 +271,5 @@ pub(super) fn action_allowed(req: &Head, access: &lan::Access, port: u16, tls: b
 /// A read from another site (an `<img>` or `<script>` on some page) is refused: browsers say so in
 /// `Sec-Fetch-Site`. Requests without it (curl, older browsers) come from this machine anyway
 pub(super) fn fetch_site_ok(req: &Head) -> bool {
-    req.fetch_site.as_deref().is_none_or(|s| matches!(s, "same-origin" | "none"))
+    ictl_auth::fetch_site_allowed(req.fetch_site.as_deref())
 }

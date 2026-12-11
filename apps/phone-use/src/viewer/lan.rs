@@ -93,26 +93,7 @@ impl Access {
     /// `tls`: HTTPS is on, and plain HTTP is served to this machine only (the network is sent to HTTPS); off, this
     /// server speaks plain HTTP only, and no page of it is `https://`
     pub fn origin_allowed(&self, origin: &str, port: u16, tls: bool) -> bool {
-        let (rest, https) = match (origin.strip_prefix("http://"), origin.strip_prefix("https://")) {
-            (Some(r), _) => (r, false),
-            (_, Some(r)) => (r, true),
-            _ => return false,
-        };
-        let rest = rest.to_ascii_lowercase();
-        // a browser leaves the scheme's default port out
-        let default = if https { 443 } else { 80 };
-        // `[::1]` has colons but no port: what follows the last one isn't a number there
-        let (name, p) = match rest.rsplit_once(':').and_then(|(n, p)| Some((n, p.parse::<u16>().ok()?))) {
-            Some(np) => np,
-            None => (rest.as_str(), default),
-        };
-        let scheme_served = match (tls, https) {
-            (true, true) | (false, false) => true,
-            // plain HTTP with HTTPS on: from this machine only
-            (true, false) => LOOPBACK.contains(&name),
-            (false, true) => false,
-        };
-        p == port && scheme_served && self.knows(name)
+        ictl_auth::viewer_origin_allowed(origin, port, tls, |name| self.knows(name))
     }
 }
 
@@ -135,20 +116,7 @@ pub fn peer_allowed(ip: IpAddr) -> bool {
 
 /// The `Host` header's name, lowercase, without the port; IPv6 in brackets. One trailing `.` (a fully qualified
 /// name, `localhost.`) is dropped: it names the same host. More than one isn't a name, and is kept (so it matches none)
-pub fn host_header(head: &[u8]) -> Option<String> {
-    let text = String::from_utf8_lossy(head);
-    let host = text.split("\r\n").skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case("host").then(|| v.trim().to_ascii_lowercase())
-    })?;
-    Some(match host.strip_prefix('[') {
-        Some(rest) => format!("[{}]", rest.split(']').next().unwrap_or_default()),
-        None => {
-            let name = host.split(':').next().unwrap_or_default();
-            name.strip_suffix('.').unwrap_or(name).to_owned()
-        }
-    })
-}
+pub use ictl_auth::host_header;
 
 /// The request's `Host` is `localhost`, `127.0.0.1` or `[::1]` (any port): what `wda-bridge` and the viewer without
 /// `--lan` answer to

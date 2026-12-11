@@ -899,6 +899,9 @@ mod tests {
         let mut origins = HashSet::new();
         origins.insert("https://phone.example.com".to_owned());
         let config = Config {
+            tokens_file: Some(dir.path().join("gateway-tokens.json")),
+            cookie_secure: false,
+            port: 8787,
             token: ADMIN_TOKEN.to_owned(),
             origins,
             public_url: None,
@@ -1324,7 +1327,7 @@ mod tests {
         assert_eq!(list["sessions"][0]["id"], s1.id);
         assert_eq!(list["sessions"][0]["deviceId"], "android:dev-1");
 
-        // /api/sessions/{id}/mcp rejects admin token (must use per-session token).
+        // The global owner is not a session credential, including for pinned MCP.
         let pinned = format!("/api/sessions/{}/mcp", s1.id);
         let (st, _, _) =
             http_call(&g, Method::POST, &pinned, &[("Authorization", &format!("Bearer {ADMIN_TOKEN}"))], "{}").await;
@@ -1549,6 +1552,81 @@ mod tests {
             http_call(&g, Method::POST, &path, &[("Authorization", &format!("Bearer {token}"))], "{}").await;
         assert!(st == 401 || st == 404, "expected 401/404 after close, got {st}");
 
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn named_roles_allow_device_tools_and_pool_selection_only_for_operators_and_owners() {
+        use ictl_auth::{Role, TokenStore};
+        let (g, _dir) = test_gateway().await;
+        let store = TokenStore::new(g.config.tokens_file.clone().unwrap());
+        let mut entries: Vec<_> = [Role::Owner, Role::Operate, Role::View]
+            .into_iter()
+            .map(|role| store.add(role.name(), role).unwrap())
+            .collect();
+        entries.push(ictl_auth::Entry {
+            name: "bootstrap".into(),
+            role: Role::Owner,
+            token: ADMIN_TOKEN.into(),
+            created: 0,
+        });
+        let (first, _, rx) = g.create_test_android_session("android:role-a").await;
+        let first_seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(first.clone(), rx, first_seen.clone());
+        let (second, _, rx) = g.create_test_android_session("android:role-b").await;
+        let second_seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(second.clone(), rx, second_seen.clone());
+        let owner_sid = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        for entry in entries {
+            let tap = json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"phone_tap","arguments":{"x":5,"y":7}}});
+            let pinned = format!("/api/sessions/{}/mcp", second.id);
+            assert_eq!(
+                mcp_post(&g, &pinned, &entry.token, &owner_sid, &[], tap.clone()).await.0,
+                401,
+                "{} cannot reuse a global MCP session as a pinned capability",
+                entry.name
+            );
+            if entry.role == Role::View {
+                let before = first_seen.lock().await.len() + second_seen.lock().await.len();
+                assert_eq!(
+                    mcp_post(&g, "/mcp", &entry.token, &owner_sid, &[], tap.clone()).await.0,
+                    403,
+                    "view cannot call a device tool through global MCP"
+                );
+                assert_eq!(first_seen.lock().await.len() + second_seen.lock().await.len(), before);
+                continue;
+            }
+            let sid = init_mcp(&g, "/mcp", &entry.token).await;
+            let (status, selected) = mcp_post(
+                &g,
+                "/mcp",
+                &entry.token,
+                &sid,
+                &[],
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"phone_select_device","arguments":{"device":"role-b"}}}),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_ne!(selected["result"]["isError"], true, "{} selection: {selected}", entry.name);
+            let before = second_seen.lock().await.iter().filter(|v| v["op"] == "tap").count();
+            let (status, result) = mcp_post(&g, "/mcp", &entry.token, &sid, &[], tap.clone()).await;
+            assert_eq!(status, 200);
+            assert_ne!(result["result"]["isError"], true, "{} tool call: {result}", entry.name);
+            assert_eq!(second_seen.lock().await.iter().filter(|v| v["op"] == "tap").count(), before + 1);
+            let (status, result) = mcp_post(
+                &g,
+                "/mcp",
+                &entry.token,
+                &sid,
+                &[("X-Phone-Session", &first.id)],
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_status","arguments":{}}}),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("android:role-a"));
+        }
         g.close().await;
     }
 

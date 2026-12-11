@@ -39,7 +39,7 @@ pub(crate) fn viewer_token(
         Some(TokenAction::List) => {
             for e in auth::load(data_dir)? {
                 let role = match e.role {
-                    auth::Role::Operate => ictl_l10n::tr!("可操作", "operate"),
+                    auth::Role::Owner | auth::Role::Operate => ictl_l10n::tr!("可操作", "operate"),
                     auth::Role::View => ictl_l10n::tr!("只读", "read-only"),
                 };
                 let created = chrono::DateTime::from_timestamp(e.created as i64, 0)
@@ -64,7 +64,7 @@ pub(crate) fn viewer_token(
     };
     let (token, port) = (&entry.token, at.port);
     let role = match entry.role {
-        auth::Role::Operate => ictl_l10n::tr!("可操作", "may operate"),
+        auth::Role::Owner | auth::Role::Operate => ictl_l10n::tr!("可操作", "may operate"),
         auth::Role::View => ictl_l10n::tr!(
             "只读：只能看画面、设备状态和任务",
             "read-only: watches the picture, the device's state and tasks"
@@ -91,7 +91,7 @@ pub(crate) fn viewer_token(
             );
         }
     }
-    if at.mcp && entry.role == auth::Role::Operate {
+    if at.mcp && entry.role != auth::Role::View {
         println!(
             "MCP     claude mcp add --transport http iphone http://127.0.0.1:{port}/mcp --header \"Authorization: Bearer {token}\""
         );

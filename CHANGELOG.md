@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Add native `ictl-auth` shared by viewer and gateway: named gateway roles (operate uses global MCP/fleet tasks, view reads fleet/cached frames, owner retains legacy admin/approval grants; session-only routes still require scoped capabilities) and token CLI, bootstrap owner compatibility, rate-limited cookie login, and random 256-bit session capabilities. Preserve viewer tokens/migration and console token login; tighten issued cookies to `SameSite=Strict`.
+
 - Viewer actions now validate with the same contract as MCP; invalid values are rejected before reaching the device.
 
 - Add `phone-use node --gateway URL` to expose the local daemon’s currently controlled iOS, Android or HarmonyOS device as a gateway session. Follow device switches, fence calls to that device, cancel on socket close, and reconnect with backoff through the shared `phone-use-node::RelayBackend` API. Use `CONTROL_ACCESS_TOKEN`; remote gateways require HTTPS. Exhaustively allowlist relay operations, discard gateway-supplied task/auth metadata, gate developer tools behind `--allow-dev-tools`, and refuse startup without a reachable daemon.

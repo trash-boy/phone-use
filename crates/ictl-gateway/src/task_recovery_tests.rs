@@ -54,6 +54,9 @@ impl LiveFixture {
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::new(
             Config {
+            tokens_file: None,
+            cookie_secure: false,
+            port: 8787,
                 token: "test".into(),
                 origins: HashSet::from(["http://localhost".into()]),
                 public_url: None,
