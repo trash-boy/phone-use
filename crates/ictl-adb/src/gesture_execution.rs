@@ -38,7 +38,7 @@ struct Page {
     xml: String,
 }
 fn key(n: &UiNode) -> String {
-    format!("{:?}", (&n.id, &n.raw_type, if n.editable() { "" } else { &n.text }, &n.desc, &n.package, &n.window))
+    format!("{:?}", (&n.id, &n.raw_type, if n.editable() { "" } else { &n.text }, &n.desc, &n.package, &n.window_key))
 }
 fn track_node(n: &UiNode) -> ictl_execution_core::identity::TrackNode {
     ictl_execution_core::identity::TrackNode { identifier: n.id.clone(), key: key(n) }
@@ -49,7 +49,11 @@ impl Page {
         Some((*found.indices.get(index)?, found.fallback))
     }
     fn visible_rows(&self, down: bool) -> Vec<&UiNode> {
-        let mut rows: Vec<_> = self.nodes.iter().filter(|n| !n.editable() && listed(n)).collect();
+        let mut rows: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.editable() && listed(n) && (!n.text.is_empty() || !n.desc.is_empty()))
+            .collect();
         rows.sort_by(|a, b| {
             let a_y = (a.y + a.bottom) / 2.;
             let b_y = (b.y + b.bottom) / 2.;
@@ -59,32 +63,21 @@ impl Page {
     }
 }
 impl Page {
-    fn collection_rows<'a>(
-        &'a self,
-        before: Option<&Self>,
-        scan: &ScrollCollect,
-    ) -> std::result::Result<Vec<&'a UiNode>, ExecutionError> {
+    fn collection_rows<'a>(&'a self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<&'a UiNode> {
         let page = self.visible_rows(scan.down);
         let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
-        // Adjacent-window sequence overlap preserves repeated labels; fixed edges are not new rows.
-        let fixed = |a: &&UiNode, b: &&UiNode| {
-            key(a) == key(b)
-                && a.x == b.x
-                && a.y == b.y
-                && old.iter().filter(|n| key(n) == key(a)).count() == 1
-                && page.iter().filter(|n| key(n) == key(b)).count() == 1
+        let evidence = |rows: &[&UiNode]| {
+            rows.iter()
+                .map(|n| ictl_execution_core::collection::Row { key: key(n), bounds: [n.x, n.y, n.right, n.bottom] })
+                .collect::<Vec<_>>()
         };
-        let head = old.iter().zip(&page).take_while(|(a, b)| fixed(a, b)).count();
-        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed(a, b)).count();
-        let old = &old[head..old.len() - tail];
-        let moving = &page[head..page.len() - tail];
-        let overlap = ictl_execution_core::identity::overlap(
-            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-        )?;
-        Ok(moving[overlap..].to_vec())
+        ictl_execution_core::collection::new_indices(&evidence(&old), &evidence(&page))
+            .into_iter()
+            .map(|i| page[i])
+            .collect()
     }
 }
+
 impl ScrollPage for Page {
     type Row = ictl_protocol::ScrollRow;
     fn context_identity(&self) -> Option<String> {
@@ -136,7 +129,7 @@ impl ScrollPage for Page {
         ))
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Self::Row> {
-        let moving = self.collection_rows(before, scan).unwrap_or_default();
+        let moving = self.collection_rows(before, scan);
         let filter = scan.filter.to_lowercase();
         moving
             .iter()
@@ -173,9 +166,6 @@ impl ScrollPage for Page {
     fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
         self.candidate(text, selector, index).map(|(i, _)| i)
     }
-    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
-        self.collection_rows(Some(before), scan).map(|_| ())
-    }
 }
 struct Backend<'a, S, I> {
     ex: &'a mut AndroidExecutor<S, I>,
@@ -192,6 +182,9 @@ struct Backend<'a, S, I> {
     scrolling: bool,
     stage: FailureStage,
     coordinates_fresh: bool,
+    scoped_pixels: bool,
+    visual_anchor: Option<((u32, u32), Vec<u8>, u64)>,
+    capture_sequence: u64,
 }
 impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
     fn new(ex: &'a mut AndroidExecutor<S, I>) -> Self {
@@ -210,6 +203,9 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
             scrolling: false,
             stage: FailureStage::Preflight,
             coordinates_fresh: false,
+            scoped_pixels: false,
+            visual_anchor: None,
+            capture_sequence: 0,
         }
     }
     async fn read_window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
@@ -291,6 +287,8 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         }
         let policy = if max == 0 {
             SettlePolicy::explicit(Duration::ZERO)
+        } else if self.scoped_pixels {
+            SettlePolicy::observation(Duration::from_millis(max), automatic)
         } else if automatic {
             SettlePolicy::automatic()
         } else {
@@ -325,6 +323,62 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         if automatic && self.delivery.finish() != Delivery::NotSent {
             self.ex.core_settle_cache = Some((ictl_rt::Instant::now(), out));
         }
+        Ok(out)
+    }
+}
+impl<S: Shell, I: Images> Backend<'_, S, I> {
+    async fn settle_tree(
+        &mut self,
+        automatic: bool,
+        cx: &ExecutionContext<'_>,
+    ) -> std::result::Result<SettleOutcome, ExecutionError> {
+        let mut samples = 0;
+        let mut previous: Option<Page> = None;
+        let result = async {
+            loop {
+                // Observation may span launch/window transitions. Each sample remains window-bound;
+                // only two complete samples with the same context can establish stability below.
+                self.window = None;
+                self.page = None;
+                let page = match cx.run(self.page(cx)).await {
+                    Ok(page) => page,
+                    Err(ExecutionError::ContextChanged) => {
+                        // The foreground changed during this dump: discard the torn sample and its anchor.
+                        previous = None;
+                        cx.sleep(Duration::from_millis(250)).await?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                samples += 1;
+                if let Some(old) = &previous
+                    && old.context_identity() == page.context_identity()
+                    && page.fingerprint().is_some()
+                    && old.fingerprint() == page.fingerprint()
+                {
+                    return Ok::<_, ExecutionError>(page);
+                }
+                previous = Some(page);
+                cx.sleep(Duration::from_millis(250)).await?;
+            }
+        }
+        .await;
+        let out = match result {
+            Ok(page) => {
+                // This is newer than a text verification snapshot; follow-up elements must use it.
+                self.ex.core_text_snapshot = None;
+                self.ex.core_stopped = Some((ictl_rt::Instant::now(), page.xml));
+                SettleOutcome { status: SettleStatus::Stable, reason: None, scope: Some(SettleScope::Tree), samples }
+            }
+            Err(ExecutionError::BudgetExhausted) => SettleOutcome {
+                status: if automatic { SettleStatus::Unverified } else { SettleStatus::TimedOut },
+                reason: Some(SettleReason::BudgetExceeded),
+                scope: Some(SettleScope::Tree),
+                samples,
+            },
+            Err(e) => return Err(e),
+        };
+        self.ex.core_settle_cache = Some((ictl_rt::Instant::now(), out));
         Ok(out)
     }
 }
@@ -407,7 +461,8 @@ impl<S: Shell, I: Images> DeviceBackend for Backend<'_, S, I> {
         Box::pin(async move { Ok(self.page(cx).await?.snapshot) })
     }
     fn stability_sources(&self) -> Vec<EvidenceSource> {
-        self.ex.images.stability_sources()
+        let sources = self.ex.images.stability_sources();
+        if self.scoped_pixels && sources.is_empty() { vec![EvidenceSource::Screenshot] } else { sources }
     }
     fn stability_probe<'a>(
         &'a mut self,
@@ -415,9 +470,31 @@ impl<S: Shell, I: Images> DeviceBackend for Backend<'_, S, I> {
         cx: &'a ExecutionContext<'_>,
     ) -> LocalFuture<'a, std::result::Result<Option<StabilityEvidence>, ExecutionError>> {
         Box::pin(async move {
-            let Some(p) = cx.run(async { self.ex.images.stability_pixels().await.map_err(|_| unavailable()) }).await?
-            else {
-                return Ok(None);
+            let p = match cx.run(async { self.ex.images.stability_pixels().await.map_err(|_| unavailable()) }).await? {
+                Some(p) => p,
+                None if self.scoped_pixels && source == EvidenceSource::Screenshot => {
+                    let bytes = cx
+                        .run(async {
+                            self.ex.shell.exec("screencap -p", cx.remaining()).await.map_err(|_| unavailable())
+                        })
+                        .await?;
+                    let bitmap =
+                        cx.run(async { self.ex.images.decode(bytes).await.map_err(|_| unavailable()) }).await?;
+                    let (width, height) = self.ex.images.size(&bitmap);
+                    let rgba = self.ex.images.rgba(&bitmap).ok_or(ExecutionError::NoCheapEvidence)?;
+                    self.capture_sequence += 1;
+                    crate::PixelEvidence {
+                        width,
+                        height,
+                        rgba,
+                        sequence: self.capture_sequence,
+                        source_epoch: 0,
+                        age: Duration::ZERO,
+                        geometry: None,
+                        source,
+                    }
+                }
+                None => return Ok(None),
             };
             if p.source != source || p.age > cx.now() {
                 return Ok(None);
@@ -427,7 +504,22 @@ impl<S: Shell, I: Images> DeviceBackend for Backend<'_, S, I> {
                 self.pixel_generation += 1;
                 self.pixel_geometry = geometry;
             }
-            let fingerprint = settle::pixel_fingerprint(p.width, p.height, &p.rgba).ok_or_else(unavailable)?;
+            let raw = settle::pixel_fingerprint(p.width, p.height, &p.rgba).ok_or_else(unavailable)?;
+            let thumb = ictl_look::imaging::thumbnail_rgba(p.width, p.height, &p.rgba);
+            let dimensions = (p.width, p.height);
+            let fingerprint = match &self.visual_anchor {
+                Some((size, anchor, hash))
+                    if self.scoped_pixels
+                        && *size == dimensions
+                        && ictl_look::imaging::thumb_diff(anchor, &thumb) < ictl_look::settle::VISUAL_STILL =>
+                {
+                    *hash
+                }
+                _ => {
+                    self.visual_anchor = Some((dimensions, thumb, raw));
+                    raw
+                }
+            };
             cx.checkpoint()?;
             Ok(Some(StabilityEvidence {
                 sequence: p.sequence,
@@ -447,6 +539,9 @@ impl<S: Shell, I: Images> DeviceBackend for Backend<'_, S, I> {
 }
 impl<S: Shell, I: Images> ScrollBackend for Backend<'_, S, I> {
     type Page = Page;
+    fn landing_budget(&self) -> Duration {
+        Duration::from_secs(10)
+    }
     fn page<'a>(
         &'a mut self,
         cx: &'a ExecutionContext<'_>,
@@ -525,7 +620,8 @@ impl<S: Shell, I: Images> ScrollBackend for Backend<'_, S, I> {
             let result = self.input(AtomicGesture::Stroke { from, to, duration: Duration::from_secs(1) }, cx).await;
             self.scrolling = false;
             result?;
-            self.settle(400, true, cx).await?;
+            // The traversal immediately confirms landing with two full trees.
+            // A cheap 400ms probe here adds no evidence used by the traversal.
             Ok(())
         })
     }
@@ -581,11 +677,21 @@ fn code(e: &ExecutionError, unknown: bool) -> ErrorCode {
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub(super) async fn gesture_core(&mut self, req: Request) -> Response {
         let clock = RuntimeClock::default();
+        // The default follow-up must fit two slow ADB reads, including an initial multi-window probe.
+        // Custom limits and unscoped automatic settle retain their existing bounds.
+        let req = match req {
+            Request::Settle { max_ms: 1500, automatic: true, scope: Some(scope) } => {
+                Request::Settle { max_ms: 10000, automatic: true, scope: Some(scope) }
+            }
+            req => req,
+        };
         let budget = match &req {
+            Request::Settle { max_ms, scope: Some(_), .. } => Duration::from_millis((*max_ms).clamp(1, 30000)),
             Request::Settle { max_ms, automatic: true, .. } => Duration::from_millis((*max_ms).clamp(1, 400)),
             Request::Settle { max_ms, .. } => Duration::from_millis((*max_ms).clamp(1, 30000)),
-            Request::TapElement { scroll: Some(s), .. } => Duration::from_secs(u64::from(s.max) * 8 + 8),
-            Request::ScrollCollect(s) => Duration::from_secs(u64::from(s.max_scrolls) * 8 + 8),
+            // Search may return to an earlier partial match: reserve both forward and return strokes.
+            Request::TapElement { scroll: Some(s), .. } => Duration::from_secs(u64::from(s.max) * 28 + 12),
+            Request::ScrollCollect(s) => Duration::from_secs(u64::from(s.max_scrolls) * 14 + 12),
             _ => Duration::from_secs(30),
         };
         let cx = ExecutionContext::new(&clock, self.core_cancel.clone(), budget);
@@ -597,9 +703,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let result: std::result::Result<Response, ExecutionError> = async {
             cx.checkpoint()?;
             match req {
-                Request::Settle { max_ms, automatic, .. } => {
+                Request::Settle { max_ms, automatic, scope } => {
+                    b.scoped_pixels = scope == Some(SettleScope::Pixels);
                     let cached = b.ex.core_settle_cache.take().filter(|(at, _)| at.elapsed() <= Duration::from_secs(1));
                     let out = if max_ms > 0
+                        && scope != Some(SettleScope::Pixels)
                         && b.ex.core_stopped.as_ref().is_some_and(|(at, _)| at.elapsed() <= Duration::from_secs(1))
                     {
                         SettleOutcome {
@@ -608,8 +716,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                             scope: Some(SettleScope::Tree),
                             samples: 2,
                         }
-                    } else if max_ms > 0 && automatic && cached.is_some() {
+                    } else if max_ms > 0
+                        && automatic
+                        && cached.is_some_and(|(_, out)| scope.is_none() || out.scope == scope)
+                    {
                         cached.unwrap().1
+                    } else if max_ms > 0 && scope == Some(SettleScope::Tree) {
+                        b.settle_tree(automatic, &cx).await?
                     } else {
                         b.settle(max_ms, automatic, &cx).await?
                     };
@@ -785,6 +898,13 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 if let Response::Error { error: Some(error), .. } = &mut response {
                     error.side_effect_delivery =
                         if b.side.finish() == Delivery::NotSent { None } else { Some(b.side.finish()) };
+                }
+                if !unknown
+                    && b.delivery.finish() == Delivery::Sent
+                    && let Response::Error { error: Some(error), .. } = &mut response
+                {
+                    // Every issued primitive has a completed release receipt, including search swipes.
+                    error.reason = Some(ictl_execution_core::control::CONTACT_RELEASED.into());
                 }
                 response
             }

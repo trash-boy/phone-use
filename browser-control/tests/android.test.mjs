@@ -658,7 +658,7 @@ for(const c of m2bGestureCases)test(`M2b gesture native/WASM: ${c.name}`,async()
     if(command.startsWith("dumpsys input"))return viewport();
     if(command.startsWith("dumpsys window"))return "mCurrentFocus=Window{42 u0 com.example/.Main}";
     if(command.startsWith("uiautomator")){
-      if(command.includes("--windows"))return "";
+      if(command.includes("--windows"))return "Usage: uiautomator dump [--compressed] [file]";
       return c.trees[Math.min(reads++,c.trees.length-1)];
     }
     return "";
@@ -848,19 +848,25 @@ for (const c of x1Fixture.cancellation) test(`X1 Android/WASM cancellation: ${c.
 
 for (const c of x1Fixture.identity) test(`X1 Android/WASM identity: ${c.name}`, async () => {
   const xml = rows => '<hierarchy rotation="0"><node class="android.widget.FrameLayout" bounds="[0,0][1080,2400]">' + rows.map(([id,text],i) => `<node resource-id="${id}" text="${text}" class="android.widget.Button" enabled="true" bounds="[20,${300+100*i}][220,${350+100*i}]"/>`).join('') + '</node></hierarchy>';
-  const trees = [xml(c.before), xml(c.after), xml(c.after)]; let reads = 0;
+  const trees = [xml(c.before), xml(c.after), xml(c.after)]; let reads = 0, windowProbes = 0;
   const { adapter } = fixture({ shell: async cmd => {
     if (cmd.startsWith('dumpsys input')) return viewport();
     if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
     if (cmd.startsWith('uiautomator')) {
-      if (cmd.includes('--windows')) return ''; // Same unsupported multi-window probe as native FakeShell.
+      if (cmd.includes('--windows')) {
+        windowProbes++;
+        return 'Usage: uiautomator dump [--compressed] [file]'; // Same unsupported probe as native FakeShell.
+      }
       return trees[Math.min(reads++, 2)];
     }
     return '';
   }});
   const r = await adapter.execute({ op:'scroll_collect', down:true, max_scrolls:1, limit:50, filter:'', until:'' }, signal(), 'en');
-  assert.equal(r.kind === 'error', c.ambiguous, JSON.stringify(r));
-  if (!c.ambiguous) assert.equal(r.data.rows.length, c.before.length + c.after.length - c.overlap);
+  assert.equal(r.kind, 'text', `collection ambiguity preserves content: ${JSON.stringify(r)}`);
+  if (c.name === 'anonymous_repeats') assert.equal(r.data.rows.length, 4);
+  if (c.name === 'recycled_id_different_text') assert.equal(r.data.rows.length, 3);
+  if (c.overlap !== undefined) assert.equal(r.data.rows.length, c.before.length + c.after.length - c.overlap);
+  assert.equal(windowProbes, 1, 'unsupported multi-window capability is probed only once');
 });
 
 for (const fault of ['before-input', 'release-timeout']) test(`P0B WASM relay retains structured cancellation: ${fault}`, async () => {

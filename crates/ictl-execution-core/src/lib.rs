@@ -1,5 +1,6 @@
 //! Local, transport-independent selector, wait, evidence settle and scroll traversal policy.
 //! Backends and their futures may be !Send; the owning actor awaits them without spawning.
+pub mod collection;
 pub mod context;
 pub mod gesture;
 pub mod identity;

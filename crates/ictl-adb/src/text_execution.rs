@@ -13,6 +13,7 @@ struct Backend<'a, S, I> {
     executor: &'a mut AndroidExecutor<S, I>,
     delivery: DeliveryTracker,
     binding: Option<(String, String)>,
+    missing_keyboard: bool,
 }
 impl<S: Shell, I: Images> Backend<'_, S, I> {
     async fn window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
@@ -75,6 +76,22 @@ impl<S: Shell, I: Images> Backend<'_, S, I> {
     }
 }
 impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
+    fn preflight<'a>(
+        &'a mut self,
+        value: &'a str,
+        cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, std::result::Result<(), ExecutionError>> {
+        Box::pin(async move {
+            if !plain(value) && self.executor.shell.text_paste_available() == Some(false) {
+                let ime = self.executor.core_read("settings get secure default_input_method", SHELL, cx).await?;
+                if ime.trim() != ADB_KEYBOARD {
+                    self.missing_keyboard = true;
+                    return Err(unreadable());
+                }
+            }
+            Ok(())
+        })
+    }
     fn begin_input(&mut self) {
         self.delivery = DeliveryTracker::default();
     }
@@ -110,7 +127,8 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
                 (
                     &node.window,
                     &node.id,
-                    &node.raw_type,
+                    // MIUI switches between its EditText subclass and the base class when cleared.
+                    if node.editable() { "EditText" } else { node.raw_type.as_str() },
                     &node.package,
                     if node.id.is_empty() { Some((node.x, node.y, node.right, node.bottom)) } else { None }
                 )
@@ -184,6 +202,7 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
             } else {
                 let ime = self.executor.core_read("settings get secure default_input_method", SHELL, cx).await?;
                 if ime.trim() != ADB_KEYBOARD {
+                    self.missing_keyboard = true;
                     return Err(unreadable());
                 }
                 self.command(&format!("am broadcast -a ADB_INPUT_B64 --es msg {}", quote(&b64(value.as_bytes()))), cx)
@@ -209,8 +228,9 @@ impl<S: Shell, I: Images> TextBackend for Backend<'_, S, I> {
 impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub(super) async fn text_core(&mut self, value: &str, replace: bool, submit: bool) -> Response {
         let clock = RuntimeClock::default();
-        let cx = ExecutionContext::new(&clock, self.core_cancel.clone(), Duration::from_secs(8));
-        let mut backend = Backend { executor: self, delivery: DeliveryTracker::default(), binding: None };
+        let cx = ExecutionContext::new(&clock, self.core_cancel.clone(), Duration::from_secs(20));
+        let mut backend =
+            Backend { executor: self, delivery: DeliveryTracker::default(), binding: None, missing_keyboard: false };
         let report = policy::type_with_policy(&mut backend, value, submit, replace, submit || replace, &cx).await;
         if report.delivery == Delivery::Unknown || report.side_effect_delivery == Some(Delivery::Unknown) {
             backend.executor.core_input_unknown = true;
@@ -242,16 +262,32 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 }
                 .into(),
             );
-            return Response::Error {
-                message: ictl_l10n::tr!(
+            let message = if backend.missing_keyboard {
+                ictl_l10n::tr!(
+                    "安卓上输入中文等非 ASCII 文字需要 ADBKeyBoard 输入法（github.com/senzhk/ADBKeyBoard）：安装后在手机上把它设为当前键盘",
+                    "Typing text beyond ASCII (Chinese, emoji) on Android needs the ADBKeyBoard input method (github.com/senzhk/ADBKeyBoard): install it and make it the current keyboard"
+                )
+            } else {
+                ictl_l10n::tr!(
                     "输入未完成核验或提交，请观察屏幕后再操作",
                     "Text verification or submission did not complete; inspect the screen before continuing"
                 )
-                .into(),
+            };
+            let mut response = Response::Error {
+                message: message.into(),
                 retry_as_gesture: false,
                 failure: Some(ictl_protocol::ActionFailure { delivery: report.delivery, stage: report.stage }),
                 error: Some(Box::new(error)),
             };
+            if report.delivery != Delivery::Unknown
+                && report.side_effect_delivery != Some(Delivery::Unknown)
+                && (report.delivery == Delivery::Sent || report.side_effect_delivery == Some(Delivery::Sent))
+                && let Response::Error { error: Some(error), .. } = &mut response
+            {
+                // Atomic CLI/key/paste receipts prove release even when only clear keys were sent.
+                error.reason = Some(ictl_execution_core::control::CONTACT_RELEASED.into());
+            }
+            return response;
         }
         let note = if report.verification == Verification::Verified {
             ""

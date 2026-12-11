@@ -1288,7 +1288,7 @@ fn m5_dump_focus_text_without_password_provenance_never_submits() {
 }
 
 #[test]
-fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
+fn m5_scroll_preserves_ambiguous_rows_and_refuses_changed_window_context() {
     local(async {
         let (dev, seen) = connected().await;
         let mut page = search_page("Same", 1800);
@@ -1303,9 +1303,10 @@ fn m5_scroll_refuses_ambiguous_rows_and_changed_window_context() {
                 &Abort::new(),
             )
             .await;
-        assert_eq!(r["kind"], "error", "{r}");
+        assert_eq!(r["kind"], "text", "{r}");
+        assert_eq!(r["data"]["stop_reason"], "end", "{r}");
         assert!(clicks(&seen).is_empty());
-        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 1);
+        assert_eq!(seen.borrow().iter().filter(|c| c.contains("uiInput swipe")).count(), 3);
         let mut first = search_page("Before", 1800);
         first["attributes"]["hostWindowId"] = json!("1");
         let mut changed = search_page("Cancel", 2000);
@@ -1501,7 +1502,13 @@ fn x1_shared_hdc_collection_identity_fixture() {
                     &Abort::new(),
                 )
                 .await;
-            assert_eq!(r["kind"] == "error", c["ambiguous"] == true, "{c}: {r}");
+            assert_eq!(r["kind"], "text", "collection ambiguity preserves content: {c}: {r}");
+            if c["name"] == "anonymous_repeats" {
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), 4);
+            }
+            if c["name"] == "recycled_id_different_text" {
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), 3);
+            }
             if let Some(overlap) = c["overlap"].as_u64() {
                 let expected =
                     c["before"].as_array().unwrap().len() + c["after"].as_array().unwrap().len() - overlap as usize;
@@ -1679,4 +1686,35 @@ fn p1b_hdc_multiline_verification_preserves_whitespace() {
         assert_eq!(r["outcome"]["field_verified"], true, "{r}");
         assert_eq!(field_text(), " first\nlast ");
     });
+}
+
+#[test]
+fn hdc_collection_repeats_textless_rows_and_stationary_panes_do_not_abort() {
+    for down in [true, false] {
+        local(async {
+            let make = |labels: &[&str]| {
+                let mut children: Vec<_> = labels.iter().enumerate().map(|(i, label)| json!({"attributes":{
+                    "type":"Button","id":"recycled-row","text":label,"bounds":format!("[20,{}][300,{}]",300+100*i,350+100*i)
+                }})).collect();
+                children.extend([
+                    json!({"attributes":{"type":"Text","text":"Detail","bounds":"[400,420][1100,460]"}}),
+                    json!({"attributes":{"type":"Column","id":"layout","bounds":"[0,0][1260,2720]"}}),
+                ]);
+                json!({"attributes":{"type":"root","bounds":"[0,0][1260,2720]"},"children":children})
+            };
+            let a = make(&["A", "Same", "B", "Same", "C"]);
+            let b = make(&["B", "Same", "C", "Same", "D"]);
+            let (old, new) = if down { (a, b) } else { (b, a) };
+            script(FakeUi { layouts: vec![old, new.clone(), new].into(), ..Default::default() });
+            let (dev, _) = connected().await;
+            let r = dev.execute(json!({"op":"scroll_collect","down":down,"x":182,"max_scrolls":1,"limit":50,"filter":"","until":""}), &Abort::new()).await;
+            assert_eq!(r["kind"], "text", "{r}");
+            let labels: Vec<_> =
+                r["data"]["rows"].as_array().unwrap().iter().map(|row| row["label"].as_str().unwrap()).collect();
+            assert!(labels.iter().all(|s| !s.is_empty()));
+            assert_eq!(labels.iter().filter(|&&s| s == "Detail").count(), 1);
+            assert_eq!(labels.iter().filter(|&&s| s == "Same").count(), 3);
+            assert_eq!(labels.len(), 8, "{r}");
+        });
+    }
 }

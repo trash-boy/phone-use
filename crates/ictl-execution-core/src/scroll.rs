@@ -31,6 +31,10 @@ pub trait ScrollPage: Clone {
 }
 pub trait ScrollBackend {
     type Page: ScrollPage;
+    /// Total landing window, including both reads. Always capped by the caller's deadline.
+    fn landing_budget(&self) -> Duration {
+        Duration::from_millis(2500)
+    }
     fn page<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Self::Page, ExecutionError>>;
     /// Must await contact release, even when cx is cancelled. Never race this future against cancellation.
     fn scroll<'a>(
@@ -44,7 +48,7 @@ pub trait ScrollBackend {
 
 /// Explicit, bounded target-at-rest fallback when visual evidence cannot confirm stability.
 pub async fn landed<B: ScrollBackend>(b: &mut B, cx: &ExecutionContext<'_>) -> Result<B::Page, ExecutionError> {
-    let budget = cx.child(Duration::from_millis(2500));
+    let budget = cx.child(b.landing_budget());
     let previous = budget.run(b.page(&budget)).await?;
     landed_from(b, previous, &budget).await
 }
@@ -53,7 +57,7 @@ async fn landed_from<B: ScrollBackend>(
     mut previous: B::Page,
     cx: &ExecutionContext<'_>,
 ) -> Result<B::Page, ExecutionError> {
-    let budget = cx.child(Duration::from_millis(2500));
+    let budget = cx.child(b.landing_budget());
     loop {
         // Explicit localization may pay for trees; automatic settle never reaches this path.
         budget.sleep(Duration::from_millis(250)).await?;

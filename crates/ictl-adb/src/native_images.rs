@@ -21,6 +21,10 @@ impl Images for NativeImages {
         tokio::task::spawn_blocking(move || Ok(Arc::new(image::load_from_memory(&image)?))).await?
     }
 
+    fn rgba(&self, bitmap: &Self::Bitmap) -> Option<Vec<u8>> {
+        Some(bitmap.to_rgba8().into_raw())
+    }
+
     fn size(&self, bitmap: &Self::Bitmap) -> (u32, u32) {
         (bitmap.width(), bitmap.height())
     }

@@ -26,6 +26,7 @@ fn map_node(n: &UiNode, i: usize) -> CoreNode {
         key: NodeKey(i as u32),
         order: i as u32,
         role: match n.kind.as_str() {
+            _ if editable => Some("TextField".into()),
             "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView" => Some("TextField".into()),
             "Button" | "ImageButton" => Some("Button".into()),
             "TextView" => Some("StaticText".into()),
@@ -188,14 +189,16 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 )
                 .await;
             cx.checkpoint()?;
-            if let Ok(xml) = result
+            if let Ok(xml) = &result
                 && let Some((diagnostics, _)) = xml.split_once("<displays>")
                 && !text::reports_error(diagnostics)
                 && !diagnostics.to_ascii_lowercase().contains("usage")
             {
-                return Ok(xml);
+                return Ok(xml.clone());
             }
-            self.windows_dump.store(false, Ordering::Relaxed);
+            if result.as_ref().is_ok_and(|output| text::windows_dump_unsupported(output)) {
+                self.windows_dump.store(false, Ordering::Relaxed);
+            }
         }
         self.core_read(
             &format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}"),
@@ -332,5 +335,21 @@ mod tests {
         assert_eq!(node.value.as_ref().unwrap().expose(), "secret-value");
         assert!(!format!("{node:?}").contains("secret-value"));
         assert_eq!(node.enabled, Knowledge::Unknown);
+    }
+}
+
+#[cfg(test)]
+mod smoke_tests {
+    use super::*;
+    #[test]
+    fn custom_edittext_subclass_maps_to_sensitive_text_field() {
+        let xml = r#"<hierarchy><node class="miuix.androidbasewidget.widget.ClearableEditText" text="private" content-desc="Search" bounds="[0,0][100,50]"/></hierarchy>"#;
+        let (nodes, _) = text::ui_nodes(xml).unwrap();
+        let snapshot = mapped(&nodes, ObservationStamp::default(), Duration::ZERO);
+        let field = &snapshot.nodes[0];
+        assert_eq!(field.role.as_deref(), Some("TextField"));
+        assert_eq!(field.editable, Knowledge::Known(true));
+        assert!(field.label.is_none());
+        assert_eq!(field.value.as_ref().unwrap().expose(), "private");
     }
 }

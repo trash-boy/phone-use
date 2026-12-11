@@ -28,7 +28,7 @@
 - W2 `crates/ictl-ios/src/wda/tests.rs:655` `m3_scripted_scroll_search_and_collect_preserve_legacy_results`，页面共享 N2。
 - D2 `crates/ictl-daemon/src/core/ios/tests.rs:456` `m4_native_shared_backend_uses_m3_ax_and_scroll_expectations`，共享 N2/S1。
 - A2 `crates/ictl-adb/src/gesture_execution.rs:89/108`；`shared_native_wasm_scroll_snap_rebound_identity_and_legacy`（`gesture_tests.rs:135`；`tests/fixtures/m2b-gesture.json`）。
-- H2 `crates/ictl-hdc/src/execution.rs:304/320`；`m5_scroll_waits_out_rebound_and_preserves_duplicate_rows`、`m5_scroll_refuses_ambiguous_rows_and_changed_window_context`（`tests.rs:1301/1415`）。
+- H2 `crates/ictl-hdc/src/execution.rs:304/320`；`m5_scroll_waits_out_rebound_and_preserves_duplicate_rows`、`m5_scroll_preserves_ambiguous_rows_and_refuses_changed_window_context`（`tests.rs:1301/1415`）。
 - B1 `crates/ictl-web/src/interaction/safety.rs:215`、`ui/screen.rs:116/290`；`browser-control/tests/u1-interaction.test.mjs` 的 `cancel paths clear local Down, queue and cannot revive on pointerup or late reply`；`frozen_geometry_clamps_only_after_a_valid_press`。此时并非真实 DOM 生命周期矩阵 Pass。
 - B2 `docs/design/u1-validation.md` PR 2 key 修订；`browser-control/tests/u1-continuity.test.mjs:6` `reading anchors use identity then nearest surviving predecessor, never a foreign task scrollTop`，Rust scoped key 测试；Chrome DOM 仍未验证。
 

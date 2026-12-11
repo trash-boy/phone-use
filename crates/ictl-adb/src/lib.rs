@@ -65,6 +65,11 @@ pub trait Shell {
         async { Ok(false) }
     }
 
+    /// Known paste capability, without sending input. None preserves legacy hosts that only implement paste.
+    fn text_paste_available(&self) -> Option<bool> {
+        None
+    }
+
     /// Bounded atomic text paste. Errors mean unknown delivery, never permission to retry.
     fn paste_for_text(&self, text: &str, _timeout: Duration) -> impl Future<Output = anyhow::Result<bool>> {
         self.paste(text)
@@ -119,6 +124,11 @@ pub trait Images {
 
     /// A PNG or JPEG decoded
     fn decode(&self, image: Vec<u8>) -> impl Future<Output = anyhow::Result<Self::Bitmap>>;
+
+    /// Decoded RGBA for explicitly requested pixel observation. Automatic probes never acquire screenshots.
+    fn rgba(&self, _bitmap: &Self::Bitmap) -> Option<Vec<u8>> {
+        None
+    }
 
     /// Its width and height in pixels
     fn size(&self, bitmap: &Self::Bitmap) -> (u32, u32);

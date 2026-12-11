@@ -360,7 +360,13 @@ fn x1_shared_android_collection_identity_fixture() {
                 .await,
             )
             .unwrap();
-            assert_eq!(r["kind"] == "error", c["ambiguous"] == true, "{c}: {r}");
+            assert_eq!(r["kind"], "text", "collection ambiguity preserves content: {c}: {r}");
+            if c["name"] == "anonymous_repeats" {
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), 4);
+            }
+            if c["name"] == "recycled_id_different_text" {
+                assert_eq!(r["data"]["rows"].as_array().unwrap().len(), 3);
+            }
             if let Some(overlap) = c["overlap"].as_u64() {
                 let expected =
                     c["before"].as_array().unwrap().len() + c["after"].as_array().unwrap().len() - overlap as usize;
