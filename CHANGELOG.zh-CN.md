@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Viewer 操作现在使用与 MCP 相同的契约校验；无效值会在到达设备前被拒绝。
+
 - 新增 `phone-use node --gateway URL`，把本地守护进程当前控制的 iOS、Android 或 HarmonyOS 设备接入网关。跟随设备切换、固定请求目标设备、关闭 socket 取消调用，并通过共用的 `phone-use-node::RelayBackend` 接口退避重连。令牌使用 `CONTROL_ACCESS_TOKEN`，远程网关必须使用 HTTPS。用穷尽匹配限定允许的请求，丢弃网关传入的任务/鉴权元数据；开发工具需显式开启 `--allow-dev-tools`，守护进程不可达时拒绝启动。
 
 - 新增默认开启的 `ios-signing` Cargo feature；`--no-default-features` 可移除 iOS WDA 的 Apple 签名依赖，保留安卓、鸿蒙、已安装 WDA 和 iOS 27 原生控制。签名请求会明确提示缺少功能，已有账号和状态数据保持兼容。

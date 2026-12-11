@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Viewer actions now validate with the same contract as MCP; invalid values are rejected before reaching the device.
+
 - Add `phone-use node --gateway URL` to expose the local daemon’s currently controlled iOS, Android or HarmonyOS device as a gateway session. Follow device switches, fence calls to that device, cancel on socket close, and reconnect with backoff through the shared `phone-use-node::RelayBackend` API. Use `CONTROL_ACCESS_TOKEN`; remote gateways require HTTPS. Exhaustively allowlist relay operations, discard gateway-supplied task/auth metadata, gate developer tools behind `--allow-dev-tools`, and refuse startup without a reachable daemon.
 
 - Make iOS WDA signing optional with the default-on `ios-signing` Cargo feature. `--no-default-features` omits the Apple signing stack while keeping Android, HarmonyOS, pre-installed WDA, and iOS 27 native control; signing requests clearly report the missing feature and existing account/state data is preserved.

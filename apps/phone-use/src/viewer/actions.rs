@@ -4,9 +4,24 @@ use std::path::Path;
 use std::time::Duration;
 
 use ictl_daemon::protocol::{self, Request, Response, TouchPhase};
+use ictl_mcp::contract::ToolContractError;
 use serde_json::{Value, json};
 
 use super::{Ctx, routes};
+
+/// Only these canonical tools are exposed by the viewer's action routes.
+const ACTION_TOOLS: [&str; 10] = [
+    "phone_tap",
+    "phone_long_press",
+    "phone_swipe",
+    "phone_type_text",
+    "phone_press_button",
+    "phone_launch_app",
+    "phone_terminate_app",
+    "phone_open_url",
+    "phone_tap_element",
+    "phone_wait_for",
+];
 
 /// The release cache belongs to the host user; process versions belong to this Viewer and socket.
 pub(super) async fn updates(ctx: &Ctx) -> Result<Value, String> {
@@ -106,7 +121,21 @@ pub(super) async fn post(
         };
         return (200, run_action(&ctx.socket, &req, udid, SHORT).await);
     }
-    let Some(req) = action(name, b) else { return (400, json!({"ok": false, "message": "bad action"})) };
+    let req = match action(name, b) {
+        Some(Ok(req)) => req,
+        Some(Err(error)) => {
+            let error = error.envelope(protocol::current_trace().unwrap_or_default());
+            return (
+                400,
+                json!({
+                    "ok": false, "message": error.message,
+                    "failure": {"delivery": error.delivery, "stage": error.stage},
+                    "error": error, "retry_as_gesture": false,
+                }),
+            );
+        }
+        None => return (400, json!({"ok": false, "message": "bad action"})),
+    };
     if matches!(req, Request::TapElement { .. }) {
         // The daemon resolves the name in a fresh accessibility tree on this device.
         let Some(target) = device.filter(|id| !id.is_empty()) else {
@@ -150,78 +179,78 @@ pub(super) fn maintenance_request(name: &str, b: &Value, caller: routes::Caller)
     })
 }
 
-/// Maps a page action to the daemon request it stands for
-pub(super) fn action(name: &str, b: &Value) -> Option<Request> {
+/// Adapt the released viewer body, then use the same contract as MCP and gateway commands.
+/// None is an unknown route/bad body shape; Err preserves the shared contract's input diagnostic.
+/// Field translations and validation changes: docs/design/platform-neutral-architecture.md (E4).
+pub(super) fn action(name: &str, b: &Value) -> Option<Result<Request, ToolContractError>> {
+    use ictl_mcp::contract::{ParseContext, ParsedInvocation, TrustPolicy, convert_tool_call};
+
     let num = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
-    let text = |k: &str| b.get(k).and_then(Value::as_str).map(str::to_owned);
-    Some(match name {
-        "tap" => Request::Tap { x: num("x")?, y: num("y")?, count: 1 },
-        "long_press" => Request::LongPress { x: num("x")?, y: num("y")?, seconds: num("seconds")?.clamp(0.3, 5.0) },
-        "swipe" => Request::Swipe {
-            from: (num("x1")?, num("y1")?),
-            to: (num("x2")?, num("y2")?),
-            seconds: num("seconds")?.clamp(0.05, 3.0),
-            hold: 0.0,
-        },
-        "type" => {
-            Request::TypeText { text: text("text")?, submit: b.get("submit").and_then(Value::as_bool).unwrap_or(false) }
+    let text = |k: &str| b.get(k).and_then(Value::as_str);
+    let (tool, args) = match name {
+        "tap" => ("phone_tap", json!({"x":num("x")?, "y":num("y")?})),
+        "long_press" => (
+            "phone_long_press",
+            json!({
+                "x":num("x")?, "y":num("y")?, "seconds":num("seconds")?.clamp(0.3, 5.0)
+            }),
+        ),
+        "swipe" => (
+            "phone_swipe",
+            json!({
+                "from_x":num("x1")?, "from_y":num("y1")?, "to_x":num("x2")?, "to_y":num("y2")?,
+                "seconds":num("seconds")?.clamp(0.05, 3.0)
+            }),
+        ),
+        "type" => (
+            "phone_type_text",
+            json!({
+                "text":text("text")?, "submit":b.get("submit").and_then(Value::as_bool).unwrap_or(false)
+            }),
+        ),
+        "button" => ("phone_press_button", json!({"button":text("button")?})),
+        // Continuous pointer samples have no MCP tool. This is the sole direct action mapping.
+        "touch" => {
+            return Some(Ok(Request::Touch {
+                phase: match text("phase")? {
+                    "prepare" => TouchPhase::Prepare,
+                    "down" => TouchPhase::Down,
+                    "move" => TouchPhase::Move,
+                    "up" => TouchPhase::Up,
+                    _ => return None,
+                },
+                x: num("x").unwrap_or(0.0),
+                y: num("y").unwrap_or(0.0),
+            }));
         }
-        "button" => Request::PressButton { button: text("button")? },
-        "touch" => Request::Touch {
-            phase: match b.get("phase")?.as_str()? {
-                "prepare" => TouchPhase::Prepare,
-                "down" => TouchPhase::Down,
-                "move" => TouchPhase::Move,
-                "up" => TouchPhase::Up,
-                _ => return None,
-            },
-            x: num("x").unwrap_or(0.0),
-            y: num("y").unwrap_or(0.0),
-        },
-        "launch_app" => Request::LaunchApp { app: text("app")?.trim().to_owned() },
-        "terminate_app" => Request::TerminateApp { app: text("app")?.trim().to_owned() },
-        "open_url" => Request::OpenUrl { url: text("url")?.trim().to_owned() },
-        "tap_element" => {
-            let selector = selector_of(b);
-            let t = match text("text") {
-                Some(t) => t,
-                None if selector.has_structure() => String::new(),
-                None => return None,
-            };
-            Request::TapElement {
-                text: t,
-                index: b.get("index").and_then(Value::as_u64).unwrap_or(0) as usize,
-                max_age_ms: 0,
-                scroll: None,
-                selector,
-            }
-        }
-        "wait_for" => {
-            let selector = selector_of(b);
-            let t = match text("text") {
-                Some(t) => t,
-                None if selector.has_structure() => String::new(),
-                None => return None,
-            };
-            Request::WaitFor {
-                text: t,
-                timeout_ms: (num("timeout").unwrap_or(5.0).clamp(0.5, 30.0) * 1000.0) as u64,
-                selector,
+        "launch_app" => ("phone_launch_app", json!({"app":text("app")?.trim()})),
+        "terminate_app" => ("phone_terminate_app", json!({"app":text("app")?.trim()})),
+        "open_url" => ("phone_open_url", json!({"url":text("url")?.trim()})),
+        "tap_element" | "wait_for" => {
+            let kind = text("kind").unwrap_or_default().trim();
+            let id = text("id").unwrap_or_default();
+            let t = text("text").or_else(|| (!kind.is_empty() || !id.is_empty()).then_some(""))?;
+            let mode = text("match").filter(|m| matches!(*m, "exact" | "contains")).unwrap_or("auto");
+            let mut args = json!({"text":t, "kind":kind, "id":id, "match":mode});
+            if name == "tap_element" {
+                args["index"] = json!(b.get("index").and_then(Value::as_u64).unwrap_or(0) as usize);
+                ("phone_tap_element", args)
+            } else {
+                args["timeout"] = json!(num("timeout").unwrap_or(5.0).clamp(0.5, 30.0));
+                ("phone_wait_for", args)
             }
         }
         _ => return None,
-    })
-}
-
-fn selector_of(b: &Value) -> protocol::ElementSelector {
-    let kind = b.get("kind").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
-    let id = b.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
-    let mode = match b.get("match").and_then(Value::as_str) {
-        Some("exact") => protocol::MatchMode::Exact,
-        Some("contains") => protocol::MatchMode::Contains,
-        _ => protocol::MatchMode::Auto,
     };
-    protocol::ElementSelector { kind, id, mode }
+    if !ACTION_TOOLS.contains(&tool) {
+        return None;
+    }
+    // Rebuild only the fields the viewer has always read: view is a transport fence, and extra
+    // fields (including then/readback, count, hold, replace, scroll and state) remain ignored.
+    Some(
+        convert_tool_call(tool, args.as_object()?, &ParseContext::new(protocol::ArgPolicy::Strict, TrustPolicy::Local))
+            .and_then(ParsedInvocation::into_plain_request),
+    )
 }
 
 /// Sends one action to the daemon; `udid` limits it to the viewer's device (see the module docs)

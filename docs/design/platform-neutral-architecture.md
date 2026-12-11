@@ -162,7 +162,86 @@ takeover hook); local `McpServer` and gateway `GatewayMcp` both use one batch/di
 Policy differences stay in `TrustPolicy`.
 
 **E4 — one UI action mapping.** Viewer `/api/{tap,swipe,…}` and gateway `/command` both go through
-`ictl_mcp::contract` (UI trust profile); delete the hand-written viewer mapping.
+`ictl_mcp::contract` (the viewer uses local MCP trust); delete the hand-written viewer mapping.
+
+E4 implementation: the viewer calls `contract::convert_tool_call` followed by
+`ParsedInvocation::into_plain_request`, the same entry point as gateway `command_request` and MCP.
+The viewer selects `ArgPolicy::Strict` (JSON native types) plus `TrustPolicy::Local`, sharing local MCP's value
+validation and URL policy without a UI bypass in the contract. The ten canonical tool names are allowlisted only
+in viewer `actions.rs`; route/body input cannot choose another tool. MCP's `Local` and the gateway's `Remote`
+policies are unchanged. Viewer login, same-origin and view/operate authorization run before conversion (including
+for LAN viewers). Intentional behavior change: viewer actions now validate with the same contract as MCP;
+invalid values are rejected before reaching the device.
+
+The per-route adapter constructs only the fields the viewer previously read. Unrecognized body fields remain
+ignored, including MCP `then`, `then_filter`, `then_region`, `then_settle`; the frontend sends none of these.
+Readback composition is never added to viewer responses. `view` stays outside tool arguments as the existing
+transport fence. All required numbers must still be finite JSON numbers, never numeric strings.
+
+| Viewer route | Canonical tool | Translations/defaults retained |
+| --- | --- | --- |
+| `tap` | `phone_tap` | Pass `x,y` unchanged; ignore `count` so the shared default is one tap. |
+| `long_press` | `phone_long_press` | Require `x,y,seconds`; clamp seconds to 0.3–5 (MCP otherwise permits omission). |
+| `swipe` | `phone_swipe` | Rename `x1,y1,x2,y2` to `from_x,from_y,to_x,to_y`; require seconds and clamp to 0.05–3; ignore `hold` so it defaults to zero. |
+| `type` | `phone_type_text` | Keep `text` verbatim; only a JSON boolean `submit` is used, otherwise false; ignore `replace`. |
+| `button` | `phone_press_button` | Keep `button` verbatim, without aliases or trimming; the shared enum is validated before platform support checks. |
+| `launch_app` | `phone_launch_app` | Require string `app`, trim whitespace. |
+| `terminate_app` | `phone_terminate_app` | Require string `app`, trim whitespace. |
+| `open_url` | `phone_open_url` | Require string `url`, trim whitespace; retain custom local schemes. |
+| `tap_element` | `phone_tap_element` | Normalize selectors as below; `index` is a native unsigned integer cast to `usize`, otherwise zero, then subject to the shared 10,000 limit; ignore scroll/max-age fields (no scrolling, age zero). |
+| `wait_for` | `phone_wait_for` | Normalize selectors as below; absent/non-numeric timeout defaults to 5 seconds, clamp to 0.5–30; shared conversion produces milliseconds; ignore `state` (always appearance). |
+| `touch` | No MCP tool | Sole direct `Request` exception: `prepare/down/move/up` only; absent/non-numeric `x,y` default to zero. Continuous pointer samples retain their separate admission and retry behavior. |
+
+For both element routes: trim string `kind`, keep string `id` verbatim, treat absent/non-string values as empty;
+empty constraints become `None` through the shared selector conversion. `match` is `exact` or `contains`, otherwise
+`auto`. Keep string `text` verbatim (including empty); absent/non-string text becomes empty only when a nonempty
+kind/id exists, otherwise HTTP 400. The shared contract rejects explicitly empty text without structure before dispatch.
+
+Frontend audit: `screen.js` sends gesture/touch positions from `toPoints`, which maps browser CSS pixels into the
+current `/api/info` display's rotated width/height domain (logical points in the local daemon's current iOS display
+geometry, rather than raw video pixels). `alert.js` uses daemon alert coordinates in that same domain. The adapter
+performs no coordinate scaling/rotation; `call_in_view` and the daemon retain view validation and coordinate
+handling. Buttons are `home/lock/volume_down/volume_up` from
+`index.html`, sent verbatim by `screen.js`. Text sends `{text,submit}`. `device.js` sends `{app}`, `{url}`,
+`{text,index}` and `{text,timeout:5}`; it does not currently send structural selectors. `screen.js` sends all four
+touch phases with `x,y,view` and the originating device header.
+
+Newly rejected inputs (previously forwarded by the old mapper):
+
+* `tap`, `long_press` and `swipe`: coordinates below zero or above 100,000. Continuous `touch` retains its old path.
+* Any adapted string containing NUL, or exceeding its schema limit: text/button/kind/id 10,000 characters,
+  app 512, URL 4,096. Trimming/defaults happen before shared validation.
+* `launch_app` / `terminate_app`: empty app after trimming.
+* `open_url`: empty or malformed URL/scheme, control characters, or HTTP(S) without a host. Well-formed custom
+  schemes (e.g. `prefs:root=General`) still use the same permission as local MCP; remote-only scheme restrictions
+  are not applied.
+* `button`: names outside local MCP's enum (`home`, `back`, `volume_up`, `volume_down`, `lock`, `power`, `enter`,
+  `app_switch`), including empty strings and names with extra whitespace. Platform support is checked downstream.
+* `tap_element` / `wait_for`: explicitly empty text without a nonempty kind/id; `tap_element` index above 10,000,
+  including the formerly forwarded full-width u64 case. Malformed optional indices still default to zero.
+
+Error response: contract rejections are HTTP 400 with the same JSON fields as a daemon action error:
+`{"ok":false,"message":"Invalid x","failure":{"delivery":"not_sent","stage":"preflight"},`
+`"error":{...},"retry_as_gesture":false}`. `error` is the contract's `ToolContractError::envelope` (including its
+stable code, message, recovery, delivery and stage), using the current trace when present. The frontend's
+`screen.js::api` reads `message` on non-2xx responses and `act` displays it; the wait-for UI also catches and shows
+the API error. The explicit NotSent/Preflight facts preserve the frontend's pre-dispatch failure classification.
+No daemon call occurs for a contract error. Wrong body shapes/unknown routes keep HTTP 400
+`{"ok":false,"message":"bad action"}`. For valid inputs, missing positional device/view fences keep HTTP 409;
+`tap_element` still requires an explicit device but no view, and other nonpositional actions keep the viewer
+device fallback. `EXPECT_UDID`, watched calls, daemon-response shaping and touch retry flags are unchanged.
+
+Required gesture durations, clamps, permissive optional-field defaults, selector normalization and ignored
+unknown/MCP-only fields still differ from direct MCP parsing; the thin adapter preserves those translations.
+The shared integer reader retains native unsigned precision before compatible parsing; there is no UI-specific
+integer path or validation exemption in the contract.
+
+Golden Request cases were checked against the old mapper before replacement. The 21 still-valid golden bodies
+cover all eleven routes and keep the same Requests; 12 formerly forwarded bodies now assert the shared rejection,
+alongside 13 further rejection cases. The rejection tests assert HTTP 400, the contract diagnostic and equality
+with the daemon error envelope without a daemon present. Viewer tests also cover malformed-body status/JSON,
+device/view fences and view-role denial. The existing MCP tests exercise Local/Remote validation unchanged.
+No task/auth/UI consolidation is included.
 
 Not in scope without a further decision: merging the task/confirm models (agent-driven vs gateway model loop),
 auth systems, or the two web UIs.
