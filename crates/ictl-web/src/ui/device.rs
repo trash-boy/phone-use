@@ -52,11 +52,16 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
             <Show when=move || !d.info.with(|i| i.warning.is_empty())>
                 <p class="notice warn" role="status">{move || d.info.with(|i| i.warning.clone())}</p>
             </Show>
-            <Show when=move || d.session.with(|s| matches!(s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(), Some("failed" | "needs_human")))>
+            <Show when=move || !d.viewer_attached() && d.session.with(|s| matches!(s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"].as_str(), Some("failed" | "needs_human")))>
                 <p class="notice warn" role="status">"WDA 需要人工处理。完成手机上的提示后重试；就绪后请重新观察屏幕。"</p>
                 <button class="button secondary" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>"重试 WDA"</button>
             </Show>
-            <super::apple::ApplePanel c />
+            <Show when=move || d.viewer_attached()>
+                <super::local_panels::LocalPanels c />
+            </Show>
+            <Show when=move || !d.viewer_attached()>
+                <super::apple::ApplePanel c />
+            </Show>
             <div class="button-row">
                 <Show when=move || d.occupied()>
                     <button class="button secondary" on:click=move |_| d.disconnect()>

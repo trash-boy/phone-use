@@ -1687,3 +1687,41 @@ async fn embedded_console_shares_viewer_cookies_and_preserves_routes() {
     assert!(response.starts_with("HTTP/1.1 401") && response.contains("/login"), "{response}");
     gateway.close().await;
 }
+
+#[tokio::test]
+async fn console_panel_reads_pin_each_daemon_request_and_keep_view_visitors_locked() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = temp.path().join("daemon.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let ctx = test_ctx(temp.path(), &socket);
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(elements(&ctx, "", true, Some("phone")), reply_to_action(&daemon, Response::text("ok")))
+    })
+    .await
+    .unwrap();
+    assert!(result.0.is_ok());
+    assert_eq!(result.1["expect_udid"], "phone");
+    assert_eq!(result.1["keep_locked"], true);
+    let (result, requests) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(apps(&ctx, true, Some("phone")), async {
+            let first = reply_to_action(&daemon, Response::text("ok")).await;
+            let second = reply_to_action(&daemon, Response::text("ok")).await;
+            [first, second]
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok());
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request["expect_udid"], "phone");
+        assert_eq!(request["include_system"], index == 1);
+    }
+    let (result, request) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(alert(&ctx, true, Some("phone")), reply_to_action(&daemon, Response::text("ok")))
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap()["alert"], Value::Null);
+    assert_eq!(request["expect_udid"], "phone");
+    assert_eq!(request["background"], true);
+}

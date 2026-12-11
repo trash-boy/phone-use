@@ -1507,3 +1507,124 @@ test('F3a embedded local screen uses viewer fallbacks and session commands in di
   assert.equal(media.length, 3, 'stopping does not automatically restart live video');
   assert.ok(await page.evaluate(() => fixture.calls.filter(c => /\/preview(\?|$)/.test(c.url || '')).length) > previews, 'view-only screenshot polling resumes');
 });
+
+async function attachedPanelPage(t, role = 'operate') {
+  const page = await pageFor(t);
+  await page.addInitScript(role => { window.fixtureRole = role; }, role);
+  await page.route('**/api/info*', route => route.fulfill({json:{udid:'00008140-001234567890ABCD',width:100,height:200,video:null,device_video:false}}));
+  await page.route('**/stream?*', route => route.fulfill({status:404,body:'fixture'}));
+  await page.goto(base + '/console/session/fixture-local');
+  await waitForStatus(page, '可以控制');
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.choose).length), 0);
+  assert.ok(await page.evaluate(() => fixture.calls.some(c => c.url?.endsWith('/api/sessions/fixture-local') && c.method === 'GET')));
+  return page;
+}
+
+test('F3b attached panels list/filter apps and elements and pin every action', async t => {
+  const page = await attachedPanelPage(t);
+  const alert = page.getByRole('alertdialog', {name:'系统弹窗'});
+  await alert.waitFor();
+  await alert.getByRole('button', {name:'允许',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_tap'));
+  await openTab(page,'设备');
+  const apps = page.getByRole('region',{name:'应用',exact:true});
+  const elements = page.getByRole('region',{name:'元素',exact:true});
+  await apps.getByRole('checkbox',{name:'包含系统 App'}).check();
+  await apps.getByRole('button',{name:'读取 App',exact:true}).click();
+  await apps.getByText('Settings',{exact:true}).waitFor();
+  await page.locator('#local-app-query').fill('test.fixture');
+  assert.equal(await apps.getByRole('button',{name:'启动',exact:true}).count(),1);
+  await apps.getByRole('button',{name:'启动',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_launch_app'));
+  await apps.getByRole('button',{name:'结束',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_terminate_app'));
+  await elements.getByRole('button',{name:'读取元素',exact:true}).click();
+  await elements.getByText('2 个元素',{exact:true}).waitFor();
+  await page.locator('#local-element-query').fill('Text');
+  await elements.getByRole('button',{name:'点它',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_tap_element'));
+  const commands = await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')));
+  assert.ok(commands.every(c => c.url === '/console/api/sessions/fixture-local/command' && c.body.deviceId === '00008140-001234567890ABCD'));
+  assert.deepEqual(commands.find(c => c.body.tool === 'phone_tap_element').body.args,{text:'Save',index:1});
+  assert.deepEqual(commands.filter(c => c.body.tool === 'phone_list_apps').map(c=>c.body.args.include_system),[false,true]);
+  assert.ok(commands.every(c => !c.headers?.Authorization));
+  assert.deepEqual(commands.find(c=>c.body.tool === 'phone_launch_app').body.args,{app:'test.fixture'});
+  await page.getByLabel('版本更新').locator('summary').click();
+  await page.getByRole('button',{name:'检查更新',exact:true}).click();
+  await page.waitForFunction(() => fixture.updateChecks === 1);
+  assert.equal(await page.evaluate(() => fixture.calls.find(c => c.url === '/api/updates/check').headers['X-Ictl-Device']), '00008140-001234567890ABCD');
+});
+
+test('F3b view visitors read panels and alerts without enabling device mutations', async t => {
+  const page = await attachedPanelPage(t,'view');
+  const alert = page.getByRole('alertdialog',{name:'系统弹窗'});
+  await alert.waitFor();
+  assert.equal(await alert.getByRole('button',{name:'允许',exact:true}).isDisabled(),true);
+  assert.equal(await alert.getByRole('button',{name:'不允许',exact:true}).isDisabled(),true);
+  await openTab(page,'设备');
+  await page.getByRole('button',{name:'读取 App',exact:true}).click();
+  const apps = page.getByRole('region',{name:'应用',exact:true});
+  await apps.getByText('Fixture App',{exact:true}).waitFor();
+  assert.equal(await apps.getByRole('button',{name:'启动',exact:true}).isDisabled(),true);
+  assert.equal(await apps.getByRole('button',{name:'结束',exact:true}).isDisabled(),true);
+  await page.getByRole('button',{name:'读取元素',exact:true}).click();
+  const elements = page.getByRole('region',{name:'元素',exact:true});
+  await elements.getByText('2 个元素',{exact:true}).waitFor();
+  assert.equal(await elements.getByRole('button',{name:'点它',exact:true}).first().isDisabled(),true);
+  await page.getByLabel('版本更新').locator('summary').click();
+  assert.equal(await page.getByRole('button',{name:'检查更新',exact:true}).isDisabled(),true);
+  const calls = await page.evaluate(() => fixture.calls);
+  assert.equal(calls.filter(c => c.url?.endsWith('/command')).length,0);
+  for (const route of ['/api/apps?system=0','/api/elements?filter=','/api/alert']) {
+    assert.equal(calls.find(c => c.url === route).headers['X-Ictl-Device'],'00008140-001234567890ABCD');
+  }
+});
+
+test('F3b delayed panel results are discarded after attachment identity changes', async t => {
+  const page = await attachedPanelPage(t);
+  await openTab(page,'设备');
+  await page.evaluate(() => {fixture.holdNextCommand = true;});
+  await page.getByRole('button',{name:'读取 App',exact:true}).click();
+  await page.waitForFunction(() => fixture.heldCommand);
+  await page.evaluate(() => {fixture.state.deviceId = '00008140-0000000000000001';});
+  await page.waitForFunction(() => document.querySelector('.info-list')?.textContent.includes('fixture-local'));
+  // Allow the ordinary session poll to publish the changed snapshot before releasing the command.
+  await page.waitForFunction(() => document.querySelector('[aria-label="应用"]')?.textContent.includes('读取已安装的 App。'));
+  await page.evaluate(() => fixture.releaseCommand());
+  await page.getByRole('button',{name:'读取 App',exact:true}).waitFor();
+  await page.waitForFunction(() => !document.querySelector('[aria-label="应用"]')?.textContent.includes('正在读取 App'));
+  assert.equal(await page.getByRole('region',{name:'应用',exact:true}).getByRole('button',{name:'启动',exact:true}).count(),0);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.body?.tool === 'phone_launch_app').length),0);
+});
+
+test('F3b standalone browser-owned sessions do not request or show host panels', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await openTab(page,'设备');
+  assert.equal(await page.getByRole('region',{name:'应用',exact:true}).count(),0);
+  assert.equal(await page.getByLabel('版本更新').count(),0);
+  assert.equal(await page.getByRole('alertdialog',{name:'系统弹窗'}).count(),0);
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => /^\/api\/(updates|alert|apps|elements)/.test(c.url || '')).length),0);
+});
+
+
+test('F3b owner can dismiss alerts and use URL/name/wait tools through pinned commands', async t => {
+  const page = await attachedPanelPage(t,'owner');
+  await page.getByRole('alertdialog',{name:'系统弹窗'}).getByRole('button',{name:'不允许',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_tap'));
+  await openTab(page,'设备');
+  await page.locator('#local-url').fill('https://example.com');
+  await page.getByRole('button',{name:'打开链接',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_open_url'));
+  await page.locator('#local-element-name').fill('Save');
+  await page.getByRole('button',{name:'按名称点击',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_tap_element'));
+  await page.getByRole('button',{name:'等待 5 秒',exact:true}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_wait_for'));
+  const commands = await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/command')));
+  assert.deepEqual(commands.map(c=>c.body.tool),['phone_tap','phone_open_url','phone_tap_element','phone_wait_for']);
+  assert.deepEqual(commands[0].body.args,{x:25,y:80});
+  assert.deepEqual(commands[2].body.args,{text:'Save'});
+  assert.deepEqual(commands[3].body.args,{text:'Save',timeout:5});
+  assert.ok(commands.every(c=>c.body.deviceId === '00008140-001234567890ABCD'));
+});

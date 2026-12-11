@@ -693,7 +693,8 @@ impl DeviceSession {
         });
     }
     pub fn wda_retry_available(self) -> bool {
-        self.platform.get() == Some(Platform::Ios)
+        !self.viewer_attached()
+            && self.platform.get() == Some(Platform::Ios)
             && (self.state.with(|s| matches!(s, LinkState::Error(_)))
                 || self.session.with(|s| {
                     matches!(
@@ -742,6 +743,10 @@ impl DeviceSession {
 
     /// One manual device operation, then a fresh screen.
     async fn command(self, tool: &'static str, args: Value) -> Result<(), String> {
+        self.command_reply(tool, args).await.map(|_| ())
+    }
+
+    pub(super) async fn command_reply(self, tool: &'static str, args: Value) -> Result<Value, String> {
         if self.input.with_untracked(|s| s.blocked) {
             self.input.update(|s| s.notice = "操作结果未知，先核对并刷新画面后再输入".into());
             return Err("Unknown · 先核对".into());
@@ -750,10 +755,11 @@ impl DeviceSession {
             return Err("设备当前不可操作".into());
         }
         let session_id = self.session_id();
+        let device_id = self.info.with_untracked(|i| i.device_id.clone());
         let outcome = Rc::new(RefCell::new(None));
         let slot = outcome.clone();
         self.run(move |client| {
-            if !self.is_current(&session_id) {
+            if !self.is_current(&session_id) || self.info.with_untracked(|i| i.device_id != device_id) {
                 return Promise::resolve(&JsValue::UNDEFINED);
             }
             // EXECUTOR: dispatch to the in-browser executor instead of the gateway route.
@@ -762,7 +768,7 @@ impl DeviceSession {
                 let result = async {
                     let reply = resolved(pending.into()).await;
                     if !self.is_current(&session_id) {
-                        return Ok(());
+                        return Ok(Value::Null);
                     }
                     let status = match &reply {
                         Ok(v) => crate::interaction::safety::receipt(&value_from_js(v.clone())),
@@ -775,7 +781,7 @@ impl DeviceSession {
                     self.input_event(InputEvent::CommandReply { now: now(), status });
                     let result = reply?;
                     if !self.is_current(&session_id) {
-                        return Ok(());
+                        return Ok(Value::Null);
                     }
                     if text(&result, "kind") == "error" {
                         let reason = text(&result, "message");
@@ -787,17 +793,64 @@ impl DeviceSession {
                     }
                     // the page's own live view already shows the result
                     if self.stream_is_local() {
-                        return Ok(());
+                        return Ok(value_from_js(result));
                     }
                     self.accept_screen(
                         &session_id,
                         resolved(client.screen(self.lean_screen(&session_id)).into()).await?,
                     );
-                    Ok(())
+                    Ok(value_from_js(result))
                 }
                 .await;
-                *slot.borrow_mut() = Some(result.as_ref().map(|_| ()).map_err(message));
+                *slot.borrow_mut() = Some(result.as_ref().cloned().map_err(message));
                 result.map(|_| JsValue::UNDEFINED)
+            })
+        })
+        .await;
+        outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
+    }
+
+    /// Panel reads use ordinary commands for operators. View visitors use the host's
+    /// existing read endpoints, which preserve keep_locked without widening command grants.
+    pub(super) async fn panel_read(self, tool: &'static str, args: Value) -> Result<Value, String> {
+        let session_id = self.session_id();
+        let device_id = self.info.with_untracked(|i| i.device_id.clone());
+        if !self.viewer_attached() || !self.ready() || self.busy.get_untracked() {
+            return Err("设备正忙或离线，请稍后再试".into());
+        }
+        let view_only = self.session.with_untracked(|s| s["canOperate"] == false);
+        let route = match tool {
+            "phone_list_apps" if args["include_system"] == true => "apps?system=1",
+            "phone_list_apps" => "apps?system=0",
+            "phone_list_elements" => "elements?filter=",
+            _ => return Err("不支持的面板读取".into()),
+        };
+        let outcome = Rc::new(RefCell::new(None));
+        let slot = outcome.clone();
+        self.run(move |client| {
+            if !self.is_current(&session_id) || self.info.with_untracked(|i| i.device_id != device_id) {
+                return Promise::resolve(&JsValue::UNDEFINED);
+            }
+            let pending =
+                if view_only { client.viewer_panel(route, false) } else { client.command(tool.into(), json(args)) };
+            future_to_promise(async move {
+                let result = resolved(pending.into()).await.map(value_from_js).map_err(|e| message(&e));
+                let result = result.and_then(|v| {
+                    if !self.is_current(&session_id) || self.info.with_untracked(|i| i.device_id != device_id) {
+                        return Err("设备已切换，请重新读取".into());
+                    }
+                    if v["kind"] == "error" {
+                        return Err(string(&v, "message"));
+                    }
+                    let data = if view_only { v } else { v["data"].clone() };
+                    let field = if tool == "phone_list_apps" { "apps" } else { "elements" };
+                    if !data[field].is_array() {
+                        return Err("设备没有返回结构化列表，请检查 daemon 版本。".into());
+                    }
+                    Ok(data)
+                });
+                *slot.borrow_mut() = Some(result);
+                Ok(JsValue::UNDEFINED)
             })
         })
         .await;
