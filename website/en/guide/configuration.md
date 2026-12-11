@@ -35,6 +35,7 @@ phone-use service restart
 | Variable | Default | Meaning |
 |---|---|---|
 | `PHONE_USE_VIEWER_PORT` | `8200` | The viewer's port, like `viewer --port` (the viewer service reads it too) |
+| `PHONE_USE_CONSOLE_DIR` | auto | Assets for the viewer’s `/console/`, like `--console-dir`; searches adjacent `console/`, then `/usr/share/phone-use/console` |
 | `PHONE_USE_VIEWER_LAN` | off | Set to `1` to open the viewer to the local network too, like `viewer --lan`, over HTTPS there. As on this machine, it needs the login token (`phone-use viewer token`) |
 | `PHONE_USE_VIEWER_LAN_HOSTS` | empty | With `--lan`, more host names the page answers to, comma-separated, like `--lan-host` |
 | `PHONE_USE_VIEWER_TLS` | `auto` | The viewer's HTTPS, like `--tls`: `auto` turns it on when open to the network or given a certificate; `on`, `off`. `http://127.0.0.1` on this machine always works |

@@ -47,3 +47,6 @@ pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
 };
 #[cfg(target_arch = "wasm32")]
 pub use ui::mount;
+
+#[cfg(any(target_arch = "wasm32", test))]
+mod mount;

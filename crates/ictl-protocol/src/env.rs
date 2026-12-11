@@ -96,6 +96,7 @@ pub const BARK_SERVER: &str = "BARK_SERVER";
 pub const BARK_KEY: &str = "BARK_KEY";
 
 // the control page
+pub const CONSOLE_DIR: &str = "PHONE_USE_CONSOLE_DIR";
 pub const VIEWER_PORT: &str = "PHONE_USE_VIEWER_PORT";
 pub const VIEWER_LAN: &str = "PHONE_USE_VIEWER_LAN";
 pub const VIEWER_LAN_HOSTS: &str = "PHONE_USE_VIEWER_LAN_HOSTS";
@@ -166,6 +167,7 @@ pub const ALL: &[Var] = &[
     var(TG_CHAT_ID, Kind::Notify, true),
     var(BARK_SERVER, Kind::Notify, true),
     var(BARK_KEY, Kind::Notify, true),
+    var(CONSOLE_DIR, Kind::Setting, true),
     var(VIEWER_PORT, Kind::Setting, true),
     var(VIEWER_LAN, Kind::Setting, true),
     var(VIEWER_LAN_HOSTS, Kind::Setting, true),

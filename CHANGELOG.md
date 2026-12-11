@@ -6,6 +6,8 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+- Embed the gateway fleet console at `phone-use viewer`’s `/console/` on the same port and login. Attach the daemon’s selected device through the existing relay codec over in-memory channels; preserve the old viewer and standalone gateway/node. Add `--console-dir` / `PHONE_USE_CONSOLE_DIR` and asset build instructions; no Python/OCR startup requirement. Complete mounted workbench/WebUSB URL handling and cookie access to attached local sessions, with view/operate/owner grants and remote capability isolation.
+
 - Add native `ictl-auth` shared by viewer and gateway: named gateway roles (operate uses global MCP/fleet tasks, view reads fleet/cached frames, owner retains legacy admin/approval grants; session-only routes still require scoped capabilities) and token CLI, bootstrap owner compatibility, rate-limited cookie login, and random 256-bit session capabilities. Preserve viewer tokens/migration and console token login; tighten issued cookies to `SameSite=Strict`.
 
 - Viewer actions now validate with the same contract as MCP; invalid values are rejected before reaching the device.

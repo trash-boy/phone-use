@@ -69,7 +69,8 @@ pub struct Config {
 pub struct Gateway {
     pub config: Config,
     pub model: Model,
-    auth: Auth,
+    auth: Arc<Auth>,
+    base_path: String,
     registry: Mutex<Registry>,
     services: Services,
     apple: Arc<crate::apple::Apple>,
@@ -85,6 +86,8 @@ pub struct SessionSummary {
     pub state: String,
     pub ready: bool,
     pub busy: bool,
+    #[serde(rename = "localAttached")]
+    pub local_attached: bool,
 }
 #[derive(Default)]
 struct Registry {
@@ -185,6 +188,7 @@ pub struct Session {
     hello: CancellationToken,
     state: Mutex<String>,
     attached: AtomicBool,
+    local_attached: bool,
     pub controller: OnceCell<BrowserController>,
     socket_dir: PathBuf,
     commands: Mutex<Commands>,
@@ -230,7 +234,15 @@ fn reply(status: u16, value: Value) -> Response {
     response
 }
 impl Gateway {
-    pub async fn new(mut config: Config, model: Model) -> anyhow::Result<Arc<Self>> {
+    pub async fn new(config: Config, model: Model) -> anyhow::Result<Arc<Self>> {
+        Self::with_auth(config, model, None, String::new()).await
+    }
+    pub(crate) async fn with_auth(
+        mut config: Config,
+        model: Model,
+        auth: Option<Arc<Auth>>,
+        base_path: String,
+    ) -> anyhow::Result<Arc<Self>> {
         anyhow::ensure!(!config.token.trim().is_empty(), "CONTROL_ACCESS_TOKEN required");
         anyhow::ensure!(!config.origins.is_empty(), "Exact ALLOWED_ORIGINS required");
         for origin in &config.origins {
@@ -247,20 +259,25 @@ impl Gateway {
             std::mem::take(&mut config.apple),
         ));
         let services = Services::new(&config.runtime, &config.token, config.ddi_url.as_ref(), apple.clone())?;
-        let auth = Auth::from_store(
-            config.tokens_file.clone().map(TokenStore::new),
-            vec![Entry {
-                name: "CONTROL_ACCESS_TOKEN".into(),
-                role: Role::Owner,
-                token: config.token.clone(),
-                created: 0,
-            }],
-            Scope { instance: "gateway".into(), id: Services::scope(&config.token), port: config.port },
-        )?;
+        let auth = if let Some(auth) = auth {
+            auth
+        } else {
+            Arc::new(Auth::from_store(
+                config.tokens_file.clone().map(TokenStore::new),
+                vec![Entry {
+                    name: "CONTROL_ACCESS_TOKEN".into(),
+                    role: Role::Owner,
+                    token: config.token.clone(),
+                    created: 0,
+                }],
+                Scope { instance: "gateway".into(), id: Services::scope(&config.token), port: config.port },
+            )?)
+        };
         let cancel = CancellationToken::new();
         Ok(Arc::new_cyclic(|weak| Self {
             config,
             auth,
+            base_path,
             model,
             registry: Mutex::new(Registry::default()),
             services,
@@ -381,7 +398,14 @@ impl Gateway {
     pub fn router(self: &Arc<Self>) -> Router {
         Router::new().fallback(handle).with_state(self.clone())
     }
-    async fn create_session(self: &Arc<Self>, device: Device) -> Result<Arc<Session>> {
+    pub(crate) async fn create_session(self: &Arc<Self>, device: Device) -> Result<Arc<Session>> {
+        self.create_session_with_source(device, false).await
+    }
+    async fn create_session_with_source(
+        self: &Arc<Self>,
+        device: Device,
+        local_attached: bool,
+    ) -> Result<Arc<Session>> {
         let mut registry = self.registry.lock().await;
         if self.cancel.is_cancelled() {
             return Err(ApiError::new(503, "Gateway closing"));
@@ -422,6 +446,7 @@ impl Gateway {
             hello: CancellationToken::new(),
             state: Mutex::new("waiting_for_relay".into()),
             attached: AtomicBool::new(false),
+            local_attached,
             controller: OnceCell::new(),
             attachments: crate::attachments::Attachments::new(socket_dir.clone()),
             socket_dir,
@@ -451,6 +476,46 @@ impl Gateway {
             waiting.close_with_reason(reason).await;
         });
         Ok(session)
+    }
+    /// Attach a trusted local executor. No network authentication or registration is involved.
+    /// Both directions carry the same encoded relay frames as the WebSocket transport.
+    pub async fn attach(self: &Arc<Self>, identity: Value) -> anyhow::Result<crate::embedded::Attachment> {
+        let device = validate_device(&identity)?;
+        let session = self.create_session_with_source(device, true).await?;
+        session.attached.store(true, Ordering::SeqCst);
+        let (outbound, mut frames) = mpsc::channel::<Frame>(64);
+        let (to_backend, from_gateway) = mpsc::channel(64);
+        let (to_gateway, mut from_backend) = mpsc::channel::<Vec<u8>>(64);
+        let attached = session.clone();
+        let cancel = session.cancel.clone();
+        tokio::spawn(async move {
+            let transport = async {
+                let mut hello = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = attached.cancel.cancelled() => return Ok::<_, anyhow::Error>(()),
+                        bytes = from_backend.recv() => {
+                            let Some(bytes) = bytes else { return Ok(()) };
+                            let frame = Frame::decode(&bytes)?;
+                            if hello { attached.receive_frame(frame, outbound.clone()).await?; }
+                            else { attached.hello(frame, outbound.clone()).await?; hello = true; }
+                        }
+                        frame = frames.recv() => {
+                            let Some(frame) = frame else { return Ok(()) };
+                            let bytes = frame.encode()?;
+                            tokio::select! {
+                                _ = attached.cancel.cancelled() => return Ok(()),
+                                sent = to_backend.send(bytes) => { sent.map_err(|_| anyhow::anyhow!("Relay closed"))?; }
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = transport.await;
+            attached.close_with_reason("local_detach").await;
+        });
+        Ok(crate::embedded::Attachment { session, cancel, to_gateway, from_gateway })
     }
     pub async fn close(&self) {
         let sessions: Vec<_> = self.registry.lock().await.sessions.values().cloned().collect();
@@ -757,6 +822,7 @@ impl Session {
             state,
             ready: !self.cancel.is_cancelled() && device.as_ref().is_some_and(|d| d.ready()),
             busy: self.control.task_owned() || device.is_some_and(|d| d.busy),
+            local_attached: self.local_attached,
         }
     }
     /// Execute a validated MCP request through the same admission, job queue, MJPEG pause,
@@ -1298,6 +1364,7 @@ impl Session {
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
+            "localAttached": self.local_attached,
             "platform": self.device.platform,
             "productName": self.product_name(),
             "state": summary.state,
@@ -1327,7 +1394,9 @@ impl Session {
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
+            "localAttached": self.local_attached,
             "platform": self.device.platform,
+            "productName": self.product_name(),
             "state": *self.state.lock().await,
             "ready": device["ready"],
             "daemon": device["daemon"],
@@ -1339,7 +1408,7 @@ impl Session {
             "mcpActivity": self.mcp_activity.snapshot().await
         })
     }
-    async fn hello(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
+    pub(crate) async fn hello(self: &Arc<Self>, frame: Frame, outbound: mpsc::Sender<Frame>) -> anyhow::Result<()> {
         anyhow::ensure!(frame.kind == relay::HELLO, "DeviceHello required first");
         let hello_json: Value = serde_json::from_slice(&frame.payload)?;
         let device = validate_device(&hello_json)?;
@@ -1438,6 +1507,32 @@ impl Session {
         });
         Ok(())
     }
+    /// Common session protocol for WebSockets and trusted in-process transports.
+    pub(crate) async fn receive_frame(
+        self: &Arc<Self>,
+        frame: Frame,
+        outbound: mpsc::Sender<Frame>,
+    ) -> anyhow::Result<()> {
+        match frame.kind {
+            relay::RESULT => {
+                self.controller
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("Result before DeviceHello"))?
+                    .handle_result(frame)
+                    .await
+            }
+            relay::EVENT => {
+                self.controller.get().ok_or_else(|| anyhow::anyhow!("Event before DeviceHello"))?.handle_event(&frame)
+            }
+            relay::SERVICE_CALL => self.service_call(frame, outbound),
+            relay::PING => outbound
+                .send(Frame::json(relay::PONG, frame.request_id, &Value::Null))
+                .await
+                .map_err(|_| anyhow::anyhow!("Relay closed")),
+            relay::PONG => Ok(()),
+            _ => Err(anyhow::anyhow!("Invalid relay message")),
+        }
+    }
     async fn websocket(self: Arc<Self>, socket: WebSocket) {
         let (sink, mut source) = socket.split();
         let (outbound, frames) = mpsc::channel::<Frame>(64);
@@ -1481,23 +1576,7 @@ impl Session {
                         hello = true;
                         self.hello(frame, outbound.clone()).await
                     }
-                    Ok(frame) => match frame.kind {
-                        relay::RESULT => match self.controller.get() {
-                            Some(c) => c.handle_result(frame).await,
-                            None => Err(anyhow::anyhow!("Result before DeviceHello")),
-                        },
-                        relay::EVENT => match self.controller.get() {
-                            Some(c) => c.handle_event(&frame),
-                            None => Err(anyhow::anyhow!("Event before DeviceHello")),
-                        },
-                        relay::SERVICE_CALL => self.service_call(frame, outbound.clone()),
-                        relay::PING => outbound
-                            .send(Frame::json(relay::PONG, frame.request_id, &Value::Null))
-                            .await
-                            .map_err(|_| anyhow::anyhow!("Relay closed")),
-                        relay::PONG => Ok(()),
-                        _ => Err(anyhow::anyhow!("Invalid relay message")),
-                    },
+                    Ok(frame) => self.receive_frame(frame, outbound.clone()).await,
                     Err(e) => Err(e.into()),
                 },
                 Some(Ok(Message::Pong(_))) => {
@@ -1606,6 +1685,23 @@ fn session_role_allowed(role: Role, method: &Method, route: &[&str]) -> bool {
         _ => return false,
     };
     role_allows(role, required)
+}
+
+// Explicit grants for trusted in-process attachments only. A relay/WebSocket connection
+// alone never makes a session local. Deletion and signing remain capability-only.
+fn local_session_role(method: &Method, route: &[&str]) -> Option<Role> {
+    match (method, route) {
+        (&Method::GET, [] | ["screen" | "screen.jpg" | "frame.jpg" | "preview" | "diagnostics"]) => Some(Role::View),
+        (&Method::GET | &Method::POST | &Method::DELETE, ["mcp"]) => Some(Role::Operate),
+        (
+            &Method::POST,
+            ["command" | "tasks" | "messages" | "attachments" | "diagnostics" | "client-log"]
+            | ["tasks", _, "stop" | "instruction"],
+        ) => Some(Role::Operate),
+        (&Method::DELETE, ["attachments", _]) => Some(Role::Operate),
+        (&Method::POST, ["tasks", _, "confirm"] | ["takeover", _, "resume" | "reconcile"]) => Some(Role::Owner),
+        _ => None,
+    }
 }
 
 fn require_role(who: Option<&ictl_auth::Who>, required: Role) -> Result<()> {
@@ -1746,7 +1842,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         return Ok(response.map(Body::from));
     }
-    if let Some(response) = crate::static_files::serve(&g.config.web_dist, &method, &path).await {
+    if let Some(response) = crate::static_files::serve_mounted(&g.config.web_dist, &method, &path, &g.base_path).await {
         return Ok(response);
     }
     let token = request
@@ -1802,6 +1898,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     if method == Method::POST && path == "/api/sessions" {
         require_role(who, Role::Owner)?;
         let host = request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1").to_owned();
+        let scheme = request.extensions().get::<http::uri::Scheme>().map_or("http", |s| s.as_str()).to_owned();
         let input = body(request).await?;
         let device = validate_device(&input["device"]).map_err(|_| ApiError::new(400, "Invalid device identity"))?;
         let base = g
@@ -1809,11 +1906,15 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             .public_url
             .clone()
             .map(Ok)
-            .unwrap_or_else(|| reqwest::Url::parse(&format!("http://{host}")))
+            .unwrap_or_else(|| reqwest::Url::parse(&format!("{scheme}://{host}")))
             .map_err(|_| ApiError::new(400, "Invalid host"))?;
         let mut relay = base
-            .join(if device.platform == Platform::Ios { "/ios/device/ws" } else { "/device/ws" })
-            .map_err(|_| ApiError::new(400, "Invalid host"))?;
+            .join(&format!(
+                "{}{}",
+                g.base_path,
+                if device.platform == Platform::Ios { "/ios/device/ws" } else { "/device/ws" }
+            ))
+            .map_err(|_| ApiError::new(400, "Invalid relay URL"))?;
         relay
             .set_scheme(if base.scheme() == "https" { "wss" } else { "ws" })
             .map_err(|_| ApiError::new(400, "Invalid host"))?;
@@ -1861,7 +1962,15 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
     }
     // Global credentials retain only the legacy frame/task/approval overrides.
     // All other session routes require their existing scoped capability.
-    let global_access = who.is_some_and(|w| session_role_allowed(w.role, &method, route));
+    let local_role = s.local_attached.then(|| local_session_role(&method, route)).flatten();
+    let local_access = match (who, local_role) {
+        (Some(who), Some(required)) => {
+            require_role(Some(who), required)?;
+            true
+        }
+        _ => false,
+    };
+    let global_access = local_access || who.is_some_and(|w| session_role_allowed(w.role, &method, route));
     let approval_route =
         matches!((&method, route), (&Method::POST, ["takeover", _, "resume" | "reconcile"] | ["tasks", _, "confirm"]));
     let command_route = matches!((&method, route), (&Method::POST, ["command"]));
@@ -1925,7 +2034,18 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             s.attachments.delete(attachment).await?;
             Ok(reply(200, json!({"deleted":true})))
         }
-        (Method::GET, []) => Ok(reply(200, s.snapshot().await)),
+        (Method::GET, []) => {
+            let mut snapshot = s.snapshot().await;
+            if local_access && let Some(who) = who {
+                snapshot["canOperate"] = json!(role_allows(who.role, Role::Operate));
+                snapshot["canApprove"] = json!(who.role == Role::Owner);
+            }
+            Ok(reply(200, snapshot))
+        }
+        (Method::GET, ["diagnostics"]) if s.local_attached => {
+            let snapshot = s.snapshot().await;
+            Ok(reply(200, json!({"health":snapshot["health"], "device":snapshot["device"], "ready":snapshot["ready"]})))
+        }
         #[cfg(not(feature = "ios-signing"))]
         (Method::GET, ["wda.ipa"]) if s.device.platform == Platform::Ios => {
             Err(ApiError::unavailable(ictl_l10n::ios_signing_unavailable()))
@@ -2016,7 +2136,11 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
         }
         (Method::POST, ["tasks"]) | (Method::POST, ["messages"]) => {
             let base = g.config.public_url.as_ref().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| {
-                format!("http://{}", request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1"))
+                let scheme = request.extensions().get::<http::uri::Scheme>().map_or("http", |s| s.as_str());
+                format!(
+                    "{scheme}://{}",
+                    request.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("127.0.0.1")
+                )
             });
             let input = body(request).await?;
             if input
@@ -2028,6 +2152,10 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             {
                 return Err(ApiError::new(400, "Invalid task request"));
             }
+            if local_access {
+                require_auto_confirm_authority(who, &input)?;
+            }
+            let base = format!("{base}{}", g.base_path);
             let images = s.attachments.references(input.get("attachments"), &base, &s.id).await?;
             if route == ["messages"] && s.tasks.active().await {
                 let task = s.tasks.snapshot().await;
@@ -3005,3 +3133,107 @@ mod p2_log_tests {
         assert!(log.contains("code="));
     }
 }
+
+#[cfg(test)]
+mod embedded_tests {
+    use super::*;
+    use crate::{Embedded, EmbeddedConfig};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn attached_backend_answers_router_commands_and_detaches() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Arc::new(Auth::fixed(
+            vec![Entry { name: "host".into(), token: "host-token".into(), role: Role::Owner, created: 0 }],
+            8200,
+        ));
+        let embedded = Embedded::start(EmbeddedConfig {
+            gateway: Config {
+                token: String::new(),
+                tokens_file: None,
+                cookie_secure: false,
+                port: 8200,
+                origins: HashSet::from(["http://localhost:8200".into()]),
+                public_url: None,
+                runtime: dir.path().join("runtime"),
+                web_dist: dir.path().join("dist"),
+                ddi_url: None,
+                apple: Default::default(),
+            },
+            model: Model::new(&HashMap::new()).unwrap(),
+            auth,
+            base_path: "/console".into(),
+        })
+        .await
+        .unwrap();
+        // Transport metadata comes from the host, preserving HTTPS without trusting proxy headers.
+        let response = embedded
+            .router()
+            .oneshot(
+                Request::post("/api/sessions")
+                    .extension(http::uri::Scheme::HTTPS)
+                    .header("host", "localhost:8200")
+                    .header("authorization", "Bearer host-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"device":{"platform":"android","serialNumber":"relay","vendorId":1,"productId":1}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let registered: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        assert!(registered["relayUrl"].as_str().unwrap().starts_with("wss://localhost:8200/console/device/ws?"));
+        let identity = json!({"platform":"android", "serialNumber":"android:local", "vendorId":1, "productId":1});
+        let mut attachment = embedded.attach(identity.clone()).await.unwrap();
+        let sid = attachment.session_id().to_owned();
+        let token = attachment.session.token.clone();
+        attachment.to_gateway.send(Frame::json(relay::HELLO, 0, &identity).encode().unwrap()).await.unwrap();
+        let ready = Frame::decode(&attachment.from_gateway.recv().await.unwrap()).unwrap();
+        assert_eq!(ready.kind, relay::EVENT);
+        let router = embedded.router();
+        let command = async {
+            let response = router.oneshot(Request::post(format!("/api/sessions/{sid}/command"))
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"deviceId":"android:local","requestId":"local-button","tool":"phone_press_button","args":{"button":"home"}}).to_string())).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+            assert!(body.to_string().contains("in-memory-result"), "{body}");
+        };
+        let backend = async {
+            let request = Frame::decode(&attachment.from_gateway.recv().await.unwrap()).unwrap();
+            assert_eq!(request.kind, relay::REQUEST);
+            assert_eq!(request.value().unwrap()["request"]["op"], "press_button");
+            let result = Frame::json(
+                relay::RESULT,
+                request.request_id,
+                &json!({"deviceId":"android:local", "result":{"kind":"text","text":"in-memory-result"}}),
+            );
+            attachment.to_gateway.send(result.encode().unwrap()).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(command, backend);
+        })
+        .await
+        .unwrap();
+        attachment.detach().await;
+        // Namespace ownership is released synchronously by explicit detach.
+        let again = embedded.attach(identity).await.unwrap();
+        assert_ne!(again.session_id(), sid);
+        again.detach().await;
+        embedded.close().await;
+        assert!(
+            embedded
+                .attach(json!({"platform":"android", "serialNumber":"android:local", "vendorId":1, "productId":1}))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "embedded_access_tests.rs"]
+mod embedded_access_tests;

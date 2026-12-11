@@ -1,3 +1,4 @@
+import { apiUrl } from "../mount.mjs";
 // HarmonyOS NEXT in the page: WebUSB HDC, authentication and every device command run in Rust/WASM
 // (`HarmonyDevice`, crates/ictl-web/src/harmony + crates/ictl-hdc). The gateway only sends
 // ictl_protocol requests (frame 14) and receives responses (frame 15), exactly as for Android.
@@ -75,7 +76,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
       startLive: (canvas, onSize, onEnd, onStats) => live.startLive(canvas, onSize, onEnd, onStats),
       stopLive: () => live.stopLive(),
     };
-    const url = new URL("/device/ws", registryApiUrl);
+    const url = apiUrl("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL.
     const socket = new WebSocket(url, ["ictl.relay", `ictl.token.${token}`]);

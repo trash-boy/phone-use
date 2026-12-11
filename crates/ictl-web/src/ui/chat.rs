@@ -101,8 +101,8 @@ fn Confirmation(c: Console) -> impl IntoView {
                     <code>{move || tool_label(&confirmation.with(|c| string(c, "tool")))}</code>
                     <pre>{move || confirmation.with(|c| serde_json::to_string_pretty(&c["args"]).unwrap_or_default())}</pre>
                     <div class="button-row">
-                        <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() on:click=move |_| c.confirm(false)>"拒绝并停止"</button>
-                        <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() on:click=move |_| c.confirm(true)>"确认这一步"</button>
+                        <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(false)>"拒绝并停止"</button>
+                        <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(true)>"确认这一步"</button>
                     </div>
                 </div>
             </article>

@@ -25,3 +25,6 @@ pub mod tasks;
 mod heartbeat;
 
 mod transport_diagnostics;
+
+pub mod embedded;
+pub use embedded::{Embedded, EmbeddedConfig};

@@ -38,6 +38,8 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         tls: None,
         mcp: None,
         auth: None,
+        #[cfg(feature = "console")]
+        console: None,
         events: events::StateHub::default(),
     }
 }
@@ -174,7 +176,7 @@ async fn each_head_on_a_kept_connection_is_checked_as_it_came() {
 async fn mcp_ends_when_its_token_goes() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
-    ctx.auth = Some(auth::Auth::load(temp.path(), 8202).unwrap());
+    ctx.auth = Some(Arc::new(auth::Auth::load(temp.path(), 8202).unwrap()));
     ctx.mcp = Some(ictl_mcp::http_service(temp.path().join("none.sock")));
     let ctx = Arc::new(ctx);
     let token = auth::get(temp.path(), "owner").unwrap().token;
@@ -244,7 +246,7 @@ async fn mcp_over_http_takes_a_chunked_body() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     ctx.mcp = Some(ictl_mcp::http_service(temp.path().join("none.sock")));
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
     let (a, b) = init.split_at(40);
@@ -296,7 +298,7 @@ async fn only_a_logged_in_request_keeps_its_connection() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     let get = |extra: &str| {
         format!("GET /api/agent/backends HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nConnection: keep-alive\r\n{extra}\r\n")
     };
@@ -357,10 +359,10 @@ async fn every_request_needs_the_login() {
         token: c.to_string().repeat(64),
         created: 0,
     };
-    ctx.auth = Some(auth::Auth::fixed(
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(
         vec![entry("owner", auth::Role::Operate, 't'), entry("tv", auth::Role::View, 'v')],
         8202,
-    ));
+    )));
     let get = |path: &str, extra: &str| format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n{extra}\r\n");
     let status = |r: &str| r.split(' ').nth(1).unwrap_or_default().to_owned();
 
@@ -472,7 +474,7 @@ async fn an_agent_works_for_its_task_by_its_token_alone() {
     });
     let mut ctx = test_ctx(temp.path(), &socket);
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "o".repeat(64), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     ctx.mcp = Some(ictl_mcp::http_service(socket.clone()));
     let status = |r: &str| r.split(' ').nth(1).unwrap_or_default().to_owned();
     let post = |path: &str, token: &str, body: &str| {
@@ -526,7 +528,7 @@ async fn a_stdio_client_reaches_mcp_over_http_through_the_bridge() {
     let mut ctx = test_ctx(temp.path(), &socket);
     let login = "o".repeat(64);
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: login.clone(), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     ctx.mcp = Some(ictl_mcp::http_service(socket.clone()));
     let ctx = Arc::new(ctx);
     let ctx = Arc::new(ctx);
@@ -744,7 +746,7 @@ async fn the_place_is_kept_until_the_login_passes() {
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let token = "t".repeat(64);
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: token.clone(), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     let ctx = Arc::new(ctx);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let arriving = Arriving::default();
@@ -785,7 +787,7 @@ async fn a_body_is_not_waited_for_before_the_login() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     let entry = auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: "t".repeat(64), created: 0 };
-    ctx.auth = Some(auth::Auth::fixed(vec![entry], 8202));
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(vec![entry], 8202)));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ctx = Arc::new(ctx);
@@ -1466,10 +1468,10 @@ async fn login_form_referrer_policy_and_null_origin_checks() {
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let token = "t".repeat(64);
-    ctx.auth = Some(auth::Auth::fixed(
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(
         vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: token.clone(), created: 0 }],
         8202,
-    ));
+    )));
     let ctx = Arc::new(ctx);
     let status = |r: &str| r.split(' ').nth(1).unwrap_or_default().to_owned();
     let head_lines = |r: &str| -> Vec<String> {
@@ -1520,10 +1522,10 @@ async fn state_events_stream_lifecycle_and_permissions() {
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
     let view_tok = "v".repeat(64);
-    ctx.auth = Some(auth::Auth::fixed(
+    ctx.auth = Some(Arc::new(auth::Auth::fixed(
         vec![auth::Entry { name: "viewer".into(), role: auth::Role::View, token: view_tok.clone(), created: 0 }],
         8202,
-    ));
+    )));
     let ctx = Arc::new(ctx);
     assert!(!ctx.events.is_running(), "sampler stays idle before any subscriber");
 
@@ -1623,4 +1625,65 @@ fn p0b_maintenance_routes_resolve_http_caller_identity() {
         assert!(routes::caller_needed(path), "{path}");
     }
     assert!(!routes::caller_needed("/api/tap"));
+}
+
+#[cfg(feature = "console")]
+#[tokio::test]
+async fn embedded_console_shares_viewer_cookies_and_preserves_routes() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
+    ctx.port = 8202;
+    ctx.page = "old viewer page".into();
+    let entries: Vec<_> =
+        [("owner", auth::Role::Owner), ("operator", auth::Role::Operate), ("watcher", auth::Role::View)]
+            .into_iter()
+            .map(|(name, role)| auth::Entry { name: name.into(), token: format!("{name}-token"), role, created: 0 })
+            .collect();
+    let shared = Arc::new(auth::Auth::fixed(entries.clone(), ctx.port));
+    let gateway =
+        console::start(&shared, &ctx.access, ctx.port, false, temp.path(), Some(&temp.path().join("missing")))
+            .await
+            .unwrap();
+    ctx.auth = Some(shared.clone());
+    ctx.console = Some(gateway.clone());
+    let ctx = Arc::new(ctx);
+    let request = |method: &str, path: &str, cookie: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost:8202\r\nOrigin: http://localhost:8202\r\nCookie: {cookie}\r\nContent-Length: 0\r\n\r\n"
+        )
+    };
+    for entry in &entries {
+        let cookie = shared.set_cookie(&entry.name, false).split(';').next().unwrap().to_owned();
+        let response = exchange(&ctx, request("GET", "/console/api/fleet", &cookie)).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("devices"), "{response}");
+        let response = exchange(&ctx, request("POST", "/console/mcp", &cookie)).await;
+        if entry.role == auth::Role::View {
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        } else {
+            // An empty MCP body may fail protocol validation, but has passed authentication.
+            assert!(!response.starts_with("HTTP/1.1 401") && !response.starts_with("HTTP/1.1 403"), "{response}");
+        }
+        let response = exchange(&ctx, request("GET", "/", &cookie)).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("old viewer page"), "{response}");
+        let response = exchange(&ctx, request("GET", "/api/agent/backends", &cookie)).await;
+        assert!(response.starts_with("HTTP/1.1 200") && response.contains("backends"), "{response}");
+        let response = exchange(&ctx, request("GET", "/console/", &cookie)).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200") && response.contains("npm ci &amp;&amp; npm run build"),
+            "{response}"
+        );
+        // Cookies require the viewer's origin for writes even with a valid role.
+        let response = exchange(
+            &ctx,
+            request("POST", "/console/api/fleet/tasks", &cookie)
+                .replace("http://localhost:8202", "http://evil.example"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+    }
+    let response = exchange(&ctx, request("GET", "/console/api/fleet", "")).await;
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    let response = exchange(&ctx, request("GET", "/console/", "")).await;
+    assert!(response.starts_with("HTTP/1.1 401") && response.contains("/login"), "{response}");
+    gateway.close().await;
 }

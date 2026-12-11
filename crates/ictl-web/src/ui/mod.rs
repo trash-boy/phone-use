@@ -64,12 +64,21 @@ fn watch_principal(token: RwSignal<String>, c: Option<Console>) {
         }
         let pending = set_principal(&current);
         spawn_local(async move {
-            if resolved(pending.into()).await.is_ok_and(|v| truth(&v))
-                && token.get_untracked() == current
+            let restored = resolved(pending.into()).await.is_ok_and(|v| truth(&v));
+            if token.get_untracked() == current
                 && let Some(c) = c
             {
-                c.device.recovery_review.set(true);
-                c.device.recovery_visible.set(true);
+                if restored {
+                    c.device.recovery_review.set(true);
+                    c.device.recovery_visible.set(true);
+                }
+                let path = text(&get(&global(), "location"), "pathname");
+                if crate::mount::embedded()
+                    && let Some(id) = path.strip_prefix("/console/session/")
+                    && let Err(e) = resolved(c.device.client().open_session(id.to_owned(), None).into()).await
+                {
+                    c.toast(message(&e), true);
+                }
             }
         });
     });
@@ -105,8 +114,14 @@ pub fn mount(options: JsValue) -> Result<(), JsValue> {
         .dyn_into::<web_sys::HtmlElement>()?;
     // `/console`: the fleet console (every phone, the controller token); anything else: the device workbench
     start_continuity();
-    let path = text(&get(&global(), "location"), "pathname");
-    if path == "/console" || path.starts_with("/console/") {
+    set(&global(), "__PHONE_USE_STATIC_BASE__", &get(&options, "staticBase"));
+    let pathname = text(&get(&global(), "location"), "pathname");
+    let page_base = crate::mount::page_base();
+    let path = pathname.strip_prefix(&page_base).unwrap_or(&pathname);
+    let embedded = crate::mount::embedded();
+    let fleet =
+        if embedded { path.is_empty() || path == "/" } else { path == "/console" || path.starts_with("/console/") };
+    if fleet {
         leptos::mount::mount_to(root, move || view! { <fleet::FleetApp /> }).forget();
     } else {
         leptos::mount::mount_to(root, move || view! { <App options=options.clone() /> }).forget();
@@ -168,7 +183,7 @@ fn Workspace(c: Console) -> impl IntoView {
                     <span class="status-text">{move || d.state.with(|s| s.label())}</span>
                 </span>
                 <div class="topbar-actions">
-                    <a class="button ghost" href="/console" aria-label="总控台">
+                    <a class="button ghost" href=move || crate::mount::page_url(if crate::mount::embedded() { "/" } else { "/console" }) aria-label="总控台">
                         <Icon name="grid" />
                         <span class="hide-narrow">"总控台"</span>
                     </a>

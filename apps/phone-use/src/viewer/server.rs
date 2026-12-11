@@ -117,7 +117,8 @@ pub(super) async fn serve_conn(
         .max_buf_size(crate::MAX_HEAD.max(8192))
         // the same names as before (clients and tests read `Connection: close`)
         .title_case_headers(true)
-        .serve_connection(hyper_util::rt::TokioIo::new(io), service);
+        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+        .with_upgrades();
     tokio::pin!(served);
     // the first head in [`crate::HEAD_TIMEOUT`] (as the TLS handshake): a connection that sends nothing, or a byte now
     // and then, doesn't keep its place
@@ -167,7 +168,7 @@ async fn checked(
         return closing(reply(403, "text/plain", "forbidden"));
     }
     // a chunked body is taken for `/mcp` only; elsewhere it would be taken for an empty one
-    if head.chunked && head.path != "/mcp" {
+    if head.chunked && head.path != "/mcp" && !head.path.starts_with("/console/") {
         return closing(reply(411, "text/plain", "length required"));
     }
     // HTTPS is on: from the network only HTTPS (plain HTTP stays for this machine)
@@ -178,6 +179,17 @@ async fn checked(
             Some(to) => reply_with(307, "text/plain", "", &[("Location", &to)]),
             None => reply(400, "text/plain", "bad request"),
         });
+    }
+    #[cfg(feature = "console")]
+    if (head.path == "/console" || head.path.starts_with("/console/"))
+        && let Some(console) = &ctx.console
+    {
+        drop(conn.early.lock().unwrap_or_else(|p| p.into_inner()).take());
+        let mut parts = parts;
+        // Trusted transport metadata for generated relay/media URLs; never use Forwarded headers.
+        parts.extensions.insert(if conn.tls { http::uri::Scheme::HTTPS } else { http::uri::Scheme::HTTP });
+        let response = super::console::serve(console, ctx.auth.as_deref(), parts, axum::body::Body::new(body)).await;
+        return if response.status() == http::StatusCode::SWITCHING_PROTOCOLS { response } else { closing(response) };
     }
     let mut body = Some(body);
     let pass = match login_gate(&ctx, &conn, &raw, &head, &mut body).await {

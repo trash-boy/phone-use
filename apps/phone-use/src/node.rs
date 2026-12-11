@@ -302,5 +302,47 @@ async fn follow(
     tokio::join!(observe, serve);
 }
 
+/// Keep the viewer's one local relay attached to the device selected by the daemon.
+#[cfg(feature = "console")]
+pub(crate) async fn follow_embedded(socket: &Path, gateway: &ictl_gateway::Embedded) {
+    let mut current = Selection::Empty;
+    loop {
+        let selection = selected(socket).await.unwrap_or(Selection::Empty);
+        if let Selection::Device(device) = &selection {
+            let mut backend =
+                DaemonBackend { socket: socket.to_owned(), device: device.clone(), allow_dev_tools: false };
+            match gateway.attach(backend.identity()).await {
+                Ok(mut attachment) => {
+                    let device_id = attachment.device_id().to_owned();
+                    let stop = async {
+                        loop {
+                            tokio::time::sleep(POLL).await;
+                            if selected(socket).await.unwrap_or(Selection::Empty) != selection {
+                                break;
+                            }
+                        }
+                    };
+                    let _ = phone_use_node::serve_in_process(
+                        &mut backend,
+                        &device_id,
+                        attachment.to_gateway.clone(),
+                        &mut attachment.from_gateway,
+                        stop,
+                    )
+                    .await;
+                    attachment.detach().await;
+                }
+                Err(_) => {
+                    if current != selection {
+                        eprintln!("phone-use viewer: local console attachment unavailable; retrying");
+                    }
+                }
+            }
+        }
+        current = selection;
+        tokio::time::sleep(POLL).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;

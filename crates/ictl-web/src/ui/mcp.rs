@@ -194,6 +194,10 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
             <p class="muted">
                 "在 Claude Code、Codex 等支持 MCP 的工具中运行下面的命令，即可让它们远程操作此页面连接的手机。命令中的令牌已隐藏，复制时会带上完整令牌。"
             </p>
+            <Show when=move || crate::mount::embedded()>
+                <p class="hint">"当前页面使用 HttpOnly 登录 Cookie。外部 MCP 客户端请用 phone-use viewer token 获取登录令牌；全局端点："{move || api_endpoint(c)}</p>
+            </Show>
+            <Show when=move || !crate::mount::embedded()>
             <CommandBlock
                 c
                 title="全局入口（推荐）"
@@ -201,6 +205,7 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
                 display=Signal::derive(move || Some(c.global_mcp_command(false)))
                 copy=Callback::new(move |_| Some(c.global_mcp_command(true)))
             />
+            </Show>
             <CommandBlock
                 c
                 title="仅当前设备"
@@ -210,4 +215,8 @@ pub(super) fn ConnectAiDialog(c: Console, node: NodeRef<leptos::html::Dialog>) -
             />
         </dialog>
     }
+}
+
+fn api_endpoint(c: Console) -> String {
+    crate::mount::api_url(&c.origin(), "/mcp")
 }

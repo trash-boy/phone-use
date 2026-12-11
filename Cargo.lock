@@ -2519,6 +2519,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tower",
  "uuid",
 ]
 
@@ -4045,6 +4046,7 @@ name = "phone-use"
 version = "0.5.0"
 dependencies = [
  "anyhow",
+ "axum",
  "bytes",
  "chrono",
  "clap",
@@ -4061,6 +4063,7 @@ dependencies = [
  "ictl-ax",
  "ictl-daemon",
  "ictl-device",
+ "ictl-gateway",
  "ictl-l10n",
  "ictl-mcp",
  "ictl-sign",
@@ -4083,6 +4086,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",

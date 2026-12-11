@@ -1,3 +1,4 @@
+import { apiUrl } from "../mount.mjs";
 // iPhone/iPad in the page (v2, docs/v2-browser-stack.md): WebUSB → usbmux → lockdown pairing → CoreDevice
 // tunnel → services, all in Rust/WASM (`IosDevice`/`IosSession`, crates/ictl-web/src/ios, crates/ictl-ios).
 // The gateway only sends ictl_protocol requests (frame 14) and receives responses (frame 15), as for Android
@@ -169,7 +170,7 @@ async function signedRunner(relay, { registryApiUrl, token, force = false }) {
     teamId: signed.bundleId.split(".").pop(),
     expiresMs: Date.parse(signed.expiresAt),
     async bytes() {
-      const response = await fetch(new URL(signed.url, registryApiUrl), { headers: { Authorization: `Bearer ${token}` } });
+      const response = await fetch(apiUrl(signed.url, registryApiUrl), { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok) throw new Error(`下载 WebDriverAgent 失败：HTTP ${response.status}`);
       const bytes = new Uint8Array(await response.arrayBuffer());
       if (signed.sha256 && (await sha256(bytes)) !== signed.sha256) throw new Error("下载的 WebDriverAgent 校验失败");
@@ -245,7 +246,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     const major = Number.parseInt(String(info.productVersion || setup.productVersion || "0"), 10) || 0;
     log("Claimed usbmux interface", `${info.name || ""} iOS ${info.productVersion || ""}`.trim());
     if (major && major < 17) throw new Error(`这台设备是 iOS ${info.productVersion}，需要 iOS 17 及以上`);
-    const url = new URL("/device/ws", registryApiUrl);
+    const url = apiUrl("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL.
     const socket = new WebSocket(url, ["ictl.relay", `ictl.token.${token}`]);

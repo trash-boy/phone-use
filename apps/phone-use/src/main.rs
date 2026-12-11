@@ -202,6 +202,9 @@ enum Command {
         tls_key: Option<PathBuf>,
         #[arg(long, env = ictl_daemon::protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
         mcp: bool,
+        /// Gateway console assets (browser-control/dist).
+        #[arg(long, env = ictl_daemon::protocol::env::CONSOLE_DIR, value_name = "PATH")]
+        console_dir: Option<PathBuf>,
         #[command(subcommand)]
         action: Option<ViewerAction>,
     },
@@ -555,7 +558,7 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
         Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
-        Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, action } => {
+        Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, console_dir, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };
             match action {
                 Some(ViewerAction::Token { action, new }) => {
@@ -563,7 +566,10 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
                     // the tokens are every instance's
                     viewer_token(&ictl_daemon::Config::from_env(&cli.data_dir).root, &at, action, new)
                 }
-                None => viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp).await,
+                None => {
+                    viewer::run(&cli.socket, &cli.data_dir, port, lan, &lan_hosts, &tls, mcp, console_dir.as_deref())
+                        .await
+                }
             }
         }
         Command::Task { url, ca, action } => task::run(&cli.socket, url, ca, action).await,

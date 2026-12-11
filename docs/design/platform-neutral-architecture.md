@@ -326,6 +326,18 @@ Forwarded headers cannot disable Secure. See [gateway deployment settings](../..
 assets, and attaches the local daemon's device through the E2 `DaemonBackend` over an in-process relay (no network
 hop, no extra token). Old viewer routes keep working during the transition.
 
+F2 implementation: `Embedded::start(EmbeddedConfig)` returns a handle with `router`, `attach` and `close`;
+all library settings are explicit and OCR is not warmed. The viewer mounts `/console/` on its existing
+listener, shares its `Arc<ictl_auth::Auth>`, and follows the selected daemon device through E2's allowlisted
+backend and encoded in-memory relay frames. Default asset builds use relative URLs; the embedded fleet
+uses `/console/api/*` with the viewer cookie, while standalone token/API paths remain compatible.
+Attached local sessions publish `localAttached: true` and admit viewer roles: view for state/screens/
+preview/diagnostics, operate for session commands/tasks/messages/attachments/pinned MCP, owner for approvals.
+Other sessions retain scoped capabilities and the F1 override whitelist. The full workbench is available at
+`/console/session/:id` and browser-owned WebUSB connection at `/console/connect`; shared Rust/JS mount helpers
+cover API, media and relay paths while `/iphone/` static deployments keep origin-root APIs.
+See [viewer/console deployment and API notes](../viewer-console.md). F3 and F4 remain deferred.
+
 **F3 — port the viewer's unique features into the console**, one PR each as needed: live H.264/HEVC screen from the
 daemon (gateway route + console player), app list / element panel / alert, local agent tasks (the viewer's
 `/api/agent/*` task API, unchanged model), update check, LAN/TLS setup.
