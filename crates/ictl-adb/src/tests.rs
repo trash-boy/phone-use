@@ -883,7 +883,7 @@ fn m2b_replace_readback_is_reused_once_for_elements_and_invalidated_by_input() {
         ex.handle_json(c["request"].clone()).await;
         let reads = || ex.shell().ran.borrow().iter().filter(|s| s.starts_with("uiautomator")).count();
         assert_eq!(reads(), 3);
-        ex.handle(Request::Settle { max_ms: 400, automatic: true }).await;
+        ex.handle(Request::Settle { max_ms: 400, automatic: true, scope: None }).await;
         let r = ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
         assert!(matches!(r, Response::Text { .. }));
         assert_eq!(ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count(), 3);

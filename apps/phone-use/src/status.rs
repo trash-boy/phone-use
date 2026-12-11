@@ -13,6 +13,9 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     if let Some(d) = &s.device {
         println!("{}", ictl_l10n::trf!("手机      {}", "Phone     {}", ictl_daemon::core::device_label(d)));
     }
+    if let Some(hint) = s.control.as_ref().and_then(reconciliation_hint) {
+        println!("{hint}");
+    }
     let current = s.device.as_ref().map(|d| d.udid.as_str());
     let others: Vec<String> = s
         .devices
@@ -191,6 +194,17 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn reconciliation_hint(control: &serde_json::Value) -> Option<String> {
+    if control["phase"] != "NeedsReconciliation" {
+        return None;
+    }
+    let generation = control["generation"].as_u64()?;
+    Some(ictl_l10n::trf!(
+        "控制核对  generation {generation}；确认执行已停止、触点已释放后运行 phone-use reconcile --generation {generation} --executor-stopped --contact-released，再截图或读元素",
+        "Reconcile generation {generation}; confirm executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe"
+    ))
+}
+
 pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&str>) -> anyhow::Result<()> {
     use ictl_daemon::notify::{Event, Target, send};
     let cfg = ictl_daemon::Config::from_env(data_dir).notify;
@@ -244,4 +258,24 @@ pub(crate) async fn notify_test(socket: &Path, data_dir: &Path, only: Option<&st
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn status_reconciliation_hint_includes_the_actual_generation() {
+        for lang in [ictl_l10n::Lang::Zh, ictl_l10n::Lang::En] {
+            let hint = ictl_l10n::with_lang(lang, || {
+                reconciliation_hint(&serde_json::json!({"phase":"NeedsReconciliation", "generation":37}))
+            })
+            .unwrap();
+            assert!(
+                hint.contains("phone-use reconcile --generation 37 --executor-stopped --contact-released"),
+                "{hint}"
+            );
+        }
+        assert!(reconciliation_hint(&serde_json::json!({"phase":"Reobserving", "generation":38})).is_none());
+        assert!(reconciliation_hint(&serde_json::Value::Null).is_none());
+    }
 }

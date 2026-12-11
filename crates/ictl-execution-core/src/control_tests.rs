@@ -193,3 +193,32 @@ fn reconciliation_preserves_pending_human_handoff() {
     f.return_control().unwrap();
     assert!(f.observation().observed());
 }
+
+#[test]
+fn completed_scroll_readback_failure_keeps_control_but_unknown_release_blocks() {
+    use ictl_protocol::{FailureStage, Request, Response, ScrollCollect};
+    let req = Request::ScrollCollect(ScrollCollect {
+        down: true,
+        max_scrolls: 8,
+        limit: 150,
+        filter: String::new(),
+        until: String::new(),
+        x: None,
+    });
+    for unknown in [false, true] {
+        let fence = ControlFence::default();
+        let lease = fence.lease(Owner::Actor).unwrap();
+        let flight = fence.start(&lease).unwrap();
+        let response =
+            Response::error("post-scroll analysis failed").with_failure(Delivery::Sent, FailureStage::Readback);
+        let response = if unknown { release_unknown_response(response) } else { released_response(response) };
+        let (delivery, release) = response_facts(&req, &response);
+        assert_eq!(delivery, Delivery::Sent);
+        assert_eq!(release, if unknown { ContactRelease::Unknown } else { ContactRelease::Released });
+        flight.finish(delivery, release);
+        assert_eq!(
+            fence.snapshot().phase,
+            if unknown { ControlPhase::NeedsReconciliation } else { ControlPhase::ActorOwned }
+        );
+    }
+}

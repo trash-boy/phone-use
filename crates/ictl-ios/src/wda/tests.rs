@@ -630,7 +630,7 @@ async fn m3_pixel_settle_does_not_read_source_and_reuses_its_last_screenshot() {
     let mut e = ready(&w).await;
     w.on("GET", "/source", Reply::Hang);
     let start = ictl_rt::time::Instant::now();
-    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false, scope: None }).await;
     assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"], "stable");
     assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["scope"], "pixels");
     assert_eq!(text(&r), "The picture has stopped changing");
@@ -691,7 +691,7 @@ async fn m3_stopped_tree_is_reused_by_explicit_settle_without_extra_io() {
     run(&mut e, Request::Swipe { from: (65., 200.), to: (65., 60.), seconds: 0.3, hold: 0. }).await;
     let sources = w.count("GET", "/source");
     let captures = w.count("GET", "/screenshot");
-    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false, scope: None }).await;
     assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"], "stable");
     assert_eq!(w.count("GET", "/source"), sources);
     assert_eq!(w.count("GET", "/screenshot"), captures);
@@ -704,7 +704,7 @@ async fn m3_default_then_budget_is_400ms_while_explicit_settle_keeps_its_maximum
         let mut e = ready(&w).await;
         w.on("GET", "/screenshot", Reply::Hang);
         let start = ictl_rt::time::Instant::now();
-        let r = run(&mut e, Request::Settle { max_ms: 5000, automatic }).await;
+        let r = run(&mut e, Request::Settle { max_ms: 5000, automatic, scope: None }).await;
         assert_eq!(start.elapsed(), Duration::from_millis(if automatic { 0 } else { 5000 }));
         assert_eq!(
             serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"],
@@ -1180,7 +1180,8 @@ async fn p1b_automatic_settle_uses_mjpeg_or_immediately_reports_no_cheap_evidenc
             image::DynamicImage::ImageRgb8(img).write_to(&mut out, image::ImageFormat::Jpeg).unwrap();
             w.set_jpeg(Some(Ok(out.into_inner())));
         }
-        let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await).unwrap();
+        let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true, scope: None }).await)
+            .unwrap();
         assert_eq!(w.count("GET", "/screenshot"), 0, "automatic probe occupied WDA with PNG: {r}");
         assert_eq!(r["outcome"]["settle"]["status"], if cheap { "stable" } else { "unverified" }, "{r}");
         if !cheap {
@@ -1279,7 +1280,8 @@ async fn p1b_missing_mjpeg_source_stops_without_png_or_polling() {
     w.set_jpeg(Some(Err(std::io::ErrorKind::NotConnected)));
     let mut e = ready(&w).await;
     let at = ictl_rt::time::Instant::now();
-    let r = serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await).unwrap();
+    let r =
+        serde_json::to_value(run(&mut e, Request::Settle { max_ms: 400, automatic: true, scope: None }).await).unwrap();
     assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence", "{r}");
     assert_eq!(at.elapsed(), Duration::ZERO);
     assert_eq!(w.count("GET", "/screenshot"), 0);
@@ -1383,7 +1385,7 @@ async fn explicit_settle_prefers_one_mjpeg_connection_over_png() {
     let w = wda();
     w.set_jpeg(Some(Ok(base64::engine::general_purpose::STANDARD.decode(png(2, 2)).unwrap())));
     let mut e = ready(&w).await;
-    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false }).await;
+    let r = run(&mut e, Request::Settle { max_ms: 400, automatic: false, scope: None }).await;
     assert_eq!(serde_json::to_value(&r).unwrap()["outcome"]["settle"]["scope"], "pixels");
     assert_eq!(w.count("GET", "/screenshot"), 0);
     assert_eq!(w.jpeg_reads(), 1, "one MJPEG connection per settle, reading successive frames");
@@ -1499,7 +1501,7 @@ async fn mjpeg_settle_uses_one_stream_and_real_arrival_window() {
             WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
         assert!(e.prepare().await);
         let start = ictl_rt::Instant::now();
-        let r = run(&mut e, Request::Settle { max_ms, automatic }).await;
+        let r = run(&mut e, Request::Settle { max_ms, automatic, scope: None }).await;
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["outcome"]["settle"]["status"], expected, "{v}");
         assert_eq!(v["outcome"]["settle"]["scope"], "pixels", "{v}");
@@ -1528,7 +1530,11 @@ async fn mjpeg_settle_cancellation_closes_stream_without_reconnect() {
     let abort = crate::Abort::new();
     let signal = abort.clone();
     let (r, ()) = tokio::join!(
-        e.handle_with_abort(Request::Settle { max_ms: 400, automatic: true }, crate::Meta::default(), abort),
+        e.handle_with_abort(
+            Request::Settle { max_ms: 400, automatic: true, scope: None },
+            crate::Meta::default(),
+            abort
+        ),
         async move {
             tokio::time::sleep(Duration::from_millis(190)).await;
             signal.cancel();
@@ -1574,7 +1580,7 @@ async fn mjpeg_settle_rejects_pre_action_frames_and_repeated_collection_sequence
         let mut e =
             WdaExecutor::with_transport(transport.clone(), info(), None, Box::new(NativeCodec), WdaOptions::default());
         assert!(e.prepare().await);
-        let r = run(&mut e, Request::Settle { max_ms: 400, automatic: true }).await;
+        let r = run(&mut e, Request::Settle { max_ms: 400, automatic: true, scope: None }).await;
         let v = serde_json::to_value(r).unwrap();
         assert_eq!(v["outcome"]["settle"]["status"], "unverified", "{v}");
         if metadata == "old" {
@@ -1586,3 +1592,175 @@ async fn mjpeg_settle_rejects_pre_action_frames_and_repeated_collection_sequence
 }
 
 include!("regression_tests.rs");
+
+/// iPhone 13 / iOS 26.3.1 Settings includes anonymous structure and repeated toggle children.
+#[tokio::test(start_paused = true)]
+async fn settings_collection_survives_repeated_children_across_scroll() {
+    #[derive(Clone)]
+    struct SettingsPages(ScriptedWda);
+    impl Transport for SettingsPages {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Vec<u8>>,
+            timeout: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            if method == "GET" && path.contains("/source") {
+                let page = self.0.count("POST", "/actions").min(2);
+                let labels: &[&str] = match page {
+                    0 => &["飞行模式", "VPN", "通用", "显示与亮度"],
+                    1 => &["VPN", "通用", "显示与亮度", "辅助功能"],
+                    _ => &["显示与亮度", "辅助功能", "电池", "隐私与安全性"],
+                };
+                let mut rows = String::new();
+                for (i, label) in labels.iter().enumerate() {
+                    let y = 35 + i * 45;
+                    rows += &format!(r#"<Button label="{label}" x="10" y="{y}" width="119" height="30"/>"#);
+                    if matches!(*label, "飞行模式" | "VPN") {
+                        rows += &format!(r#"<Switch label="0" value="0" x="112" y="{y}" width="12" height="30"/>"#);
+                    }
+                    rows += &format!(r#"<Button label="chevron" x="125" y="{y}" width="4" height="30"/>"#);
+                    // Dozens of structural nodes, interspersed within and between content rows.
+                    for offset in 0..10 {
+                        rows += &format!(r#"<Other label="" x="5" y="{}" width="1" height="1"/>"#, y + offset);
+                    }
+                }
+                let source = format!(
+                    r#"<Application name="Settings" x="0" y="0" width="130" height="280"><Table x="0" y="20" width="130" height="250">{rows}</Table></Application>"#
+                );
+                return Ok((200, json!({"value":source}).to_string().into_bytes()));
+            }
+            self.0.send(method, path, body, timeout).await
+        }
+    }
+    for filter in ["", "Button"] {
+        let w = wda();
+        let mut e = WdaExecutor::with_transport(
+            SettingsPages(w.clone()),
+            info(),
+            None,
+            Box::new(NativeCodec),
+            WdaOptions::default(),
+        );
+        assert!(e.prepare().await);
+        let r = run(
+            &mut e,
+            Request::ScrollCollect(ictl_protocol::ScrollCollect {
+                down: true,
+                max_scrolls: 8,
+                limit: 150,
+                filter: filter.into(),
+                until: "隐私与安全性".into(),
+                x: None,
+            }),
+        )
+        .await;
+        let Response::Text { data: Some(Data::ScrollCollection { stop_reason, scrolls, rows, .. }), .. } = r else {
+            panic!("{r:?}")
+        };
+        assert_eq!(stop_reason, ictl_protocol::ScrollStop::Found);
+        assert_eq!(scrolls, 2);
+        assert!(!rows.iter().any(|r| r.kind == "Other" && r.label.is_empty()));
+        let content: Vec<_> =
+            rows.iter().filter(|r| r.label != "0" && r.label != "chevron").map(|r| r.label.as_str()).collect();
+        assert_eq!(content, ["飞行模式", "VPN", "通用", "显示与亮度", "辅助功能", "电池", "隐私与安全性"]);
+        // Legacy text-bearing Button chevrons remain, once per collected content row.
+        assert_eq!(rows.iter().filter(|r| r.label == "chevron").count(), 7);
+        if filter.is_empty() {
+            assert_eq!(rows.iter().filter(|r| r.kind == "Switch" && r.label == "0").count(), 2);
+            assert_eq!(rows.len(), 16);
+        } else {
+            assert!(rows.iter().all(|r| r.kind == "Button"));
+            assert_eq!(rows.len(), 14);
+        }
+        assert_eq!(w.count("POST", "/actions"), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn elements_settle_uses_tree_and_keeps_changing_tree_unverified() {
+    for changing in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        if changing {
+            for i in 0..10 {
+                w.once("GET", "/source", Reply::value(json!(xml(&[("Button", &format!("Page {i}"), 50)]))));
+            }
+        }
+        // No visual evidence is available: a stable tree must suffice even with a blinking caret.
+        w.on("GET", "/screenshot", Reply::Json(500, json!({"value":{"error":"no pixels"}})));
+        let r = run(
+            &mut e,
+            Request::Settle { max_ms: 1000, automatic: true, scope: Some(ictl_protocol::SettleScope::Tree) },
+        )
+        .await;
+        let value = serde_json::to_value(&r).unwrap();
+        assert_eq!(value["outcome"]["settle"]["scope"], "tree", "{r:?}");
+        assert_eq!(value["outcome"]["settle"]["status"], if changing { "unverified" } else { "stable" }, "{r:?}");
+        assert_eq!(w.count("GET", "/screenshot"), 0);
+        assert_eq!(w.jpeg_reads(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn screenshot_settle_tolerates_local_animation_but_rejects_transitions() {
+    for local in [false, true] {
+        let w = wda();
+        let mut e = ready(&w).await;
+        for i in 0..8 {
+            let img = image::RgbaImage::from_fn(130, 280, |x, y| {
+                let changed = i % 2 == 1 && (!local || (x < 3 && y < 30));
+                image::Rgba([if changed { 0 } else { 255 }; 4])
+            });
+            let mut out = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+            w.once(
+                "GET",
+                "/screenshot",
+                Reply::value(json!(base64::engine::general_purpose::STANDARD.encode(out.into_inner()))),
+            );
+        }
+        let r = run(
+            &mut e,
+            Request::Settle { max_ms: 800, automatic: false, scope: Some(ictl_protocol::SettleScope::Pixels) },
+        )
+        .await;
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["outcome"]["settle"]["status"],
+            if local { "stable" } else { "timed_out" },
+            "{r:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn elements_settle_allows_source_reads_longer_than_pixel_probe_budget() {
+    #[derive(Clone)]
+    struct SlowSource(ScriptedWda);
+    impl Transport for SlowSource {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Vec<u8>>,
+            timeout: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            if method == "GET" && path.ends_with("/source") {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            self.0.send(method, path, body, timeout).await
+        }
+    }
+    let w = wda();
+    let mut e =
+        WdaExecutor::with_transport(SlowSource(w.clone()), info(), None, Box::new(NativeCodec), WdaOptions::default());
+    assert!(e.prepare().await);
+    let r =
+        run(&mut e, Request::Settle { max_ms: 1500, automatic: true, scope: Some(ictl_protocol::SettleScope::Tree) })
+            .await;
+    let value = serde_json::to_value(&r).unwrap();
+    assert_eq!(value["outcome"]["settle"], json!({"status":"stable", "scope":"tree", "samples":2}), "{r:?}");
+    assert_eq!(w.count("GET", "/source"), 2);
+    assert_eq!(w.count("GET", "/screenshot"), 0);
+}

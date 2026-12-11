@@ -156,6 +156,9 @@ impl Daemon {
         let response = host.input.finish(response);
         let response = if host.core.release_unknown {
             ictl_execution_core::control::release_unknown_response(response)
+        } else if matches!(req, Request::ScrollCollect(_)) && host.input.delivery() == Delivery::Sent {
+            // search_input awaited the WDA atomic receipt / native Up before page analysis.
+            ictl_execution_core::control::released_response(response)
         } else {
             response
         };
@@ -312,14 +315,16 @@ impl Services<'_> {
             Request::WaitForDisappearance { text, timeout_ms, selector } => {
                 execution::wait(self, text, selector, Duration::from_millis(*timeout_ms), true).await
             }
-            Request::Settle { max_ms, automatic } => {
+            Request::Settle { max_ms, automatic, scope } => {
                 let note = self
                     .core
                     .stopped
                     .as_ref()
                     .map(|(_, tree, _)| ictl_look::observe::alert_note(tree))
                     .unwrap_or_default();
-                let result = if *automatic {
+                let result = if *scope == Some(ictl_protocol::SettleScope::Tree) {
+                    execution::settle_elements(self, Duration::from_millis(*max_ms), *automatic).await
+                } else if *automatic {
                     execution::settle_automatic(self, Duration::from_millis(*max_ms)).await
                 } else {
                     execution::settle(self, Duration::from_millis(*max_ms)).await

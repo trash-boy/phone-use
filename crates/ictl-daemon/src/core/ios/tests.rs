@@ -292,7 +292,7 @@ async fn m4_scope_change_during_scroll_refuses_target_tap() {
 
 #[test]
 fn m4_routes_core_owned_requests() {
-    assert!(selected(&Request::Settle { max_ms: 400, automatic: true }));
+    assert!(selected(&Request::Settle { max_ms: 400, automatic: true, scope: None }));
     let text = Request::TypeText { text: "x".into(), submit: false };
     assert!(selected(&text));
     assert!(selected(&Request::ReplaceText { text: "x".into(), submit: false }));
@@ -308,7 +308,7 @@ async fn m4_settle_has_browser_evidence_and_zero_extra_sources() {
         let mut g = d.inner.lock().await;
         let w = scripted();
         connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-        let req = Request::Settle { max_ms: 400, automatic };
+        let req = Request::Settle { max_ms: 400, automatic, scope: None };
         let locks = w.count("GET", "/wda/locked");
         let before = w.count("GET", "/source");
         let response = ictl_l10n::scope(
@@ -394,12 +394,21 @@ async fn m4_unknown_release_blocks_text_and_touch_too() {
     assert_eq!(w.count("POST", "/session"), sessions, "Unknown must not recreate a session to restore settings");
     let before = w.requests().len();
     drop(g);
-    for req in [
+    for (index, req) in [
         Request::TypeText { text: "Never sent".into(), submit: false },
         Request::Touch { phase: ictl_protocol::TouchPhase::Down, x: 10., y: 10. },
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let response = d.handle(req.clone(), Instant::now(), Default::default()).await;
-        assert_eq!(response.delivery(&req), Delivery::Unknown, "{response:?}");
+        // This fixture bypassed dispatch for the original unknown gesture. The first
+        // request publishes that quarantine; the next is refused by the control fence.
+        assert_eq!(
+            response.delivery(&req),
+            if index == 0 { Delivery::Unknown } else { Delivery::NotSent },
+            "{response:?}"
+        );
     }
     assert_eq!(w.requests().len(), before, "quarantine also applies to requests outside the M4 slice");
     drop(d);
@@ -647,7 +656,7 @@ async fn m4_settle_reuses_last_png_for_then_screenshot() {
     let mut g = d.inner.lock().await;
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
-    let req = Request::Settle { max_ms: 400, automatic: false };
+    let req = Request::Settle { max_ms: 400, automatic: false, scope: None };
     d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert_eq!(w.count("GET", "/screenshot"), 2);
     assert!(matches!(d.screenshot(&mut g, None).await, Ok(Response::Image { .. })));
@@ -668,7 +677,7 @@ async fn m4_bounded_remote_settle_never_requests_full_resolution_or_fallback() {
     let w = scripted();
     connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
     let before = w.count("GET", "/source");
-    let req = Request::Settle { max_ms: 400, automatic: true };
+    let req = Request::Settle { max_ms: 400, automatic: true, scope: None };
     let response =
         d.dispatch_ios_core(&mut g, &req, &crate::tasks::Admission::Free, Default::default(), &mut |_| true).await;
     assert!(
@@ -1220,7 +1229,7 @@ async fn p1b_settle_reuses_swipe_tree_and_retains_alert_note() {
     let r = d
         .dispatch_ios_core(
             &mut g,
-            &Request::Settle { max_ms: 400, automatic: true },
+            &Request::Settle { max_ms: 400, automatic: true, scope: None },
             &crate::tasks::Admission::Free,
             Default::default(),
             &mut |_| true,
@@ -1245,7 +1254,7 @@ async fn p1b_daemon_automatic_settle_never_uses_full_png() {
     let r = d
         .dispatch_ios_core(
             &mut g,
-            &Request::Settle { max_ms: 400, automatic: true },
+            &Request::Settle { max_ms: 400, automatic: true, scope: None },
             &crate::tasks::Admission::Free,
             Default::default(),
             &mut |_| true,
@@ -1428,6 +1437,76 @@ async fn core_daemon_wda_multiline_is_sent_once_and_unverified_newline_is_not_re
         assert_eq!(w.count("GET", "/element/F/attribute/value"), 2);
         drop(g);
         drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn scroll_analysis_failure_preserves_sent_and_released_fence() {
+    use ictl_execution_core::control::ControlPhase;
+    let (d, dir) = test_daemon("scroll-readback-released");
+    let w = scripted();
+    let mut g = d.inner.lock().await;
+    connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+    w.once("GET", "/source", Reply::value(json!(xml(&[("Button", "VPN", 50)]))));
+    w.on("GET", "/source", Reply::Json(500, json!({"value":{"error":"unknown error","message":"readback failed"}})));
+    drop(g);
+    let req = Request::ScrollCollect(ictl_protocol::ScrollCollect {
+        down: true,
+        max_scrolls: 1,
+        limit: 150,
+        filter: String::new(),
+        until: "隐私与安全性".into(),
+        x: None,
+    });
+    let r = d.handle(req.clone(), Instant::now(), Default::default()).await;
+    assert!(matches!(r, Response::Error { .. }), "{r:?}");
+    assert_eq!(r.delivery(&req), Delivery::Sent, "{r:?}");
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::ActorOwned, "{r:?}");
+    assert!(!d.tasks.fence.contact_held());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fence_messages_distinguish_observation_from_reconciliation_generation() {
+    use ictl_execution_core::control::{ContactRelease, Owner};
+    for reconcile in [false, true] {
+        let (d, dir) = test_daemon("fence-phase-message");
+        let w = scripted();
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), true).await;
+        drop(g);
+        if reconcile {
+            // Advance generation so the test catches hard-coded or omitted generation values.
+            d.tasks.fence.revoke();
+            d.tasks.fence.observation().observed();
+            let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
+            d.tasks.fence.start(&lease).unwrap().finish(Delivery::Unknown, ContactRelease::Unknown);
+        } else {
+            d.tasks.fence.backend_lost();
+        }
+        let req = Request::Tap { x: 20., y: 50., count: 1 };
+        let r = ictl_l10n::scope(ictl_l10n::Lang::Zh, d.handle(req.clone(), Instant::now(), Default::default())).await;
+        assert_eq!(r.delivery(&req), Delivery::NotSent, "{r:?}");
+        let Response::Error { message, .. } = r else { panic!("{r:?}") };
+        if reconcile {
+            let generation = d.tasks.fence.snapshot().generation;
+            assert!(
+                message.contains(&format!(
+                    "phone-use reconcile --generation {generation} --executor-stopped --contact-released"
+                )),
+                "{message}"
+            );
+            let status = d.handle(Request::Daemon, Instant::now(), Default::default()).await;
+            let Response::Text { text, .. } = status else { panic!("{status:?}") };
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["control"]["generation"], generation);
+        } else {
+            assert!(message.contains("先截图或读元素"), "{message}");
+            assert!(!message.contains("reconcile"), "{message}");
+        }
+        assert_eq!(w.count("POST", "/actions"), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

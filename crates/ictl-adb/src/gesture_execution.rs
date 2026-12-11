@@ -582,7 +582,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     pub(super) async fn gesture_core(&mut self, req: Request) -> Response {
         let clock = RuntimeClock::default();
         let budget = match &req {
-            Request::Settle { max_ms, automatic: true } => Duration::from_millis((*max_ms).clamp(1, 400)),
+            Request::Settle { max_ms, automatic: true, .. } => Duration::from_millis((*max_ms).clamp(1, 400)),
             Request::Settle { max_ms, .. } => Duration::from_millis((*max_ms).clamp(1, 30000)),
             Request::TapElement { scroll: Some(s), .. } => Duration::from_secs(u64::from(s.max) * 8 + 8),
             Request::ScrollCollect(s) => Duration::from_secs(u64::from(s.max_scrolls) * 8 + 8),
@@ -597,7 +597,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let result: std::result::Result<Response, ExecutionError> = async {
             cx.checkpoint()?;
             match req {
-                Request::Settle { max_ms, automatic } => {
+                Request::Settle { max_ms, automatic, .. } => {
                     let cached = b.ex.core_settle_cache.take().filter(|(at, _)| at.elapsed() <= Duration::from_secs(1));
                     let out = if max_ms > 0
                         && b.ex.core_stopped.as_ref().is_some_and(|(at, _)| at.elapsed() <= Duration::from_secs(1))

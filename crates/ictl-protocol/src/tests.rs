@@ -24,9 +24,9 @@ fn a_tap_without_count_is_one_tap_on_the_wire() {
 fn settle_auto_hint_is_backward_compatible_on_the_wire() {
     let old = r#"{"op":"settle","max_ms":1500}"#;
     let req: Request = serde_json::from_str(old).unwrap();
-    assert_eq!(req, Request::Settle { max_ms: 1500, automatic: false });
+    assert_eq!(req, Request::Settle { max_ms: 1500, automatic: false, scope: None });
     assert_eq!(serde_json::to_string(&req).unwrap(), old);
-    let automatic = Request::Settle { max_ms: 1500, automatic: true };
+    let automatic = Request::Settle { max_ms: 1500, automatic: true, scope: None };
     let wire = serde_json::to_string(&automatic).unwrap();
     assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), automatic);
 }

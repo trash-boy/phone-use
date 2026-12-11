@@ -322,8 +322,8 @@ impl ScrollPage for Page {
         Some([e.center.0, e.center.1, e.size.0, e.size.1])
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<Element> {
-        let before = before.map(|p| crate::scroll::visible_page(&p.tree, scan.down)).unwrap_or_default();
-        crate::scroll::new_rows_core(&before, &crate::scroll::visible_page(&self.tree, scan.down))
+        let before = before.map(|p| crate::scroll::collection_page(&p.tree, scan.down)).unwrap_or_default();
+        crate::scroll::new_rows_core(&before, &crate::scroll::collection_page(&self.tree, scan.down))
             .unwrap_or_default()
             .into_iter()
             .filter(|e| e.matches_filter(&scan.filter.to_lowercase()))
@@ -331,7 +331,7 @@ impl ScrollPage for Page {
             .collect()
     }
     fn contains(&self, scan: &ScrollCollect) -> bool {
-        crate::scroll::visible_match(&crate::scroll::visible_page(&self.tree, scan.down), &scan.until.to_lowercase())
+        crate::scroll::visible_match(&crate::scroll::collection_page(&self.tree, scan.down), &scan.until.to_lowercase())
             .is_some()
     }
     fn identity_frame(&self, at: Duration) -> Option<ictl_execution_core::identity::IdentityFrame> {
@@ -345,13 +345,6 @@ impl ScrollPage for Page {
     fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
         let e = *ranked_elements(&self.tree, text, selector).ok()?.get(index)?;
         self.tree.elements.iter().position(|other| std::ptr::eq(e, other))
-    }
-    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> std::result::Result<(), ExecutionError> {
-        crate::scroll::new_rows_core(
-            &crate::scroll::visible_page(&before.tree, scan.down),
-            &crate::scroll::visible_page(&self.tree, scan.down),
-        )
-        .map(|_| ())
     }
 }
 
@@ -473,6 +466,7 @@ pub struct Backend<'a, H> {
     last: Option<Page>,
     cheap_only: bool,
     waiting: bool,
+    visual_anchor: Option<((u32, u32), Vec<u8>, u64)>,
     stream_attempted: bool,
     stream: Option<Box<dyn ictl_wda::mjpeg::FrameStream>>,
 }
@@ -484,6 +478,7 @@ impl<'a, H> Backend<'a, H> {
             last: None,
             cheap_only: false,
             waiting: false,
+            visual_anchor: None,
             stream_attempted: false,
             stream: None,
         }
@@ -570,8 +565,24 @@ impl<H: Host> DeviceBackend for Backend<'_, H> {
                 }
                 None => cx.now(),
             };
-            let fingerprint = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
+            let raw = settle::pixel_fingerprint(image.width, image.height, &image.rgba)
                 .ok_or_else(|| ExecutionError::Backend("Invalid screenshot dimensions".into()))?;
+            let thumb = ictl_look::imaging::thumbnail_rgba(image.width, image.height, &image.rgba);
+            let dimensions = (image.width, image.height);
+            // Compare against the window's anchor, not the preceding frame: slow accumulated
+            // movement must not pass. Small caret/clock/status animations may remain in motion.
+            let fingerprint = match &self.visual_anchor {
+                Some((size, previous, hash))
+                    if *size == dimensions
+                        && ictl_look::imaging::thumb_diff(previous, &thumb) < ictl_look::settle::VISUAL_STILL =>
+                {
+                    *hash
+                }
+                _ => {
+                    self.visual_anchor = Some((dimensions, thumb, raw));
+                    raw
+                }
+            };
             cx.checkpoint()?;
             let state = self.host.state();
             let dimensions = (image.width, image.height);
@@ -691,6 +702,59 @@ pub async fn settle_automatic<H: Host>(host: &mut H, max: Duration) -> Result<St
     let policy = if budget.is_zero() { SettlePolicy::explicit(budget) } else { SettlePolicy::automatic() };
     Ok(settle_text(settle_policy(host, budget, policy, true).await?))
 }
+/// Element follow-ups need two complete, stable trees, independent of visual animations.
+/// Tree reads use the caller's budget (WDA /source commonly takes over 200ms).
+pub async fn settle_elements<H: Host>(host: &mut H, max: Duration, automatic: bool) -> Result<String> {
+    if max.is_zero() {
+        return settle_automatic(host, max).await;
+    }
+    let clock = RuntimeClock::default();
+    let cx = ExecutionContext::new(&clock, host.input().core_cancel(), max);
+    let mut backend = Backend::new(host, false);
+    let mut samples = 0;
+    let mut previous: Option<Page> = None;
+    let result = async {
+        loop {
+            let page = cx.run(backend.page(&cx)).await?;
+            samples += 1;
+            if let Some(old) = &previous
+                && old.context_identity() == page.context_identity()
+                && page.fingerprint().is_some()
+                && old.fingerprint() == page.fingerprint()
+            {
+                break Ok::<_, ExecutionError>(page);
+            }
+            previous = Some(page);
+            cx.sleep(Duration::from_millis(250)).await?;
+        }
+    }
+    .await;
+    let proof = match result {
+        Ok(page) => {
+            let proof = ictl_protocol::SettleOutcome {
+                status: ictl_protocol::SettleStatus::Stable,
+                scope: Some(ictl_protocol::SettleScope::Tree),
+                reason: None,
+                samples,
+            };
+            host.keep_stopped(page.tree, proof);
+            proof
+        }
+        Err(ExecutionError::BudgetExhausted) => ictl_protocol::SettleOutcome {
+            status: if automatic {
+                ictl_protocol::SettleStatus::Unverified
+            } else {
+                ictl_protocol::SettleStatus::TimedOut
+            },
+            scope: Some(ictl_protocol::SettleScope::Tree),
+            reason: Some(ictl_protocol::SettleReason::BudgetExceeded),
+            samples,
+        },
+        Err(e) => return Err(failure(host, e)),
+    };
+    host.state().settle = Some(proof);
+    Ok(settle_text(proof))
+}
 fn settle_text(proof: ictl_protocol::SettleOutcome) -> String {
     use ictl_protocol::{SettleScope, SettleStatus};
     match (proof.status, proof.scope) {
@@ -700,6 +764,11 @@ fn settle_text(proof: ictl_protocol::SettleOutcome) -> String {
         (SettleStatus::Stable, Some(SettleScope::Tree)) => ictl_l10n::tr!(
             "元素树已稳定（画面可能仍在播放或变化）",
             "The element tree is stable (the picture may still be moving)"
+        )
+        .into(),
+        (_, Some(SettleScope::Tree)) => ictl_l10n::tr!(
+            "未能在等待预算内确认元素树稳定",
+            "Could not confirm a stable element tree within the wait budget"
         )
         .into(),
         _ => {
@@ -867,7 +936,7 @@ fn collection(r: scroll::CollectionReport<Page>, scan: &ScrollCollect) -> (Strin
         r.rows.len()
     );
     let matched =
-        crate::scroll::visible_match(&crate::scroll::visible_page(&tree, scan.down), &scan.until.to_lowercase())
+        crate::scroll::visible_match(&crate::scroll::collection_page(&tree, scan.down), &scan.until.to_lowercase())
             .and_then(|e| {
                 let point = match tree.tap_point(e) {
                     TapPoint::Center(p) | TapPoint::Moved { at: p, .. } => p,
@@ -911,7 +980,7 @@ mod tests {
     }
     include!("../tests/fixtures/m3-native.rs");
     #[test]
-    fn x1_collection_refuses_ambiguous_cross_snapshot_rows() {
+    fn collection_preserves_ambiguous_content_without_aborting() {
         let source = ictl_ui::Source::from_xml(
             r#"<App><Button label="Repeat" x="10" y="100" width="200" height="40"/><Button label="Repeat" x="10" y="160" width="200" height="40"/></App>"#,
         );
@@ -924,7 +993,7 @@ mod tests {
             until: String::new(),
             x: None,
         };
-        assert!(p.validate_collection(&p, &scan).is_err());
+        assert_eq!(p.rows(Some(&p), &scan).len(), 2);
     }
     #[test]
     fn x1_shared_ios_identity_fixture() {
@@ -958,7 +1027,7 @@ mod tests {
                 until: String::new(),
                 x: None,
             };
-            assert_eq!(new.validate_collection(&old, &scan).is_err(), c["ambiguous"] == true, "{c}");
+            assert!(new.validate_collection(&old, &scan).is_ok(), "{c}");
             if let Some(overlap) = c["overlap"].as_u64() {
                 assert_eq!(
                     new.rows(Some(&old), &scan).len(),

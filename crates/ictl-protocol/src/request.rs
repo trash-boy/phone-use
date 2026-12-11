@@ -233,6 +233,9 @@ pub enum Request {
         /// Preserve default-then intent across transports. Legacy executors may ignore this hint.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         automatic: bool,
+        /// Evidence requested by the follow-up observation; absent preserves visual settling.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<crate::SettleScope>,
     },
     /// 查屏幕上有没有挡着的系统弹窗：有就返回提醒文字，没有返回空文字。不带 then 的操作做完后调
     AlertCheck,

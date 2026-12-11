@@ -341,6 +341,10 @@ pub fn response_facts(req: &ictl_protocol::Request, response: &ictl_protocol::Re
             let delivery = delivery.finish();
             let release = if error.as_ref().and_then(|e| e.reason.as_deref()) == Some(CONTACT_RELEASE_UNKNOWN) {
                 ContactRelease::Unknown
+            } else if delivery == Delivery::Sent
+                && error.as_ref().and_then(|e| e.reason.as_deref()) == Some(CONTACT_RELEASED)
+            {
+                ContactRelease::Released
             } else if delivery == Delivery::NotSent {
                 ContactRelease::NotNeeded
             } else if matches!(req, Request::Touch { .. }) {
@@ -357,7 +361,30 @@ pub fn response_facts(req: &ictl_protocol::Request, response: &ictl_protocol::Re
     }
 }
 
+pub const CONTACT_RELEASED: &str = "contact_released";
+
 pub const CONTACT_RELEASE_UNKNOWN: &str = "contact_release_unknown";
+
+/// Attach explicit stopped/released receipt to a readback failure after completed input.
+/// Call only when the mechanism has confirmed all contacts released.
+pub fn released_response(mut response: ictl_protocol::Response) -> ictl_protocol::Response {
+    use ictl_protocol::{ErrorCode, ExecutionError, FailureStage, Response, TraceContext};
+    if let Response::Error { error, failure: Some(failure), .. } = &mut response
+        && failure.delivery == Delivery::Sent
+        && failure.stage == FailureStage::Readback
+    {
+        let e = error.get_or_insert_with(|| {
+            Box::new(ExecutionError::new(
+                ErrorCode::InsufficientObservation,
+                Delivery::Sent,
+                FailureStage::Readback,
+                TraceContext::default(),
+            ))
+        });
+        e.reason = Some(CONTACT_RELEASED.into());
+    }
+    response
+}
 
 /// Carry a backend's explicit release failure through existing error metadata. This is set only
 /// by migrated mechanisms, never inferred from error prose or ordinary business outcome Unknown.
