@@ -54,7 +54,7 @@ async fn default_and_explicit_then_settle_intent_reaches_the_device_request() {
         let req = Request::Tap { x: 1., y: 2., count: 1 };
         let result = finish_response(&req, Response::text("Tapped"), opts, false, None, |request| async move {
             match request {
-                Request::Settle { max_ms, automatic: sent } => {
+                Request::Settle { max_ms, automatic: sent, .. } => {
                     assert_eq!(max_ms, if automatic { 1500 } else { 10000 });
                     assert_eq!(sent, automatic);
                     Response::text("picture checked")
@@ -860,4 +860,29 @@ async fn system_fixed_hold_survives_mcp_direct_and_then_results() {
     }
     let legacy = to_result(Response::text("Legacy long-press"));
     assert!(legacy.structured_content.is_none());
+}
+
+#[tokio::test]
+async fn then_elements_requests_tree_evidence_and_screenshot_requests_pixels() {
+    for elements in [false, true] {
+        let opts = parse_then(&args(json!({"then":if elements {"elements"} else {"screenshot"}}))).unwrap();
+        let req = Request::Tap { x: 1., y: 2., count: 1 };
+        finish_response(&req, Response::text("Tapped"), opts, false, None, |request| async move {
+            match request {
+                Request::Settle { scope, .. } => {
+                    assert_eq!(
+                        scope,
+                        Some(if elements { protocol::SettleScope::Tree } else { protocol::SettleScope::Pixels })
+                    );
+                    Response::text("checked")
+                }
+                Request::ListElements { .. } => Response::text("rows"),
+                Request::Screenshot { .. } => {
+                    Response::Image { jpeg_base64: String::new(), caption: String::new(), geometry: None }
+                }
+                _ => panic!("unexpected followup"),
+            }
+        })
+        .await;
+    }
 }

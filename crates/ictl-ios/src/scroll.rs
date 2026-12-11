@@ -4,9 +4,27 @@ use ictl_ui::{Element, TapPoint, Tree};
 
 /// The visible elements in travel order: row by row, each row left to right
 pub fn visible_page(tree: &Tree, down: bool) -> Vec<&Element> {
+    ordered_page(tree, down, false)
+}
+
+/// Legacy daemon tree() used Tree::of, whose text selection requires a nonempty
+/// label, name or value. Tree::of_structural shares its other noise filters but
+/// also retains textless nodes. Exclude those before ordering/overlap, preserving
+/// the original tree for hit protection and structural execution observations.
+pub(crate) fn collection_page(tree: &Tree, down: bool) -> Vec<&Element> {
+    ordered_page(tree, down, true)
+}
+
+fn ordered_page(tree: &Tree, down: bool, text_only: bool) -> Vec<&Element> {
     let along = |e: &Element| if down { row_y(e) } else { -row_y(e) };
-    let mut page: Vec<_> =
-        tree.elements.iter().filter(|e| !matches!(tree.tap_point(e), TapPoint::Covered { .. })).collect();
+    let mut page: Vec<_> = tree
+        .elements
+        .iter()
+        .filter(|e| {
+            (!text_only || [&e.label, &e.name, &e.value].into_iter().any(|text| !text.is_empty()))
+                && !matches!(tree.tap_point(e), TapPoint::Covered { .. })
+        })
+        .collect();
     page.sort_by(|a, b| along(a).total_cmp(&along(b)).then(a.center.0.cmp(&b.center.0)));
     // One row's elements (an iPad's Cell, its label and its chevron) lie a point apart along the swipe, in an order
     // that changed as the list moved, so no two viewports overlapped (Settings, iPad mini 5): they're one row
@@ -99,7 +117,6 @@ fn overlap_rows_core<'a>(
     // truncating repeated rows must never manufacture the identity evidence that overlap requires.
     let unique = |e: &Element, rows: &[&Element]| rows.iter().filter(|row| key(row) == key(e)).count() == 1;
     let mut best = (0, 0, 0);
-    let mut ambiguous = None;
     for j in 0..=3.min(old.len()) {
         if old[old.len() - j..].iter().any(|e| !unique(e, old)) {
             continue;
@@ -108,18 +125,32 @@ fn overlap_rows_core<'a>(
             if new[..k].iter().any(|e| !unique(e, new)) {
                 continue;
             }
-            match overlap(&nodes(&old[..old.len() - j]), &nodes(&new[k..])) {
-                Ok(n) if n > best.0 => best = (n, j, k),
-                Err(e) => ambiguous = Some(e),
+            let before = &old[..old.len() - j];
+            let after = &new[k..];
+            // Collection does not grant an input identity. A unique content anchor fixes the
+            // sequence cut even when its rows include repeated toggle/chevron children.
+            let cut = overlap(&nodes(before), &nodes(after)).ok().filter(|n| *n > 0).or_else(|| {
+                (1..=before.len().min(after.len())).rev().find(|&n| {
+                    let suffix = &before[before.len() - n..];
+                    suffix.iter().zip(&after[..n]).all(|(a, b)| key(a) == key(b))
+                        && suffix.iter().any(|e| {
+                            let content = !e.label.is_empty()
+                                && e.label != "chevron"
+                                && !(e.kind == "Switch" && e.label == e.value);
+                            content && unique(e, before) && unique(e, after)
+                        })
+                })
+            });
+            match cut {
+                Some(n) if n > best.0 => best = (n, j, k),
                 _ => {}
             }
         }
     }
     let (shared, j, k) = best;
     if shared == 0 {
-        if let Some(e) = ambiguous {
-            return Err(e);
-        }
+        // No proven cut (including indistinguishable repeated content): retain all rows.
+        // Collection may contain duplicates; identity ambiguity must never abort a scan.
         return Ok(new.to_vec());
     }
     let moved = |e: &Element| unique(e, old) && unique(e, new) && old[old.len() - j..].iter().any(|b| key(b) == key(e));
@@ -174,6 +205,42 @@ mod tests {
         }
         xml += "</App>";
         elements::parse_tree(&xml, ScreenSize { width: 430.0, height: 932.0 })
+    }
+
+    #[test]
+    fn collection_projection_matches_legacy_tree_in_both_directions() {
+        let source = ictl_ui::Source::from_xml(
+            r#"<Application name="Settings" x="0" y="0" width="430" height="932">
+            <Table x="0" y="80" width="430" height="800">
+                <Other label="" x="5" y="110" width="1" height="10"/>
+                <Other name="layout-view" x="5" y="120" width="1" height="10"/>
+                <Button label="VPN" x="10" y="130" width="250" height="40">
+                    <StaticText label="VPN" x="20" y="135" width="100" height="20"/>
+                    <Image label="chevron.forward" x="220" y="135" width="20" height="20"/>
+                </Button>
+                <Switch label="0" value="0" x="280" y="130" width="40" height="40"/>
+                <Button label="chevron" x="350" y="130" width="10" height="40"/>
+                <Other name="Name only" x="10" y="210" width="150" height="40"/>
+                <Other value="Value only" x="10" y="270" width="150" height="40"/>
+                <Other label="" x="10" y="280" width="1" height="1"/>
+            </Table>
+        </Application>"#,
+        );
+        let size = ScreenSize { width: 430., height: 932. };
+        let legacy = Tree::of(&source, size);
+        let structural = Tree::of_structural(&source, size);
+        assert!(structural.elements.len() > legacy.elements.len());
+        for down in [true, false] {
+            let describe = |rows: Vec<&Element>| rows.into_iter().map(Element::describe).collect::<Vec<_>>();
+            assert_eq!(describe(collection_page(&structural, down)), describe(visible_page(&legacy, down)));
+        }
+        let rows = collection_page(&structural, true);
+        assert!(rows.iter().any(|e| e.name == "Name only"));
+        assert!(rows.iter().any(|e| e.value == "Value only"));
+        assert!(rows.iter().any(|e| e.kind == "Button" && e.label == "chevron"));
+        assert!(
+            !rows.iter().any(|e| e.kind == "Other" && e.label.is_empty() && e.name.is_empty() && e.value.is_empty())
+        );
     }
 
     #[test]

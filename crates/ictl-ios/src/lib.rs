@@ -528,8 +528,10 @@ impl IosExecutor {
                 outcome.alert_reported = alert;
                 t
             }),
-            Request::Settle { max_ms, automatic } => {
-                if automatic {
+            Request::Settle { max_ms, automatic, scope } => {
+                if scope == Some(ictl_protocol::SettleScope::Tree) {
+                    crate::execution::settle_elements(self, Duration::from_millis(max_ms), automatic).await
+                } else if automatic {
                     crate::execution::settle_automatic(self, Duration::from_millis(max_ms)).await
                 } else {
                     Box::pin(self.settle(Duration::from_millis(max_ms))).await

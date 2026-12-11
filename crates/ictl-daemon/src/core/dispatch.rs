@@ -184,17 +184,28 @@ impl Daemon {
         let changes = acts_control(&req);
         let cleanup = matches!(req, Request::Touch { phase: crate::protocol::TouchPhase::Up, .. });
         if changes && !cleanup && lease.is_none() {
-            return Response::error("Control fence blocks input; reconcile and observe before continuing")
-                .with_failure(
-                    if self.tasks.fence.snapshot().phase
-                        == ictl_execution_core::control::ControlPhase::NeedsReconciliation
-                    {
-                        Delivery::Unknown
-                    } else {
-                        Delivery::NotSent
-                    },
-                    FailureStage::Preflight,
-                );
+            let control = self.tasks.fence.snapshot();
+            use ictl_execution_core::control::ControlPhase;
+            let message = match control.phase {
+                ControlPhase::Reobserving => ictl_l10n::tr!(
+                    "设备刚重新连接或控制权变化，先截图或读元素再操作；输入未发出",
+                    "Device reconnected or control changed; take a screenshot or read elements first; input not sent"
+                )
+                .to_owned(),
+                ControlPhase::NeedsReconciliation => {
+                    let generation = control.generation;
+                    ictl_l10n::trf!(
+                        "上次输入或触点释放状态未知；确认执行已停止、触点已释放后运行 phone-use reconcile --generation {generation} --executor-stopped --contact-released，再截图或读元素；本次输入未发出",
+                        "Previous input or contact release is unknown; confirm the executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe; this input was not sent"
+                    )
+                }
+                _ => ictl_l10n::tr!(
+                    "当前控制权不允许操作；输入未发出",
+                    "Current control ownership blocks input; input not sent"
+                )
+                .to_owned(),
+            };
+            return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Preflight);
         }
         let flight = if cleanup && self.tasks.fence.contact_held() {
             self.tasks.fence.cleanup_contact().ok()

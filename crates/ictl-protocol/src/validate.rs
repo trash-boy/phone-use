@@ -360,8 +360,8 @@ mod tests {
             assert!(refused(&bad), "{bad:?}");
         }
         assert!(refused(&scan(1, 1, Some(f64::NAN))));
-        assert!(ok(&Request::Settle { max_ms: MAX_WAIT_MS, automatic: false }));
-        assert!(refused(&Request::Settle { max_ms: MAX_WAIT_MS + 1, automatic: false }));
+        assert!(ok(&Request::Settle { max_ms: MAX_WAIT_MS, automatic: false, scope: None }));
+        assert!(refused(&Request::Settle { max_ms: MAX_WAIT_MS + 1, automatic: false, scope: None }));
         let wait = |text: &str, timeout_ms| Request::WaitForDisappearance {
             text: text.into(),
             timeout_ms,

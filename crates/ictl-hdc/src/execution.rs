@@ -544,7 +544,7 @@ impl<T: Transport, H: Host> Backend<'_, T, H> {
                     ictl_l10n::tr!("元素已消失", "Element disappeared")
                 }))
             }
-            Request::Settle { max_ms, automatic } => {
+            Request::Settle { max_ms, automatic, .. } => {
                 let policy = if automatic && max_ms > 0 {
                     SettlePolicy::automatic()
                 } else {

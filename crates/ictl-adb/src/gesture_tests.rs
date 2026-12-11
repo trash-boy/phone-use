@@ -6,7 +6,8 @@ fn automatic_settle_has_no_slow_dump_or_false_stability() {
     run(async {
         let mut ex = AndroidExecutor::new("gesture", phone(), FakeImages::default());
         let at = ictl_rt::time::Instant::now();
-        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true, scope: None }).await)
+            .unwrap();
         assert!(!ran(&ex).iter().any(|c| c.contains("uiautomator")));
         assert_eq!(r["outcome"]["settle"]["status"], "unverified");
         assert_eq!(r["outcome"]["settle"]["reason"], "no_cheap_evidence");
@@ -169,7 +170,9 @@ fn screenshot_hashes_are_bounded_distinct_and_never_dump() {
         run(async {
             let mut ex = AndroidExecutor::new("pixels", phone(), Pixels { mode, calls: Default::default() });
             let at = ictl_rt::time::Instant::now();
-            let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+            let r =
+                serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true, scope: None }).await)
+                    .unwrap();
             assert_eq!(
                 r["outcome"]["settle"]["status"],
                 if mode == "stable" { "stable" } else { "unverified" },
@@ -284,7 +287,8 @@ fn action_settle_budget_is_not_paid_twice_and_landed_tree_is_reused() {
         ex.handle(Request::Swipe { from: (50., 100.), to: (50., 300.), seconds: 1., hold: 0. }).await;
         let probes = ex.images().calls.get();
         assert_eq!(probes, 2);
-        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true, scope: None }).await)
+            .unwrap();
         assert_eq!(r["outcome"]["settle"]["status"], "stable");
         assert_eq!(ex.images().calls.get(), probes);
         assert!(!ex.shell().ran.borrow().iter().any(|s| s.contains("uiautomator")));
@@ -299,7 +303,8 @@ fn action_settle_budget_is_not_paid_twice_and_landed_tree_is_reused() {
         let mut ex = AndroidExecutor::new("cache", shell, FakeImages::default());
         ex.handle_json(c["request"].clone()).await;
         let reads = ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count();
-        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true }).await).unwrap();
+        let r = serde_json::to_value(ex.handle(Request::Settle { max_ms: 1500, automatic: true, scope: None }).await)
+            .unwrap();
         assert_eq!(r["outcome"]["settle"]["scope"], "tree");
         ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
         assert_eq!(ran(&ex).iter().filter(|s| s.starts_with("uiautomator")).count(), reads);
@@ -370,7 +375,7 @@ fn p1a_explicit_android_settle_honors_five_seconds() {
     run(async {
         let mut ex = AndroidExecutor::new("budget", phone(), Pixels { mode: "hang", calls: Default::default() });
         let at = ictl_rt::time::Instant::now();
-        ex.handle(Request::Settle { max_ms: 5000, automatic: false }).await;
+        ex.handle(Request::Settle { max_ms: 5000, automatic: false, scope: None }).await;
         assert_eq!(at.elapsed(), Duration::from_millis(5000));
     });
 }

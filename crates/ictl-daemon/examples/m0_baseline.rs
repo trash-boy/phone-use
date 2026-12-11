@@ -191,7 +191,7 @@ fn request(c: &Config, name: &str) -> Result<Request> {
         "screenshot_png" => Request::Screenshot { region: Some(c.png_region.context("png_region required")?) },
         "video_frames" | "wda_source" | "wda_focus" | "wda_png" => Request::Status, // Dedicated read-only transports below.
         "tree" | "focus_tree" => elements(),
-        "settle" => Request::Settle { max_ms: 400, automatic: false },
+        "settle" => Request::Settle { max_ms: 400, automatic: false, scope: None },
         "wait_appeared" => Request::WaitFor { text: c.wait_text.clone(), timeout_ms: 5000, selector },
         "wait_disappeared" => Request::WaitForDisappearance { text: c.absent_text.clone(), timeout_ms: 5000, selector },
         "wait_timeout" | "cancel" => Request::WaitFor { text: c.absent_text.clone(), timeout_ms: 5000, selector },

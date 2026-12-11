@@ -307,7 +307,17 @@ where
         }
     } else {
         if settle {
-            match call(Request::Settle { max_ms: opts.settle_ms, automatic: opts.settle_auto }).await {
+            match call(Request::Settle {
+                max_ms: opts.settle_ms,
+                automatic: opts.settle_auto,
+                scope: Some(if matches!(opts.then, Then::Elements(_)) {
+                    protocol::SettleScope::Tree
+                } else {
+                    protocol::SettleScope::Pixels
+                }),
+            })
+            .await
+            {
                 Response::Text { text: t, outcome, .. } => {
                     text += &format!("\n{t}");
                     readback["settle"] = "ok".into();
