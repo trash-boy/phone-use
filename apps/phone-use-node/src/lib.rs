@@ -290,8 +290,8 @@ impl Node {
         identity: Value,
         created: &Created,
         stop: impl Future<Output = ()>,
-        mut sink: S,
-        mut stream: R,
+        sink: S,
+        stream: R,
     ) -> Result<()>
     where
         D: RelayBackend,
@@ -299,103 +299,146 @@ impl Node {
         S::Error: std::error::Error + Send + Sync + 'static,
         R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
     {
-        let send = |f: Frame| -> Result<Message> { Ok(Message::Binary(f.encode()?.into())) };
-
-        let mut hello = identity.clone();
-        hello["build"] = json!(env!("CARGO_PKG_VERSION"));
-        sink.send(send(Frame::json(HELLO, 0, &hello))?).await?;
-
-        let device_id = created.device_id.clone();
-        let mut queue: VecDeque<(u32, Value)> = VecDeque::new();
-        let mut last_id = 0u32;
-        tokio::pin!(stop);
-        loop {
-            let Some((id, payload)) = queue.pop_front() else {
-                tokio::select! {
-                    _ = &mut stop => return Ok(()),
-                    message = stream.next() => {
-                        match incoming(message, &mut last_id)? {
-                            Incoming::Request(id, payload) => queue.push_back((id, payload)),
-                            Incoming::Cancel(id) => queue.retain(|(q, _)| *q != id),
-                            Incoming::Ping(id) => sink.send(send(Frame::json(PONG, id, &Value::Null))?).await?,
-                            Incoming::Ready => {
-                                let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
-                                sink.send(send(Frame::json(EVENT, 0, &event))?).await?;
-                            }
-                            Incoming::Nothing => {}
-                        }
-                    }
-                }
-                continue;
-            };
-            if payload["deviceId"].as_str().is_some_and(|d| d != device_id) {
-                let refused = Response::error(format!("this relay serves {device_id}"));
-                let frame = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": refused}));
-                sink.send(send(frame)?).await?;
-                continue;
-            }
-            let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
-            let mut request = payload["request"].clone();
-            if let (Some(trace), Some(request)) = (payload.get("trace"), request.as_object_mut()) {
-                request.insert("trace".into(), trace.clone());
-            }
-            let response = {
-                let cancellation = device.prepare_cancellation();
-                let scope = ictl_adb::execution_core::control::InputScope::remote(
-                    cancellation.clone().unwrap_or_default(),
-                    payload["control"]["inputBlocked"] != true,
-                );
-                let work = scope.run(ictl_l10n::scope(lang, device.handle(request)));
-                tokio::pin!(work);
-                let mut cancelled = false;
-                loop {
-                    tokio::select! {
-                        _ = &mut stop => {
-                            if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
-                            return Ok(());
-                        },
-                        response = &mut work => break if cancelled {None}else{Some(response)},
-                        message = stream.next() => match incoming(message, &mut last_id) {
-                            Err(error)=>{
-                                if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
-                                return Err(error);
-                            }
-                            Ok(Incoming::Request(id, payload)) => queue.push_back((id, payload)),
-                            Ok(Incoming::Cancel(c)) if c == id => {
-                                if let Some(cancel) = &cancellation { cancel.cancel(); cancelled=true; }
-                                else {break None;}
-                            },
-                            Ok(Incoming::Cancel(c)) => queue.retain(|(q, _)| *q != c),
-                            Ok(Incoming::Ping(p)) => sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?,
-                            Ok(Incoming::Ready | Incoming::Nothing) => {}
-                        },
-                    }
-                }
-            };
-            let Some(response) = response else {
-                device.cancel();
-                continue;
-            };
-            let mut response = serde_json::to_value(&response)?;
-            let timing = device.take_timing();
-            if !timing.is_empty() {
-                response["timing"] = json!(timing);
-            }
-            let result = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": response}));
-            let message = match send(result) {
-                Ok(m) => m,
-                // a picture too large for the relay: say so instead of leaving the call to time out
-                Err(e) => send(Frame::json(
-                    RESULT,
-                    id,
-                    &json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
-                ))?,
-            };
-            sink.send(message).await?;
-        }
+        relay_io(device, identity, &created.device_id, stop, sink, stream).await
     }
 }
 
+/// Serve the ordinary relay protocol through bounded in-memory byte channels.
+/// No HTTP client, WebSocket, token or listener is created. Cancellation follows the
+/// same cleanup rules as a network node. `device_id` is the canonical ID returned by
+/// the gateway attachment, just as network nodes use the registration response.
+pub async fn serve_in_process<D: RelayBackend>(
+    device: &mut D,
+    device_id: &str,
+    outbound: tokio::sync::mpsc::Sender<Vec<u8>>,
+    inbound: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    let identity = device.identity();
+    let sink = Box::pin(futures_util::sink::unfold(outbound, |tx, message| async move {
+        let Message::Binary(bytes) = message else {
+            return Err(std::io::Error::other("Expected relay frame"));
+        };
+        tx.send(bytes.to_vec()).await.map_err(|_| std::io::Error::other("Relay closed"))?;
+        Ok(tx)
+    }));
+    let stream = Box::pin(futures_util::stream::unfold(inbound, |rx| async {
+        rx.recv().await.map(|bytes| (Ok(Message::Binary(bytes.into())), rx))
+    }));
+    let result = relay_io(device, identity, device_id, stop, sink, stream).await;
+    device.cancel();
+    result
+}
+
+async fn relay_io<D, S, R>(
+    device: &mut D,
+    identity: Value,
+    device_id: &str,
+    stop: impl Future<Output = ()>,
+    mut sink: S,
+    mut stream: R,
+) -> Result<()>
+where
+    D: RelayBackend,
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let send = |f: Frame| -> Result<Message> { Ok(Message::Binary(f.encode()?.into())) };
+
+    let mut hello = identity.clone();
+    hello["build"] = json!(env!("CARGO_PKG_VERSION"));
+    sink.send(send(Frame::json(HELLO, 0, &hello))?).await?;
+
+    let device_id = device_id.to_owned();
+    let mut queue: VecDeque<(u32, Value)> = VecDeque::new();
+    let mut last_id = 0u32;
+    tokio::pin!(stop);
+    loop {
+        let Some((id, payload)) = queue.pop_front() else {
+            tokio::select! {
+                _ = &mut stop => return Ok(()),
+                message = stream.next() => {
+                    match incoming(message, &mut last_id)? {
+                        Incoming::Request(id, payload) => queue.push_back((id, payload)),
+                        Incoming::Cancel(id) => queue.retain(|(q, _)| *q != id),
+                        Incoming::Ping(id) => sink.send(send(Frame::json(PONG, id, &Value::Null))?).await?,
+                        Incoming::Ready => {
+                            let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
+                            sink.send(send(Frame::json(EVENT, 0, &event))?).await?;
+                        }
+                        Incoming::Nothing => {}
+                    }
+                }
+            }
+            continue;
+        };
+        if payload["deviceId"].as_str().is_some_and(|d| d != device_id) {
+            let refused = Response::error(format!("this relay serves {device_id}"));
+            let frame = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": refused}));
+            sink.send(send(frame)?).await?;
+            continue;
+        }
+        let lang = payload["lang"].as_str().and_then(ictl_l10n::parse).unwrap_or_else(ictl_l10n::own_lang);
+        let mut request = payload["request"].clone();
+        if let (Some(trace), Some(request)) = (payload.get("trace"), request.as_object_mut()) {
+            request.insert("trace".into(), trace.clone());
+        }
+        let response = {
+            let cancellation = device.prepare_cancellation();
+            let scope = ictl_adb::execution_core::control::InputScope::remote(
+                cancellation.clone().unwrap_or_default(),
+                payload["control"]["inputBlocked"] != true,
+            );
+            let work = scope.run(ictl_l10n::scope(lang, device.handle(request)));
+            tokio::pin!(work);
+            let mut cancelled = false;
+            loop {
+                tokio::select! {
+                    _ = &mut stop => {
+                        if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
+                        return Ok(());
+                    },
+                    response = &mut work => break if cancelled {None}else{Some(response)},
+                    message = stream.next() => match incoming(message, &mut last_id) {
+                        Err(error)=>{
+                            if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
+                            return Err(error);
+                        }
+                        Ok(Incoming::Request(id, payload)) => queue.push_back((id, payload)),
+                        Ok(Incoming::Cancel(c)) if c == id => {
+                            if let Some(cancel) = &cancellation { cancel.cancel(); cancelled=true; }
+                            else {break None;}
+                        },
+                        Ok(Incoming::Cancel(c)) => queue.retain(|(q, _)| *q != c),
+                        Ok(Incoming::Ping(p)) => sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?,
+                        Ok(Incoming::Ready | Incoming::Nothing) => {}
+                    },
+                }
+            }
+        };
+        let Some(response) = response else {
+            device.cancel();
+            continue;
+        };
+        let mut response = serde_json::to_value(&response)?;
+        let timing = device.take_timing();
+        if !timing.is_empty() {
+            response["timing"] = json!(timing);
+        }
+        let result = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": response}));
+        let message = match send(result) {
+            Ok(m) => m,
+            // a picture too large for the relay: say so instead of leaving the call to time out
+            Err(e) => send(Frame::json(
+                RESULT,
+                id,
+                &json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
+            ))?,
+        };
+        sink.send(message).await?;
+    }
+}
 enum Incoming {
     Request(u32, Value),
     Cancel(u32),

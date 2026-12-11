@@ -1,3 +1,4 @@
+import { apiUrl } from "../mount.mjs";
 import { Adb, AdbDaemonTransport } from "@yume-chan/adb";
 import AdbWebCredentialStore from "@yume-chan/adb-credential-web";
 import { AdbScrcpyClient } from "@yume-chan/adb-scrcpy";
@@ -72,7 +73,7 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
         get view() { return commands.view; },
       };
     }
-    const url = new URL("/device/ws", registryApiUrl);
+    const url = apiUrl("/device/ws", registryApiUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     // The session token travels as a WebSocket subprotocol, not in the URL, so it
     // cannot end up in proxy or access logs. The gateway selects `ictl.relay`.

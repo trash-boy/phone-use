@@ -14,15 +14,20 @@ const POLL_MS: u64 = 2_000;
 /// Activity feed length.
 const FEED: usize = 60;
 
+use crate::mount::{api_url, embedded as embedded_console};
+
 /// `fetch` with the controller token; JSON in and out. Errors carry the gateway's message.
 async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
-    let headers = obj(&[("Authorization", format!("Bearer {token}").into())]);
+    let headers = object();
+    if !token.is_empty() {
+        set(&headers, "Authorization", &format!("Bearer {token}").into());
+    }
     let init = obj(&[("method", method.into()), ("headers", headers.clone()), ("cache", "no-store".into())]);
     if let Some(body) = body {
         set(&headers, "Content-Type", &"application/json".into());
         set(&init, "body", &body.to_string().into());
     }
-    let response = resolved(global_call("fetch", &[path.into(), init]).map_err(|e| message(&e))?)
+    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(|e| message(&e))?)
         .await
         .map_err(|e| format!("网络错误：{}", message(&e)))?;
     let status = number(&response, "status") as u16;
@@ -42,10 +47,13 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
 
 /// The frame as an object URL (the request needs the token header, so no plain `<img src>`).
 async fn frame_url(token: &str, session: &str) -> Option<String> {
-    let headers = obj(&[("Authorization", format!("Bearer {token}").into())]);
+    let headers = object();
+    if !token.is_empty() {
+        set(&headers, "Authorization", &format!("Bearer {token}").into());
+    }
     let init = obj(&[("headers", headers), ("cache", "no-store".into())]);
     let path = format!("/api/sessions/{session}/frame.jpg");
-    let response = resolved(global_call("fetch", &[path.into(), init]).ok()?).await.ok()?;
+    let response = resolved(global_call("fetch", &[api_url("", &path).into(), init]).ok()?).await.ok()?;
     if !truth(&get(&response, "ok")) {
         return None;
     }
@@ -128,7 +136,7 @@ impl Fleet {
     async fn refresh(self) {
         self.clock.set(now());
         let token = self.token.get_untracked();
-        if token.is_empty() {
+        if token.is_empty() && !embedded_console() {
             return;
         }
         let requested_at = now();
@@ -283,7 +291,7 @@ fn short(id: &Value) -> String {
 
 #[component]
 pub fn FleetApp() -> impl IntoView {
-    let remembered = read_access_token();
+    let remembered = if embedded_console() { String::new() } else { read_access_token() };
     let f = Fleet {
         token: RwSignal::new(remembered),
         devices: RwSignal::new(Vec::new()),
@@ -323,7 +331,7 @@ pub fn FleetApp() -> impl IntoView {
         }
     });
     view! {
-        <Show when=move || !f.token.with(String::is_empty) fallback=move || view! { <FleetLogin f /> }>
+        <Show when=move || embedded_console() || !f.token.with(String::is_empty) fallback=move || view! { <FleetLogin f /> }>
             <FleetConsole f />
         </Show>
     }
@@ -423,11 +431,13 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     <span class="status-text">{move || format!("{} 台在线 · {} 个任务进行中", count.get(), running.get())}</span>
                 </span>
                 <div class="topbar-actions">
-                    <a class="button ghost" href="/"><Icon name="phone" /><span class="hide-narrow">"设备工作台"</span></a>
+                    <a class="button ghost" href=move || crate::mount::page_url(if embedded_console() { "/connect" } else { "/" })><Icon name="phone" /><span class="hide-narrow">"设备工作台"</span></a>
+                    <Show when=move || !embedded_console()>
                     <button class="button ghost" on:click=move |_| {
                         clear_access_token();
                         f.token.set(String::new());
                     }>"退出"</button>
+                    </Show>
                 </div>
             </header>
             <Show when=move || !f.error.get().is_empty()>
@@ -568,7 +578,9 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
             <div class="fleet-info">
                 <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
                     f.selected.update(|s| { if event_target_checked(&e) {s.insert(key.get_value());} else {s.remove(&key.get_value());} });
-                } /><strong>{move || f.device_name(&id())}</strong></label>
+                } /><strong>{move || f.device_name(&id())}</strong></label><Show when=move || device.with(|d| d["localAttached"] == true)>
+                    <a class="button ghost small" href=move || crate::mount::page_url(&format!("/session/{}", id()))>"打开设备"</a>
+                </Show>
                 <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){"就绪"}else{"未就绪"}))}</p>
                 <div class="fleet-task" hidden=move || !task.with(Value::is_object)>
                     <p class="fleet-instruction"><span class=move || task.with(|t| format!("fleet-state {}", if task_running(t) { "busy" } else if t["state"]=="failed" { "error" } else { "done" }))>{move || task.with(|t| task_label(t["state"].as_str().unwrap_or("")))}</span>{move || task.with(|t| string(t,"instruction"))}</p>

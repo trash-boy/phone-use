@@ -202,7 +202,7 @@ phone.example.com {
 
 `signing-state` 卷保留原生账号和签名材料，应按敏感数据管理访问和备份；运行目录与索引使用 owner-only 权限。关闭会话会终止其拥有的原生进程组并释放临时 socket，保留签名恢复资料。一个运行目录由一个网关进程独占；多实例共享卷前需要额外分布式租约。删除卷会丢失恢复资料，轮换控制令牌也会改变恢复索引键。
 
-Dockerfile 默认使用两个 Cargo 构建任务，兼顾小内存 VPS，可通过 `--build-arg CARGO_BUILD_JOBS=1` 等调整；CI 传入 `$(nproc)`。基础镜像按 digest 固定，升级时同时更新 Dockerfile 顶部的标签和 digest。WASM 阶段使用独立的 Cargo 缓存和 `CARGO_TARGET_DIR`，不会复用原生构建的产物。许可证生成复用 cargo-about 0.9.3 官方 Linux 发布包，下载后校验官方 SHA256。`--build-arg WEB_BASE=/iphone/` 可指定静态资源前缀，默认 `/`。子路径部署时，代理需去除网页路径前缀，并将同 origin 的 `/api/`、`/device/` 与 `/ios/` 转发给网关，`PUBLIC_BASE_URL` 仍填写 origin。
+Dockerfile 默认使用两个 Cargo 构建任务，兼顾小内存 VPS，可通过 `--build-arg CARGO_BUILD_JOBS=1` 等调整；CI 传入 `$(nproc)`。基础镜像按 digest 固定，升级时同时更新 Dockerfile 顶部的标签和 digest。WASM 阶段使用独立的 Cargo 缓存和 `CARGO_TARGET_DIR`，不会复用原生构建的产物。许可证生成复用 cargo-about 0.9.3 官方 Linux 发布包，下载后校验官方 SHA256。`--build-arg WEB_BASE=/iphone/` 可指定 Docker 静态资源前缀，Docker 默认 `/`。本地 Vite 构建默认 `./`（也可用 `WEB_BASE` 或 `--base` 覆盖），因此同一份默认资源可由 `phone-use viewer --console-dir browser-control/dist` 在 `/console/` 提供；该入口共用 Viewer 的 Cookie 登录并使用 `/console/api/*`，见 [Viewer 控制台](../docs/viewer-console.md)。子路径部署时，代理需去除网页路径前缀，并将同 origin 的 `/api/`、`/device/` 与 `/ios/` 转发给网关，`PUBLIC_BASE_URL` 仍填写 origin。
 
 2026-11-09 已在 Linux VPS 实际构建并运行容器，入口为 [云端工作台](https://amazingly.top/iphone/)。公网 HTTPS、静态资源、REST 鉴权、WebSocket 来源校验和升级均已验证。模型通过 VPS 上的 Magpie 网关接入 `codex/gpt-6.1-sol`，独立视觉 API 测试成功。用户选择本次先完成部署，VPS 与真实手机的联调尚未执行。详细范围见 [验证记录](VERIFICATION.md)。原生依赖的说明和许可证见 [THIRD_PARTY.md](THIRD_PARTY.md) 与仓库原有 [第三方声明](../THIRD_PARTY.md)。
 

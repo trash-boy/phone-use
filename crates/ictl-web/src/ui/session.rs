@@ -485,6 +485,7 @@ impl DeviceSession {
     }
     pub fn control_available(self) -> bool {
         self.ready()
+            && self.session.with(|s| s["canOperate"] != false)
             && !self.task_running()
             && self.session.with(|s| {
                 s["mcpActivity"]["control"]["phase"]
@@ -1053,7 +1054,12 @@ impl DeviceSession {
                 obj(&[
                     // iPhone captures are explicit or task-driven; idle status polling
                     // must not create screenshot traffic on the shared USB link.
-                    ("screenshots", (untrack(|| self.platform.get()) == Some(Platform::Android)).into()),
+                    (
+                        "screenshots",
+                        (untrack(|| self.platform.get()) == Some(Platform::Android)
+                            || self.session.with_untracked(|s| s["localAttached"] == true))
+                        .into(),
+                    ),
                     // nor while the page shows the phone's own video
                     ("previewActive", callback(move |_| self.stream.with_untracked(|u| u == LOCAL_LIVE).into())),
                     (

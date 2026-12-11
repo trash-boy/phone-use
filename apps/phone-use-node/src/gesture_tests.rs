@@ -213,3 +213,67 @@ async fn p1b_outer_trace_does_not_panic_on_malformed_request() {
     tokio::pin!(test);
     tokio::select! {r=&mut io=>panic!("relay ended: {r:?}"),_=&mut test=>{}}
 }
+
+#[tokio::test]
+async fn in_process_relay_runs_requests_results_and_cancel_without_a_socket() {
+    struct Backend {
+        cancelled: Rc<std::cell::Cell<usize>>,
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+    impl RelayBackend for Backend {
+        fn identity(&self) -> Value {
+            json!({"serialNumber":"local"})
+        }
+        async fn handle(&mut self, request: Value) -> Response {
+            if request["op"] == "tap" {
+                let _ = self.started.take().unwrap().send(());
+                std::future::pending().await
+            } else {
+                Response::text("local-result")
+            }
+        }
+        fn cancel(&mut self) {
+            self.cancelled.set(self.cancelled.get() + 1);
+        }
+    }
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let (to_gateway, mut from_backend) = tokio::sync::mpsc::channel(8);
+    let (to_backend, mut from_gateway) = tokio::sync::mpsc::channel(8);
+    let cancelled = Rc::new(std::cell::Cell::new(0));
+    let mut device = Backend { cancelled: cancelled.clone(), started: Some(started_tx) };
+    let serve = serve_in_process(&mut device, "local", to_gateway, &mut from_gateway, async {
+        let _ = stop_rx.await;
+    });
+    let gateway = async {
+        assert_eq!(Frame::decode(&from_backend.recv().await.unwrap()).unwrap().kind, HELLO);
+        to_backend.send(Frame::json(EVENT, 0, &json!({"ready":true})).encode().unwrap()).await.unwrap();
+        assert_eq!(Frame::decode(&from_backend.recv().await.unwrap()).unwrap().kind, EVENT);
+        to_backend
+            .send(Frame::json(REQUEST, 1, &json!({"deviceId":"local","request":{"op":"tap"}})).encode().unwrap())
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+        for frame in [
+            Frame::json(CANCEL, 1, &Value::Null),
+            Frame::json(PING, 2, &Value::Null),
+            Frame::json(REQUEST, 3, &json!({"deviceId":"local","request":{"op":"status"}})),
+        ] {
+            to_backend.send(frame.encode().unwrap()).await.unwrap();
+        }
+        assert_eq!(Frame::decode(&from_backend.recv().await.unwrap()).unwrap().kind, PONG);
+        let frame = Frame::decode(&from_backend.recv().await.unwrap()).unwrap();
+        assert_eq!(frame.kind, RESULT);
+        assert_eq!(frame.request_id, 3, "cancelled request must not produce a result");
+        assert_eq!(frame.value().unwrap()["result"]["text"], "local-result");
+        assert_eq!(cancelled.get(), 1);
+        stop_tx.send(()).unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, ()) = tokio::join!(serve, gateway);
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(cancelled.get(), 2, "shutdown also calls backend cancellation");
+}

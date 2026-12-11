@@ -1,5 +1,7 @@
 import { defineConfig } from "vite";
 export default defineConfig({
+  // Portable assets for both the standalone gateway and viewer /console/.
+  base: process.env.WEB_BASE || "./",
   plugins: [
     {
       name: "android-third-party-notices",

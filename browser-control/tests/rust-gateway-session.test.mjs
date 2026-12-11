@@ -105,7 +105,7 @@ contract('Rust serves built frontend and excludes secrets, traversal and unsuppo
   const app = await harness(t);
   const page = await fetch(app.base + '/'); assert.equal(page.status, 200); assert.match(page.headers.get('content-type'), /text\/html/);
   const html = await page.text(); assert.match(html, /assets\//);
-  const asset = html.match(/src="([^"]+\.js)"/)[1]; assert.equal((await fetch(app.base + asset)).status, 200);
+  const asset = html.match(/src="([^"]+\.js)"/)[1]; assert.equal((await fetch(new URL(asset, app.base + "/"))).status, 200);
   const head = await fetch(app.base + '/', { method: 'HEAD' }); assert.equal(head.status, 200); assert.equal(await head.text(), '');
   for (const url of ['/.env', '/%2eenv', '/assets/missing.js', '/api/missing', '/%2e%2e%2fCargo.toml']) assert.equal((await fetch(app.base + url)).status, 404, url);
 });

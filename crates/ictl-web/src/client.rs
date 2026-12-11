@@ -1,3 +1,4 @@
+use crate::mount::{absolute_base, api_base, api_url, embedded};
 use crate::{
     identity::{android_uid, canonical_uid, harmony_uid},
     js::*,
@@ -172,14 +173,14 @@ impl BrowserClient {
                 let url = ctor("URL", &[base.clone().into()]).map_err(|_| error("请输入有效的服务器地址"))?;
                 if !["http:", "https:"].contains(&text(&url, "protocol").as_str())
                     || !["username", "password", "search", "hash"].iter().all(|key| text(&url, key).is_empty())
-                    || text(&url, "pathname") != "/"
                 {
-                    return Err(error("服务器地址必须为 HTTP(S) origin，不含账号或路径"));
+                    return Err(error("服务器地址必须为 HTTP(S) URL，不含账号、查询或片段"));
                 }
-                base = text(&url, "origin");
+                base = format!("{}{}", text(&url, "origin"), text(&url, "pathname")).trim_end_matches('/').to_owned();
             }
+            base = api_base(&base);
             let access_token = text(&options, "accessToken");
-            if access_token.trim().is_empty() {
+            if access_token.trim().is_empty() && !embedded() {
                 return Err(error("请输入服务器访问令牌"));
             }
             let attempt = {
@@ -259,6 +260,47 @@ impl BrowserClient {
             }
             Err(e) => Promise::reject(&e),
         }
+    }
+    /// Open a daemon attachment using the host's cookie, without taking ownership
+    /// of its relay or learning a session capability. Remote/browser sessions are refused.
+    #[wasm_bindgen(js_name=openSession)]
+    pub fn open_session(&self, id: String, base: Option<String>) -> Promise {
+        let this = self.clone();
+        future_to_promise(async move {
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
+                return Err(error("无效的会话 ID"));
+            }
+            let base = api_base(&base.unwrap_or_default());
+            let session = this
+                .request(&base, &format!("/api/sessions/{id}"), "", "GET", JsValue::UNDEFINED, JsValue::UNDEFINED)
+                .await?;
+            if !truth(&get(&session, "localAttached")) {
+                return Err(error("此会话需要专属访问令牌"));
+            }
+            {
+                let mut inner = this.inner.borrow_mut();
+                if inner.attempt.is_some() {
+                    return Err(error("请先断开当前会话"));
+                }
+                inner.next_id += 1;
+                inner.attempt = Some(Rc::new(RefCell::new(Attempt {
+                    id: inner.next_id,
+                    base,
+                    platform: text(&session, "platform"),
+                    session: session.clone(),
+                    ..Default::default()
+                })));
+            }
+            this.update(obj(&[
+                ("phase", "connected".into()),
+                ("session", session.clone()),
+                (
+                    "device",
+                    obj(&[("productName", get(&session, "productName")), ("serialNumber", get(&session, "deviceId"))]),
+                ),
+            ]));
+            Ok(session)
+        })
     }
     pub fn disconnect(&self) -> Promise {
         let attempt = self.inner.borrow_mut().attempt.take();
@@ -406,11 +448,12 @@ impl BrowserClient {
                 return Err(error("会话已切换"));
             }
             let route = text(&descriptor, "url");
-            if !route.starts_with(&format!("/api/sessions/{id}/preview/mjpeg/")) {
+            let url = api_url(&base, &route);
+            if !url.starts_with(&api_url(&base, &format!("/api/sessions/{id}/preview/mjpeg/"))) {
                 return Err(error("无效的预览地址"));
             }
             set(&attempt.borrow().relay, "continuousPreviewEnabled", &true.into());
-            Ok(format!("{base}{route}").into())
+            Ok(url.into())
         })
     }
     pub fn command(&self, tool: String, args: JsValue) -> Promise {
@@ -555,12 +598,8 @@ impl BrowserClient {
         if sid.is_empty() {
             return None;
         }
-        let base = if a.base.is_empty() {
-            text(&get(&global(), "location"), "origin").trim_end_matches('/').to_string()
-        } else {
-            a.base.trim_end_matches('/').to_string()
-        };
-        if base.is_empty() { None } else { Some(format!("{base}/api/sessions/{sid}/mcp")) }
+        let base = absolute_base(&a.base);
+        if base.is_empty() { None } else { Some(api_url(&base, &format!("/api/sessions/{sid}/mcp"))) }
     }
     /// Copyable `claude mcp add` command scoped to the active browser session.
     /// Kept out of the DOM and view snapshots so the session token is not exposed on screen.
@@ -690,7 +729,7 @@ impl BrowserClient {
             set(&options, "signal", &signal);
         }
         let fetch = self.inner.borrow().fetch.clone();
-        let response = resolved(apply(&fetch, &global(), &[format!("{base}{route}").into(), options])?).await?;
+        let response = resolved(apply(&fetch, &global(), &[api_url(base, route).into(), options])?).await?;
         let ok = truth(&get(&response, "ok"));
         // an error page (a proxy's HTML) isn't JSON: its status still tells what happened
         let value = match invoke(&response, "json", &[]).await {
@@ -729,7 +768,10 @@ impl BrowserClient {
         // Manual input uses the human credential; it does not grant control outside the active fence.
         let manual = method == "POST" && route == "/command" && !text(&session, "approvalToken").is_empty();
         let token = text(&session, if approval || manual { "approvalToken" } else { "token" });
-        let headers = obj(&[("Authorization", format!("Bearer {token}").into())]);
+        let headers = object();
+        if !truth(&get(&session, "localAttached")) && !token.is_empty() {
+            set(&headers, "Authorization", &format!("Bearer {token}").into());
+        }
         let options = obj(&[
             ("method", method.into()),
             ("headers", headers.clone()),
@@ -740,7 +782,7 @@ impl BrowserClient {
             set(&headers, "Content-Type", &"application/json".into());
             set(&options, "body", &js_sys::JSON::stringify(&data).unwrap().into());
         }
-        let url = format!("{base}/api/sessions/{}{route}", text(&session, "id"));
+        let url = api_url(&base, &format!("/api/sessions/{}{route}", text(&session, "id")));
         let fetch = self.inner.borrow().fetch.clone();
         Ok((a, apply(&fetch, &global(), &[url.into(), options])))
     }
@@ -926,7 +968,7 @@ impl BrowserClient {
         )]));
         let id = a.borrow().id;
         self.hold(id);
-        let base = if base.is_empty() { text(&get(&global(), "location"), "origin") } else { base };
+        let base = absolute_base(&base);
         let options = obj(&[
             ("registryApiUrl", base.into()),
             ("token", get(&session, "token")),
@@ -1074,7 +1116,7 @@ impl BrowserClient {
         } else {
             Promise::resolve(&JsValue::UNDEFINED)
         };
-        let deletion = if truth(&session) {
+        let deletion = if truth(&session) && !truth(&get(&session, "localAttached")) {
             let this = self.clone();
             let signal = get(&abort, "signal");
             future_to_promise(async move {

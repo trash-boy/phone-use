@@ -844,3 +844,82 @@ test('P2 disconnect clears prior principal recovery timings',async()=>{
   await client.disconnect();
   assert.equal(client.snapshot().recoveryTimings,null);
 });
+
+function embeddedPage(t, pathname = "/console/") {
+  const descriptors = Object.fromEntries(["location", "__PHONE_USE_CONSOLE__"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "https://viewer", pathname } });
+  Object.defineProperty(globalThis, "__PHONE_USE_CONSOLE__", { configurable: true, value: true });
+  t.after(() => {
+    for (const [key, descriptor] of Object.entries(descriptors)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+}
+
+test("embedded local session uses cookies for every operation and disconnect never deletes its relay", async t => {
+  embeddedPage(t, "/console/session/local-id");
+  const calls = [];
+  const session = { id: "local-id", deviceId: UID, platform: "ios", localAttached: true, ready: true, state: "connected", canOperate: true };
+  const client = new mod.BrowserClient({ uuid: () => "command-id", fetchImpl: async (url, options) => {
+    calls.push([url, options]);
+    if (url.endsWith("/screen.jpg")) return new Response(new Uint8Array([255, 216, 255]), { headers: { "Content-Type": "image/jpeg" } });
+    return { ok: true, status: 200, json: async () => session };
+  }});
+  await client.openSession("local-id");
+  assert.equal(client.snapshot().session.localAttached, true);
+  await client.config();
+  await client.refresh();
+  await client.screen(true);
+  const objectUrl = await client.screenImage(); URL.revokeObjectURL(objectUrl);
+  await client.command("phone_tap", { x: 1, y: 2 });
+  await client.startTask("look at screen");
+  await client.sendMessage("continue");
+  await client.uploadAttachment("image.png", "image/png", "aGVsbG8=");
+  await client.deleteAttachment("image-id");
+  await client.stopTask("task-id");
+  await client.steerTask("task-id", "new instruction");
+  await client.confirmTask("task-id", "action-id", true);
+  await client.resumeTakeover("takeover-id", true, "");
+  assert.equal(client.mcpEndpoint(), `https://viewer/console/api/sessions/local-id/mcp`);
+  assert.equal(client.mcpClaudeCommand(), undefined);
+  await client.disconnect();
+  assert.ok(calls.length >= 14);
+  for (const [url, options] of calls) {
+    assert.ok(url.startsWith("/console/api/"), url);
+    assert.equal(options.headers.Authorization, undefined, url);
+  }
+  assert.ok(!calls.some(([url, options]) => url === "/console/api/sessions/local-id" && options.method === "DELETE"));
+});
+
+test("embedded WebUSB registration uses cookie auth but keeps its returned capability", async t => {
+  embeddedPage(t, "/console/connect");
+  const { client, calls } = fixture();
+  await client.connect({ platform: "ios" });
+  const registration = calls.find(c => c[0] === "fetch" && c[1] === "/console/api/sessions");
+  assert.ok(registration);
+  assert.equal(registration[2].headers.Authorization, undefined);
+  const pairing = calls.find(c => c[0] === "pair");
+  assert.equal(pairing[1].registryApiUrl, "https://viewer/console");
+  assert.equal(pairing[1].token, "SESSION_SECRET");
+  await client.command("phone_tap", { x: 1, y: 2 });
+  assert.equal(calls.filter(c => c[0] === "fetch").at(-1)[2].headers.Authorization, "Bearer APPROVAL_SECRET");
+  await client.disconnect();
+  assert.ok(calls.some(c => c[0] === "fetch" && c[1] === "/console/api/sessions/session" && c[2].method === "DELETE"));
+});
+
+test("opening a session without a capability refuses non-local metadata", async t => {
+  embeddedPage(t);
+  const client = new mod.BrowserClient({ fetchImpl: async () => ({ ok: true, json: async () => ({ id: "remote-id", localAttached: false }) }) });
+  await assert.rejects(client.openSession("remote-id"), /专属访问令牌/);
+});
+
+test("the static /iphone deployment keeps origin-root APIs", async t => {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", { configurable: true, value: { origin: "https://viewer", pathname: "/iphone/" } });
+  t.after(() => { if (descriptor) Object.defineProperty(globalThis, "location", descriptor); else delete globalThis.location; });
+  const urls = [];
+  const client = new mod.BrowserClient({ fetchImpl: async url => { urls.push(url); return { ok: true, json: async () => ({}) }; } });
+  await client.config();
+  assert.deepEqual(urls, ["/api/config"]);
+});

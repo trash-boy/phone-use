@@ -3,6 +3,7 @@
 
 use super::session::{DeviceSession, Platform};
 use super::*;
+use crate::mount::{absolute_base, api_url, embedded};
 use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,7 +77,7 @@ impl Console {
             ]),
         );
         let device = DeviceSession::new(client, actions, busy, Rc::new(push));
-        let remembered = read_access_token();
+        let remembered = if embedded() { String::new() } else { read_access_token() };
         let console = Self {
             device,
             token: RwSignal::new(remembered),
@@ -105,7 +106,7 @@ impl Console {
     }
 
     pub fn logged_in(self) -> bool {
-        !self.token.with(String::is_empty)
+        embedded() || !self.token.with(String::is_empty)
     }
     pub fn login(self, token: String, remember: bool) {
         self.reset_principal();
@@ -127,7 +128,7 @@ impl Console {
     /// Check the token against `GET /api/sessions`. Only an explicit 401/403 is
     /// treated as wrong; anything else is re-checked when a device connects.
     pub async fn check_token(self, token: &str) -> Result<(), String> {
-        let url = format!("{}/api/sessions", self.base.get_untracked().trim_end_matches('/'));
+        let url = api_url(&self.base.get_untracked(), "/api/sessions");
         let init =
             obj(&[("method", "GET".into()), ("headers", obj(&[("Authorization", format!("Bearer {token}").into())]))]);
         let response = match apply(&self.device.client().fetch_impl(), &global(), &[url.into(), init]) {
@@ -178,7 +179,11 @@ impl Console {
     }
     pub fn confirm(self, approved: bool) {
         let task = self.device.task.get_untracked();
-        if task["confirmation"].is_null() || self.device.recovery_review.get_untracked() || !self.device.ready() {
+        if task["confirmation"].is_null()
+            || self.device.recovery_review.get_untracked()
+            || !self.device.ready()
+            || self.device.session.with_untracked(|s| s["canApprove"] == false)
+        {
             return;
         }
         spawn_local(self.device.run(move |client| {
@@ -188,21 +193,17 @@ impl Console {
 
     /// Origin serving `/mcp`.
     pub fn origin(self) -> String {
-        let base = self.base.get();
-        if base.trim().is_empty() {
-            text(&get(&global(), "location"), "origin")
-        } else {
-            base.trim().trim_end_matches('/').to_string()
-        }
+        absolute_base(&self.base.get())
     }
     /// `claude mcp add` for the global `/mcp` endpoint (server access token).
     pub fn global_mcp_command(self, reveal: bool) -> String {
         let token = if reveal { self.token.get() } else { "••••••••".into() };
-        mcp_command(&format!("{}/mcp", self.origin()), &token)
+        mcp_command(&api_url(&self.origin(), "/mcp"), &token)
     }
     /// `claude mcp add` scoped to the current session, token masked for display.
     pub fn session_mcp_display(self) -> Option<String> {
         self.device.view.track();
+        self.device.client().mcp_claude_command()?;
         self.device.client().mcp_endpoint().map(|url| mcp_command(&url, "••••••••"))
     }
     pub fn session_mcp_command(self) -> Option<String> {

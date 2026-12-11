@@ -28,6 +28,8 @@
 mod actions;
 mod api;
 pub mod auth;
+#[cfg(feature = "console")]
+mod console;
 mod events;
 mod head;
 mod io;
@@ -101,7 +103,9 @@ struct Ctx {
     /// MCP over HTTP at `/mcp` (`--mcp`, on by default)
     mcp: Option<ictl_mcp::HttpService>,
     /// The login every HTTP request needs ([`auth`]); `None` only in tests
-    auth: Option<auth::Auth>,
+    auth: Option<Arc<auth::Auth>>,
+    #[cfg(feature = "console")]
+    console: Option<ictl_gateway::Embedded>,
     /// Shared on-demand SSE state broadcaster for `GET /api/events`
     events: events::StateHub,
 }
@@ -136,6 +140,7 @@ impl Ctx {
 
 /// `lan`: also open the page to the local network (`--lan`); `lan_hosts`: more names it answers to there; `tls`:
 /// whether and with which certificate it speaks HTTPS; `mcp`: MCP over HTTP at `/mcp`
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     socket: &Path,
     data_dir: &Path,
@@ -144,7 +149,10 @@ pub async fn run(
     lan_hosts: &[String],
     tls: &tls::Setting,
     mcp: bool,
+    _console_dir: Option<&Path>,
 ) -> anyhow::Result<()> {
+    #[cfg(not(feature = "console"))]
+    anyhow::ensure!(_console_dir.is_none(), "Console support is disabled; rebuild phone-use with the console feature");
     // only a first guess: the page follows whichever device the daemon controls (see `info`). Not knowing yet is
     // fine: the daemon may still be starting (started together with this at login), and with several devices
     // connected it is the one that picks. Ask the daemon's snapshot only, never falling back to enumerating USB
@@ -174,7 +182,15 @@ pub async fn run(
     };
     let agents = Agents::new(socket)?;
     let scope = auth::Scope { instance: cfg.instance_name().to_owned(), id: cfg.instance_id.clone(), port };
-    let auth = auth::Auth::load_for(&shared, scope)?;
+    let auth = Arc::new(auth::Auth::load_for(&shared, scope)?);
+    #[cfg(feature = "console")]
+    let console = console::start(&auth, &access, port, tls.is_some(), data_dir, _console_dir).await?;
+    #[cfg(feature = "console")]
+    let console_task = {
+        let gateway = console.clone();
+        let socket = socket.to_owned();
+        tokio::spawn(async move { crate::node::follow_embedded(&socket, &gateway).await })
+    };
     println!(
         "{}",
         ictl_l10n::trf!(
@@ -317,6 +333,8 @@ pub async fn run(
         tls,
         mcp: mcp.then(|| ictl_mcp::http_service(socket.to_path_buf())),
         auth: Some(auth),
+        #[cfg(feature = "console")]
+        console: Some(console),
         events: events::StateHub::default(),
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -396,6 +414,15 @@ pub async fn run(
     tracing::info!("viewer: stopping");
     // the port is let go first: nothing waits in the backlog while the agents are stopped
     drop(listener);
+    #[cfg(feature = "console")]
+    {
+        if let Some(console) = &ctx.console {
+            console.close().await;
+        }
+        // Closing the gateway wakes the backend loop; stop selection polling as well.
+        console_task.abort();
+        let _ = console_task.await;
+    }
     ctx.agents.stop_all().await;
     Ok(())
 }
