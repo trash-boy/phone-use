@@ -90,10 +90,8 @@ jobs:
           node --test tests/viewer/*.test.mjs
           python3 tests/check_regression_cases.py
           python3 -m unittest discover -s tests/device -p 'test_*.py'
-      - name: Upstream terminal and viewer smoke tests
-        run: |
-          python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
-          node tests/viewer/smoke.mjs --binary target/debug/phone-use
+      - name: Upstream terminal smoke tests
+        run: python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
 
   # macOS（Apple Silicon）上能编译、测试通过；格式和平台无关，上面已经查过。Intel Mac 的发布包在同一台机器上交叉编译，
   # 这里也查一遍 x86_64 能编译（只 check，不链接、不跑测试）
@@ -142,7 +140,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: packages
+      - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use
+        env:
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
+      - name: Verify embedded release assets
+        run: cargo test --release --locked -p phone-use viewer::console_assets
+        env:
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-about@0.9.3

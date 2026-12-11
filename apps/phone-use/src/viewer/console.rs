@@ -86,10 +86,11 @@ pub(super) async fn start(
 pub(super) async fn serve(
     gateway: &Embedded,
     auth: Option<&auth::Auth>,
+    prefer_embedded: bool,
     mut parts: http::request::Parts,
     body: axum::body::Body,
 ) -> Reply {
-    let path = parts.uri.path().strip_prefix("/console").unwrap_or_default();
+    let path = parts.uri.path().strip_prefix("/console").unwrap_or_default().to_owned();
     if path.is_empty() {
         return reply_with(308, "text/plain", "", &[("Location", "/console/")]);
     }
@@ -115,10 +116,16 @@ pub(super) async fn serve(
         None => path.to_owned(),
     };
     parts.uri = uri.parse().expect("a prefix-stripped URI");
-    let request = http::Request::from_parts(parts, body);
-    let response = gateway.router().oneshot(request).await.unwrap_or_else(|never| match never {});
+    let embedded = prefer_embedded.then(|| super::console_assets::serve(&parts.method, &path)).flatten();
+    let from_embedded = embedded.is_some();
+    let response = if let Some(response) = embedded {
+        response.map(axum::body::Body::new)
+    } else {
+        let request = http::Request::from_parts(parts, body);
+        gateway.router().oneshot(request).await.unwrap_or_else(|never| match never {})
+    };
     let html = response.headers().get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"text/html"));
-    if html && response.status().is_success() {
+    if !from_embedded && html && response.status().is_success() {
         let (mut parts, body) = response.into_parts();
         let bytes = match axum::body::to_bytes(body, 4 * 1024 * 1024).await {
             Ok(bytes) => bytes,
@@ -139,7 +146,7 @@ pub(super) async fn serve(
         return reply(
             200,
             "text/html; charset=utf-8",
-            "<!doctype html><html><head><title>Phone Use console</title></head><body><h1>Console assets needed</h1><p>In browser-control, run <code>npm ci &amp;&amp; npm run build</code> to produce dist/.</p><p>Then run <code>phone-use viewer --console-dir /path/to/browser-control/dist</code>, or set PHONE_USE_CONSOLE_DIR. You can also install dist/ as console/ next to the executable or at /usr/share/phone-use/console.</p><p><a href=\"/\">Open the viewer</a></p></body></html>",
+            "<!doctype html><html><head><title>Phone Use console</title></head><body><h1>Console assets needed</h1><p>In browser-control, run <code>npm ci &amp;&amp; npm run build</code> to produce dist/.</p><p>Then run <code>phone-use viewer --console-dir /path/to/browser-control/dist</code>, or set PHONE_USE_CONSOLE_DIR. You can also install dist/ as console/ next to the executable or at /usr/share/phone-use/console.</p><p>Release binaries include these assets; source builds can embed them with PHONE_USE_CONSOLE_EMBED=/path/to/dist cargo build --release -p phone-use.</p></body></html>",
         );
     }
     response.map(|body| body.map_err(std::io::Error::other).boxed_unsync())
@@ -187,7 +194,7 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
             let (parts, body) = request.into_parts();
-            let response = serve(&gateway, Some(&auth), parts, body).await;
+            let response = serve(&gateway, Some(&auth), false, parts, body).await;
             assert_eq!(response.status().as_u16(), expected, "{name}");
         }
         let request = http::Request::post("/console/api/fleet/tasks")
@@ -197,7 +204,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         let (parts, body) = request.into_parts();
-        assert_eq!(serve(&gateway, Some(&auth), parts, body).await.status(), 403);
+        assert_eq!(serve(&gateway, Some(&auth), false, parts, body).await.status(), 403);
         for assets in [false, true] {
             if assets {
                 std::fs::write(
@@ -212,7 +219,7 @@ mod tests {
                 .body(axum::body::Body::empty())
                 .unwrap();
             let (parts, body) = request.into_parts();
-            let response = serve(&gateway, Some(&auth), parts, body).await;
+            let response = serve(&gateway, Some(&auth), false, parts, body).await;
             assert_eq!(response.status(), 200);
             let body = response.into_body().collect().await.unwrap().to_bytes();
             let page = std::str::from_utf8(&body).unwrap();

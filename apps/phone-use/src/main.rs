@@ -202,7 +202,7 @@ enum Command {
         tls_key: Option<PathBuf>,
         #[arg(long, env = ictl_daemon::protocol::env::VIEWER_MCP, value_name = "on|off", default_value = "on", action = clap::ArgAction::Set, value_parser = clap::builder::BoolishValueParser::new(), help = ictl_l10n::tr!("同一个端口上的 MCP（HTTP）：/mcp，本机和（--lan 时）局域网的客户端用 URL 接入；off 关掉", "MCP over HTTP on the same port: /mcp, for clients on this machine and (with --lan) the local network that connect by URL; off turns it off"))]
         mcp: bool,
-        /// Gateway console assets (browser-control/dist).
+        /// Console asset override for development (release binaries embed browser-control/dist).
         #[arg(long, env = ictl_daemon::protocol::env::CONSOLE_DIR, value_name = "PATH")]
         console_dir: Option<PathBuf>,
         #[command(subcommand)]

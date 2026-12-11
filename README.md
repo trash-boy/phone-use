@@ -158,7 +158,7 @@ Open a new client session after registration.
 
 > List my connected phones, inspect the current screen, open Settings, and check what OS version it's running.
 
-Want to watch and take control in your browser? Run `phone-use viewer`, then `phone-use viewer token` in another terminal for the login link. Viewer serves the local daemon at `http://127.0.0.1:8200`, with live screen control and token authentication. The gateway fleet console is also available at `/console/`, using the same login and device. Set `--console-dir browser-control/dist` (or `PHONE_USE_CONSOLE_DIR`) after building the assets with `cd browser-control && npm ci && npm run build`. See [viewer console](docs/viewer-console.md).
+Want to watch and take control in your browser? Run `phone-use viewer`, then `phone-use viewer token` in another terminal for the login link. Viewer serves the local daemon at `http://127.0.0.1:8200`, with live screen control and token authentication. `/` now opens the fleet console at `/console/`, using the same login and device; the old UI has been removed. Release binaries include the console assets. Only development/source builds need `--console-dir browser-control/dist` (or `PHONE_USE_CONSOLE_DIR`) after `cd browser-control && npm ci && npm run build`, unless built with `PHONE_USE_CONSOLE_EMBED`. See [viewer console](docs/viewer-console.md).
 
 <details>
 <summary>Local configuration, registration notes & remote Viewer</summary>

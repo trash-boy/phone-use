@@ -21,10 +21,12 @@ cargo test --workspace --all-features --locked
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
 python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-# the control page's tests (Node 22, no packages): the page is apps/phone-use/web/, put together by build.rs
+# viewer media/LAN checks (Node 22, no packages); the UI now lives in crates/ictl-web
 node --test tests/viewer/*.test.mjs
-# headless Chrome / Chromium CDP smoke test (Node 22, no packages; isolated temp dir & mock daemon, no device touched)
-node tests/viewer/smoke.mjs --binary target/debug/phone-use
+# console tests, WASM and isolated Chromium login smoke (no device touched)
+(cd browser-control && npm ci && npm test && npm run build)
+PHONE_USE_CONSOLE_EMBED="$PWD/browser-control/dist" cargo build --locked -p phone-use
+RUST_VIEWER_BIN="$PWD/target/debug/phone-use" node --test tests/viewer/*.test.mjs
 # vendor/ is upstream code and isn't formatted; check every workspace member (as CI does):
 cargo fmt $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name | "-p " + .') -- --check
 # the vendored jktcp keeps its own regression tests (the two TUN tests need root):

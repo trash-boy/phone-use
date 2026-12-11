@@ -1,23 +1,35 @@
 # Viewer and gateway console
 
-`phone-use viewer` serves the existing viewer at `/` and the gateway fleet console at
-`http://127.0.0.1:8200/console/`. Both use the same listener, including LAN HTTPS, and the same
-login. Open the link from `phone-use viewer token`, then visit `/console/`. Opening the console
-without a login shows the viewer login form; its API returns 401 without credentials.
+`phone-use viewer` now serves the fleet console: `/` redirects to `/console/` on
+`http://127.0.0.1:8200`. Both paths use the same listener (including LAN HTTPS) and login.
+Old `/?token=…` bookmarks still set the viewer cookie and remove the token before opening
+the console. `/login`, `/mcp`, media routes and viewer APIs keep their existing policies.
+`/logout` retains its existing 404 response; F4 does not add a host logout handler.
+The old plain-JS UI and offline marketing demo have been removed.
 
-Build the console assets from this checkout:
+Release binaries (archives and Debian packages) embed the complete console, including WASM,
+so no separate assets or `--console-dir` are needed. The native Docker image embeds the same
+relative-base bundle. Standalone gateway images continue to ship their own dist unchanged.
+
+For source/development builds, build the assets:
 
 ```sh
 cd browser-control
 npm ci && npm run build
 cd ..
 phone-use viewer --console-dir browser-control/dist
+# Or embed them when compiling (use an absolute path):
+PHONE_USE_CONSOLE_EMBED="$PWD/browser-control/dist" cargo build --release -p phone-use
 ```
 
-`--console-dir PATH` overrides `PHONE_USE_CONSOLE_DIR`. Without either, the viewer looks for a
-`console/` directory next to its executable, then `/usr/share/phone-use/console`. Copy the whole
-`dist/`, including its `assets/` directory. If assets are missing, `/console/` explains these steps;
-the old viewer remains available. Assets are separate from the native binary.
+The WASM build needs the `wasm32-unknown-unknown` Rust target and matching `wasm-bindgen`
+(see `browser-control/scripts/build-wasm.sh`). `--console-dir PATH` overrides
+`PHONE_USE_CONSOLE_DIR`; either explicitly overrides embedded assets for development.
+Otherwise the viewer prefers embedded assets, then looks for `console/` next to the executable,
+then `/usr/share/phone-use/console`. Copy the whole `dist/`, including `assets/` and `licenses/`.
+A source build without `PHONE_USE_CONSOLE_EMBED` compiles without Node or WASM tools; if no
+assets are found, `/console/` shows “Console assets needed” with build instructions.
+Build without the `console` Cargo feature to retain the APIs/login with a console-feature notice.
 
 New Vite builds default to a relative base (`./`), so JavaScript, CSS, lazy imports and wasm resolve
 under `/console/`. Served HTML includes a mount-aware `<base>` so standalone SPA paths such as
@@ -32,7 +44,7 @@ independent: it changes page/assets paths, while APIs and relays keep their orig
 WebUSB adapters preserve explicit remote API bases as well as the viewer mount. Standalone `/console` still uses origin-root `/api/*` and its
 existing token login. The embedded gateway API, MCP and relay routes all live under `/console/`;
 generated relay and attachment URLs include that prefix and the actual viewer HTTP/HTTPS transport.
-Proxy headers cannot override the transport. `/api/*` and `/mcp` still belong to the old viewer.
+Proxy headers cannot override the transport. `/api/*` and `/mcp` remain the host viewer APIs.
 
 The gateway receives the very same `Arc<ictl_auth::Auth>` as the viewer, including cookie scope,
 token-file hot reload and rate limiting. Roles map directly: owner → owner, operate → operate,
@@ -109,8 +121,7 @@ HttpOnly cookie credentials cannot be exported to an external MCP client: obtain
 copying remains available for its creator.
 
 F3a adds daemon live video for embedded `localAttached` sessions. The shared client in
-`browser-control/web/viewer-video.mjs` is bundled by Vite and inlined into the old viewer by
-`build.rs`; its framing parser, WebCodecs decoder (H.264 description / Annex-B HEVC), cumulative
+`browser-control/web/viewer-video.mjs` is bundled by Vite; its framing parser, WebCodecs decoder (H.264 description / Annex-B HEVC), cumulative
 100 ms byte ACKs (at most two in flight), padding crop and rotation have one implementation.
 The browser-owned iOS HEVC decoder has no viewer framing/ACK protocol, so adapting that path
 would duplicate more code. No new server routes are needed.
@@ -119,7 +130,7 @@ The console tries native `/video?src=device` when advertised, then host `/video`
 MJPEG, then its existing screenshot polling. Unsupported codecs, refused/ended streams and
 9 s first-frame timeouts advance to the next choice. Video stalls and closed MJPEG feeds are
 checked through `/api/info?feed=...`. Metadata reads also have a 9 s timeout. After final fallback,
-use **实时画面** to retry; the old viewer retains its existing bounded retry policy.
+use **实时画面** to retry.
 All media requests carry the session device ID in `udid` and, for fetch requests,
 `X-Ictl-Device`, using same-origin cookies. Session changes/unmount abort fetches, stop ACKs,
 close decoders and remove image sources. The adapter also stops if the viewer's selected device
@@ -213,6 +224,7 @@ was already ported in F3c-1; no remaining inventory row is deferred to F3c.
 
 ## Viewer feature inventory (through F3c-3)
 
+Historical F3c-3 audit, retained as the F4 parity record. The old UI files below were removed in F4.
 Audited all `apps/phone-use/web/js/*.js`, `index.html` and the handlers in
 `apps/phone-use/src/viewer/{routes,api,actions,stream,events,server,console,head,lan,tls,mcp}.rs`.
 UI paths below are relative to `apps/phone-use/web/`; viewer routes are origin-root.

@@ -188,7 +188,14 @@ async fn checked(
         let mut parts = parts;
         // Trusted transport metadata for generated relay/media URLs; never use Forwarded headers.
         parts.extensions.insert(if conn.tls { http::uri::Scheme::HTTPS } else { http::uri::Scheme::HTTP });
-        let response = super::console::serve(console, ctx.auth.as_deref(), parts, axum::body::Body::new(body)).await;
+        let response = super::console::serve(
+            console,
+            ctx.auth.as_deref(),
+            ctx.console_embedded,
+            parts,
+            axum::body::Body::new(body),
+        )
+        .await;
         return if response.status() == http::StatusCode::SWITCHING_PROTOCOLS { response } else { closing(response) };
     }
     let mut body = Some(body);

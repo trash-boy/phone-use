@@ -53,3 +53,14 @@ For an older script installation, close clients and stop the daemon, then uninst
 `cargo test --workspace --all-features --locked` covers shared release checks, channel ownership, signatures, interrupted replacements and the CLI/Viewer contract. The transaction tests start disposable child daemons on Unix sockets. They also kill the updater between journal phases and check the executable digest and service state after recovery.
 
 The Apple Silicon rehearsal used two builds of this workspace, temporary release keys, a local HTTPS release server and separate launchd labels, HOME, socket and installation prefix. No phone was connected. The real scheduled updater deferred for an open Viewer without downloading the archive, then installed the signed test patch. An explicit rollback (since removed) restored the original digest. A second signed candidate failed the 60-second daemon health check; the updater restored the original, answered a status request and suppressed automatic retries of that candidate. A release signed for a different source version was rejected before the archive download (the per-version rollback check, since removed). Running the generated installer again on the current version kept the same daemon PID. Both fixture services and the temporary signing keys were removed. Public GitHub release assets, the production key, the tap and native Linux user systemd still require release-environment verification.
+
+
+## Console assets in native releases
+
+Build `browser-control` with `npm ci && npm run build` (including the Rust WASM target and matching
+wasm-bindgen), then set `PHONE_USE_CONSOLE_EMBED` to the absolute dist directory while compiling
+`phone-use`. The binary carries every dist file; archives, Debian packages and the native Docker image
+need no separate runtime directory. CI/release jobs use `.github/actions/build-console` and the native
+Dockerfile builds the same relative-base bundle. Explicit `--console-dir` / `PHONE_USE_CONSOLE_DIR`
+override the embedded bundle for development. Source builds without embedding retain directory lookup
+and the setup page. See [viewer migration notes](../viewer-console.md).

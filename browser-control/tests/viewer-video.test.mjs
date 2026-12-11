@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import '../web/viewer-video.mjs';
+import { FramingParser, AckPacer, frameGeometry, pointSize, startVideo } from '../web/viewer-video.mjs';
 import { startViewerLive } from '../web/viewer-live.mjs';
-const { FramingParser, AckPacer, frameGeometry, pointSize, startVideo } = globalThis.IctlViewerVideo;
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const message = (kind, value) => {
   const body = value instanceof Uint8Array ? value : new TextEncoder().encode(JSON.stringify(value));
@@ -67,7 +66,7 @@ test('HEVC padding/rotation and point mapping match viewer geometry, including s
 
 function decoderHarness() {
   const configs = [], chunks = [], frames = [], requests = [], timers = new Map();
-  let callbacks, tick, ended, closed = 0, reader;
+  let callbacks, tick, reader, ended = 0, closed = 0;
   class Decoder {
     static async isConfigSupported() { return { supported: true }; }
     constructor(c) { callbacks = c; this.state = 'unconfigured'; }
@@ -83,7 +82,7 @@ function decoderHarness() {
   const p = startVideo({ url: '/video?udid=one', headers: { 'X-Ictl-Device': 'one' }, fetch,
     VideoDecoder: Decoder, EncodedVideoChunk: class { constructor(c) { Object.assign(this, c); } },
     setInterval(fn, ms) { assert.equal(ms, 100); tick = fn; timers.set(1, fn); return 1; }, clearInterval(id) { timers.delete(id); },
-    onFrame(f) { frames.push(f); }, onEnd(e) { ended = e; },
+    onFrame(f) { frames.push(f); }, onEnd() { ended++; },
   });
   return { p, configs, chunks, frames, requests, timers, get callbacks() { return callbacks; }, get reader() { return reader; }, get ended() { return ended; }, get closed() { return closed; }, tick: () => tick() };
 }
@@ -107,22 +106,22 @@ test('shared decoder handles H.264 config then Annex-B HEVC, closes frames and c
   assert.equal(h.requests[0].options.signal.aborted, true);
   h.callbacks.output({ close() { closed++; } });
   assert.equal(closed, 2); assert.equal(h.frames.length, 1, 'late frames closed without being shown');
-  h.reader.close(); await turn(); assert.equal(h.ended, undefined, 'intentional cancellation does not fall back');
+  h.reader.close(); await turn(); assert.equal(h.ended, 0, 'intentional cancellation does not fall back');
 });
 
 test('decoder EOF falls back once and closes timer/decoder', async () => {
   const h = decoderHarness(); await turn();
   h.reader.enqueue(message(0, { codec: 'avc1.640028', description: '01' })); await turn();
   h.reader.close(); await turn();
-  assert.deepEqual(h.ended, { got: false, refused: false });
+  assert.equal(h.ended, 1);
   assert.equal(h.closed, 1); assert.equal(h.timers.size, 0);
 });
 
-function liveHarness({ codecs = true, deviceVideo = true, hostVideo = true, fetchVideo } = {}) {
+function liveHarness({ codecs = true, deviceVideo = true, hostVideo = true, fetchVideo, storage = () => '1' } = {}) {
   let currentInfo = { udid: 'one', width: 100, height: 200, display: { id: 'view', width: 100, height: 200, rotation: 0 }, device_video: deviceVideo, video: hostVideo ? 'encoder' : null };
   const requests = [], images = [], frames = [], timers = new Map(), intervals = new Map(); let serial = 0, ended = 0;
   const env = {
-    performance: { now: () => 0 }, localStorage: { getItem: () => '1' },
+    performance: { now: () => 0 }, localStorage: { getItem: storage },
     setTimeout(fn, ms) { const id = ++serial; timers.set(id, { fn, ms }); return id; }, clearTimeout(id) { timers.delete(id); },
     setInterval(fn) { const id = ++serial; intervals.set(id, fn); return id; }, clearInterval(id) { intervals.delete(id); },
     requestAnimationFrame() { return 1; }, cancelAnimationFrame() {},
@@ -184,4 +183,15 @@ test('disposal while metadata fetch is pending prevents any late video/image con
   const h = liveHarness(); h.stop(); await turn();
   assert.equal(h.images.length, 0); assert.equal(h.requests.length, 1); assert.equal(h.requests[0].options.signal.aborted, true);
   assert.equal(h.ended, 0); assert.equal(h.timers.size, 0);
+});
+
+
+test('low-bandwidth preference is read on each new console feed and tolerates denied storage', async () => {
+  for (const [storage, expected] of [[() => null, false], [() => '1', true], [() => { throw Error('denied'); }, false]]) {
+    const h = liveHarness({ storage }); await turn();
+    for (const request of h.requests.filter(r => r.url.startsWith('/video'))) {
+      assert.equal(new URL(request.url, 'http://lan').searchParams.has('low'), expected);
+    }
+    h.stop();
+  }
 });

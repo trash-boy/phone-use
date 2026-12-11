@@ -20,16 +20,14 @@ pub(super) async fn route(
 ) -> Reply {
     let path = head.path.as_str();
     match (head.method.as_str(), path) {
-        ("GET", "/") => {
-            let csp = ctx.page_csp.clone();
-            let extra = [("Content-Security-Policy", csp.as_str()), ("Vary", "Accept-Encoding")];
-            // compressed once at start; a page loaded over a slow link (the LAN, a remote viewer) comes 3 times faster
-            if head.gzip && !ctx.page_gz.is_empty() {
-                let extra = [extra[0], extra[1], ("Content-Encoding", "gzip")];
-                return reply_with(200, "text/html; charset=utf-8", ctx.page_gz.clone(), &extra);
-            }
-            reply_with(200, "text/html; charset=utf-8", ctx.page.clone(), &extra)
-        }
+        ("GET", "/") => reply_with(303, "text/plain", "", &[("Location", "/console/")]),
+        // A signing-free/minimal build still exposes the API and login; it has no console runtime.
+        #[cfg(not(feature = "console"))]
+        ("GET", "/console" | "/console/") => reply(
+            200,
+            "text/html; charset=utf-8",
+            "<!doctype html><html><body><h1>Console feature needed</h1><p>Rebuild phone-use with its default features (or --features console), then build browser-control assets with npm ci &amp;&amp; npm run build.</p></body></html>",
+        ),
         ("GET", "/stream" | "/video") => {
             let feed = match head.query("feed").filter(|id| !id.is_empty() && id.len() <= 80) {
                 Some(id) => match super::FeedGuard::register(&ctx, id) {
@@ -50,7 +48,7 @@ pub(super) async fn route(
         }
         ("GET", p) if p.starts_with("/api/") => {
             let v = match &p[5..] {
-                // always an answer: the page falls back to its offline demo when this one fails
+                // Always an answer, including when the daemon is unavailable.
                 "info" => {
                     let mut v =
                         info(&ctx).await.unwrap_or_else(|m| json!({"width": null, "height": null, "warning": m}));

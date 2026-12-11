@@ -1,6 +1,5 @@
 use super::actions::*;
 use super::api::*;
-use super::head::*;
 use super::*;
 use ictl_daemon::protocol::TouchPhase;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,9 +21,6 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         socket: socket.to_owned(),
         data_dir: dir.into(),
         port: 0,
-        page: String::new(),
-        page_csp: String::new(),
-        page_gz: Vec::new(),
         checking: Arc::default(),
         check_error: Arc::default(),
         names: Default::default(),
@@ -40,6 +36,8 @@ fn test_ctx(dir: &Path, socket: &Path) -> Ctx {
         auth: None,
         #[cfg(feature = "console")]
         console: None,
+        #[cfg(feature = "console")]
+        console_embedded: false,
         events: events::StateHub::default(),
     }
 }
@@ -380,6 +378,9 @@ async fn every_request_needs_the_login() {
     assert!(r.contains("\r\nLocation: /\r\n"));
     let cookie = r.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap();
     assert!(cookie.starts_with("ictl_viewer_8202=") && !cookie.contains(&token));
+    let root = exchange(&ctx, get("/", &format!("Cookie: {cookie}\r\n"))).await;
+    assert_eq!(status(&root), "303", "{root}");
+    assert!(root.contains("\r\nLocation: /console/\r\n"), "{root}");
     let r = exchange(&ctx, get("/api/agent/backends", &format!("Cookie: {cookie}\r\n"))).await;
     assert_eq!(status(&r), "200", "{r}");
     let r = exchange(&ctx, get("/api/agent/backends", &format!("Authorization: Bearer {token}\r\n"))).await;
@@ -622,59 +623,29 @@ fn plain_http_from_the_network_goes_to_the_same_page_over_https() {
     assert_eq!(at(b"GET / HTTP/1.1\r\n\r\n"), None);
 }
 
-/// An answer to a client that reads nothing gives up after [`WRITE_TIMEOUT`] instead of holding the connection
+/// A slow reader of a console asset releases its connection after WRITE_TIMEOUT.
+#[cfg(feature = "console")]
 #[tokio::test]
 async fn a_client_that_reads_nothing_is_let_go() {
     let temp = tempfile::tempdir_in("/tmp").unwrap();
+    std::fs::create_dir(temp.path().join("assets")).unwrap();
+    std::fs::write(temp.path().join("assets/large.wasm"), vec![b'x'; 32 << 20]).unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
-    ctx.page = "x".repeat(32 << 20);
+    let auth = Arc::new(auth::Auth::fixed(Vec::new(), ctx.port));
+    let gateway = console::start(&auth, &ctx.access, ctx.port, false, temp.path(), Some(temp.path())).await.unwrap();
+    ctx.console = Some(gateway.clone());
     let ctx = Arc::new(ctx);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let (client, accepted) =
         tokio::join!(tokio::net::TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
     let mut never_reads = client.unwrap();
-    never_reads.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+    never_reads.write_all(b"GET /console/assets/large.wasm HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
     let t0 = std::time::Instant::now();
     let r =
         tokio::time::timeout(Duration::from_secs(10), serve(Conn::Plain(accepted.unwrap().0), &ctx, None, None)).await;
     assert!(r.is_ok(), "let go");
     assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
-}
-
-/// The page goes out gzipped to a browser that takes it (about a third of the size), as it is otherwise
-#[test]
-fn the_page_is_gzipped_for_browsers_that_take_it() {
-    for (v, want) in [
-        ("gzip, deflate, br, zstd", true),
-        ("GZIP", true),
-        ("br;q=1.0, gzip;q=0.8", true),
-        ("*", true),
-        ("gzip;q=0", false),
-        ("gzip; q=0.0, br", false),
-        ("deflate, br", false),
-        ("", false),
-        ("x-gzip", false),
-        ("gzip;q=0, *", false),
-        ("*;q=0, gzip", true),
-        ("gzip;q=NaN", false),
-        ("gzip;q=abc", false),
-        ("gzip, gzip;q=0", false),
-    ] {
-        assert_eq!(accepts_gzip(v), want, "{v}");
-    }
-    let page = page_in(ictl_l10n::Lang::En);
-    let gz = gzip(page.as_bytes());
-    assert!(gz.len() * 2 < page.len(), "{} of {}", gz.len(), page.len());
-    let mut back = String::new();
-    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz[..]), &mut back).unwrap();
-    assert_eq!(back, page);
-    let head = |accept: &str| {
-        Head::parse(format!("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: {accept}\r\n").as_bytes()).unwrap()
-    };
-    assert!(head("gzip").gzip && !head("identity").gzip);
-    // two lines make one list: the explicit refusal on the second wins over the first line's `*`
-    let two = Head::parse(b"GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: *\r\nAccept-Encoding: gzip;q=0\r\n").unwrap();
-    assert!(!two.gzip);
+    gateway.close().await;
 }
 
 /// The pages run their own inline scripts only: the policy names each by its hash, and a script changed or added
@@ -685,15 +656,15 @@ fn pages_allow_only_their_own_scripts() {
     for (input, want) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foobar", "Zm9vYmFy")] {
         assert_eq!(base64(input.as_bytes()), want);
     }
-    let page = page_in(ictl_l10n::Lang::En);
+    let page = auth::login_page(None);
     let csp = csp_for(&page);
     let script = page.split("<script>").nth(1).unwrap().split("</script>").next().unwrap();
     let hash = format!("'sha256-{}'", base64(&Sha256::digest(script.as_bytes())));
-    assert!(csp.contains(&format!("script-src {hash};")), "{csp}");
+    assert!(csp.contains(&hash), "{csp}");
     assert!(csp.starts_with("default-src 'none';") && csp.contains("frame-ancestors 'none'"), "{csp}");
     let login = auth::login_page(None);
     assert_eq!(csp_for(&login).matches("'sha256-").count(), 2, "the login page's two scripts");
-    assert!(!csp_for(&page.replace("'use strict';", "'use strict';alert(1);")).contains(&hash));
+    assert!(!csp_for(&page.replacen("<script>", "<script>alert(1);", 1)).contains(&hash));
     assert!(csp_for("<p>no script</p>").contains("script-src 'none'"));
 }
 
@@ -776,7 +747,10 @@ async fn the_place_is_kept_until_the_login_passes() {
     assert_eq!(still, 1);
     let logged = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nAuthorization: Bearer {token}\r\n\r\n");
     let (h, still) = run(&logged).await;
-    assert!(h.starts_with("HTTP/1.1 200"), "{h}");
+    assert!(h.starts_with("HTTP/1.1 303"), "{h}");
+    assert_eq!(h.lines().find_map(|l| l.strip_prefix("Location: ")), Some("/console/"));
+    assert!(h.to_ascii_lowercase().contains("\r\nreferrer-policy: no-referrer\r\n"), "{h}");
+    assert!(!h.contains(&token), "redirect must not expose the bearer token");
     assert_eq!(still, 0, "logged in: the place is let go");
 }
 
@@ -937,16 +911,6 @@ async fn only_daemon_confirmed_pre_contact_failure_allows_gesture_retry() {
         assert_eq!(req["expect_udid"], "phone");
         assert_eq!(result["retry_as_gesture"], allow);
     }
-}
-
-/// build.rs put the page together whole: every include expanded, one stylesheet and one script, in order
-#[test]
-fn the_embedded_page_is_assembled() {
-    assert!(!PAGE.lines().any(|l| l.starts_with("@include ")));
-    assert!(PAGE.starts_with("<!doctype html>") && PAGE.trim_end().ends_with("</html>"));
-    assert_eq!((PAGE.matches("<style>").count(), PAGE.matches("<script>").count()), (1, 1));
-    // the first script's first statement, so the whole page script stays strict
-    assert!(PAGE.split("<script>").nth(1).is_some_and(|s| s.trim_start().starts_with("'use strict';")));
 }
 
 #[tokio::test]
@@ -1380,12 +1344,6 @@ fn parses_request_head_and_query() {
 }
 
 #[test]
-fn the_page_says_its_default_language() {
-    assert!(page_in(ictl_l10n::Lang::En).contains("<html lang=\"en\" data-lang=\"en\" data-viewer>"));
-    assert!(page_in(ictl_l10n::Lang::Zh).contains("<html lang=\"zh-CN\" data-viewer>"));
-}
-
-#[test]
 fn the_daemon_s_status_becomes_the_page_s() {
     let s = protocol::StatusData {
         wda_ready: true,
@@ -1472,6 +1430,16 @@ async fn login_form_referrer_policy_and_null_origin_checks() {
         vec![auth::Entry { name: "owner".into(), role: auth::Role::Operate, token: token.clone(), created: 0 }],
         8202,
     )));
+    #[cfg(feature = "console")]
+    {
+        std::fs::write(temp.path().join("index.html"), "<html><head></head><body>Console fixture</body></html>")
+            .unwrap();
+        ctx.console = Some(
+            console::start(ctx.auth.as_ref().unwrap(), &ctx.access, ctx.port, false, temp.path(), Some(temp.path()))
+                .await
+                .unwrap(),
+        );
+    }
     let ctx = Arc::new(ctx);
     let status = |r: &str| r.split(' ').nth(1).unwrap_or_default().to_owned();
     let head_lines = |r: &str| -> Vec<String> {
@@ -1487,13 +1455,26 @@ async fn login_form_referrer_policy_and_null_origin_checks() {
     // 303 redirect after login and the logged-in page itself both keep `Referrer-Policy: no-referrer`.
     let r = exchange(&ctx, format!("GET /?token={token} HTTP/1.1\r\nHost: 127.0.0.1:8202\r\n\r\n")).await;
     assert_eq!(status(&r), "303", "{r}");
+    assert_eq!(r.lines().find_map(|l| l.strip_prefix("Location: ")), Some("/"));
     let rp: Vec<_> = head_lines(&r).into_iter().filter(|l| l.starts_with("referrer-policy:")).collect();
     assert_eq!(rp, ["referrer-policy: no-referrer"], "{r}");
     let cookie = r.lines().find_map(|l| l.strip_prefix("Set-Cookie: ")).unwrap().split(';').next().unwrap().to_owned();
     let r = exchange(&ctx, format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nCookie: {cookie}\r\n\r\n")).await;
-    assert_eq!(status(&r), "200", "{r}");
+    assert_eq!(status(&r), "303", "{r}");
+    assert_eq!(r.lines().find_map(|l| l.strip_prefix("Location: ")), Some("/console/"));
+    assert!(!r.contains(&token), "redirect must not expose the login token");
     let rp: Vec<_> = head_lines(&r).into_iter().filter(|l| l.starts_with("referrer-policy:")).collect();
     assert_eq!(rp, ["referrer-policy: no-referrer"], "{r}");
+
+    #[cfg(feature = "console")]
+    {
+        let r =
+            exchange(&ctx, format!("GET /console/ HTTP/1.1\r\nHost: 127.0.0.1:8202\r\nCookie: {cookie}\r\n\r\n")).await;
+        assert_eq!(status(&r), "200", "{r}");
+        assert!(r.contains("Console fixture"), "must serve the logged-in console page: {r}");
+        let rp: Vec<_> = head_lines(&r).into_iter().filter(|l| l.starts_with("referrer-policy:")).collect();
+        assert_eq!(rp, ["referrer-policy: no-referrer"], "{r}");
+    }
 
     // `POST /login` with `Origin: null` succeeds ONLY when `Sec-Fetch-Site: same-origin` is present.
     let form = |extra: &str| {
@@ -1512,6 +1493,8 @@ async fn login_form_referrer_policy_and_null_origin_checks() {
     assert_eq!(status(&r), "403", "cross-site Origin: null must be refused: {r}");
     let r = exchange(&ctx, form("Sec-Fetch-Site: same-site\r\n")).await;
     assert_eq!(status(&r), "403", "same-site Origin: null must be refused: {r}");
+    #[cfg(feature = "console")]
+    ctx.console.as_ref().unwrap().close().await;
 }
 
 /// `GET /api/events` streams SSE only while clients subscribe, allows read-only (`view`) tokens, and refuses
@@ -1633,7 +1616,6 @@ async fn embedded_console_shares_viewer_cookies_and_preserves_routes() {
     let temp = tempfile::tempdir().unwrap();
     let mut ctx = test_ctx(temp.path(), &temp.path().join("none.sock"));
     ctx.port = 8202;
-    ctx.page = "old viewer page".into();
     let entries: Vec<_> =
         [("owner", auth::Role::Owner), ("operator", auth::Role::Operate), ("watcher", auth::Role::View)]
             .into_iter()
@@ -1664,7 +1646,7 @@ async fn embedded_console_shares_viewer_cookies_and_preserves_routes() {
             assert!(!response.starts_with("HTTP/1.1 401") && !response.starts_with("HTTP/1.1 403"), "{response}");
         }
         let response = exchange(&ctx, request("GET", "/", &cookie)).await;
-        assert!(response.starts_with("HTTP/1.1 200") && response.contains("old viewer page"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 303") && response.contains("Location: /console/"), "{response}");
         let response = exchange(&ctx, request("GET", "/api/agent/backends", &cookie)).await;
         assert!(response.starts_with("HTTP/1.1 200") && response.contains("backends"), "{response}");
         let response = exchange(&ctx, request("GET", "/console/", &cookie)).await;

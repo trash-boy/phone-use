@@ -30,6 +30,8 @@ mod api;
 pub mod auth;
 #[cfg(feature = "console")]
 mod console;
+#[cfg(feature = "console")]
+mod console_assets;
 mod events;
 mod head;
 mod io;
@@ -60,8 +62,6 @@ pub(crate) use lan::host_is_loopback;
 
 use crate::agent::{self, Agents};
 
-/// The control page, put together from `web/` by build.rs
-const PAGE: &str = include_str!(concat!(env!("OUT_DIR"), "/viewer.html"));
 const MAX_BODY: usize = 16 * 1024;
 /// Most elements the Elements tab lists
 const ELEMENT_LIMIT: usize = 300;
@@ -73,12 +73,6 @@ struct Ctx {
     access: lan::Access,
     /// The data directory: whether an Apple ID is signed in (signing WDA from the page needs one)
     data_dir: PathBuf,
-    /// The page, marked with the viewer's language (the page's default; it can switch)
-    page: String,
-    /// The page's `Content-Security-Policy` ([`csp_for`])
-    page_csp: String,
-    /// The page gzipped, for browsers that take it: about 90 KB instead of 290 ([`gzip`])
-    page_gz: Vec<u8>,
     socket: PathBuf,
     port: u16,
     /// The device the page shows and acts on
@@ -106,6 +100,8 @@ struct Ctx {
     auth: Option<Arc<auth::Auth>>,
     #[cfg(feature = "console")]
     console: Option<ictl_gateway::Embedded>,
+    #[cfg(feature = "console")]
+    console_embedded: bool,
     /// Shared on-demand SSE state broadcaster for `GET /api/events`
     events: events::StateHub,
 }
@@ -310,7 +306,6 @@ pub async fn run(
             )
         );
     }
-    let page = page_in(ictl_l10n::lang());
     let ctx = Arc::new(Ctx {
         access,
         socket: socket.to_path_buf(),
@@ -322,9 +317,6 @@ pub async fn run(
         checking: Arc::default(),
         check_error: Arc::default(),
         names: tokio::sync::Mutex::default(),
-        page_csp: csp_for(&page),
-        page_gz: gzip(page.as_bytes()),
-        page,
         device_video_allowed,
         video,
         acks: Arc::default(),
@@ -335,6 +327,8 @@ pub async fn run(
         auth: Some(auth),
         #[cfg(feature = "console")]
         console: Some(console),
+        #[cfg(feature = "console")]
+        console_embedded: _console_dir.is_none(),
         events: events::StateHub::default(),
     });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
@@ -491,15 +485,6 @@ pub fn lan_addresses(lan_hosts: &[String]) -> Vec<std::net::Ipv4Addr> {
     lan::Access::lan(lan_hosts).addresses().to_vec()
 }
 
-/// The page with `data-lang` set for English, which the page reads as its default language
-fn page_in(lang: ictl_l10n::Lang) -> String {
-    let html = match lang {
-        ictl_l10n::Lang::En => "<html lang=\"en\" data-lang=\"en\" data-viewer>",
-        ictl_l10n::Lang::Zh => "<html lang=\"zh-CN\" data-viewer>",
-    };
-    PAGE.replacen("<html lang=\"zh-CN\">", html, 1)
-}
-
 /// A page's `Content-Security-Policy`: its own inline scripts only (by their SHA-256, so nothing injected into the page
 /// runs), inline styles (the page sets `style` attributes), and nothing from other sites: requests, pictures and the
 /// picture stream go to this server; no frames, plugins or `<base>`
@@ -563,13 +548,6 @@ fn sse(e: &protocol::TaskEvent) -> String {
 /// Writing one answer, or one event of a stream, at most this long: a client that reads nothing would hold its
 /// connection's place for good (there are [`MAX_CONNECTIONS`])
 const WRITE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(30) };
-
-/// `data` gzipped (empty if that fails: the page then goes out as it is)
-fn gzip(data: &[u8]) -> Vec<u8> {
-    use std::io::Write;
-    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
-    e.write_all(data).and_then(|()| e.finish()).unwrap_or_default()
-}
 
 #[cfg(test)]
 mod tests;
