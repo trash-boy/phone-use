@@ -55,7 +55,7 @@ contract('Android uses browser ADB RPC with session isolation, compressed observ
   const route=`/api/sessions/${s.id}`;
   const screen=await (await app.api(route+'/screen',s.token)).json();
   assert.equal(screen.imageBase64,'anBlZw==');assert.match(screen.elementsText,/设置/);assert.equal(screen.deviceId,s.deviceId);
-  const body={requestId:'unicode',deviceId:s.deviceId,tool:'iphone_type_text',args:{text:'你好安卓',submit:false}};
+  const body={requestId:'unicode',deviceId:s.deviceId,tool:'phone_type_text',args:{text:'你好安卓',submit:false}};
   const response=await app.api(route+'/command',s.token,body);assert.equal(response.status,200);assert.equal((await response.json()).kind,'text');
   assert.equal((await app.api(route+'/command',s.token,body)).status,200);assert.equal(calls.filter(c=>c==='你好安卓').length,1,'duplicate HTTP request must not type twice');
   assert.equal((await app.api(route+'/command',s.token,{...body,requestId:'wrong-device',deviceId:'android:OTHER'})).status,409);
@@ -79,7 +79,7 @@ contract('Android AI tasks observe the Android device and require confirmation b
     let body='';for await(const chunk of request) body+=chunk;
     assert.ok(body, `empty completion body: ${request.method} ${request.url}`);
     bodies.push(JSON.parse(body));
-    const action=bodies.length===1 ? {type:'action',tool:'iphone_type_text',args:{text:'你好，安卓 👋',submit:true},reason:'输入用户指定的中文并提交'} : {type:'done',message:'已观察提交后的 Android 页面'};
+    const action=bodies.length===1 ? {type:'action',tool:'phone_type_text',args:{text:'你好，安卓 👋',submit:true},reason:'输入用户指定的中文并提交'} : {type:'done',message:'已观察提交后的 Android 页面'};
     response.setHeader('Content-Type','application/json');response.end(JSON.stringify({choices:[{message:{content:JSON.stringify(action)}}]}));
   }));
   await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));

@@ -188,8 +188,8 @@ async fn screenshot_plan_sends_selected_model_evidence_and_schema_over_unix_http
         "observationId":"cc-screen-1", "caption":"2x3 phone points", "elementsText":"Button: Settings",
         "imageBase64":screenshot
     });
-    let history = vec![json!({"tool":"iphone_list_apps","result":{"apps":["Settings"]}})];
-    let reply = json!({"type":"action","tool":"iphone_screenshot","args":{},"reason":"Inspect the screen","requiresConfirmation":false});
+    let history = vec![json!({"tool":"phone_list_apps","result":{"apps":["Settings"]}})];
+    let reply = json!({"type":"action","tool":"phone_screenshot","args":{},"reason":"Inspect the screen","requiresConfirmation":false});
     let (result, (headers, request)) = tokio::join!(
         bounded(selected.generate("Inspect Settings", observation, history.clone(), &[], CancellationToken::new())),
         bounded(bridge.respond(json!({"reply":reply})))
@@ -224,9 +224,9 @@ async fn screenshot_plan_sends_selected_model_evidence_and_schema_over_unix_http
 async fn bridge_replies_are_validated_before_becoming_device_actions() {
     for (reply, detail) in [
         (json!({"type":"action","tool":"unknown","args":{},"reason":"Inspect"}), "tool is not supported"),
-        (json!({"type":"action","tool":"iphone_screenshot","args":{"x":1},"reason":"Inspect"}), "args:"),
-        (json!({"type":"action","tool":"iphone_tap","args":{"x":"bad","y":20},"reason":"Open"}), "args:"),
-        (json!({"type":"done","message":"OK","tool":"iphone_screenshot"}), "done only accepts"),
+        (json!({"type":"action","tool":"phone_screenshot","args":{"x":1},"reason":"Inspect"}), "args:"),
+        (json!({"type":"action","tool":"phone_tap","args":{"x":"bad","y":20},"reason":"Open"}), "args:"),
+        (json!({"type":"done","message":"OK","tool":"phone_screenshot"}), "done only accepts"),
         (json!("{\"type\":\"done\",\"message\":\"OK\"}"), "expected a JSON object"),
     ] {
         let bridge = Bridge::new();
@@ -286,12 +286,12 @@ async fn follow_ups_deadlines_and_corrections_reach_the_bridge() {
     );
     let follow_up = FollowUp {
         instruction: None,
-        steps: vec![json!({"tool":"iphone_tap","state":"succeeded","result":{"kind":"text","text":"Tapped"}})],
+        steps: vec![json!({"tool":"phone_tap","state":"succeeded","result":{"kind":"text","text":"Tapped"}})],
     };
     let request = PlanRequest {
         instruction: "Play",
         observation: &observation,
-        history: vec![json!({"tool":"iphone_tap","old":true})],
+        history: vec![json!({"tool":"phone_tap","old":true})],
         follow_up: Some(follow_up),
         images: &[],
         session: Some("session-1"),
@@ -373,7 +373,7 @@ fn ask_replies_are_strictly_validated() {
     for reply in [
         json!({"type":"ask","question":" "}),
         json!({"type":"ask","question":7}),
-        json!({"type":"ask","question":"x","tool":"iphone_tap"}),
+        json!({"type":"ask","question":"x","tool":"phone_tap"}),
         json!({"type":"ask","question":"x".repeat(4001)}),
     ] {
         assert!(validate_reply(reply).is_err());

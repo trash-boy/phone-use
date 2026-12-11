@@ -374,7 +374,7 @@ test("Rust gestures preserve letterbox mapping and use device-point bounds", () 
   assert.equal(
     pointerCommand(start, { point: { x: 4, y: 5 }, x: 20, y: 20, time: 300 })
       .tool,
-    "iphone_tap",
+    "phone_tap",
   );
 });
 
@@ -421,7 +421,7 @@ test("recovering task shows the waiting message, uncertain step and usable Stop 
     fixture.state.task = {
       id: "task", instruction: "Inspect fixture screen", state: "recovering", confirmation: null,
       message: "正在等待 WDA 恢复，最多 120 秒。",
-      steps: [{ id: "step", tool: "iphone_tap", reason: "Inspect fixture target", state: "uncertain" }],
+      steps: [{ id: "step", tool: "phone_tap", reason: "Inspect fixture target", state: "uncertain" }],
     };
   });
   await page.getByText("正在等待设备恢复", { exact: false }).waitFor();
@@ -440,10 +440,10 @@ test("running task accepts a goal update and shows the remaining plan", async (t
   await page.evaluate(() => {
     fixture.state.task = {
       id: "task", instruction: "打开设置", state: "executing", confirmation: null, timings: {},
-      plan: [{ tool: "iphone_type_text", reason: "输入" }, { tool: "iphone_wait_for", reason: "等待" }],
+      plan: [{ tool: "phone_type_text", reason: "输入" }, { tool: "phone_wait_for", reason: "等待" }],
       steps: [
-        { id: "step", tool: "iphone_tap", reason: "点搜索框", state: "succeeded", planned: false },
-        { id: "step-2", tool: "iphone_press_button", reason: "回到主屏幕", state: "executing", planned: true },
+        { id: "step", tool: "phone_tap", reason: "点搜索框", state: "succeeded", planned: false },
+        { id: "step-2", tool: "phone_press_button", reason: "回到主屏幕", state: "executing", planned: true },
       ],
     };
   });
@@ -547,13 +547,13 @@ test("screen refresh preserves image pointer capture and text focus while manual
   );
   await page.getByRole("button", { name: "输入", exact: true }).click();
   await page.waitForFunction(() =>
-    fixture.calls.some((c) => c.body?.tool === "iphone_type_text"),
+    fixture.calls.some((c) => c.body?.tool === "phone_type_text"),
   );
   assert.equal(await page.locator("#phone-text").inputValue(), "");
   assert.equal(
     await page.evaluate(
       () =>
-        fixture.calls.filter((c) => c.body?.tool === "iphone_type_text").length,
+        fixture.calls.filter((c) => c.body?.tool === "phone_type_text").length,
     ),
     1,
   );
@@ -575,7 +575,7 @@ test("screen refresh preserves image pointer capture and text focus while manual
   );
   await page.mouse.up();
   await page.waitForFunction(() =>
-    fixture.calls.some((c) => c.body?.tool === "iphone_long_press"),
+    fixture.calls.some((c) => c.body?.tool === "phone_long_press"),
   );
 });
 
@@ -707,8 +707,8 @@ test('on-demand screenshots retain rotation and manual gestures without a contin
   const image = page.locator('.phone-screen');
   const box = await image.boundingBox();
   await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'iphone_tap'));
-  const tap = await page.evaluate(() => fixture.calls.find(c => c.body?.tool === 'iphone_tap').body);
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_tap'));
+  const tap = await page.evaluate(() => fixture.calls.find(c => c.body?.tool === 'phone_tap').body);
   assert.ok(Math.abs(tap.args.x - 50) < 1); assert.ok(Math.abs(tap.args.y - 100) < 1);
   // Change the fixture's next image to landscape.
   await page.evaluate(() => {
@@ -756,8 +756,8 @@ test('each task step shows its observation, model and action time', async t => {
       id: 'task', instruction: 'Inspect', state: 'thinking', confirmation: null, observationId: 'o2',
       timings: { observationMs: 700, modelMs: 4490 },
       steps: [
-        { id: 's1', tool: 'iphone_tap', reason: 'Open search', state: 'succeeded', timings: { observationMs: 904, modelMs: 3719, actionMs: 852 } },
-        { id: 's2', tool: 'iphone_type_text', reason: 'Search', state: 'executing', timings: null },
+        { id: 's1', tool: 'phone_tap', reason: 'Open search', state: 'succeeded', timings: { observationMs: 904, modelMs: 3719, actionMs: 852 } },
+        { id: 's2', tool: 'phone_type_text', reason: 'Search', state: 'executing', timings: null },
       ],
     };
   });
@@ -801,8 +801,8 @@ test("a long task shows the total step count and each kept step's own number", a
     fixture.state.task = {
       id: "task", instruction: "Long fixture task", state: "running", confirmation: null, totalSteps: 250,
       steps: [
-        { id: "a", number: 249, tool: "iphone_tap", reason: "Older kept step", state: "completed" },
-        { id: "b", number: 250, tool: "iphone_tap", reason: "Newest step", state: "running" },
+        { id: "a", number: 249, tool: "phone_tap", reason: "Older kept step", state: "completed" },
+        { id: "b", number: 250, tool: "phone_tap", reason: "Newest step", state: "running" },
       ],
     };
   });
@@ -1101,7 +1101,7 @@ test('U1 continuity: keyed steps/log updates keep nodes and inline notices never
   assert.equal(await page.evaluate(() => [...keyedNodes].every(([key,node])=>node===document.querySelector(`[data-item-key="${key}"]`))),true);
   assert.equal(await page.evaluate(() => document.activeElement.id),'task-instruction');
   assert.equal(await page.locator('.confirmation').getAttribute('aria-live'),'polite');
-  await page.evaluate(() => { fixture.state.mcpActivity={revision:1,events:[{id:1,status:'running',tool:'iphone_screenshot',summary:'observe'},{id:2,status:'ok',tool:'iphone_screenshot',summary:'second'}],takeover:null}; });
+  await page.evaluate(() => { fixture.state.mcpActivity={revision:1,events:[{id:1,status:'running',tool:'phone_screenshot',summary:'observe'},{id:2,status:'ok',tool:'phone_screenshot',summary:'second'}],takeover:null}; });
   await openTab(page,'MCP 活动');
   const session=await page.evaluate(()=>fixture.state.id);
   const logKey=`mcp:log:${session}:seq:1`, log2Key=`mcp:log:${session}:seq:2`;
@@ -1162,8 +1162,8 @@ test('U1 continuity: reading anchor survives prepends, height changes and refres
 
 test('U1 continuity: fleet reorder and a new session preserve card identity and selection survives reconnect', async t => {
   const page = await browser.newPage(); t.after(() => page.close());
-  const step=(id,number,at)=>({id,number,tool:'iphone_screenshot',reason:id,state:'succeeded',startedAt:`2026-12-09T00:00:${at}Z`});
-  const log=(id,at)=>({id,tool:'iphone_screenshot',summary:`log ${id}`,status:'ok',startedAt:`2026-12-09T00:00:${at}Z`});
+  const step=(id,number,at)=>({id,number,tool:'phone_screenshot',reason:id,state:'succeeded',startedAt:`2026-12-09T00:00:${at}Z`});
+  const log=(id,at)=>({id,tool:'phone_screenshot',summary:`log ${id}`,status:'ok',startedAt:`2026-12-09T00:00:${at}Z`});
   let devices = [{id:'s1',deviceId:'d1',platform:'ios',productName:'one',ready:true},{id:'s2',deviceId:'d2',platform:'ios',productName:'two',ready:true}].map(d=>({...d,
     task:{id:'task',state:'completed',instruction:'inspect',steps:[step('step',1,'10'),step('step-2',2,'20')]},
     mcpActivity:{events:[log(1,'05'),log(2,'06')]},

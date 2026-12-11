@@ -1,7 +1,7 @@
 [
   {
     "label": "legacy protocol button allowlist: power",
-    "tool": "iphone_press_button",
+    "tool": "phone_press_button",
     "args": {
       "button": "power"
     },
@@ -13,7 +13,7 @@
   },
   {
     "label": "legacy protocol button allowlist: enter",
-    "tool": "iphone_press_button",
+    "tool": "phone_press_button",
     "args": {
       "button": "enter"
     },
@@ -25,7 +25,7 @@
   },
   {
     "label": "legacy protocol button allowlist: app_switch",
-    "tool": "iphone_press_button",
+    "tool": "phone_press_button",
     "args": {
       "button": "app_switch"
     },
@@ -37,7 +37,7 @@
   },
   {
     "label": "legacy remote URL scheme: file",
-    "tool": "iphone_open_url",
+    "tool": "phone_open_url",
     "args": {
       "url": "file:///etc/passwd"
     },
@@ -49,7 +49,7 @@
   },
   {
     "label": "legacy remote URL scheme: prefs",
-    "tool": "iphone_open_url",
+    "tool": "phone_open_url",
     "args": {
       "url": "prefs:root=General"
     },
@@ -61,7 +61,7 @@
   },
   {
     "label": "legacy remote URL scheme: weixin",
-    "tool": "iphone_open_url",
+    "tool": "phone_open_url",
     "args": {
       "url": "weixin://"
     },
@@ -73,7 +73,7 @@
   },
   {
     "label": "legacy remote URL scheme: javascript",
-    "tool": "iphone_open_url",
+    "tool": "phone_open_url",
     "args": {
       "url": "javascript:alert(1)"
     },
@@ -85,7 +85,7 @@
   },
   {
     "label": "legacy remote URL scheme: data",
-    "tool": "iphone_open_url",
+    "tool": "phone_open_url",
     "args": {
       "url": "data:text/plain,secret"
     },
@@ -96,8 +96,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_app_logs",
-    "tool": "iphone_app_logs",
+    "label": "legacy gateway/local-only tool: phone_app_logs",
+    "tool": "phone_app_logs",
     "args": {},
     "legacy": "protocol",
     "native": {
@@ -110,8 +110,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_crash_reports",
-    "tool": "iphone_crash_reports",
+    "label": "legacy gateway/local-only tool: phone_crash_reports",
+    "tool": "phone_crash_reports",
     "args": {},
     "legacy": "protocol",
     "native": {
@@ -121,8 +121,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_install_app",
-    "tool": "iphone_install_app",
+    "label": "legacy gateway/local-only tool: phone_install_app",
+    "tool": "phone_install_app",
     "args": {
       "path": "/tmp/test.ipa"
     },
@@ -133,8 +133,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_uninstall_app",
-    "tool": "iphone_uninstall_app",
+    "label": "legacy gateway/local-only tool: phone_uninstall_app",
+    "tool": "phone_uninstall_app",
     "args": {
       "app": "com.test.app"
     },
@@ -145,8 +145,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_web_targets",
-    "tool": "iphone_web_targets",
+    "label": "legacy gateway/local-only tool: phone_web_targets",
+    "tool": "phone_web_targets",
     "args": {},
     "legacy": "protocol",
     "native": {
@@ -154,8 +154,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_web_eval",
-    "tool": "iphone_web_eval",
+    "label": "legacy gateway/local-only tool: phone_web_eval",
+    "tool": "phone_web_eval",
     "args": {
       "expression": "1"
     },
@@ -168,8 +168,8 @@
     }
   },
   {
-    "label": "legacy gateway/local-only tool: iphone_confirm",
-    "tool": "iphone_confirm",
+    "label": "legacy gateway/local-only tool: phone_confirm",
+    "tool": "phone_confirm",
     "args": {
       "action": "Send",
       "detail": "test"
@@ -183,7 +183,7 @@
   },
   {
     "label": "legacy gateway device endpoint cannot switch devices",
-    "tool": "iphone_select_device",
+    "tool": "phone_select_device",
     "args": {
       "device": "other"
     },

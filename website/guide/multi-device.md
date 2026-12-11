@@ -12,19 +12,19 @@ phone-use select <UDID 或设备名>       # 改为控制这一台
 phone-use select auto                 # 改回自动选
 ```
 
-agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样，列出全部平台。iPhone/iPad 用 UDID，安卓用 `android:<serial>`，鸿蒙用 `harmony:<serial>`；例如 `phone-use select harmony:<serial>`。固定设备可在设置文件中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>` 并重启服务。
+agent 用 `phone_list_devices` 和 `phone_select_device`，效果一样，列出全部平台。iPhone/iPad 用 UDID，安卓用 `android:<serial>`，鸿蒙用 `harmony:<serial>`；例如 `phone-use select harmony:<serial>`。固定设备可在设置文件中设 `IPHONE_UDID=android:<serial>` 或 `IPHONE_UDID=harmony:<serial>` 并重启服务。
 
 安卓需要 `adb start-server`、USB 调试和 RSA 授权，与 adb 工具共用 server；鸿蒙需要 USB 调试并点「允许 USB 调试」，使用独立于浏览器的本机密钥。鸿蒙 HDC 接口由本机守护进程独占时，浏览器路线、hdc、DevEco 不能使用；切换控制方前先停止守护进程。Linux 的 udev 规则安装见[快速开始](./getting-started)。签名/WDA、自动解锁、Web Inspector、日志、崩溃报告、安装/卸载 App 仅限 iPhone/iPad。
 
 - 只能选 USB 上接着的设备。先比 UDID，再比设备名；设备名包含这段文字且只有一台时也行，对上多台就报错，要用 UDID 指定。
-- 切换后要等新设备就绪：原生控制（iOS 27 及以上）或切回仍在后台运行的 WDA 设备只需几秒，WDA 首次冷启动要 10~60 秒。先用 `status`（或 `iphone_status`）确认。iOS 26 及以下没装过 WDA 的设备要先[安装](#给新设备安装)。
+- 切换后要等新设备就绪：原生控制（iOS 27 及以上）或切回仍在后台运行的 WDA 设备只需几秒，WDA 首次冷启动要 10~60 秒。先用 `status`（或 `phone_status`）确认。iOS 26 及以下没装过 WDA 的设备要先[安装](#给新设备安装)。
 - 浏览器控制台 `phone-use viewer` 也能切换，见[在控制台里切换](#control-page)。
 
 ## 在控制台里切换 {#control-page}
 
 `phone-use viewer` 页面上方的设备选择框用来切换控制哪台设备。
 
-- **页面跟着守护进程走。** 在别处换了设备（另一个标签页、`phone-use select`、`iphone_select_device` 工具，或拔掉后自动换了一台），页面 10 秒内会发现，提示一句，并把实时画面和面板（App、元素）换到新设备上。
+- **页面跟着守护进程走。** 在别处换了设备（另一个标签页、`phone-use select`、`phone_select_device` 工具，或拔掉后自动换了一台），页面 10 秒内会发现，提示一句，并把实时画面和面板（App、元素）换到新设备上。
 - **操作只发给页面显示的那台。** 页面发出的每个操作都带着它显示的设备；守护进程已经不控制那台时，操作会被拒绝，不会发到另一部手机上。
 - **新设备没就绪时**，画面区域会说明原因：
   - 没有连上设备：用数据线连上，确认数据线能传数据。
@@ -41,12 +41,12 @@ agent 用 `iphone_list_devices` 和 `iphone_select_device`，效果一样，列�
 | 优先级 | 来源 | 行为 |
 |---|---|---|
 | 1 | 环境变量 `IPHONE_UDID` | 固定这一台，`select` 切不走 |
-| 2 | `select` 或 `iphone_select_device` 选定的 | 写进 `state.json`，重启后还记得 |
+| 2 | `select` 或 `phone_select_device` 选定的 | 写进 `state.json`，重启后还记得 |
 | 3 | 自动选（没选过，或 `select auto`） | 正在控制的那台一直用到它断开，断开后换接着的另一台 |
 
 **选定的设备没接时**，状态是「手机未连接」，不会换到另一台，免得操作和自动解锁落到别的设备上。离线超过 `OFFLINE_ALERT_MIN` 分钟还会推送离线通知。`status` 的「选设备」行能看到选的是哪台，`select auto` 恢复自动选。
 
-**自动选时**，如果 `iphone_batch` 执行到一半控制的设备变了（比如拔线后换到另一台），批处理会停下报错。
+**自动选时**，如果 `phone_batch` 执行到一半控制的设备变了（比如拔线后换到另一台），批处理会停下报错。
 
 ## 给新 iPhone/iPad 安装 {#给新设备安装}
 
@@ -82,6 +82,6 @@ phone-use passcode set --device <UDID 或设备名>     # 设备要接着
 - **Touch ID 机型：** 锁屏上滑后是「触控 ID」提示，要先点「使用密码」才有键盘，自动解锁时守护进程会自己点。
 - **横屏：** 坐标按当前方向算，自动解锁和 HID 后备路线会换算回设备的原始方向。HID 后备路线在横屏时的限制见[工具一览](./tools#wda-不可用时-hid-后备)。
 - **iOS 26 没有 HID 后备：** WDA 重启期间操作会失败，iPhone 上也一样。
-- **屏幕尺寸不是 430×932：** iPad mini 5 竖放是 768×1024，以截图和 `iphone_status` 为准。
+- **屏幕尺寸不是 430×932：** iPad mini 5 竖放是 768×1024，以截图和 `phone_status` 为准。
 
 已验证：iPad mini 5，iOS 26.6.1 / 26.7.3（Linux）。

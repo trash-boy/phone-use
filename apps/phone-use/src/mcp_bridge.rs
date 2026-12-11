@@ -293,7 +293,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let link =
                 Link { remote: Remote::new(&url, None, None).unwrap(), task: None, session: Mutex::default(), tx };
-            link.forward(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"iphone_tap"}})).await;
+            link.forward(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"phone_tap"}})).await;
             let reply: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
             assert_eq!(reply["error"]["data"]["delivery"], delivery);
         }
@@ -314,7 +314,7 @@ mod tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let link = Link { remote: Remote::new(&url, None, None).unwrap(), task: None, session: Mutex::default(), tx };
-        link.forward(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"iphone_tap"}})).await;
+        link.forward(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"phone_tap"}})).await;
         let reply: Value = serde_json::from_str(&rx.try_recv().expect("client must receive a terminal reply")).unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["error"]["data"]["delivery"], "unknown");

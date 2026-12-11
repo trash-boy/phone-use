@@ -86,6 +86,8 @@ pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
 pub const LANG: &str = ictl_l10n::ENV;
 /// Enable developer tools.
 pub const DEV_TOOLS: &str = "PHONE_USE_DEV_TOOLS";
+/// Advertise permanent legacy MCP names instead of canonical names (exactly `1`).
+pub const LEGACY_TOOL_NAMES: &str = "PHONE_USE_LEGACY_TOOL_NAMES";
 
 // notifications
 pub const TG_BOT_TOKEN: &str = "TG_BOT_TOKEN";
@@ -159,6 +161,7 @@ pub const ALL: &[Var] = &[
     var(IOS_BACKEND, Kind::Setting, true),
     var(LANG, Kind::Setting, true),
     var(DEV_TOOLS, Kind::Setting, true),
+    var(LEGACY_TOOL_NAMES, Kind::Setting, true),
     var(TG_BOT_TOKEN, Kind::Notify, true),
     var(TG_CHAT_ID, Kind::Notify, true),
     var(BARK_SERVER, Kind::Notify, true),

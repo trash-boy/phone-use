@@ -12,7 +12,7 @@ use ictl_protocol::{self as protocol, Request, Response};
 use serde_json::{Map, Value};
 
 /// Listed only in a task: asks the user before a sensitive action
-pub const CONFIRM_TOOL: &str = "iphone_confirm";
+pub const CONFIRM_TOOL: &str = "phone_confirm";
 /// Text results longer than this are cut before they go to the page (the agent still gets all of it)
 const MAX_TEXT: usize = 4000;
 
@@ -121,7 +121,7 @@ mod tests {
     #[tokio::test]
     async fn without_the_daemon_a_task_call_is_refused() {
         let socket = std::path::Path::new("/nonexistent/ictl-task-test.sock");
-        assert!(matches!(before(socket, "iphone_tap", &Map::new()).await, Before::Refuse(_)));
+        assert!(matches!(before(socket, "phone_tap", &Map::new()).await, Before::Refuse(_)));
         let args = json!({"action": "发送消息"}).as_object().cloned().unwrap();
         assert!(confirm(socket, &args).await.is_err());
     }

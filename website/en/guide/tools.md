@@ -1,6 +1,6 @@
 # Tools
 
-The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Shared screen, input and app operations support iPhone/iPad, Android and HarmonyOS NEXT with the same `iphone_*` names; signing/WDA, auto-unlock and the six developer tools below are iPhone/iPad only. On iPhone/iPad, coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
+The MCP server provides 18 tools, 24 with the [developer tools](#developer-tools-opt-in). Shared screen, input and app operations support iPhone/iPad, Android and HarmonyOS NEXT with the same `phone_*` names; signing/WDA, auto-unlock and the six developer tools below are iPhone/iPad only. On iPhone/iPad, coordinates are in **points**, matching the pixels of a full-screen screenshot (430×932 on an iPhone 15 Pro Max), so the agent can tap what it reads off a screenshot. Coordinates follow the screen orientation: after a rotation the same spot has different coordinates, so take a new screenshot. Screen sizes differ per device; an iPad mini 5 is 768×1024 in portrait.
 
 Android/HarmonyOS use the screenshot coordinate space; follow the actual screenshot and returned geometry. Android needs the local ADB server; HarmonyOS uses native USB HDC without hdc/DevEco and cannot share its interface with the browser route. Preparation: [Getting Started](./getting-started).
 
@@ -8,28 +8,28 @@ Android/HarmonyOS use the screenshot coordinate space; follow the actual screens
 
 | Tool | What it does |
 |---|---|
-| `iphone_status` | Ready or not, native or WDA, locked or not, foreground app, screen size |
-| `iphone_screenshot` | Screenshot; with `x`, `y`, `width`, `height` it returns an enlarged region for small text and icons |
-| `iphone_list_elements` | Elements with text: type, text, center, size; `filter` by text or type. Structured output includes `matched_count` in the observed tree and `truncated` when `limit` omitted matches. These fields are also returned with action and batch `then: "elements"`. |
-| `iphone_wait_for` | Wait for text to appear by default. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
-| `iphone_list_apps` | Installed apps; read-only, no `then` |
+| `phone_status` | Ready or not, native or WDA, locked or not, foreground app, screen size |
+| `phone_screenshot` | Screenshot; with `x`, `y`, `width`, `height` it returns an enlarged region for small text and icons |
+| `phone_list_elements` | Elements with text: type, text, center, size; `filter` by text or type. Structured output includes `matched_count` in the observed tree and `truncated` when `limit` omitted matches. These fields are also returned with action and batch `then: "elements"`. |
+| `phone_wait_for` | Wait for text to appear by default. With `state: "disappeared"`, wait for a screen without a match. Edited values in input fields do not count. `timeout` defaults to 5 seconds, max 30 |
+| `phone_list_apps` | Installed apps; read-only, no `then` |
 
-On iPhone/iPad with [auto-unlock](./auto-unlock) on, `iphone_screenshot`, `iphone_list_elements` and `iphone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `iphone_status` and `iphone_list_apps` don't unlock it.
+On iPhone/iPad with [auto-unlock](./auto-unlock) on, `phone_screenshot`, `phone_list_elements` and `phone_wait_for` also unlock a locked phone first. They are marked read-only because they don't change what's on screen. `phone_status` and `phone_list_apps` don't unlock it.
 
 ## Acting
 
 | Tool | What it does |
 |---|---|
-| `iphone_tap` | Tap coordinates; `count` taps the same point several times (double tap, entries that need quick repeated taps) |
-| `iphone_scroll_collect` | Scroll through a list, collect matching rows and optionally stop when text appears. Swipes in the middle of the screen; on an iPad split view (Settings, Mail) `x` picks the column to scroll, such as the sidebar. On pause or takeover, a connected caller receives the rows collected so far and the stop reason `interrupted`. The phone stays on the final viewport. |
-| `iphone_tap_element` | Tap by text; if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
-| `iphone_long_press` | Long press; `seconds` defaults to 1, max 10 |
-| `iphone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works |
-| `iphone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there, while through WDA the field is cleared first and after a failure the old text is gone |
-| `iphone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
-| `iphone_launch_app` / `iphone_terminate_app` | Launch / quit an app; iPhone/iPad use a name (e.g. `设置`) or bundle ID, Android/HarmonyOS use a package name |
-| `iphone_open_url` | Open a link or URL scheme |
-| `iphone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
+| `phone_tap` | Tap coordinates; `count` taps the same point several times (double tap, entries that need quick repeated taps) |
+| `phone_scroll_collect` | Scroll through a list, collect matching rows and optionally stop when text appears. Swipes in the middle of the screen; on an iPad split view (Settings, Mail) `x` picks the column to scroll, such as the sidebar. On pause or takeover, a connected caller receives the rows collected so far and the stop reason `interrupted`. The phone stays on the final viewport. |
+| `phone_tap_element` | Tap by text; if the center is covered by a floating bar or the keyboard it taps a visible part, and if it's fully covered it doesn't tap. With `scroll` (`down` / `up`) it scrolls slowly and looks again when the element isn't on screen, until it is found, the list ends or `max_scrolls` (default 8) is reached |
+| `phone_long_press` | Long press; `seconds` defaults to 1, max 10 |
+| `phone_swipe` | Swipe; returns once the list has stopped scrolling. `seconds` defaults to 0.3, max 10. `hold` holds still at the start for that many seconds before moving, to drag things that need a long press first (home-screen icons, reorderable rows); about 0.6 works |
+| `phone_type_text` | Type into the focused field (Chinese supported), read it back and fix dropped characters; `submit` presses Return. `replace: true` replaces the text of a focused, readable field (empty `text` empties it) and verifies the whole value before pressing Return; natively the old text is selected and pasted over, so a failure leaves it there, while through WDA the field is cleared first and after a failure the old text is gone |
+| `phone_press_button` | `home`, `volume_up`, `volume_down`, `lock` |
+| `phone_launch_app` / `phone_terminate_app` | Launch / quit an app; iPhone/iPad use a name (e.g. `设置`) or bundle ID, Android/HarmonyOS use a package name |
+| `phone_open_url` | Open a link or URL scheme |
+| `phone_batch` | Run up to 20 steps in one call, stopping at the first error. When every step is a coordinate tap, `one_gesture` taps them in turn within one gesture, for pressing keys on one keyboard. If the MCP client cancels the call, the remaining steps don't run; with no device selected, it also stops with an error if the controlled device changes |
 
 Taps, long presses, swipes and text input report the delivery status of the requested input in `structuredContent.delivery` (when using `then`, check `readback` separately):
 
@@ -45,8 +45,8 @@ Only one device is controlled at a time; every other tool acts on it. With one d
 
 | Tool | What it does |
 |---|---|
-| `iphone_list_devices` | All platforms on USB: platform, name, model, ID (iOS UDID, `android:<serial>`, `harmony:<serial>`); marks the controlled device; auto-unlock passcodes are iPhone/iPad only |
-| `iphone_select_device` | Switch to another device (iOS UDID, `android:<serial>`, `harmony:<serial>` or name), remembered across restarts; `auto` goes back to automatic choice. The new device is ready in seconds with native control, 10–60 s with WDA. Not possible when `IPHONE_UDID` is set |
+| `phone_list_devices` | All platforms on USB: platform, name, model, ID (iOS UDID, `android:<serial>`, `harmony:<serial>`); marks the controlled device; auto-unlock passcodes are iPhone/iPad only |
+| `phone_select_device` | Switch to another device (iOS UDID, `android:<serial>`, `harmony:<serial>` or name), remembered across restarts; `auto` goes back to automatic choice. The new device is ready in seconds with native control, 10–60 s with WDA. Not possible when `IPHONE_UDID` is set |
 
 Details: [Several devices](./multi-device).
 
@@ -56,18 +56,18 @@ Set `PHONE_USE_DEV_TOOLS=1` for the MCP server to get six more iPhone/iPad-only 
 
 | Tool | What it does |
 |---|---|
-| `iphone_app_logs` | Read the phone's log (default, Error and Fault levels; Debug and Info would slow the phone down), filtered by app or process, text and time. Recording starts with the first call: call it, reproduce the problem, call it again. The buffer is limited, and the result says how far back it reaches |
-| `iphone_crash_reports` | List crash reports, or read one |
-| `iphone_install_app` | Install a signed `.ipa` or `.app` (a path on the machine that runs the daemon) |
-| `iphone_uninstall_app` | Remove an app and its data. Takes only a bundle ID or the full display name (case-insensitive); anything else, or a name several apps share, is refused and the candidates are listed. Never the WebDriverAgent runner |
-| `iphone_web_targets` | List inspectable web pages and WebViews (Safari tabs, debug builds of hybrid apps); the app must be in the foreground |
-| `iphone_web_eval` | Run JavaScript in a page and get the result as JSON: faster, cheaper and more accurate than screenshots for web content |
+| `phone_app_logs` | Read the phone's log (default, Error and Fault levels; Debug and Info would slow the phone down), filtered by app or process, text and time. Recording starts with the first call: call it, reproduce the problem, call it again. The buffer is limited, and the result says how far back it reaches |
+| `phone_crash_reports` | List crash reports, or read one |
+| `phone_install_app` | Install a signed `.ipa` or `.app` (a path on the machine that runs the daemon) |
+| `phone_uninstall_app` | Remove an app and its data. Takes only a bundle ID or the full display name (case-insensitive); anything else, or a name several apps share, is refused and the candidates are listed. Never the WebDriverAgent runner |
+| `phone_web_targets` | List inspectable web pages and WebViews (Safari tabs, debug builds of hybrid apps); the app must be in the foreground |
+| `phone_web_eval` | Run JavaScript in a page and get the result as JSON: faster, cheaper and more accurate than screenshots for web content |
 
 None of these tools unlock the phone. Read [Security](./security) before turning them on.
 
 ## See the screen after an action: `then`
 
-The tools under *Acting* (except `iphone_scroll_collect`, which returns its collected rows and final screen anyway) accept `then`: it waits for the screen to settle and returns it, saving a round trip.
+The tools under *Acting* (except `phone_scroll_collect`, which returns its collected rows and final screen anyway) accept `then`: it waits for the screen to settle and returns it, saving a round trip.
 
 | Parameter | Meaning |
 |---|---|
@@ -84,7 +84,7 @@ iOS 27 and later are controlled natively by default. The tools and their results
 
 | Aspect | Native control (iOS 27+) | WebDriverAgent (iOS 17–26) |
 |---|---|---|
-| Off-screen list rows | Not listed; scroll first (`iphone_scroll_collect` or `iphone_tap_element` with `scroll`) | Listed, but cannot be tapped until scrolled into view |
+| Off-screen list rows | Not listed; scroll first (`phone_scroll_collect` or `phone_tap_element` with `scroll`) | Listed, but cannot be tapped until scrolled into view |
 | Text input | Always pasted via pasteboard; daemon taps *Allow Paste*, verifies and restores pasteboard; `replace: true` leaves original text on failure | Typed via WDA; `replace: true` clears first, so failure leaves the field empty |
 | Element granularity | Often merges a whole row into one element ("Wi-Fi, Home-WiFi"); shorter list, substring matching still works | Lists nested labels, icons and chevrons separately |
 
@@ -97,8 +97,8 @@ For devices on WDA only. When WDA can't be reached, screenshots, taps, swipes an
 - **Screen size:** while WDA is down, taps and swipes return an error if there is no record of this device's size. Wait for WDA to come up once, or set [`SCREEN_W`/`SCREEN_H`](./configuration#advanced).
 - **No redo:** if a request already reached WDA and the connection then dropped or the response was incomplete, it doesn't fall back to HID, because the action may have happened and redoing it would tap or type twice. The tool returns an error; the agent should take a screenshot first.
 
-## In an AI task: `iphone_confirm`
+## In an AI task: `phone_confirm`
 
-When the agent works in an [AI task](./remote#for-agent-platforms-ai-tasks) (one the control page gave it, or one `task run` started), its tool list has one more, `iphone_confirm`: before paying, deleting, sending a message or changing account or privacy settings it asks you with it and waits for your answer, on the control page or with `phone-use task approve`/`reject`; when you reject, it stops and doesn't do the step. A task limited to some apps also stops and asks in any other app. While a task runs, other clients can look but not act on the phone.
+When the agent works in an [AI task](./remote#for-agent-platforms-ai-tasks) (one the control page gave it, or one `task run` started), its tool list has one more, `phone_confirm`: before paying, deleting, sending a message or changing account or privacy settings it asks you with it and waits for your answer, on the control page or with `phone-use task approve`/`reject`; when you reject, it stops and doesn't do the step. A task limited to some apps also stops and asks in any other app. While a task runs, other clients can look but not act on the phone.
 
 All parameters: [docs/tools.md](https://github.com/Derrors/iphone-control/blob/main/docs/tools.md) in the repository.

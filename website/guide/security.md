@@ -23,7 +23,7 @@ phone-use 本质上是一个手机遥控器：能访问它的人，就能在手�
 - **anisette 服务（只有用 WDA 时）。** 登录 Apple ID 默认用公共的第三方服务（`mac-ani.jkcoxson.com`）。它拿不到你的密码，但能看到你什么时候登录。介意的话自建 [anisette-v3-server](https://github.com/Dadoum/anisette-v3-server)，设 `ICTL_ANISETTE_URL`。
 - **用专门的 Apple ID（只有用 WDA 时）。** iOS 27 及以上的原生控制不用 Apple ID。主机被入侵时，专门的账号能把影响限制住。
 - **agent 用你的手在操作。** 它能发消息、付款、改设置。服务端会要求 agent 在这类操作前先问你，但这只是指示，不是强制。
-- **开发者工具开着时风险更大。** `iphone_web_eval` 能在任意可检查的页面（含 Safari 标签页）执行 JavaScript，读 cookie 和 localStorage，以已登录身份发请求；`iphone_install_app` 接受运行守护进程的机器上的任意路径；系统日志和崩溃报告会进入 agent 的上下文，可能含隐私。开关 `PHONE_USE_DEV_TOOLS` 只决定 MCP 提不提供这些工具，不是权限边界。用完就关。
+- **开发者工具开着时风险更大。** `phone_web_eval` 能在任意可检查的页面（含 Safari 标签页）执行 JavaScript，读 cookie 和 localStorage，以已登录身份发请求；`phone_install_app` 接受运行守护进程的机器上的任意路径；系统日志和崩溃报告会进入 agent 的上下文，可能含隐私。开关 `PHONE_USE_DEV_TOOLS` 只决定 MCP 提不提供这些工具，不是权限边界。用完就关。
 
 ## 免责声明
 

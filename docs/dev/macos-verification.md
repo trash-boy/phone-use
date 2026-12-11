@@ -10,7 +10,7 @@ CI 已经确认项目在 macOS（Apple Silicon）上能编译、链接，单元�
 |---|---|---|
 | 1 | 系统自带的 `usbmuxd`、首次引导与 launchd 服务是否正常 | 装好 launchd 服务后 `phone-use` / `setup` 顺利走完（iOS 27+ 自动跳过 Apple ID/WDA，iOS 26 及以下完成签名安装），`status` 就绪、`doctor` 全绿 |
 | 2 | iOS 27+ 原生控制（免 WDA）与 iOS 26 及以下 WDA 路径是否均正常 | 隧道、开发者镜像、截图、无障碍读树、HID 点击/输入/粘贴均正常；WDA 路径（如有 iOS 26 及以下设备或设 `ICTL_IOS_BACKEND=wda`）正常启动并响应 |
-| 3 | MCP 回归脚本与多设备切换是否正常 | `tests/device/run.py` 全部通过；多台设备下 `devices` / `select`、`iphone_list_devices` / `iphone_select_device` 及按设备存锁屏密码均正常 |
+| 3 | MCP 回归脚本与多设备切换是否正常 | `tests/device/run.py` 全部通过；多台设备下 `devices` / `select`、`phone_list_devices` / `phone_select_device` 及按设备存锁屏密码均正常 |
 | 4 | 控制台（`viewer`）、VideoToolbox / HEVC 画面与 `libproc` 进程识别是否正常 | 画面流畅、点击/操作正常；WDA 设备上（iOS 26 及以下，或 iOS 27+ 同时设 `ICTL_IOS_BACKEND=wda` 与 `PHONE_USE_VIEWER_CODEC=videotoolbox`）不依赖 ffmpeg 直出 H.264；任务子进程经本机回环 HTTP API 试图暂停/继续/确认自身任务时被 `409` 拒绝 |
 | 5 | launchd 后台服务、自更新与异常重启自感知是否正常 | `service install` / `service viewer install` / `update check` / 受管更新（或本地签名包演练）通过；`kill -9` 守护进程后 launchd 拉起并写异常重启记录，正常 `service restart` 不误报 |
 | 6 | 和 macOS 自带的 `remoted` / `remotepairingd` 会不会抢连接，拔插能否即时唤醒 | 开着 Finder（及可选 Xcode）连续操作与 30 分钟 `soak` 不掉线；USB 拔插经 `usbmuxd Listen` 立即触发状态更新，锁屏/重启后自动恢复 |
@@ -181,7 +181,7 @@ phone-use passcode set             # 可选：为单台设置自动解锁密码�
 phone-use select auto              # 切回自动选
 ```
 
-同时接入 AI 客户端（`phone-use mcp-config`）或通过 `run.py` 自定义步骤调用 `iphone_list_devices` 和 `iphone_select_device`，确认切换前后均正常工作；拔掉被 `select` 选定的设备时，确认状态变为离线而非静默切到另一台。
+同时接入 AI 客户端（`phone-use mcp-config`）或通过 `run.py` 自定义步骤调用 `phone_list_devices` 和 `phone_select_device`，确认切换前后均正常工作；拔掉被 `select` 选定的设备时，确认状态变为离线而非静默切到另一台。
 
 ## 第 4 步：控制台（`viewer`）、VideoToolbox 与 `libproc` 进程识别
 

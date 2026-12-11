@@ -3,7 +3,7 @@ it with its wall time, and save screenshots.
 
     pip install -r tests/device/requirements.txt
     python tests/device/run.py                      # default steps (harmless: Home, Clock tabs, Spotlight search)
-    python tests/device/run.py '[["iphone_status", {}], ["sleep", 1], ["iphone_screenshot", {}]]'
+    python tests/device/run.py '[["phone_status", {}], ["sleep", 1], ["phone_screenshot", {}]]'
     python tests/device/run.py --repeat 5 --json new.json     # timings to compare: see compare.py
 
 The MCP server command comes from MCP_CMD (default: `phone-use mcp`; for a build of your branch use its
@@ -119,12 +119,12 @@ class Runner:
         self.quiet = True
         try:
             d = dev.Device()
-            status = await self.step("iphone_status")
+            status = await self.step("phone_status")
             self.last_status = status
-            d.model, d.ios, d.udid = dev.controlled(await self.step("iphone_list_devices"), status)
+            d.model, d.ios, d.udid = dev.controlled(await self.step("phone_list_devices"), status)
             dev.read_status(d, status)
             if with_apps:
-                dev.read_apps(d, await self.step("iphone_list_apps", {"include_system": True}))
+                dev.read_apps(d, await self.step("phone_list_apps", {"include_system": True}))
             return d
         finally:
             self.quiet = False
@@ -133,16 +133,16 @@ class Runner:
 async def default_steps(r: Runner, d: dev.Device):
     """Harmless by design: no messages, purchases, deletions or settings changes. Every step says what it expects"""
     cx = round(d.w / 2)
-    await r.step("iphone_status")
+    await r.step("phone_status")
     # must say "not found" and tap nothing
-    await r.step("iphone_tap_element", {"text": "不存在的按钮xyz"}, has=[dev.NOT_FOUND])
-    await r.step("iphone_press_button", {"button": "home"})
-    await r.step("iphone_launch_app", {"app": d.name(dev.CLOCK)}, has=[dev.CLOCK])
+    await r.step("phone_tap_element", {"text": "不存在的按钮xyz"}, has=[dev.NOT_FOUND])
+    await r.step("phone_press_button", {"button": "home"})
+    await r.step("phone_launch_app", {"app": d.name(dev.CLOCK)}, has=[dev.CLOCK])
     # enough to reach the tab bar on whichever tab Clock was left (the timer's page has the most before it)
-    listed = await r.step("iphone_list_elements", {"limit": 40})
+    listed = await r.step("phone_list_elements", {"limit": 40})
     tabs = dev.tabs(listed)
     if len(tabs) < 2:
-        r.fail("iphone_list_elements", "Clock's tab bar isn't among the first 40 elements")
+        r.fail("phone_list_elements", "Clock's tab bar isn't among the first 40 elements")
     else:
         # a tab that isn't the selected one: tapping it must make it the selected one. The answer may not say
         # whether the screen changed (a page judged by its picture has no tree to compare with the one before),
@@ -151,24 +151,24 @@ async def default_steps(r: Runner, d: dev.Device):
         other = next(t for t in tabs if t.value != "1")
         for tab in (other, was):  # and back, so that the next run starts from the same screen
             await r.step(
-                "iphone_tap_element", {"text": tab.label, "then": "elements", "then_filter": "Button"},
+                "phone_tap_element", {"text": tab.label, "then": "elements", "then_filter": "Button"},
                 has=[f'Button "{tab.label}" value="1"'], lacks=[dev.NOT_FOUND, dev.UNCHANGED],
             )
-    await r.step("iphone_screenshot", image=[d.w, d.h])
+    await r.step("phone_screenshot", image=[d.w, d.h])
     # the top strip, enlarged: the picture keeps the strip's shape
-    await r.step("iphone_screenshot", {"x": 0, "y": 0, "width": d.w, "height": 60})
+    await r.step("phone_screenshot", {"x": 0, "y": 0, "width": d.w, "height": 60})
     got = r.sizes[0] if r.sizes else None
     if not got or abs(got[0] / got[1] - d.w / 60) > 0.03 * d.w / 60 or got[0] < d.w:
-        r.fail("iphone_screenshot", f"the strip's picture is {got}: not an enlarged {d.w:g}x60")
-    await r.step("iphone_press_button", {"button": "home"})
+        r.fail("phone_screenshot", f"the strip's picture is {got}: not an enlarged {d.w:g}x60")
+    await r.step("phone_press_button", {"button": "home"})
     # down from the middle of the home screen: Spotlight, with its keyboard up
-    await r.step("iphone_swipe", {"from_x": cx, "from_y": round(d.h * 0.43), "to_x": cx, "to_y": round(d.h * 0.75)})
+    await r.step("phone_swipe", {"from_x": cx, "from_y": round(d.h * 0.43), "to_x": cx, "to_y": round(d.h * 0.75)})
     word = d.name(dev.SETTINGS) if dev.SETTINGS in d.apps else "设置"
-    await r.step("iphone_type_text", {"text": word}, lacks=[dev.NO_KEYBOARD])
-    await r.step("iphone_wait_for", {"text": word, "timeout": 5}, has=[dev.APPEARED])
-    await r.step("iphone_screenshot", image=[d.w, d.h])
-    await r.step("iphone_press_button", {"button": "home"})
-    await r.step("iphone_status", has=[dev.SPRINGBOARD])
+    await r.step("phone_type_text", {"text": word}, lacks=[dev.NO_KEYBOARD])
+    await r.step("phone_wait_for", {"text": word, "timeout": 5}, has=[dev.APPEARED])
+    await r.step("phone_screenshot", image=[d.w, d.h])
+    await r.step("phone_press_button", {"button": "home"})
+    await r.step("phone_status", has=[dev.SPRINGBOARD])
 
 
 async def main() -> int:
@@ -200,7 +200,7 @@ async def main() -> int:
             return 1
         if not steps and not (d.w and d.h):
             print("--- the screen's size is unknown (is the daemon ready? `phone-use status`)", flush=True)
-            print("--- 准备阶段的原始 iphone_status 响应（0×0 摘要也可能仅表示未取得尺寸字段）：\n" + r.last_status, flush=True)
+            print("--- 准备阶段的原始 phone_status 响应（0×0 摘要也可能仅表示未取得尺寸字段）：\n" + r.last_status, flush=True)
             return 1
         try:
             for i in range(a.repeat):

@@ -768,7 +768,7 @@ fn sanitize_bridge_error(input: &str) -> String {
 }
 
 // Deliberately names no concrete tool. A concrete example (formerly
-// iphone_screenshot) was copied by models on retry, producing screenshot loops.
+// phone_screenshot) was copied by models on retry, producing screenshot loops.
 fn correction_message(error: &str) -> String {
     format!("Your previous reply failed validation: {error}. {CORRECTION_INSTRUCTIONS}")
 }
@@ -1212,6 +1212,7 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
         return Err(invalid_reply("requiresConfirmation must be a boolean"));
     }
     let tool = value["tool"].as_str().ok_or_else(|| invalid_reply("tool must be text"))?;
+    let tool = ictl_mcp::canonical_tool_name(tool).ok_or_else(|| invalid_reply("tool is not supported"))?;
     let args = value.get("args").cloned().unwrap_or(json!({}));
     command_request(tool, &args).map_err(|error| {
         if error.contract_code == Some(ictl_protocol::ErrorCode::UnsupportedCapability) {
@@ -1220,6 +1221,7 @@ pub fn validate_reply(mut value: Value) -> Result<Value> {
             invalid_reply(&format!("args: {}", error.message))
         }
     })?;
+    value["tool"] = json!(tool);
     value["args"] = args;
     if value.get("requiresConfirmation").is_none() {
         value["requiresConfirmation"] = json!(false);
@@ -1258,8 +1260,23 @@ mod ocr_tests {
     }
 
     #[test]
+    fn model_action_aliases_are_canonical_before_task_policy() {
+        for legacy in ["iphone_tap", "phone_tap"] {
+            let reply =
+                validate_reply(json!({"type":"action","tool":legacy,"args":{"x":1,"y":2},"reason":"Tap"})).unwrap();
+            assert_eq!(reply["tool"], "phone_tap");
+        }
+        let plan = validate_reply(json!({"type":"plan","actions":[
+            {"tool":"iphone_tap","args":{"x":1,"y":2},"reason":"Tap"},
+            {"tool":"iphone_type_text","args":{"text":"test"},"reason":"Type"}
+        ]}))
+        .unwrap();
+        assert_eq!(plan["actions"][0]["tool"], "phone_tap");
+        assert_eq!(plan["actions"][1]["tool"], "phone_type_text");
+    }
+    #[test]
     fn model_reply_optional_null_swipe_reaches_the_command_validator_without_socket() {
-        let value=validate_reply(json!({"type":"action","tool":"iphone_swipe","args":{"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null},"reason":"Fixture swipe"})).unwrap();
+        let value=validate_reply(json!({"type":"action","tool":"phone_swipe","args":{"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null},"reason":"Fixture swipe"})).unwrap();
         let request = command_request(value["tool"].as_str().unwrap(), &value["args"]).unwrap();
         assert_eq!(request["op"], "swipe");
         assert_eq!(request["seconds"], 0.3);
@@ -1473,8 +1490,8 @@ for line in sys.stdin:
         let hybrid = ObservationMode::Hybrid.system_prompt();
         assert!(ocr.contains("You receive no visual image") && !ocr.contains("phoneImageUrl"));
         // OCR text is not an accessibility label: steer taps to OCR coordinates.
-        assert!(ocr.contains("iphone_tap at the center of its phonePolygon"));
-        assert!(ocr.contains("exact label taken from a fresh iphone_list_elements result"));
+        assert!(ocr.contains("phone_tap at the center of its phonePolygon"));
+        assert!(ocr.contains("exact label taken from a fresh phone_list_elements result"));
         assert!(image.contains("phoneImageUrl") && !image.contains("phonePolygon"));
         assert!(hybrid.contains("phoneImageUrl") && hybrid.contains("phonePolygon"));
         for prompt in [ocr, image, hybrid] {
@@ -1569,8 +1586,8 @@ for line in sys.stdin:
 
     #[test]
     fn concatenated_replies_run_only_the_first_valid_object() {
-        let first = r#"{"type":"action","tool":"iphone_tap","args":{"x":10,"y":20},"reason":"Open","requiresConfirmation":false}"#;
-        let second = r#"{"type":"action","tool":"iphone_type_text","args":{"text":"hi"},"reason":"Type","requiresConfirmation":false}"#;
+        let first = r#"{"type":"action","tool":"phone_tap","args":{"x":10,"y":20},"reason":"Open","requiresConfirmation":false}"#;
+        let second = r#"{"type":"action","tool":"phone_type_text","args":{"text":"hi"},"reason":"Type","requiresConfirmation":false}"#;
         for (content, kind) in [
             (format!("{first}{second}"), "json_value"),
             (format!("{first}\n{second}"), "json_value"),
@@ -1579,7 +1596,7 @@ for line in sys.stdin:
         ] {
             let mut diagnostics = DecodeDiagnostics::default();
             let action = decode_reply_with(&reply(&content), &mut diagnostics).unwrap();
-            assert_eq!(action["tool"], "iphone_tap", "{content}");
+            assert_eq!(action["tool"], "phone_tap", "{content}");
             assert_eq!(diagnostics.trailing_kind, Some(kind), "{content}");
             assert_eq!(diagnostics.trailing_bytes > 0, kind != "none");
         }
@@ -1592,8 +1609,8 @@ for line in sys.stdin:
 
     #[test]
     fn tolerant_repairs_accept_prose_fences_and_raw_newlines_but_not_invalid_actions() {
-        let action = r#"{"type":"action","tool":"iphone_tap","args":{"x":10,"y":20},"reason":"Open","requiresConfirmation":false}"#;
-        let newline = "{\"type\":\"action\",\"tool\":\"iphone_tap\",\"args\":{\"x\":10,\"y\":20},\"reason\":\"Open\nthe list\",\"requiresConfirmation\":false}";
+        let action = r#"{"type":"action","tool":"phone_tap","args":{"x":10,"y":20},"reason":"Open","requiresConfirmation":false}"#;
+        let newline = "{\"type\":\"action\",\"tool\":\"phone_tap\",\"args\":{\"x\":10,\"y\":20},\"reason\":\"Open\nthe list\",\"requiresConfirmation\":false}";
         for (content, repair, leading) in [
             (action.to_owned(), "none", "object"),
             (format!("Sure, here is the next action:\n{action}"), "prefix", "text"),
@@ -1605,7 +1622,7 @@ for line in sys.stdin:
             let mut diagnostics = DecodeDiagnostics::default();
             let decoded =
                 decode_reply_with(&reply(&content), &mut diagnostics).unwrap_or_else(|e| panic!("{content}: {e}"));
-            assert_eq!(decoded["tool"], "iphone_tap", "{content}");
+            assert_eq!(decoded["tool"], "phone_tap", "{content}");
             assert_eq!(diagnostics.repair, Some(repair), "{content}");
             assert_eq!(diagnostics.leading, Some(leading), "{content}");
         }
@@ -1619,7 +1636,7 @@ for line in sys.stdin:
             let mut diagnostics = DecodeDiagnostics::default();
             if content.starts_with("```python") {
                 // The python fence is skipped as a fence, but the JSON object after it still parses as a prefix repair.
-                assert_eq!(decode_reply_with(&reply(&content), &mut diagnostics).unwrap()["tool"], "iphone_tap");
+                assert_eq!(decode_reply_with(&reply(&content), &mut diagnostics).unwrap()["tool"], "phone_tap");
                 assert_eq!(diagnostics.repair, Some("prefix"));
                 continue;
             }
@@ -1644,7 +1661,7 @@ for line in sys.stdin:
     fn correction_message_names_no_concrete_tool() {
         let message = correction_message("Invalid model reply: invalid JSON at line 1, column 9");
         assert!(message.starts_with("Your previous reply failed validation: Invalid model reply: invalid JSON"));
-        assert!(!message.contains("iphone_"), "a concrete tool example is copied by models on retry");
+        assert!(!message.contains("phone_"), "a concrete tool example is copied by models on retry");
         assert!(message.contains("only the first action"));
     }
 

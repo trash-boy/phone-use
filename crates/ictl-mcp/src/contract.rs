@@ -17,13 +17,13 @@ pub enum RemoteScope {
 }
 /// Legacy remote tool restrictions apply equally to Strict and Compatible input.
 pub const REMOTE_BLOCKED_TOOLS: [&str; 7] = [
-    "iphone_app_logs",
-    "iphone_crash_reports",
-    "iphone_install_app",
-    "iphone_uninstall_app",
-    "iphone_web_targets",
-    "iphone_web_eval",
-    "iphone_confirm",
+    "phone_app_logs",
+    "phone_crash_reports",
+    "phone_install_app",
+    "phone_uninstall_app",
+    "phone_web_targets",
+    "phone_web_eval",
+    "phone_confirm",
 ];
 pub const REMOTE_BUTTONS: [&str; 5] = ictl_protocol::tools::BUTTONS;
 #[derive(Debug, Clone, Copy)]
@@ -267,6 +267,7 @@ pub fn convert_tool_call(
     args: &Map<String, Value>,
     cx: &ParseContext,
 ) -> Result<ParsedInvocation, ToolContractError> {
+    let name = crate::canonical_tool_name(name).ok_or_else(unknown)?;
     if !tool_allowed(name, cx) {
         return Err(unknown());
     }
@@ -318,12 +319,15 @@ pub fn convert_tool_call(
     }
     let settle =
         if a.contains_key("then_settle") { SettlePolicy::Explicit(then.settle_ms) } else { SettlePolicy::Auto };
-    if name == "iphone_batch" {
+    if name == "phone_batch" {
         let steps = a.get_mut("steps").and_then(Value::as_array_mut).ok_or_else(invalid)?;
         for (i, step) in steps.iter_mut().enumerate() {
             (|| -> Result<(), ToolContractError> {
                 let obj = step.as_object().ok_or_else(invalid)?;
-                let tool = obj.get("tool").and_then(Value::as_str).ok_or_else(invalid)?.to_owned();
+                let raw_tool = obj.get("tool").and_then(Value::as_str).ok_or_else(invalid)?;
+                let tool = if raw_tool == "wait" { "wait" } else {
+                    crate::canonical_tool_name(raw_tool).ok_or_else(unknown)?
+                }.to_owned();
                 if !crate::BATCH_TOOLS.contains(&tool.as_str()) {
                     return Err(unknown());
                 }
@@ -356,7 +360,7 @@ pub fn convert_tool_call(
         return Ok(ParsedInvocation::Batch { steps: contract_batch_steps(&a).map_err(|_| invalid())?, then, settle });
     }
     let request = crate::args::request_from_args(name, &a).map_err(|_| {
-        if name == "iphone_screenshot"
+        if name == "phone_screenshot"
             && ["x", "y", "width", "height"].iter().filter(|k| a.contains_key(**k)).count() != 4
         {
             ToolContractError {
@@ -387,9 +391,10 @@ pub fn convert_tool_call(
 
 /// The tool directory is shared; host trust may only restrict it, independently of argument coercion.
 pub fn tool_allowed(name: &str, cx: &ParseContext) -> bool {
+    let Some(name) = crate::canonical_tool_name(name) else { return false };
     cx.trust == TrustPolicy::Local
         || (!REMOTE_BLOCKED_TOOLS.contains(&name)
-            && (name != "iphone_select_device" || cx.remote_scope == RemoteScope::Pool))
+            && (name != "phone_select_device" || cx.remote_scope == RemoteScope::Pool))
 }
 fn validate_trust(request: &Request, cx: &ParseContext) -> Result<(), ToolContractError> {
     if cx.trust == TrustPolicy::Local {
@@ -425,7 +430,7 @@ pub fn advertised_tools(tools: Vec<crate::Tool>, cx: &ParseContext) -> Vec<crate
         .into_iter()
         .filter(|tool| tool_allowed(&tool.name, cx))
         .map(|mut tool| {
-            if cx.trust == TrustPolicy::Remote && tool.name == "iphone_press_button" {
+            if cx.trust == TrustPolicy::Remote && tool.name == "phone_press_button" {
                 let button = &mut std::sync::Arc::make_mut(&mut tool.input_schema)["properties"]["button"];
                 button["enum"] = serde_json::json!(REMOTE_BUTTONS);
                 button["description"] = serde_json::json!(ictl_l10n::tr!(
@@ -433,11 +438,11 @@ pub fn advertised_tools(tools: Vec<crate::Tool>, cx: &ParseContext) -> Vec<crate
                     "Remote buttons: home, back, volume_up, volume_down, lock; back still requires platform support"
                 ));
             }
-            if cx.trust == TrustPolicy::Remote && tool.name == "iphone_batch" {
+            if cx.trust == TrustPolicy::Remote && tool.name == "phone_batch" {
                 let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
                 if let Some(steps) = schema["properties"]["steps"]["items"]["oneOf"].as_array_mut() {
                     for step in steps {
-                        if step["properties"]["tool"]["const"] == "iphone_press_button" {
+                        if step["properties"]["tool"]["const"] == "phone_press_button" {
                             step["properties"]["button"]["enum"] = serde_json::json!(REMOTE_BUTTONS);
                         }
                     }

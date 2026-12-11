@@ -69,7 +69,7 @@ impl ServerHandler for McpServer {
         if self.task || request_token(&context).is_some() {
             t.push(confirm_tool());
         }
-        Ok(ListToolsResult::with_all_items(t))
+        Ok(ListToolsResult::with_all_items(advertised_tool_names(t)))
     }
 
     async fn call_tool(
@@ -77,6 +77,8 @@ impl ServerHandler for McpServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let mut request = request;
+        canonicalize_tool_call(&mut request.name, request.arguments.get_or_insert_default());
         let trace = fresh_trace();
         if let Err(error) = contract::convert_tool_call(
             &request.name,
@@ -168,7 +170,7 @@ impl McpServer {
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         // rmcp 收到取消通知只是置这个令牌，不会中止处理：自己停下。丢掉进行中的调用会断开到守护进程的连接，
-        // 守护进程那边还在排队的请求随之放弃（protocol::call），iphone_batch 剩下的步骤也不再执行
+        // 守护进程那边还在排队的请求随之放弃（protocol::call），phone_batch 剩下的步骤也不再执行
         let name = request.name.clone();
         tokio::select! {
             r = self.call_tool_inner(request) => r,
@@ -177,6 +179,8 @@ impl McpServer {
     }
 
     pub(crate) async fn call_tool_inner(&self, request: CallToolRequestParams) -> Result<CallToolResponse, ErrorData> {
+        let mut request = request;
+        canonicalize_tool_call(&mut request.name, request.arguments.get_or_insert_default());
         let trace = protocol::current_trace().unwrap_or_else(fresh_trace);
         if let Err(error) = contract::convert_tool_call(
             &request.name,
@@ -201,7 +205,7 @@ impl McpServer {
             Ok(t) => t,
             Err(e) => return Ok(input_error(e, &request.name, Delivery::NotSent, Some(FailureStage::Preflight)).into()),
         };
-        if request.name == "iphone_batch" {
+        if request.name == "phone_batch" {
             return Ok(self.batch(&args, then).await.into());
         }
         if DEV_TOOLS.contains(&&*request.name) && !dev_tools_enabled() {
@@ -331,7 +335,7 @@ impl McpServer {
                     delivery.record(&req, &response);
                     match response {
                         // 按名字没点到（toolkit 兼容：单独调用时是普通结果）在批量里要停下：后面的步骤都建立在它点中的前提上
-                        Response::Text { text, outcome, .. } if tool == "iphone_tap_element" && tap_missed(outcome) => {
+                        Response::Text { text, outcome, .. } if tool == "phone_tap_element" && tap_missed(outcome) => {
                             lines.push(format!("{n}. {tool} → {text}"));
                             if n < total {
                                 lines.push(ictl_l10n::trf!(

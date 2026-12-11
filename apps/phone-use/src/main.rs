@@ -620,9 +620,10 @@ fn mcp_config(socket: &Path, named: Option<&str>) -> anyhow::Result<String> {
 fn mcp_command(exe: &Path, socket: &Path, named: Option<&str>) -> String {
     let lang = if ictl_l10n::is_en() { format!("-e {}=en ", ictl_l10n::ENV) } else { String::new() };
     let dev = if ictl_mcp::dev_tools_enabled() { "-e PHONE_USE_DEV_TOOLS=1 " } else { "" };
-    let server = named.map(|n| format!("iphone-{n}")).unwrap_or_else(|| "iphone".into());
+    let legacy = if ictl_mcp::legacy_tool_names_enabled() { "-e PHONE_USE_LEGACY_TOOL_NAMES=1 " } else { "" };
+    let server = named.map(|n| format!("phone-{n}")).unwrap_or_else(|| "phone".into());
     format!(
-        "claude mcp add {server} -s user {lang}{dev}-- {} --socket {} mcp --local",
+        "claude mcp add {server} -s user {lang}{dev}{legacy}-- {} --socket {} mcp --local",
         shell_quote(&exe.to_string_lossy()),
         shell_quote(&socket.to_string_lossy())
     )
@@ -770,13 +771,13 @@ mod tests {
     #[test]
     fn mcp_config_carries_english() {
         let cmd = |l| with_lang(l, || mcp_command(Path::new("/b/phone-use"), Path::new("/s"), None));
-        assert_eq!(cmd(Lang::Zh), "claude mcp add iphone -s user -- /b/phone-use --socket /s mcp --local");
+        assert_eq!(cmd(Lang::Zh), "claude mcp add phone -s user -- /b/phone-use --socket /s mcp --local");
         assert_eq!(
             cmd(Lang::En),
-            "claude mcp add iphone -s user -e PHONE_USE_LANG=en -- /b/phone-use --socket /s mcp --local"
+            "claude mcp add phone -s user -e PHONE_USE_LANG=en -- /b/phone-use --socket /s mcp --local"
         );
         let named = with_lang(Lang::Zh, || mcp_command(Path::new("/b/i"), Path::new("/run/ipad.sock"), Some("ipad")));
-        assert_eq!(named, "claude mcp add iphone-ipad -s user -- /b/i --socket /run/ipad.sock mcp --local");
+        assert_eq!(named, "claude mcp add phone-ipad -s user -- /b/i --socket /run/ipad.sock mcp --local");
     }
 
     /// `mcp`'s own `--local` or token file, in either form, after any root options; not a prompt that reads the

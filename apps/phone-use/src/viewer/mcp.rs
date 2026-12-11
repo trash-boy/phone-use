@@ -67,7 +67,7 @@ mod tests {
         let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
         let (status, headers, body) = exchange(&svc, init, &[]).await;
         assert_eq!(status, 200);
-        assert!(body.contains("iphone"), "{body}");
+        assert!(body.contains("phone_screenshot"), "{body}");
         let session = headers.get("mcp-session-id").expect("a session").to_str().unwrap().to_owned();
         let sid = [("Mcp-Session-Id", session.as_str()), ("Mcp-Protocol-Version", "2025-06-18")];
         let done = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
@@ -77,9 +77,9 @@ mod tests {
 
         let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let (_, _, body) = exchange(&svc, list, &sid).await;
-        assert!(body.contains("iphone_tap") && !body.contains("iphone_confirm"), "a plain client: no confirm tool");
+        assert!(body.contains("phone_tap") && !body.contains("phone_confirm"), "a plain client: no confirm tool");
         let with_task = [sid[0], sid[1], ("Phone-Use-Task-Token", "abc")];
         let (_, _, body) = exchange(&svc, list, &with_task).await;
-        assert!(body.contains("iphone_confirm"), "a task's agent gets the confirm tool: {body}");
+        assert!(body.contains("phone_confirm"), "a task's agent gets the confirm tool: {body}");
     }
 }

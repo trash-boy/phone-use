@@ -22,7 +22,7 @@
 把任务交给 AI，在真机上看它一步步完成：
 
 - **跑一遍移动端测试：**「打开购物 App，找一件商品，走到结算页。每一步留截图，付款前停下来。」
-- **跨 App 整理信息：**「看看这两个 App 的活动列表，用 `iphone_scroll_collect` 滚动收集文字，整理出日期和地点。」
+- **跨 App 整理信息：**「看看这两个 App 的活动列表，用 `phone_scroll_collect` 滚动收集文字，整理出日期和地点。」
 - **排查 iOS 应用问题：**「先开始抓应用日志，复现这个报错，再检查 WebView 找线索。」使用本机路线并开启 `PHONE_USE_DEV_TOOLS=1`；WebView 需允许检查。
 - **让远程 agent 操作桌上的手机：**「帮我验证这个流程，我看着实时预览。遇到密码、Face ID 或验证码就叫我接管，交回后再继续。」浏览器网关提供 `phone_request_human_takeover`。
 
@@ -31,7 +31,7 @@
 - **三种平台，一套工具。** iOS 27+ 原生控制，不用 WDA，也不用 Apple ID；iOS 17–26 走 WDA。Android 8+ 走 ADB，浏览器端配合 scrcpy；HarmonyOS NEXT 内置 USB HDC，无需 DevEco Studio。
 - **浏览器即连，也能后台常驻。** Chrome/Edge 通过 Rust/WASM 运行 USB 协议栈，手机所在电脑无需安装 Phone Use daemon。需要持续接入时，可将 macOS/Linux daemon 装为 launchd/systemd 用户服务。
 - **能读元素树，也能看图操作。** 按文字、类型或 ID 定位，找不到就滚动查找；游戏、地图、画布则用截图坐标，小目标可裁剪放大后再看。
-- **少几次调用，操作更连贯。** 带上 `then=elements` 或 `then=screenshot`，动作后先检测界面稳定情况，再在同一次调用里返回元素或截图。`iphone_batch` 先校验最多 20 步，再依次执行，失败即停。
+- **少几次调用，操作更连贯。** 带上 `then=elements` 或 `then=screenshot`，动作后先检测界面稳定情况，再在同一次调用里返回元素或截图。`phone_batch` 先校验最多 20 步，再依次执行，失败即停。
 - **发送输入前后都有检查。** 共享 Rust 内核 `ictl-execution-core` 明确区分 `NotSent` / `Sent` / `Unknown`，不盲目重放 `Unknown`。元素树与像素稳定检测容忍光标闪烁、时钟等小范围变化，`ControlFence` 约束控制权交接。
 - **人随时可以接手。** 在浏览器控制台或本机 Viewer 暂停任务、接管、交回；本机任务还可在敏感步骤前请求批准。Claude Code、Codex、Cursor 和任意 MCP 客户端共用相同的设备工具与执行契约。
 
@@ -66,7 +66,7 @@ Windows 仅走浏览器路线，需核实主机 USB 驱动兼容性。网关主�
 
 | 端点 | 鉴权 | 范围 |
 | --- | --- | --- |
-| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | 已连接会话池；可用 `iphone_select_device` 切换会话 |
+| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | 已连接会话池；可用 `phone_select_device` 切换会话 |
 | `/api/sessions/{id}/mcp` | `Authorization: Bearer <session token>` | 固定一个会话，不能切设备；会话结束后令牌失效 |
 
 只想开放一台手机时，复制页面提供的会话端点和令牌。所有客户端使用相同的协议与权限规则；针对某个客户端的复制按钮只是配置辅助。
@@ -130,13 +130,13 @@ phone-use mcp-config
 **Claude Code：**
 
 ```bash
-claude mcp add iphone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+claude mcp add phone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
 ```
 
 **Codex：**
 
 ```bash
-codex mcp add iphone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
+codex mcp add phone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
 ```
 
 **Cursor 及其他 MCP 客户端（JSON）：**
@@ -144,7 +144,7 @@ codex mcp add iphone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp -
 ```json
 {
   "mcpServers": {
-    "iphone": {
+    "phone": {
       "command": "/absolute/path/phone-use",
       "args": ["--socket", "/actual/ctl.sock", "mcp", "--local"]
     }
@@ -219,7 +219,11 @@ sudo udevadm control --reload-rules
 
 ## MCP 工具与命令行
 
-三个平台共用 `iphone_*` 工具名，实际可用项取决于后端和接入路线。
+三个平台共用 `phone_*` 工具名，实际可用项取决于后端和接入路线。
+
+MCP 工具统一使用 `phone_*` 名称。所有 `iphone_*` 名称永久作为输入别名保留，`phone_batch` 的步骤也兼容。`tools/list` 默认只列出新名称；在本地 MCP 或网关服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。批量步骤的 schema 仍显示新名称。
+
+Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`，迁移期间也可同时保留。中间的 `phone` 要换成实际注册的服务名（已有注册可能为 `iphone`）。旧白名单和权限示例可配合旧名称开关继续使用。phone-use 不会重写用户保存的权限白名单。
 
 - **观察与等待：** 就绪状态、截图与局部放大、元素树、等待文字、滚动收集。
 - **点击与手势：** 坐标或选择器点击、自动滚动查找、长按、滑动和拖动。
@@ -231,44 +235,44 @@ sudo udevadm control --reload-rules
 <summary>完整 MCP 工具目录（26 项）</summary>
 
 下表依据 `crates/ictl-mcp/src/schema.rs` 的工具名整理，并加入任务确认和人工接管条目；
-远程禁用项取自 `contract.rs`。三个平台共用 `iphone_*` 前缀。
+远程禁用项取自 `contract.rs`。三个平台共用 `phone_*` 前缀。
 远程列指**浏览器网关** MCP。本机开发者工具需 `PHONE_USE_DEV_TOOLS=1` 且连接 iOS 设备；
-`iphone_confirm` 只在本机任务调用中列出。
+`phone_confirm` 只在本机任务调用中列出。
 
 | 工具 | 用途 | 本机 stdio | 网关远程 MCP |
 | --- | --- | --- | --- |
-| `iphone_status` | 查看设备就绪状态和当前控制方式。 | 是 | 是 |
-| `iphone_screenshot` | 截取全屏或放大指定区域。 | 是 | 是 |
-| `iphone_list_elements` | 读取可见界面元素及其位置。 | 是 | 是 |
-| `iphone_scroll_collect` | 边滚动边收集文字，可在找到指定内容时停止。 | 是 | 是 |
-| `iphone_tap` | 按截图坐标点击，支持连续多次点击。 | 是 | 是 |
-| `iphone_tap_element` | 按选择器查找并点击元素，可滚动查找。 | 是 | 是 |
-| `iphone_long_press` | 在指定坐标长按。 | 是 | 是 |
-| `iphone_swipe` | 在两个坐标之间滑动或拖动。 | 是 | 是 |
-| `iphone_type_text` | 输入或替换当前输入框的文字，可选择提交。 | 是 | 是 |
-| `iphone_press_button` | 按主屏幕、返回、音量或锁屏键，以平台能力为准。 | 是 | 是 |
-| `iphone_list_apps` | 列出已安装应用及其标识。 | 是 | 是 |
-| `iphone_launch_app` | 按应用标识启动应用。 | 是 | 是 |
-| `iphone_terminate_app` | 按应用标识结束应用。 | 是 | 是 |
-| `iphone_open_url` | 在设备上打开链接。 | 是 | 是 |
-| `iphone_wait_for` | 等待匹配的文字出现或消失。 | 是 | 是 |
-| `iphone_list_devices` | 列出本机设备或网关会话。 | 是 | 是 |
-| `iphone_select_device` | 选择后续调用操作的设备。 | 是 | 仅 `/mcp` |
-| `iphone_batch` | 预检后依次执行最多 20 步，失败即停止。 | 是 | 是 |
-| `iphone_app_logs` | 读取 iOS 应用或设备日志。 | 开发者工具 | 禁用 |
-| `iphone_crash_reports` | 列出或读取 iOS 崩溃报告。 | 开发者工具 | 禁用 |
-| `iphone_install_app` | 将本机 IPA 安装到 iOS 设备。 | 开发者工具 | 禁用 |
-| `iphone_uninstall_app` | 卸载 iOS 应用。 | 开发者工具 | 禁用 |
-| `iphone_web_targets` | 列出 iOS 上可检查的网页和 WebView。 | 开发者工具 | 禁用 |
-| `iphone_web_eval` | 在可检查的 iOS 网页中执行 JavaScript。 | 开发者工具 | 禁用 |
-| `iphone_confirm` | 在本机任务中等待用户批准敏感操作。 | 仅任务内 | 禁用 |
+| `phone_status` | 查看设备就绪状态和当前控制方式。 | 是 | 是 |
+| `phone_screenshot` | 截取全屏或放大指定区域。 | 是 | 是 |
+| `phone_list_elements` | 读取可见界面元素及其位置。 | 是 | 是 |
+| `phone_scroll_collect` | 边滚动边收集文字，可在找到指定内容时停止。 | 是 | 是 |
+| `phone_tap` | 按截图坐标点击，支持连续多次点击。 | 是 | 是 |
+| `phone_tap_element` | 按选择器查找并点击元素，可滚动查找。 | 是 | 是 |
+| `phone_long_press` | 在指定坐标长按。 | 是 | 是 |
+| `phone_swipe` | 在两个坐标之间滑动或拖动。 | 是 | 是 |
+| `phone_type_text` | 输入或替换当前输入框的文字，可选择提交。 | 是 | 是 |
+| `phone_press_button` | 按主屏幕、返回、音量或锁屏键，以平台能力为准。 | 是 | 是 |
+| `phone_list_apps` | 列出已安装应用及其标识。 | 是 | 是 |
+| `phone_launch_app` | 按应用标识启动应用。 | 是 | 是 |
+| `phone_terminate_app` | 按应用标识结束应用。 | 是 | 是 |
+| `phone_open_url` | 在设备上打开链接。 | 是 | 是 |
+| `phone_wait_for` | 等待匹配的文字出现或消失。 | 是 | 是 |
+| `phone_list_devices` | 列出本机设备或网关会话。 | 是 | 是 |
+| `phone_select_device` | 选择后续调用操作的设备。 | 是 | 仅 `/mcp` |
+| `phone_batch` | 预检后依次执行最多 20 步，失败即停止。 | 是 | 是 |
+| `phone_app_logs` | 读取 iOS 应用或设备日志。 | 开发者工具 | 禁用 |
+| `phone_crash_reports` | 列出或读取 iOS 崩溃报告。 | 开发者工具 | 禁用 |
+| `phone_install_app` | 将本机 IPA 安装到 iOS 设备。 | 开发者工具 | 禁用 |
+| `phone_uninstall_app` | 卸载 iOS 应用。 | 开发者工具 | 禁用 |
+| `phone_web_targets` | 列出 iOS 上可检查的网页和 WebView。 | 开发者工具 | 禁用 |
+| `phone_web_eval` | 在可检查的 iOS 网页中执行 JavaScript。 | 开发者工具 | 禁用 |
+| `phone_confirm` | 在本机任务中等待用户批准敏感操作。 | 仅任务内 | 禁用 |
 | `phone_request_human_takeover` | 请求人工接管网关会话，交回后继续。 | 不提供 | 是 |
 
-目标有可访问文字时，优先使用 `iphone_list_elements` 的结果构造选择器。
-`iphone_tap_element` 支持 `text`、`kind`、`id`、`match` 及可选的 `scroll`、`max_scrolls`；
-`iphone_wait_for` 用 `state=appeared|disappeared` 选择等待出现或消失。
+目标有可访问文字时，优先使用 `phone_list_elements` 的结果构造选择器。
+`phone_tap_element` 支持 `text`、`kind`、`id`、`match` 及可选的 `scroll`、`max_scrolls`；
+`phone_wait_for` 用 `state=appeared|disappeared` 选择等待出现或消失。
 动作工具可用 `then=screenshot|elements|none` 和 `then_settle` 请求后续观察。
-`iphone_type_text` 用 `replace=true` 替换全文，用 `submit=true` 按回车。
+`phone_type_text` 用 `replace=true` 替换全文，用 `submit=true` 按回车。
 完整参数及边界以当前公布的 schema 为准，另见[工具说明](docs/tools.md)。
 
 </details>

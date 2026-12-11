@@ -21,6 +21,23 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
+    fn command_aliases_share_success_and_policy_errors() {
+        assert_eq!(
+            command_request("iphone_tap", &json!({"x":2,"y":3})).unwrap(),
+            command_request("phone_tap", &json!({"x":2,"y":3})).unwrap()
+        );
+        let rows: Vec<Value> =
+            serde_json::from_str(include_str!("../../ictl-mcp/tests/fixtures/remote-denied.json")).unwrap();
+        for row in rows {
+            let canonical = row["tool"].as_str().unwrap();
+            let legacy = ictl_mcp::TOOL_ALIASES.iter().find(|&&(_, name)| name == canonical).unwrap().0;
+            let actual = command_request(legacy, &row["args"]).unwrap_err();
+            let expected = command_request(canonical, &row["args"]).unwrap_err();
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.message, expected.message);
+        }
+    }
+    #[test]
     fn remote_command_rejects_legacy_boundary_table_without_socket() {
         let rows: Vec<Value> =
             serde_json::from_str(include_str!("../../ictl-mcp/tests/fixtures/remote-denied.json")).unwrap();
@@ -33,26 +50,26 @@ mod tests {
     #[test]
     fn model_swipe_optional_nulls_are_defaults_and_required_nulls_are_invalid() {
         let swipe =
-            command_request("iphone_swipe", &json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null})).unwrap();
+            command_request("phone_swipe", &json!({"from_x":1,"from_y":2,"to_x":3,"to_y":4,"seconds":null})).unwrap();
         assert_eq!(swipe["seconds"], 0.3);
         assert_eq!(
-            command_request("iphone_swipe", &json!({"from_x":null,"from_y":2,"to_x":3,"to_y":4})).unwrap_err().message,
+            command_request("phone_swipe", &json!({"from_x":null,"from_y":2,"to_x":3,"to_y":4})).unwrap_err().message,
             "Invalid from_x"
         );
     }
     #[test]
     fn native_protocol_and_limits() {
-        assert_eq!(command_request("iphone_tap", &json!({"x":2,"y":3})).unwrap()["op"], "tap");
+        assert_eq!(command_request("phone_tap", &json!({"x":2,"y":3})).unwrap()["op"], "tap");
         for v in [json!({"x":-1,"y":3}), json!({"x":2,"y":3,"extra":true}), json!({"x":"2","y":3})] {
-            assert!(command_request("iphone_tap", &v).is_err());
+            assert!(command_request("phone_tap", &v).is_err());
         }
-        assert!(command_request("iphone_screenshot", &json!({"x":1})).is_err());
-        assert!(command_request("iphone_open_url", &json!({"url":"file:///etc/passwd"})).is_err());
-        assert!(command_request("iphone_select_device", &json!({"device":"x"})).is_err());
-        assert_eq!(command_request("iphone_press_button", &json!({"button":"back"})).unwrap()["button"], "back");
-        let unknown = command_request("iphone_unknown", &json!({})).unwrap_err();
+        assert!(command_request("phone_screenshot", &json!({"x":1})).is_err());
+        assert!(command_request("phone_open_url", &json!({"url":"file:///etc/passwd"})).is_err());
+        assert!(command_request("phone_select_device", &json!({"device":"x"})).is_err());
+        assert_eq!(command_request("phone_press_button", &json!({"button":"back"})).unwrap()["button"], "back");
+        let unknown = command_request("phone_unknown", &json!({})).unwrap_err();
         assert!(unknown.message.starts_with("Unknown or unsupported tool"), "{}", unknown.message);
-        assert_eq!(command_request("iphone_tap", &json!({"y":3})).unwrap_err().message, "Invalid x");
+        assert_eq!(command_request("phone_tap", &json!({"y":3})).unwrap_err().message, "Invalid x");
     }
 }
 
@@ -63,10 +80,10 @@ mod upstream_compatibility {
     #[test]
     fn text_replace_is_an_explicit_native_operation() {
         assert_eq!(
-            command_request("iphone_type_text", &json!({"text":"new","replace":true})).unwrap(),
+            command_request("phone_type_text", &json!({"text":"new","replace":true})).unwrap(),
             json!({"op":"replace_text","text":"new","submit":false})
         );
-        assert!(command_request("iphone_type_text", &json!({"text":"new","unknown":true})).is_err());
+        assert!(command_request("phone_type_text", &json!({"text":"new","unknown":true})).is_err());
     }
     #[test]
     fn cropped_screenshot_geometry_maps_to_device_points() {

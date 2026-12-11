@@ -81,25 +81,25 @@ pub(crate) fn contract_batch_steps(args: &Map<String, Value>) -> Result<Vec<Step
         })
         .collect::<Option<Vec<_>>>()
         .ok_or(ictl_l10n::tr!(
-            "one_gesture 只能用于步骤全是 iphone_tap(按坐标点)的批量",
-            "one_gesture only works when every step is iphone_tap (tap by coordinates)"
+            "one_gesture 只能用于步骤全是 phone_tap(按坐标点)的批量",
+            "one_gesture only works when every step is phone_tap (tap by coordinates)"
         ))?;
-    // 一个手势里每个点只点一下；要连点用 iphone_tap 的 count，不悄悄当成点一下
+    // 一个手势里每个点只点一下；要连点用 phone_tap 的 count，不悄悄当成点一下
     if points.iter().any(|p| p.2 != 1) {
         return Err(ictl_l10n::tr!(
-            "one_gesture 里的 iphone_tap 不能带 count;要在一个点连点,单独调用 iphone_tap 并给 count",
-            "iphone_tap steps under one_gesture can't take count; to tap one point several times, call iphone_tap on its own with count"
+            "one_gesture 里的 phone_tap 不能带 count;要在一个点连点,单独调用 phone_tap 并给 count",
+            "phone_tap steps under one_gesture can't take count; to tap one point several times, call phone_tap on its own with count"
         )
         .into());
     }
     let points = points.into_iter().map(|(x, y, _)| (x, y)).collect();
-    Ok(vec![Step::Request { tool: "iphone_tap".into(), req: Request::TapSequence { points } }])
+    Ok(vec![Step::Request { tool: "phone_tap".into(), req: Request::TapSequence { points } }])
 }
 
 /// All callers use the shared contract catalog and bounds.
 pub fn batch_steps(args: &Map<String, Value>) -> Result<Vec<Step>, String> {
     match contract::convert_tool_call(
-        "iphone_batch",
+        "phone_batch",
         args,
         &contract::ParseContext::new(protocol::ArgPolicy::Compatible, contract::TrustPolicy::Local),
     )

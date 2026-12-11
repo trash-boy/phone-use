@@ -6,7 +6,7 @@
 //!
 //! - `schema`：服务说明、工具定义（名字、说明、参数 schema、注解）
 //! - `args`：参数校验和到请求的转换（[`to_request`]、[`parse_then`]、[`check_args`]）
-//! - `batch`：`iphone_batch` 的步骤（[`batch_steps`]）
+//! - `batch`：`phone_batch` 的步骤（[`batch_steps`]）
 //! - `result`：守护进程的回答到工具结果，输入的投递状态
 //! - `server`：[`McpServer`]（stdio 和 HTTP），工具调用的执行
 
@@ -33,13 +33,16 @@ use serde_json::{Map, Value, json};
 pub mod task;
 #[cfg(not(feature = "server"))]
 pub mod task {
-    pub const CONFIRM_TOOL: &str = "iphone_confirm";
+    pub const CONFIRM_TOOL: &str = "phone_confirm";
 }
 pub mod contract;
 #[cfg(not(feature = "server"))]
 mod portable_catalog;
 #[cfg(not(feature = "server"))]
 use portable_catalog::{Tool, ToolAnnotations};
+
+mod names;
+pub use names::*;
 
 mod args;
 mod batch;

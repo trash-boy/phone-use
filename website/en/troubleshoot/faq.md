@@ -89,7 +89,7 @@ For devices on WDA only: iOS 26 and earlier, or with `ICTL_IOS_BACKEND=wda`.
 - **"守护进程正忙…已放弃执行":** an action queued for over 30 seconds and was dropped rather than tapping a screen that changed. Take a screenshot and retry.
 - **An action reports that the WDA connection dropped:** the request was already sent, so it may have happened. It isn't redone, to avoid tapping or typing twice. Take a screenshot first.
 - **Taps do nothing:** a system alert may be covering the screen; the result says so (「屏幕上有系统弹窗…」). Dismiss it first.
-- **Typed text is incomplete:** `iphone_type_text` reads the field back and fixes it; if it still reports a mismatch, the app rewrites the field while typing — type shorter pieces.
+- **Typed text is incomplete:** `phone_type_text` reads the field back and fixes it; if it still reports a mismatch, the app rewrites the field while typing — type shorter pieces.
 
 ## The control page asks for a login, or says the token is wrong
 
@@ -118,7 +118,7 @@ On iOS 27 and later with a browser that decodes HEVC, the line under the picture
 
 Version 0.2.2 and earlier did this when the picture came from WDA's screenshots (below iOS 27, or a browser that can't decode HEVC and gets H.264 or MJPEG): WDA scaled down and re-encoded every frame, used more CPU than iOS allows a process (80 % averaged over a minute) and was killed. The daemon logs "WDA unavailable" and starts it again about 10 seconds later, and actions fail meanwhile. Later versions take the picture at full size, so WDA passes on the screenshot the phone encodes in hardware and stays under the limit. On an older version, close the control page when you aren't watching; on iOS 27 and later with a browser that decodes HEVC, the phone's own video never had this problem.
 
-If it still happens on a newer version, look on the phone under Settings → Privacy & Security → Analytics & Improvements → Analytics Data for reports starting with `WebDriverAgentRunner-Runner.cpu_resource_fatal` (with the developer tools on, `iphone_crash_reports` reads them too) and [open an issue](https://github.com/Derrors/iphone-control/issues) with the phone model, iOS version and the encoding shown under the picture.
+If it still happens on a newer version, look on the phone under Settings → Privacy & Security → Analytics & Improvements → Analytics Data for reports starting with `WebDriverAgentRunner-Runner.cpu_resource_fatal` (with the developer tools on, `phone_crash_reports` reads them too) and [open an issue](https://github.com/Derrors/iphone-control/issues) with the phone model, iOS version and the encoding shown under the picture.
 
 ## "Paired computer" icon stays and the phone won't auto-lock
 

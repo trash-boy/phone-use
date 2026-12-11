@@ -25,7 +25,7 @@ impl ErrorRedactor {
             Value::Number(_) | Value::Bool(_) if sensitive => self.secrets.push(value.to_string()),
             Value::Object(fields) => {
                 let text_input = matches!(fields.get("op").and_then(Value::as_str), Some("type_text" | "replace_text"))
-                    || fields.get("tool").and_then(Value::as_str) == Some("iphone_type_text");
+                    || fields.get("tool").and_then(Value::as_str) == Some("phone_type_text");
                 for (key, value) in fields {
                     let name: String =
                         key.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect();

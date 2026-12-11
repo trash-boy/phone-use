@@ -68,7 +68,7 @@ impl Args<'_> {
 }
 
 /// 工具调用 → 守护进程请求
-/// `iphone_tap_element` 的 `scroll` / `max_scrolls`：没给 scroll 时不滑
+/// `phone_tap_element` 的 `scroll` / `max_scrolls`：没给 scroll 时不滑
 pub(crate) fn scroll_search(a: &Args) -> Result<Option<ictl_protocol::ScrollSearch>, String> {
     let dir = a.s_or("scroll", "")?;
     let max = a.u_or("max_scrolls", 8)?;
@@ -116,8 +116,8 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
     let a = Args(args);
     check_args(name, args, &[], true)?;
     let request = match name {
-        "iphone_status" => Request::Status,
-        "iphone_screenshot" => {
+        "phone_status" => Request::Status,
+        "phone_screenshot" => {
             let r = [a.opt_f("x")?, a.opt_f("y")?, a.opt_f("width")?, a.opt_f("height")?];
             let region = match r {
                 [None, None, None, None] => None,
@@ -132,13 +132,13 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
             };
             Request::Screenshot { region }
         }
-        "iphone_list_elements" => Request::ListElements {
+        "phone_list_elements" => Request::ListElements {
             filter: a.s_or("filter", "")?,
             limit: a.u_or("limit", 150)?,
             max_age_ms: 0,
             keep_locked: false,
         },
-        "iphone_scroll_collect" => {
+        "phone_scroll_collect" => {
             let limit = a.u_or("limit", protocol::MAX_SCROLL_ROWS)?;
             if !(1..=protocol::MAX_SCROLL_ROWS).contains(&limit) {
                 return Err(ictl_l10n::trf!(
@@ -161,22 +161,22 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
                 x,
             })
         }
-        "iphone_tap" => Request::Tap { x: a.f("x")?, y: a.f("y")?, count: a.count("count")? },
-        "iphone_tap_element" => Request::TapElement {
+        "phone_tap" => Request::Tap { x: a.f("x")?, y: a.f("y")?, count: a.count("count")? },
+        "phone_tap_element" => Request::TapElement {
             text: a.s("text")?,
             index: a.u_or("index", 0)?,
             max_age_ms: 0,
             scroll: scroll_search(&a)?,
             selector: element_selector(&a)?,
         },
-        "iphone_long_press" => Request::LongPress { x: a.f("x")?, y: a.f("y")?, seconds: a.f_or("seconds", 1.0)? },
-        "iphone_swipe" => Request::Swipe {
+        "phone_long_press" => Request::LongPress { x: a.f("x")?, y: a.f("y")?, seconds: a.f_or("seconds", 1.0)? },
+        "phone_swipe" => Request::Swipe {
             from: (a.f("from_x")?, a.f("from_y")?),
             to: (a.f("to_x")?, a.f("to_y")?),
             seconds: a.f_or("seconds", 0.3)?,
             hold: a.f_or("hold", 0.0)?,
         },
-        "iphone_type_text" => {
+        "phone_type_text" => {
             let text = a.s("text")?;
             let submit = a.b_or("submit", false)?;
             if a.b_or("replace", false)? {
@@ -185,25 +185,25 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
                 Request::TypeText { text, submit }
             }
         }
-        "iphone_press_button" => Request::PressButton { button: a.s("button")? },
-        "iphone_list_apps" => Request::ListApps { include_system: a.b_or("include_system", false)? },
-        "iphone_launch_app" => Request::LaunchApp { app: a.s("app")? },
-        "iphone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
-        "iphone_open_url" => Request::OpenUrl { url: a.s("url")? },
-        "iphone_list_devices" => Request::ListDevices,
-        "iphone_select_device" => Request::SelectDevice { device: a.s("device")? },
-        "iphone_app_logs" => Request::AppLogs {
+        "phone_press_button" => Request::PressButton { button: a.s("button")? },
+        "phone_list_apps" => Request::ListApps { include_system: a.b_or("include_system", false)? },
+        "phone_launch_app" => Request::LaunchApp { app: a.s("app")? },
+        "phone_terminate_app" => Request::TerminateApp { app: a.s("app")? },
+        "phone_open_url" => Request::OpenUrl { url: a.s("url")? },
+        "phone_list_devices" => Request::ListDevices,
+        "phone_select_device" => Request::SelectDevice { device: a.s("device")? },
+        "phone_app_logs" => Request::AppLogs {
             process: a.s_or("process", "")?,
             grep: a.s_or("grep", "")?,
             since_secs: a.u_or("since", 60)? as u64,
             limit: a.u_or("limit", 100)?,
             errors_only: a.b_or("errors_only", false)?,
         },
-        "iphone_crash_reports" => Request::CrashReports { filter: a.s_or("filter", "")?, name: a.s_or("name", "")? },
-        "iphone_install_app" => Request::InstallApp { path: a.s("path")? },
-        "iphone_uninstall_app" => Request::UninstallApp { app: a.s("app")? },
-        "iphone_web_targets" => Request::WebTargets,
-        "iphone_web_eval" => {
+        "phone_crash_reports" => Request::CrashReports { filter: a.s_or("filter", "")?, name: a.s_or("name", "")? },
+        "phone_install_app" => Request::InstallApp { path: a.s("path")? },
+        "phone_uninstall_app" => Request::UninstallApp { app: a.s("app")? },
+        "phone_web_targets" => Request::WebTargets,
+        "phone_web_eval" => {
             let secs = a.f_or("timeout", 10.0)?;
             if !(0.0..=60.0).contains(&secs) {
                 return Err(
@@ -216,7 +216,7 @@ pub(crate) fn request_from_args(name: &str, args: &Map<String, Value>) -> Result
                 timeout_ms: (secs * 1000.0) as u64,
             }
         }
-        "iphone_wait_for" => {
+        "phone_wait_for" => {
             let secs = a.f_or("timeout", 5.0)?;
             if !(0.0..=30.0).contains(&secs) {
                 return Err(
@@ -346,10 +346,11 @@ pub(crate) static ARG_NAMES: std::sync::LazyLock<std::collections::HashMap<Strin
 
 /// Refuses an argument `tool` doesn't take, before anything is done. Unknown arguments used to be dropped: a call
 /// with a misspelt name, or with one this version doesn't have yet, ran with the default instead and reported success
-/// (`iphone_wait_for` with `state: "disappeared"` answered “appeared” at once, #158). `extra`: names taken besides the
+/// (`phone_wait_for` with `state: "disappeared"` answered “appeared” at once, #158). `extra`: names taken besides the
 /// schema's (a batch step's `tool`); `then` and the like are only taken where the schema lists them, so not in a
 /// batch's steps (the batch's own then applies). A tool this server doesn't know is left to the call to refuse
 pub fn check_args(tool: &str, args: &Map<String, Value>, extra: &[&str], then: bool) -> Result<(), String> {
+    let tool = crate::canonical_tool_name(tool).unwrap_or(tool);
     let Some(names) = ARG_NAMES.get(tool) else { return Ok(()) };
     let then_names = ["then", "then_filter", "then_region", "then_settle"];
     let takes = |k: &str| (names.iter().any(|n| n == k) && (then || !then_names.contains(&k))) || extra.contains(&k);

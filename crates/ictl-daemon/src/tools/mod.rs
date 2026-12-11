@@ -234,8 +234,8 @@ impl Daemon {
             // every other device another instance's (or registered to one): nothing to switch to
             (None, None) if !free => String::new(),
             (None, None) => ictl_l10n::tr!(
-                ";用 phone-use select 或 iphone_select_device 工具切换",
-                "; switch with phone-use select or the iphone_select_device tool"
+                ";用 phone-use select 或 phone_select_device 工具切换",
+                "; switch with phone-use select or the phone_select_device tool"
             )
             .into(),
         };

@@ -142,11 +142,11 @@ impl Gesture {
             } else {
                 0.
             };
-            json!({"tool":"iphone_swipe","args":{"from_x":self.from.x,"from_y":self.from.y,"to_x":self.to.x,"to_y":self.to.y,"seconds":(seconds-hold).max(0.1),"hold":hold}})
+            json!({"tool":"phone_swipe","args":{"from_x":self.from.x,"from_y":self.from.y,"to_x":self.to.x,"to_y":self.to.y,"seconds":(seconds-hold).max(0.1),"hold":hold}})
         } else if long {
-            json!({"tool":"iphone_long_press","args":{"x":self.from.x,"y":self.from.y,"seconds":if self.geometry.platform==GesturePlatform::Ios {seconds.max(0.5)} else {ictl_protocol::tools::DEFAULT_LONG_PRESS_SECONDS}}})
+            json!({"tool":"phone_long_press","args":{"x":self.from.x,"y":self.from.y,"seconds":if self.geometry.platform==GesturePlatform::Ios {seconds.max(0.5)} else {ictl_protocol::tools::DEFAULT_LONG_PRESS_SECONDS}}})
         } else {
-            json!({"tool":"iphone_tap","args":self.from})
+            json!({"tool":"phone_tap","args":self.from})
         }
     }
 }
@@ -586,7 +586,7 @@ mod tests {
         let moved = Geometry { rect: Rect { top: g.rect.top + 40., left: g.rect.left + 10., ..g.rect }, ..g };
         state.apply(Event::End { now: 10., id: 1, x: 110., y: 140., geometry: moved });
         assert_eq!(state.queue.len(), 1);
-        assert_eq!(state.queue[0].command["tool"], "iphone_tap");
+        assert_eq!(state.queue[0].command["tool"], "phone_tap");
     }
 
     #[test]

@@ -3,7 +3,7 @@
 phone-use 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。
 
 ::: info 验证情况
-已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`iphone_list_devices`、`iphone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
+已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`phone_list_devices`、`phone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
 :::
 
 ## 需要
@@ -52,7 +52,7 @@ phone-use setup         # 另开一个终端，重走引导，做过的步骤跳
 phone-use mcp-config    # 打印注册 MCP 的命令，复制运行即可
 ```
 
-`mcp-config` 打印的命令形如 `claude mcp add iphone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/phone-use/bin/phone-use`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
+`mcp-config` 打印的命令形如 `claude mcp add phone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/phone-use/bin/phone-use`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
 
 ### 配置
 

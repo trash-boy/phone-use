@@ -132,13 +132,13 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             };
             let text = if selector.is_empty() {
                 ictl_l10n::trf!(
-                    "没找到包含 \"{text}\" 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                    "Not found: no element contains \"{text}\"{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                    "没找到包含 \"{text}\" 的元素{searched},先用 phone_list_elements 或截图看看屏幕{limited}{hint}",
+                    "Not found: no element contains \"{text}\"{searched}; look at the screen with phone_list_elements or a screenshot first{limited}{hint}",
                 )
             } else {
                 ictl_l10n::trf!(
-                    "没找到匹配 {target_desc} 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                    "Not found: no element matches {target_desc}{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                    "没找到匹配 {target_desc} 的元素{searched},先用 phone_list_elements 或截图看看屏幕{limited}{hint}",
+                    "Not found: no element matches {target_desc}{searched}; look at the screen with phone_list_elements or a screenshot first{limited}{hint}",
                 )
             };
             return Ok((text, true));
@@ -386,8 +386,8 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         self.apps.clear();
         self.resolve_cached(app).await?.ok_or_else(|| {
             ictl_l10n::trf!(
-                "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
-                "No app named \"{app}\"; see iphone_list_apps"
+                "找不到名为 \"{app}\" 的 App,用 phone_list_apps 查看",
+                "No app named \"{app}\"; see phone_list_apps"
             )
             .into()
         })

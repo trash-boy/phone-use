@@ -29,7 +29,7 @@ The native child receives `USBMUXD_SOCKET_ADDRESS=<session dir>/mux.sock` (a 060
 * `GET /api/config` returns readiness/model name, never credentials.
 * `GET /api/sessions/:id` returns current daemon readiness, setup state and task state.
 * `POST /api/sessions/:id/setup` starts native setup; `/setup/input` accepts `{line}`; GET state includes bounded transcript and setup exit status.
-* `POST /api/sessions/:id/command` accepts `{requestId,deviceId,tool,args}` with allowlisted iphone_* tools; `GET .../screen` returns `{imageBase64,caption,elements,deviceId}`.
+* `POST /api/sessions/:id/command` accepts `{requestId,deviceId,tool,args}` with allowlisted phone_* tools; `GET .../screen` returns `{imageBase64,caption,elements,deviceId}`.
 * `POST /api/sessions/:id/tasks` accepts `{instruction}`; GET session state returns task steps and pending confirmation. `/tasks/:taskId/stop` stops future operations; `/tasks/:taskId/confirm` takes `{actionId,approved}`. DELETE session closes it.
 * `/ios/device/ws?token=<session token>` implements the SDK relay protocol. Origin and session identity are checked before native startup. A second WebSocket cannot replace an active one.
 

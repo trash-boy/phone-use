@@ -238,28 +238,28 @@ async def others(stack):
     stack.callback(lease.close)
     agent, other = await mcp(stack, lease.token), await mcp(stack, None)
     names = lambda r: {t.name for t in r.tools}  # noqa: E731
-    check(c, "the agent's MCP server lists iphone_confirm", "iphone_confirm" in names(await agent.list_tools()))
-    check(c, "a plain MCP server doesn't", "iphone_confirm" not in names(await other.list_tools()))
-    err, text, dt = await call(other, "iphone_screenshot")
+    check(c, "the agent's MCP server lists phone_confirm", "phone_confirm" in names(await agent.list_tools()))
+    check(c, "a plain MCP server doesn't", "phone_confirm" not in names(await other.list_tools()))
+    err, text, dt = await call(other, "phone_screenshot")
     check(c, f"another caller may take a screenshot ({dt:.2f}s)", not err, text)
-    err, text, dt = await call(other, "iphone_press_button", {"button": "home"})
+    err, text, dt = await call(other, "phone_press_button", {"button": "home"})
     check(c, f"another caller's Home is refused, naming the task ({dt:.2f}s)", err and lease.id in text, text)
     # the device it already controls: harmless even if it went through (`auto` would undo a pinned choice)
     udid = (await info(lease.id)).get("udid", "")
-    err, text, _ = await call(other, "iphone_select_device", {"device": udid})
+    err, text, _ = await call(other, "phone_select_device", {"device": udid})
     check(c, "selecting a device is refused", err, text)
-    err, text, dt = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, dt = await call(agent, "phone_press_button", {"button": "home"})
     check(c, f"the agent's Home goes through ({dt:.2f}s)", not err, text)
-    steps = [s for s in lease.of("step") if s.get("tool") == "iphone_press_button"]
+    steps = [s for s in lease.of("step") if s.get("tool") == "phone_press_button"]
     check(c, "the agent's call is a step of the task", bool(steps), json.dumps(steps[:1], ensure_ascii=False))
     await lease.finish()
     check(c, "finished as completed", await state_is(lease.id, "completed"))
-    err, text, dt = await call(other, "iphone_press_button", {"button": "home"})
+    err, text, dt = await call(other, "phone_press_button", {"button": "home"})
     check(c, f"after the task, anyone may act again ({dt:.2f}s)", not err, text)
 
 
 async def pause(stack):
-    """#66: a paused task's calls wait in the daemon, also between the steps of iphone_batch"""
+    """#66: a paused task's calls wait in the daemon, also between the steps of phone_batch"""
     c = "pause"
     lease = await Lease.open("真机回归：暂停")
     stack.callback(lease.close)
@@ -268,7 +268,7 @@ async def pause(stack):
     check(c, "`task pause` works", code == 0, out)
     began = lambda: len([s for s in lease.of("step") if "tool" in s])  # noqa: E731
     n = began()
-    held = asyncio.create_task(call(agent, "iphone_screenshot"))
+    held = asyncio.create_task(call(agent, "phone_screenshot"))
     await asyncio.sleep(5)
     check(c, "a call while paused is held (5 s, no result)", not held.done())
     check(c, "and no new step shows up", began() == n)
@@ -277,8 +277,8 @@ async def pause(stack):
     err, text, dt = await asyncio.wait_for(held, 60)
     check(c, f"after resuming it runs ({dt:.1f}s in all)", not err and dt >= 5, text)
 
-    steps = [{"tool": "iphone_press_button", "button": "home"}, {"tool": "wait", "seconds": 3}, {"tool": "iphone_press_button", "button": "home"}]
-    batch = asyncio.create_task(call(agent, "iphone_batch", {"steps": steps}))
+    steps = [{"tool": "phone_press_button", "button": "home"}, {"tool": "wait", "seconds": 3}, {"tool": "phone_press_button", "button": "home"}]
+    batch = asyncio.create_task(call(agent, "phone_batch", {"steps": steps}))
     await asyncio.sleep(1.5)
     await cli("pause", lease.id)
     await asyncio.sleep(5)
@@ -297,23 +297,23 @@ async def handback(stack):
     agent, other = await mcp(stack, lease.token), await mcp(stack, None)
     code, out = await cli("takeover", lease.id)
     check(c, "`task takeover` works", code == 0 and await state_is(lease.id, "takeover"), out)
-    err, text, dt = await call(other, "iphone_press_button", {"button": "home"})
+    err, text, dt = await call(other, "phone_press_button", {"button": "home"})
     check(c, f"while taken over, the user's Home goes through ({dt:.2f}s)", not err, text)
     code, out = await cli("handback", lease.id)
     check(c, "`task handback` works", code == 0 and await state_is(lease.id, "running"), out)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
-    check(c, "the agent's first action is refused: look first", err and "iphone_screenshot" in text, text)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
+    check(c, "the agent's first action is refused: look first", err and "phone_screenshot" in text, text)
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "and the next one too, until it has looked", err, text)
-    err, text, _ = await call(agent, "iphone_screenshot")
+    err, text, _ = await call(agent, "phone_screenshot")
     check(c, "a screenshot goes through", not err, text)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "after it, the agent acts again", not err, text)
     await lease.finish()
 
 
 async def confirm(stack):
-    """iphone_confirm waits for `task approve` / `task reject`; a rejection ends the task as rejected"""
+    """phone_confirm waits for `task approve` / `task reject`; a rejection ends the task as rejected"""
     c = "confirm"
     lease = await Lease.open("真机回归：确认")
     stack.callback(lease.close)
@@ -323,7 +323,7 @@ async def confirm(stack):
     args = {"action": "真机回归：测试确认", "detail": "只是测试，同意或拒绝都不会在手机上做任何事"}
     for approve in (True, False):
         before = len(lease.of("confirm"))
-        asking = asyncio.create_task(call(agent, "iphone_confirm", args))
+        asking = asyncio.create_task(call(agent, "phone_confirm", args))
         shown = await confirm_asked(lease, before)
         check(c, "the task waits, with the confirmation shown", bool(shown), json.dumps(shown, ensure_ascii=False))
         code, out = await cli("approve" if approve else "reject", lease.id)
@@ -342,7 +342,7 @@ async def self_control(stack):
     stack.callback(lease.close)
     agent = await mcp(stack, lease.token)
     args = {"action": "真机回归：Agent 自己确认", "detail": "只是测试，不会在手机上做任何事"}
-    asking = asyncio.create_task(call(agent, "iphone_confirm", args))
+    asking = asyncio.create_task(call(agent, "phone_confirm", args))
     shown = await confirm_asked(lease, 0)
     check(c, "the task waits for a confirmation", bool(shown), json.dumps(shown, ensure_ascii=False))
     code, out = await cli("approve", lease.id, token=lease.token)
@@ -390,14 +390,14 @@ async def stop(stack):
     lease = await Lease.open("真机回归：停止")
     stack.callback(lease.close)
     agent = await mcp(stack, lease.token)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "the agent acts", not err, text)
     code, out = await cli("stop", lease.id)
     check(c, "`task stop` works", code == 0, out)
     done = await wait_for(lambda: asyncio.sleep(0, lease.done()), 10)
     check(c, "the opener hears it ended (cancelled)", bool(done) and done.get("outcome") == "cancelled", json.dumps(done, ensure_ascii=False))
-    for tool in ("iphone_press_button", "iphone_screenshot"):
-        err, text, _ = await call(agent, tool, {"button": "home"} if tool == "iphone_press_button" else {})
+    for tool in ("phone_press_button", "phone_screenshot"):
+        err, text, _ = await call(agent, tool, {"button": "home"} if tool == "phone_press_button" else {})
         check(c, f"afterwards the agent's {tool} is refused", err, text)
 
 
@@ -408,9 +408,9 @@ async def lease(stack):
     agent, other = await mcp(stack, t.token), await mcp(stack, None)
     t.close()
     check(c, "closing the lease ends the task as abandoned", await state_is(t.id, "abandoned", 10))
-    err, text, _ = await call(agent, "iphone_screenshot")
+    err, text, _ = await call(agent, "phone_screenshot")
     check(c, "the agent is refused", err, text)
-    err, text, _ = await call(other, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(other, "phone_press_button", {"button": "home"})
     check(c, "others may act again", not err, text)
 
 
@@ -419,11 +419,11 @@ async def run_cmd(stack):
     c = "run"
     title = f"真机回归：task run {int(time.time())}"
     steps = [
-        ["iphone_status", {}],
-        ["iphone_press_button", {"button": "home"}],
-        ["iphone_launch_app", {"app": "时钟"}],
-        ["iphone_list_elements", {"limit": 5}],
-        ["iphone_press_button", {"button": "home"}],
+        ["phone_status", {}],
+        ["phone_press_button", {"button": "home"}],
+        ["phone_launch_app", {"app": "时钟"}],
+        ["phone_list_elements", {"limit": 5}],
+        ["phone_press_button", {"button": "home"}],
     ]
     env = {**os.environ, "MCP_CMD": shlex.join(MCP_CMD), "SHOTS_DIR": tempfile.mkdtemp(prefix="ictl-shots-")}
     env.pop(TOKEN_ENV, None)
@@ -560,7 +560,7 @@ async def remote(stack):
         agent = await mcp(stack, token)
     finally:
         os.environ["ICTL_VIEWER_TOKEN"] = saved
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "the agent acts through /mcp with the task's token alone", not err, text)
     hdr = {"Phone-Use-Task-Token": token}
     for action, body in (("resume", {}), ("confirm", {"approve": True}), ("stop", {})):
@@ -586,7 +586,7 @@ async def remote(stack):
     r = await platform.post(f"/api/agent/tasks/{task_id}/pause", json={})
     check(c, "the platform pauses it over HTTP", r.status_code == 200 and await state_is(task_id, "paused"), r.text)
     t0 = time.time()
-    held = asyncio.create_task(call(agent, "iphone_screenshot"))
+    held = asyncio.create_task(call(agent, "phone_screenshot"))
     await asyncio.sleep(3)
     still = not held.done()
     await platform.post(f"/api/agent/tasks/{task_id}/resume", json={})
@@ -595,7 +595,7 @@ async def remote(stack):
 
     # a confirmation: only the platform answers it
     args = {"action": "真机回归：远端确认", "detail": "只是测试，不会在手机上做任何事"}
-    asking = asyncio.create_task(call(agent, "iphone_confirm", args))
+    asking = asyncio.create_task(call(agent, "phone_confirm", args))
     waiting = await state_is(task_id, "waiting", 30)
     r = await nobody.post(f"/api/agent/tasks/{task_id}/confirm", json={"approve": True}, headers=hdr)
     check(c, "the agent waits for a confirmation it can't give itself", waiting and r.status_code == 401, str(r.status_code))
@@ -612,7 +612,7 @@ async def remote(stack):
     check(c, "closing the response abandons the task", await state_is(task_id, "abandoned", 15))
     # with only the task's token, /mcp itself refuses it (401), which the client reports as an error
     try:
-        err, text, _ = await call(agent, "iphone_screenshot")
+        err, text, _ = await call(agent, "phone_screenshot")
     except Exception as e:  # noqa: BLE001 - any refusal will do
         err, text = True, f"{type(e).__name__}: {e}"
     check(c, "after that the agent is refused", err, text)
@@ -626,7 +626,7 @@ async def remote(stack):
     env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "MCP_URL", "MCP_CA", "ICTL_VIEWER_TOKEN")}
     env.update({"PHONE_USE_VIEWER_TOKEN": login, "ICTL_SOCKET": "/nonexistent/ctl.sock",
                 "SHOTS_DIR": tempfile.mkdtemp(prefix="ictl-shots-")})
-    steps = [["iphone_status", {}], ["iphone_press_button", {"button": "home"}], ["iphone_list_elements", {"limit": 3}]]
+    steps = [["phone_status", {}], ["phone_press_button", {"button": "home"}], ["phone_list_elements", {"limit": 3}]]
     title = f"真机回归：task run --url {int(time.time())}"
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", *url, "--title", title, "--owner", OWNER, "--",
@@ -684,7 +684,7 @@ async def scope(stack):
     asked = lambda: len(lease.of("confirm"))  # noqa: E731
 
     n = asked()
-    err, text, _ = await call(agent, "iphone_launch_app", {"app": "设置"})
+    err, text, _ = await call(agent, "phone_launch_app", {"app": "设置"})
     check(c, "launching Settings doesn't ask", not err and asked() == n, text)
 
     async def outside(name, args, approve):
@@ -701,19 +701,19 @@ async def scope(stack):
             check(c, "…and its step is shown as rejected, not failed", bool(done) and done[-1]["status"] == "rejected", json.dumps(done[-1:], ensure_ascii=False))
         return shown
 
-    shown = await outside("iphone_launch_app", {"app": "时钟"}, False)
+    shown = await outside("phone_launch_app", {"app": "时钟"}, False)
     check(c, "the question names the app", bool(shown) and "mobiletimer" in json.dumps(shown))
     check(c, "the task is still running", (await info(lease.id)).get("state") == "running")
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "Home (the way back) isn't checked", not err, text)
-    await outside("iphone_launch_app", {"app": "时钟"}, True)
+    await outside("phone_launch_app", {"app": "时钟"}, True)
     check(c, "Clock joined the scope", "com.apple.mobiletimer" in (await info(lease.id)).get("apps", []))
     n = asked()
-    err, text, _ = await call(agent, "iphone_tap_element", {"text": "不存在的按钮xyz"})
+    err, text, _ = await call(agent, "phone_tap_element", {"text": "不存在的按钮xyz"})
     check(c, "acting in Clock no longer asks (and taps nothing)", asked() == n, text)
-    await outside("iphone_open_url", {"url": "ictl-device-test://nothing"}, False)
-    await outside("iphone_open_url", {"url": "https://example.com"}, False)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    await outside("phone_open_url", {"url": "ictl-device-test://nothing"}, False)
+    await outside("phone_open_url", {"url": "https://example.com"}, False)
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     await lease.finish()
     check(c, "the task completes (refusals don't make it rejected)", await state_is(lease.id, "completed"))
 
@@ -723,7 +723,7 @@ async def restart(stack, cmd: str):
     c = "restart"
     lease = await Lease.open("真机回归：守护进程重启")
     agent = await mcp(stack, lease.token)
-    err, text, _ = await call(agent, "iphone_press_button", {"button": "home"})
+    err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "the agent acts", not err, text)
     p = await asyncio.create_subprocess_shell(cmd)
     check(c, f"restart command `{cmd}`", await p.wait() == 0)
@@ -736,7 +736,7 @@ async def restart(stack, cmd: str):
 
     t = await wait_for(answers, 120, 1)
     check(c, "after the restart the task is interrupted", (t or {}).get("state") == "interrupted", json.dumps(t, ensure_ascii=False))
-    err, text, _ = await call(agent, "iphone_screenshot", timeout=180)
+    err, text, _ = await call(agent, "phone_screenshot", timeout=180)
     check(c, "the old token is refused", err, text)
     lease.close()
 

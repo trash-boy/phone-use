@@ -28,7 +28,7 @@ const LAUNCH_SETTLE: Duration = Duration::from_millis(800);
 /// How long a killed app's processes may take to be gone
 const TERMINATE_WAIT: Duration = Duration::from_secs(2);
 
-/// What `iphone_tap_element` taps
+/// What `phone_tap_element` taps
 pub(crate) struct TapTarget<'a> {
     pub text: &'a str,
     pub index: usize,
@@ -224,13 +224,13 @@ impl IosExecutor {
             };
             let text = if selector.is_empty() {
                 ictl_l10n::trf!(
-                    "没找到包含 \"{text}\" 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                    "Not found: no element contains \"{text}\"{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                    "没找到包含 \"{text}\" 的元素{searched},先用 phone_list_elements 或截图看看屏幕{limited}{hint}",
+                    "Not found: no element contains \"{text}\"{searched}; look at the screen with phone_list_elements or a screenshot first{limited}{hint}",
                 )
             } else {
                 ictl_l10n::trf!(
-                    "没找到匹配 {target_desc} 的元素{searched},先用 iphone_list_elements 或截图看看屏幕{limited}{hint}",
-                    "Not found: no element matches {target_desc}{searched}; look at the screen with iphone_list_elements or a screenshot first{limited}{hint}",
+                    "没找到匹配 {target_desc} 的元素{searched},先用 phone_list_elements 或截图看看屏幕{limited}{hint}",
+                    "Not found: no element matches {target_desc}{searched}; look at the screen with phone_list_elements or a screenshot first{limited}{hint}",
                 )
             };
             return Ok((text, true));

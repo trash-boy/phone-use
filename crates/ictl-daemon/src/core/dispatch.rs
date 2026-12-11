@@ -1272,8 +1272,8 @@ pub(super) fn admit(
         && controlled != Some(want.as_str())
     {
         return Err(Response::error(ictl_l10n::trf!(
-            "正在控制的设备变了(原来是 {want},现在{}),没有执行;先用 iphone_list_devices 确认",
-            "The controlled device changed (it was {want}, now {}); not carried out. Check with iphone_list_devices first",
+            "正在控制的设备变了(原来是 {want},现在{}),没有执行;先用 phone_list_devices 确认",
+            "The controlled device changed (it was {want}, now {}); not carried out. Check with phone_list_devices first",
             controlled.map_or(ictl_l10n::tr!("没有设备", "there is no device").into(), |u| ictl_l10n::trf!(
                 "是 {u}",
                 "it is {u}"

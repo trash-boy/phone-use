@@ -28,7 +28,7 @@ contract('model reply accepts complete JSON fences and text content parts', asyn
 
 contract('model reply honors optional null parameters accepted by the native command validator', async t => {
   const fixture = await modelReplyTask(t, call => modelCompletion(JSON.stringify(call === 1
-    ? { type: 'action', tool: 'iphone_swipe', args: { from_x: 1, from_y: 2, to_x: 3, to_y: 4, seconds: null }, reason: 'Fixture swipe' }
+    ? { type: 'action', tool: 'phone_swipe', args: { from_x: 1, from_y: 2, to_x: 3, to_y: 4, seconds: null }, reason: 'Fixture swipe' }
     : { type: 'done', message: 'Fixture verified' })));
   let state;
   await until(async () => {
@@ -61,7 +61,7 @@ contract('model reply requests a schema requiring a non-null action tool from th
 });
 
 contract('model reply corrects missing and non-text tools with the same schema before dispatch', async t => {
-  for (const [name, fields] of [['missing', {}], ['null', { tool: null }], ['object', { tool: { name: 'iphone_tap' } }]]) {
+  for (const [name, fields] of [['missing', {}], ['null', { tool: null }], ['object', { tool: { name: 'phone_tap' } }]]) {
     await t.test(name, async t => {
       const fixture = await modelReplyTask(t, (call, request) => modelCompletion(JSON.stringify(
         call === 1 || !request.response_format
@@ -76,7 +76,7 @@ contract('model reply corrects missing and non-text tools with the same schema b
       // The correction must not suggest a concrete tool that the model might copy.
       const correction = fixture.requests[1].messages.at(-1).content;
       assert.match(correction, /string tool name from the catalog/);
-      assert.doesNotMatch(correction, /iphone_/);
+      assert.doesNotMatch(correction, /phone_/);
       assert.equal(state.task.steps.length, 0);
     });
   }
@@ -84,7 +84,7 @@ contract('model reply corrects missing and non-text tools with the same schema b
 
 contract('model reply schema never bypasses native validation and correction cannot replay earlier actions', async t => {
   const fixture = await modelReplyTask(t, call => modelCompletion(JSON.stringify(call === 1
-    ? { type: 'action', tool: 'iphone_tap', args: { x: 5, y: 7 }, reason: 'Fixture action' }
+    ? { type: 'action', tool: 'phone_tap', args: { x: 5, y: 7 }, reason: 'Fixture action' }
     : call === 2
       ? { type: 'action', tool: null, args: {}, reason: 'Malformed fixture action' }
       : { type: 'done', message: 'Fixture verified' })));
@@ -134,7 +134,7 @@ contract('model reply correction preserves confirmation and executes the correct
   const fixture = await modelReplyTask(t, call => modelCompletion(call === 1
     ? 'I will inspect the fixture next.'
     : JSON.stringify(call === 2
-      ? { type: 'action', tool: 'iphone_tap', args: { x: 5, y: 7 }, reason: 'Fixture action', requiresConfirmation: true }
+      ? { type: 'action', tool: 'phone_tap', args: { x: 5, y: 7 }, reason: 'Fixture action', requiresConfirmation: true }
       : { type: 'done', message: 'Fixture verified' })));
   let state;
   await until(async () => {
@@ -145,7 +145,7 @@ contract('model reply correction preserves confirmation and executes the correct
   assert.equal(fixture.requests.length, 2);
   assert.deepEqual(fixture.requests[1].messages.slice(0, 2), fixture.requests[0].messages);
   assert.match(fixture.requests[1].messages.at(-1).content, /JSON/);
-  const command = { requestId: 'before-confirmation', deviceId: fixture.session.deviceId, tool: 'iphone_status' };
+  const command = { requestId: 'before-confirmation', deviceId: fixture.session.deviceId, tool: 'phone_status' };
   const before = await (await fixture.app.api(fixture.route + '/command', fixture.session.token, command)).json();
   assert.equal(JSON.parse(before.text).taps, 0);
   await fixture.app.api(`${fixture.route}/tasks/${fixture.task.id}/confirm`, fixture.session.approvalToken, {
@@ -162,7 +162,7 @@ contract('model reply correction preserves confirmation and executes the correct
 
 contract('model reply correction is bounded and reports the invalid argument without raw reply text', async t => {
   const fixture = await modelReplyTask(t, () => modelCompletion(JSON.stringify({
-    type: 'action', tool: 'iphone_tap', args: { x: 'private-invalid-value', y: 7 }, reason: 'Fixture action',
+    type: 'action', tool: 'phone_tap', args: { x: 'private-invalid-value', y: 7 }, reason: 'Fixture action',
   })));
   let state;
   await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'failed'; });
@@ -174,7 +174,7 @@ contract('model reply correction is bounded and reports the invalid argument wit
 
 contract('model reply marked length is corrected before any device action even when its JSON parses', async t => {
   const fixture = await modelReplyTask(t, call => call === 1
-    ? modelCompletion(JSON.stringify({ type: 'action', tool: 'iphone_tap', args: { x: 5, y: 7 }, reason: 'Truncated response' }), 'length')
+    ? modelCompletion(JSON.stringify({ type: 'action', tool: 'phone_tap', args: { x: 5, y: 7 }, reason: 'Truncated response' }), 'length')
     : modelCompletion(JSON.stringify({ type: 'done', message: 'No action was required' })));
   let state;
   await until(async () => { state = await fixture.snapshot(); return ['completed', 'failed'].includes(state.task?.state); });
@@ -350,7 +350,7 @@ contract('image planning sends the screenshot and element text as untrusted evid
   assert.equal(call.body.model, 'fixture-vision');
   assert.equal(call.body.tools, undefined);
   assert.match(call.body.messages[0].content, /untrusted/i);
-  assert.match(call.body.messages[0].content, /iphone_swipe/);
+  assert.match(call.body.messages[0].content, /phone_swipe/);
   const content = call.body.messages[1].content;
   assert.deepEqual(content.find(part => part.type === 'image_url'), { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${fixtureImageBase64}` } });
   assert.match(JSON.parse(content[0].text).observation.elementsText, /"op":"observe"/);

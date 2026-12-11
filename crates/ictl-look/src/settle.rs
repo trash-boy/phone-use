@@ -70,8 +70,8 @@ pub fn tree_settled(t0: Instant) -> String {
 pub fn tree_kept_changing(last: &Tree, max: Duration) -> String {
     if last.loading {
         ictl_l10n::trf!(
-            "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 iphone_wait_for",
-            "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use iphone_wait_for",
+            "{:.1} 秒内页面一直在加载(有加载圈),按最后的状态返回;要等结果出来用 phone_wait_for",
+            "The page kept loading for {:.1} s (spinner shown), returning the last state; to wait for the result use phone_wait_for",
             max.as_secs_f64()
         )
     } else {
@@ -118,8 +118,8 @@ impl PictureSettle {
             if m.mean < VISUAL_STILL {
                 let local = if m.max_tile >= LOCAL_MOTION && imaging::mostly_blank(&cur) {
                     ictl_l10n::tr!(
-                        ";但有一小块还在动(可能是加载圈或小动画),内容可能还没加载完,要等结果用 iphone_wait_for 或稍后再截图",
-                        "; but a small area is still moving (perhaps a spinner or a small animation), content may still be loading; to wait for a result use iphone_wait_for or take a screenshot later"
+                        ";但有一小块还在动(可能是加载圈或小动画),内容可能还没加载完,要等结果用 phone_wait_for 或稍后再截图",
+                        "; but a small area is still moving (perhaps a spinner or a small animation), content may still be loading; to wait for a result use phone_wait_for or take a screenshot later"
                     )
                 } else {
                     ""

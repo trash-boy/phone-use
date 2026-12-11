@@ -707,10 +707,10 @@ impl DeviceSession {
         }));
     }
     pub async fn press(self, button: Button) -> Result<(), String> {
-        self.command("iphone_press_button", value!({"button": button.id()})).await
+        self.command("phone_press_button", value!({"button": button.id()})).await
     }
     pub async fn type_text(self, text: String) -> Result<(), String> {
-        self.command("iphone_type_text", value!({"text": text, "submit": false})).await
+        self.command("phone_type_text", value!({"text": text, "submit": false})).await
     }
     /// Capture a fresh screen into `frame`.
     pub async fn screenshot(self) -> Result<(), String> {

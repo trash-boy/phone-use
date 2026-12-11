@@ -11,7 +11,7 @@ from unittest.mock import patch
 import compare
 
 
-def step(tool="iphone_status", seconds=0.2, ok=True):
+def step(tool="phone_status", seconds=0.2, ok=True):
     return {"tool": tool, "args": {}, "seconds": seconds, "unlock_seconds": 0, "ok": ok}
 
 
@@ -37,7 +37,7 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(self.compare_runs([[step(ok=False)]], [[step()]]), 1)
 
     def test_incomplete_run_is_not_silently_dropped(self):
-        whole = [step(), step("iphone_screenshot")]
+        whole = [step(), step("phone_screenshot")]
         self.assertEqual(self.compare_runs([whole, [step()]], [whole]), 1)
 
     def test_empty_run_is_not_silently_dropped(self):

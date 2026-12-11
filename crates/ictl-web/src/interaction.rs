@@ -41,12 +41,12 @@ pub fn pointer_command(start: Pointer, end: Pointer) -> Option<serde_json::Value
     let seconds = ((end.time - start.time) / 1000.0).clamp(0.1, 10.0);
     Some(if (to.x - from.x).hypot(to.y - from.y) <= 8.0 {
         if seconds < 0.5 || (to.x - from.x).hypot(to.y - from.y) > 6.0 {
-            serde_json::json!({"tool":"iphone_tap","args":from})
+            serde_json::json!({"tool":"phone_tap","args":from})
         } else {
-            serde_json::json!({"tool":"iphone_long_press","args":{"x":from.x,"y":from.y,"seconds":seconds}})
+            serde_json::json!({"tool":"phone_long_press","args":{"x":from.x,"y":from.y,"seconds":seconds}})
         }
     } else {
-        serde_json::json!({"tool":"iphone_swipe","args":{"from_x":from.x,"from_y":from.y,"to_x":to.x,"to_y":to.y,"seconds":seconds}})
+        serde_json::json!({"tool":"phone_swipe","args":{"from_x":from.x,"from_y":from.y,"to_x":to.x,"to_y":to.y,"seconds":seconds}})
     })
 }
 #[cfg(target_arch = "wasm32")]

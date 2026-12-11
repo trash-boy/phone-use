@@ -261,7 +261,7 @@ async fn mcp_over_http_takes_a_chunked_body() {
     let r = exchange(&ctx, chunked).await;
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     assert!(r.contains("Transfer-Encoding: chunked\r\n") && r.ends_with("\r\n0\r\n\r\n"), "{r}");
-    assert!(r.contains("iphone"), "{r}");
+    assert!(r.contains("phone_screenshot"), "{r}");
     // chunked and with a length, in either order (hyper drops the length: the head as it came is checked), and the
     // body really chunked; a length twice, even the same
     let body = format!("{:x}\r\n{init}\r\n0\r\n\r\n", init.len());
@@ -541,8 +541,8 @@ async fn a_stdio_client_reaches_mcp_over_http_through_the_bridge() {
         let a: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();
         let names: Vec<&str> =
             a["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(names.contains(&"iphone_tap"), "{names:?}");
-        assert_eq!(names.contains(&"iphone_confirm"), confirm, "the confirm tool only in a task");
+        assert!(names.contains(&"phone_tap"), "{names:?}");
+        assert_eq!(names.contains(&"phone_confirm"), confirm, "the confirm tool only in a task");
         // a broken line gets an error instead of silence
         say("not json").await;
         let a: Value = serde_json::from_str(&answers.next_line().await.unwrap().unwrap()).unwrap();

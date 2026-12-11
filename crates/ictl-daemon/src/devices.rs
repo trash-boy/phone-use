@@ -308,13 +308,13 @@ impl Daemon {
         if self.cfg.udid.is_none() && infos.len() > 1 && sw.free(current, infos.iter().map(|i| i.udid.as_str())) {
             lines.push(if sw.no_auto {
                 ictl_l10n::tr!(
-                    "切换:phone-use select 或 iphone_select_device 工具(UDID 或设备名)",
-                    "Switch: phone-use select or the iphone_select_device tool (UDID or device name)"
+                    "切换:phone-use select 或 phone_select_device 工具(UDID 或设备名)",
+                    "Switch: phone-use select or the phone_select_device tool (UDID or device name)"
                 )
             } else {
                 ictl_l10n::tr!(
-                    "切换:phone-use select 或 iphone_select_device 工具(UDID 或设备名),auto 改回自动选",
-                    "Switch: phone-use select or the iphone_select_device tool (UDID or device name), auto to go back to automatic"
+                    "切换:phone-use select 或 phone_select_device 工具(UDID 或设备名),auto 改回自动选",
+                    "Switch: phone-use select or the phone_select_device tool (UDID or device name), auto to go back to automatic"
                 )
             }
             .into());

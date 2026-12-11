@@ -49,10 +49,10 @@ MAX_THREADS = 64
 CODEX_ROLE = ("ROLE: You are the planning brain of an external phone controller. You have NO tools: never call "
               "any tool, function, shell, exec, search or sub-agent. Read the attached phone screenshot and the "
               "text, then reply with exactly one JSON object describing the next step. The phone tools named in "
-              "the rules below (iphone_*) are executed by the controller, not by you, so they are always "
+              "the rules below (phone_*) are executed by the controller, not by you, so they are always "
               "available.")
 CODEX_FOLLOW_UP = ("Next step of the same phone task. You still have no tools; the controller executes the "
-                   "iphone_* action you choose. Follow the rules from the first message of this conversation "
+                   "phone_* action you choose. Follow the rules from the first message of this conversation "
                    "and reply with exactly one JSON object and nothing else.")
 CODEX_DISABLED_FEATURES = (
     "code_mode_host", "shell_tool", "unified_exec", "browser_use", "browser_use_external", "computer_use",

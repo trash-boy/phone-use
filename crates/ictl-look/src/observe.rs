@@ -143,8 +143,8 @@ pub fn incomplete_note(tree: &Tree) -> Option<String> {
 }
 
 /// What to do about an alert, after a note that one is on screen
-pub const TAP_ALERT: &str = "先用 iphone_tap_element 点弹窗上的按钮";
-pub const TAP_ALERT_EN: &str = "first tap a button on the alert with iphone_tap_element";
+pub const TAP_ALERT: &str = "先用 phone_tap_element 点弹窗上的按钮";
+pub const TAP_ALERT_EN: &str = "first tap a button on the alert with phone_tap_element";
 
 /// "A system alert is on screen: …" (clients go by [`ictl_protocol::Outcome::alert_reported`])
 pub fn blocking(text: &str) -> String {

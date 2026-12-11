@@ -282,8 +282,8 @@ impl IosExecutor {
         self.apps.clear();
         self.resolve_cached(app).await?.ok_or_else(|| {
             ictl_l10n::trf!(
-                "找不到名为 \"{app}\" 的 App,用 iphone_list_apps 查看",
-                "No app named \"{app}\"; see iphone_list_apps"
+                "找不到名为 \"{app}\" 的 App,用 phone_list_apps 查看",
+                "No app named \"{app}\"; see phone_list_apps"
             )
             .into()
         })
