@@ -2379,6 +2379,7 @@ dependencies = [
  "futures-util",
  "ictl-execution-core",
  "ictl-l10n",
+ "ictl-look",
  "ictl-protocol",
  "ictl-rt",
  "image",

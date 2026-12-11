@@ -43,13 +43,18 @@ pub struct SettleReport {
 pub struct SettlePolicy {
     budget: Duration,
     explicit: bool,
+    probe_budget: Duration,
 }
 impl SettlePolicy {
+    /// A requested observation may pay for slow captures; background automatic probes stay cheap.
+    pub fn observation(max: Duration, automatic: bool) -> Self {
+        Self { budget: max.min(Duration::from_secs(30)), explicit: !automatic, probe_budget: Duration::from_secs(3) }
+    }
     pub fn automatic() -> Self {
-        Self { budget: Duration::from_millis(400), explicit: false }
+        Self { budget: Duration::from_millis(400), explicit: false, probe_budget: Duration::from_millis(200) }
     }
     pub fn explicit(max: Duration) -> Self {
-        Self { budget: max.min(Duration::from_secs(30)), explicit: true }
+        Self { budget: max.min(Duration::from_secs(30)), explicit: true, probe_budget: Duration::from_millis(200) }
     }
 }
 fn same_context(a: &StabilityEvidence, b: &StabilityEvidence, source: EvidenceSource) -> bool {
@@ -100,7 +105,7 @@ pub async fn settle<B: DeviceBackend>(
     while cx.checkpoint().is_ok() {
         let mut pause = Duration::from_millis(100);
         for &source in &sources {
-            let probe = cx.child(Duration::from_millis(200));
+            let probe = cx.child(policy.probe_budget);
             let result = probe.run(backend.stability_probe(source, &probe)).await;
             if matches!(result, Err(ExecutionError::Cancelled)) {
                 return Err(ExecutionError::Cancelled);

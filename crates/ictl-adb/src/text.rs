@@ -211,6 +211,30 @@ pub fn reports_error(output: &str) -> bool {
     lower.contains("error:") || lower.contains("exception")
 }
 
+/// Only explicit CLI incompatibility retires multi-window support. Read/idle failures are transient.
+pub(crate) fn windows_dump_unsupported(output: &str) -> bool {
+    // Inspect diagnostics, never text/labels inside the returned UI.
+    let diagnostics = output.split('<').next().unwrap_or_default();
+    let lower = diagnostics.to_ascii_lowercase();
+    if lower.contains("usage:")
+        || [
+            "unknown option",
+            "unknown argument",
+            "unknown flag",
+            "unrecognized option",
+            "invalid option",
+            "invalid argument",
+            "invalid flag",
+        ]
+        .iter()
+        .any(|error| lower.contains(error))
+    {
+        return true;
+    }
+    // Some older binaries silently ignore --windows and return a successful plain hierarchy.
+    !output.contains("<displays") && !reports_error(diagnostics) && sections(output, "hierarchy").next().is_some()
+}
+
 /// `value` as one single-quoted `sh` word
 pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -277,6 +301,8 @@ pub struct UiNode {
     pub package: String,
     /// Explicit multi-window ID, when supplied by uiautomator.
     pub window: Option<String>,
+    /// Stable provenance for cross-snapshot comparisons; uiautomator's window ID may change on every dump.
+    pub window_key: Option<String>,
 }
 
 impl std::fmt::Debug for UiNode {
@@ -315,17 +341,20 @@ pub fn ui_nodes(xml: &str) -> Option<UiDump> {
                 let layer = attribute(body, "layer").and_then(|s| s.parse::<i32>().ok()).unwrap_or(0);
                 let kind = attribute(body, "type").unwrap_or_default();
                 let area = attribute(body, "bounds").and_then(bounds);
-                (layer, kind, area, content, attribute(body, "id"))
+                let title = attribute(body, "title").map(decode_xml).unwrap_or_default();
+                let window_key = format!("{kind:?}:{title:?}:{layer}:{area:?}");
+                (layer, kind, area, content, attribute(body, "id"), window_key)
             })
             .collect();
         windows.sort_by_key(|window| std::cmp::Reverse(window.0));
         let mut nodes = Vec::new();
         let mut occluders: Vec<(i32, [f64; 4])> = Vec::new();
-        for (layer, kind, area, content, window_id) in windows {
+        for (layer, kind, area, content, window_id, window_key) in windows {
             let mut window_nodes = node_bodies(content).filter_map(ui_node).peekable();
             let has_content = window_nodes.peek().is_some();
             for mut node in window_nodes {
                 node.window = window_id.map(decode_xml);
+                node.window_key = Some(window_key.clone());
                 let cx = (node.x + node.right) / 2.0;
                 let cy = (node.y + node.bottom) / 2.0;
                 // System bars stay available even when an application window overlaps their bounds.
@@ -423,6 +452,7 @@ fn ui_node(body: &str) -> Option<UiNode> {
         password: flag("password"),
         package: get("package"),
         window: None,
+        window_key: None,
         text: if placeholder { String::new() } else { short(value, 1024) },
         desc: short(get("content-desc"), 1024),
         id: short(get("resource-id"), 512),
@@ -530,6 +560,7 @@ pub(crate) fn focused_node(xml: &str) -> Option<UiNode> {
 impl UiNode {
     pub(crate) fn editable(&self) -> bool {
         self.explicitly_editable
+            || self.kind.ends_with("EditText")
             || matches!(self.kind.as_str(), "EditText" | "AutoCompleteTextView" | "MultiAutoCompleteTextView")
     }
 }

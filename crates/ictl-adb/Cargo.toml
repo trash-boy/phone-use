@@ -21,6 +21,7 @@ base64.workspace = true
 futures-util = { version = "=0.3.34", default-features = false }
 serde_json.workspace = true
 ictl-protocol.workspace = true
+ictl-look.workspace = true
 ictl-l10n.workspace = true
 ictl-rt.workspace = true
 ictl-execution-core.workspace = true

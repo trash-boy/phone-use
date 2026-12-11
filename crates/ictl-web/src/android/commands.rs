@@ -131,6 +131,9 @@ impl BrowserHost {
 }
 
 impl Shell for BrowserHost {
+    fn text_paste_available(&self) -> Option<bool> {
+        Some(get(&self.option("controller"), "setClipboard").is_function())
+    }
     async fn exec(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
         let ms = timeout.as_millis() as f64;
         let adb = self.option("adb");
@@ -234,6 +237,15 @@ impl Images for BrowserHost {
             .map_err(js_error)?;
         let bitmap = resolved(global_call("createImageBitmap", &[blob]).map_err(js_error)?).await.map_err(js_error)?;
         Ok(Bitmap(bitmap))
+    }
+
+    fn rgba(&self, bitmap: &Bitmap) -> Option<Vec<u8>> {
+        let (width, height) = self.size(bitmap);
+        let canvas = ctor("OffscreenCanvas", &[width.into(), height.into()]).ok()?;
+        let context = call(&canvas, "getContext", &["2d".into()]).ok()?;
+        call(&context, "drawImage", &[bitmap.0.clone(), 0.into(), 0.into()]).ok()?;
+        let pixels = call(&context, "getImageData", &[0.into(), 0.into(), width.into(), height.into()]).ok()?;
+        Some(Uint8Array::new(&get(&pixels, "data")).to_vec())
     }
 
     fn size(&self, bitmap: &Bitmap) -> (u32, u32) {

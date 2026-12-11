@@ -140,6 +140,9 @@ impl AdbShell {
 }
 
 impl crate::Shell for AdbShell {
+    fn text_paste_available(&self) -> Option<bool> {
+        Some(false)
+    }
     async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
         let writing = std::cell::Cell::new(false);
         let run = async {

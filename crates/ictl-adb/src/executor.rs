@@ -629,14 +629,16 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                     timeout,
                 )
                 .await;
-            if let Ok(xml) = result
+            if let Ok(xml) = &result
                 && let Some((diagnostics, _)) = xml.split_once("<displays>")
                 && !text::reports_error(diagnostics)
                 && !diagnostics.to_ascii_lowercase().contains("usage")
             {
-                return Ok(xml);
+                return Ok(xml.clone());
             }
-            self.windows_dump.store(false, Ordering::Relaxed);
+            if result.as_ref().is_ok_and(|output| text::windows_dump_unsupported(output)) {
+                self.windows_dump.store(false, Ordering::Relaxed);
+            }
         }
         self.exec_text(
             &format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}"),

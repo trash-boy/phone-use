@@ -837,3 +837,47 @@ async fn p1a_invalid_cleanup_permit_never_polls_work() {
     let cx = ExecutionContext::new(&clock, CancelHandle::default(), ms(5000));
     search_drag(&mut ForeignCleanup, (10., 10.), (10., 100.), &cx).await;
 }
+
+#[tokio::test]
+async fn slow_scroll_landing_uses_backend_window_and_outer_deadline() {
+    struct Slow {
+        budget: Duration,
+        reads: u32,
+    }
+    impl ScrollBackend for Slow {
+        type Page = Page;
+        fn landing_budget(&self) -> Duration {
+            self.budget
+        }
+        fn page<'a>(&'a mut self, cx: &'a ExecutionContext<'_>) -> LocalFuture<'a, Result<Page, ExecutionError>> {
+            Box::pin(async move {
+                self.reads += 1;
+                cx.sleep(Duration::from_millis(2500)).await?;
+                Ok(Page { content: "stable", reliable: true })
+            })
+        }
+        fn scroll<'a>(
+            &'a mut self,
+            _: bool,
+            _: Option<f64>,
+            _: bool,
+            _: &'a ExecutionContext<'_>,
+        ) -> LocalFuture<'a, Result<(), ExecutionError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    for (window, outer, success) in [(2500, 20000, false), (10000, 20000, true), (10000, 3000, false)] {
+        let clock = FakeClock::default();
+        let cx = ExecutionContext::new(&clock, CancelHandle::default(), ms(outer));
+        let mut b = Slow { budget: ms(window), reads: 0 };
+        let result = scroll::landed(&mut b, &cx).await;
+        assert_eq!(result.is_ok(), success);
+        if success {
+            assert_eq!(b.reads, 2);
+            assert_eq!(clock.now(), ms(5250));
+        } else {
+            assert!(matches!(result, Err(ExecutionError::BudgetExhausted)));
+            assert!(clock.now() <= ms(window.min(outer)));
+        }
+    }
+}

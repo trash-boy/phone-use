@@ -261,31 +261,24 @@ impl Page {
     }
 }
 impl Page {
-    fn collection_rows<'a>(
-        &'a self,
-        before: Option<&Self>,
-        scan: &ScrollCollect,
-    ) -> std::result::Result<Vec<&'a crate::parse::LayoutNode>, ExecutionError> {
+    fn collection_rows<'a>(&'a self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<&'a crate::parse::LayoutNode> {
         let page = self.visible_rows(scan.down);
         let old = before.map(|p| p.visible_rows(scan.down)).unwrap_or_default();
-        let fixed = |a: &&crate::parse::LayoutNode, b: &&crate::parse::LayoutNode| {
-            node_identity(a) == node_identity(b)
-                && (a.x, a.y, a.width, a.height) == (b.x, b.y, b.width, b.height)
-                && old.iter().filter(|n| node_identity(n) == node_identity(a)).count() == 1
-                && page.iter().filter(|n| node_identity(n) == node_identity(b)).count() == 1
+        let evidence = |rows: &[&crate::parse::LayoutNode]| {
+            rows.iter()
+                .map(|n| ictl_execution_core::collection::Row {
+                    key: node_identity(n),
+                    bounds: [n.x, n.y, n.x + n.width, n.y + n.height],
+                })
+                .collect::<Vec<_>>()
         };
-        let head = old.iter().zip(&page).take_while(|(a, b)| fixed(a, b)).count();
-        let tail = old[head..].iter().rev().zip(page[head..].iter().rev()).take_while(|(a, b)| fixed(a, b)).count();
-        let old = &old[head..old.len() - tail];
-        let moving = &page[head..page.len() - tail];
-        // Adjacent sequence overlap preserves distinct equal labels and fixed headers.
-        let overlap = ictl_execution_core::identity::overlap(
-            &old.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-            &moving.iter().map(|n| track_node(n)).collect::<Vec<_>>(),
-        )?;
-        Ok(moving[overlap..].to_vec())
+        ictl_execution_core::collection::new_indices(&evidence(&old), &evidence(&page))
+            .into_iter()
+            .map(|i| page[i])
+            .collect()
     }
 }
+
 impl ScrollPage for Page {
     type Row = ScrollRow;
     fn context_identity(&self) -> Option<String> {
@@ -335,7 +328,7 @@ impl ScrollPage for Page {
         ))
     }
     fn rows(&self, before: Option<&Self>, scan: &ScrollCollect) -> Vec<ScrollRow> {
-        let moving = self.collection_rows(before, scan).unwrap_or_default();
+        let moving = self.collection_rows(before, scan);
         moving
             .iter()
             .filter(|n| scan.filter.is_empty() || n.label.to_lowercase().contains(&scan.filter.to_lowercase()))
@@ -365,9 +358,6 @@ impl ScrollPage for Page {
     }
     fn target_index(&self, text: &str, selector: &ElementSelector, index: usize) -> Option<usize> {
         rank_matches(&self.snapshot, text, selector, MatchPurpose::Tap).ok()?.select_index(index)
-    }
-    fn validate_collection(&self, before: &Self, scan: &ScrollCollect) -> Result<()> {
-        self.collection_rows(Some(before), scan).map(|_| ())
     }
 }
 /// uitest CLI uses integer native pixels and integer px/s; allow 5ms plus half of one integer-speed step.

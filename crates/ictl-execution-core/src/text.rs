@@ -37,6 +37,14 @@ pub enum ClearKey {
     Delete,
 }
 pub trait TextBackend {
+    /// Check known mechanism prerequisites before any destructive clear or insertion.
+    fn preflight<'a>(
+        &'a mut self,
+        _text: &'a str,
+        _cx: &'a ExecutionContext<'_>,
+    ) -> LocalFuture<'a, Result<(), ExecutionError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Platform evidence may distinguish a confirmed insertion from a selection/formatting ambiguity.
     fn verification(&self, before: &TextField, after: Option<&TextField>, text: &str, replace: bool) -> Verification {
         verify_input(before, after, text, replace)
@@ -147,6 +155,9 @@ pub async fn type_with_policy<B: TextBackend>(
             return Err(ErrorCode::FieldUnreadable);
         }
         let already_equal = replace && before.value.as_ref().is_some_and(|v| v.expose() == text);
+        if !text.is_empty() && !already_equal {
+            b.preflight(text, cx).await.map_err(code)?;
+        }
         if replace && !already_equal {
             let mut side = DeliveryTracker::default();
             for key in [ClearKey::SelectAll, ClearKey::Delete] {

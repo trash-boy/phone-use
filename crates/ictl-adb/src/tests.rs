@@ -35,7 +35,7 @@ impl Shell for FakeShell {
         }
         if command.contains("uiautomator dump") {
             if command.contains("--windows") && !self.dumps.borrow().is_empty() {
-                return Ok(Vec::new());
+                return Ok(b"Usage: uiautomator dump [--compressed] [file]".to_vec());
             }
             let mut dumps = self.dumps.borrow_mut();
             if dumps.len() > 1 {
@@ -316,7 +316,12 @@ fn foreground_executor_shares_status_parser_and_activity_fallback() {
 #[test]
 fn unsupported_windows_dump_falls_back_once_per_executor() {
     run(async {
-        for output in ["Usage: uiautomator dump [--compressed] [file]", XML, "", "Error: dump failed"] {
+        for output in [
+            "Usage: uiautomator dump [--compressed] [file]",
+            "Error: unknown option --windows",
+            "Invalid flag --windows",
+            XML,
+        ] {
             let shell = FakeShell::default().on("--windows", output).on("uiautomator dump --compressed", XML);
             let mut ex = AndroidExecutor::new("old", shell, FakeImages::default());
             for _ in 0..2 {
@@ -333,7 +338,7 @@ fn unsupported_windows_dump_falls_back_once_per_executor() {
             let r = ex.handle_json(json!({"op": "list_elements", "filter": "Network", "limit": 5})).await;
             assert!(text_of(&r).contains("Network & internet"), "{r:?}");
         }
-        assert_eq!(ran(&ex).iter().filter(|c| c.contains("--windows")).count(), 1);
+        assert_eq!(ran(&ex).iter().filter(|c| c.contains("--windows")).count(), 2);
     });
 }
 
@@ -820,7 +825,7 @@ fn m2b_cancel_read_budget_and_atomic_input_prefix_facts() {
         async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
             if command.starts_with("uiautomator") && matches!(self.mode, "read" | "budget") {
                 self.phone.ran.borrow_mut().push(command.to_owned());
-                assert!(timeout <= Duration::from_secs(8));
+                assert!(timeout <= Duration::from_secs(10));
                 if self.mode == "read" {
                     self.cancel.cancel();
                 }
@@ -940,6 +945,7 @@ fn m2b_readback_failures_keep_sent_and_never_submit() {
                 serde_json::to_value(ex.handle(Request::TypeText { text: "abc".into(), submit: true }).await).unwrap();
             assert_eq!(r["failure"]["delivery"], "sent");
             assert_eq!(r["failure"]["stage"], "readback");
+            assert_eq!(r["error"]["reason"], ictl_execution_core::control::CONTACT_RELEASED);
             assert_eq!(
                 r["error"]["code"],
                 match mode {
@@ -1004,3 +1010,6 @@ fn p1a_replace_failed_clear_preserves_side_effect_only() {
         assert!(!ran(&ex).iter().any(|s| s.starts_with("paste ")));
     });
 }
+
+#[path = "smoke_tests.rs"]
+mod smoke_tests;
