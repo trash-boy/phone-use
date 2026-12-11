@@ -1724,4 +1724,33 @@ async fn console_panel_reads_pin_each_daemon_request_and_keep_view_visitors_lock
     assert_eq!(result.unwrap()["alert"], Value::Null);
     assert_eq!(request["expect_udid"], "phone");
     assert_eq!(request["background"], true);
+    let (result, request) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(status_for(&ctx, Some("phone")), async {
+            let status = reply_to_action(&daemon, Response::text("ok")).await;
+            reply_to_action(&daemon, Response::text("{}")).await;
+            status
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok());
+    assert_eq!(request["op"], "status");
+    assert_eq!(request["expect_udid"], "phone");
+    assert_eq!(request["background"], true);
+}
+
+#[test]
+fn select_device_failure_preserves_preflight_without_input_guidance() {
+    let req = Request::SelectDevice { device: "missing".into(), exact: true };
+    let response = Response::error("Device missing is not connected");
+    let result = action_result(&req, Ok::<_, String>(response));
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["message"], "Device missing is not connected");
+    assert_eq!(result["failure"]["delivery"], "not_sent");
+    assert_eq!(result["failure"]["stage"], "preflight");
+    assert_eq!(result["error"]["delivery"], "not_sent");
+    assert_eq!(result["error"]["stage"], "preflight");
+    let transport = action_result(&req, Err::<Response, _>("daemon unavailable"));
+    assert_eq!(transport["error"]["delivery"], "not_sent");
+    assert_eq!(transport["error"]["stage"], "preflight");
 }

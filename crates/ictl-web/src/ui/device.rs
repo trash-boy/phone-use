@@ -57,6 +57,7 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
                 <button class="button secondary" disabled=move || d.busy.get() on:click=move |_| d.retry_wda()>"重试 WDA"</button>
             </Show>
             <Show when=move || d.viewer_attached()>
+                <super::local_setup::LocalSetup c />
                 <super::local_panels::LocalPanels c />
             </Show>
             <Show when=move || !d.viewer_attached()>

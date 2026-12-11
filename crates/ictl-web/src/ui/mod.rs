@@ -20,6 +20,7 @@ mod device;
 mod fleet;
 mod icons;
 mod local_panels;
+mod local_setup;
 mod local_tasks;
 mod login;
 mod mcp;

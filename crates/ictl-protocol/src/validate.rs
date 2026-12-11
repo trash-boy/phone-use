@@ -240,7 +240,7 @@ impl Request {
             {
                 return Err(too_long("app", MAX_APP));
             }
-            Self::SelectDevice { device } if device.chars().count() > MAX_APP => {
+            Self::SelectDevice { device, .. } if device.chars().count() > MAX_APP => {
                 return Err(too_long("device", MAX_APP));
             }
             Self::ListElements { limit, .. } | Self::Observe { limit, .. } if *limit as u64 > MAX_LIMIT => {

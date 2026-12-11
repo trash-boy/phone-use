@@ -98,7 +98,13 @@ pub(super) async fn post(
     // says why; the page shows that message
     if name == "select" {
         let Some(device) = b["device"].as_str() else { return (400, json!({"ok": false, "message": "bad action"})) };
-        let v = run_action(&ctx.socket, &Request::SelectDevice { device: device.to_owned() }, None, SHORT).await;
+        let v = run_action(
+            &ctx.socket,
+            &Request::SelectDevice { device: device.to_owned(), exact: b["exact"] == true },
+            None,
+            SHORT,
+        )
+        .await;
         // the page follows the device it picked
         if v["ok"] == true
             && let Ok(s) = crate::client::snapshot(&ctx.socket).await
@@ -264,6 +270,22 @@ async fn run_action(socket: &Path, req: &Request, udid: Option<&str>, timeout: D
 }
 
 pub(super) fn action_result(req: &Request, result: Result<Response, impl std::fmt::Display>) -> Value {
+    let result = result.map(|r| {
+        if matches!(req, Request::SelectDevice { .. }) {
+            let mut r = r.with_select_device_failure();
+            if let Response::Error { failure, error, .. } = &mut r
+                && error.is_none()
+            {
+                *error = Some(Box::new(protocol::ExecutionError::legacy_error_adapter(
+                    *failure,
+                    protocol::current_trace().unwrap_or_default(),
+                )));
+            }
+            r
+        } else {
+            r
+        }
+    });
     match result {
         // tapping by text that found nothing is an ordinary answer for the agent, a failure for the page
         Ok(Response::Text { text, outcome, .. }) => {
@@ -274,6 +296,17 @@ pub(super) fn action_result(req: &Request, result: Result<Response, impl std::fm
         Ok(Response::Error { message, retry_as_gesture, failure, error }) => {
             json!({"ok": false, "message": message, "failure":failure, "error":error,
             "retry_as_gesture": retry_as_gesture && matches!(req, Request::Touch { phase: TouchPhase::Down, .. })})
+        }
+        Err(e) if matches!(req, Request::SelectDevice { .. }) => {
+            let failure = protocol::ActionFailure {
+                delivery: protocol::Delivery::NotSent,
+                stage: protocol::FailureStage::Preflight,
+            };
+            let error = protocol::ExecutionError::legacy_error_adapter(
+                Some(failure),
+                protocol::current_trace().unwrap_or_default(),
+            );
+            json!({"ok":false,"message":e.to_string(),"failure":failure,"error":error,"retry_as_gesture":false})
         }
         Err(e) => json!({"ok": false, "message": e.to_string()}),
     }

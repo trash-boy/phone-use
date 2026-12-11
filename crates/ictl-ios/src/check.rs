@@ -127,7 +127,7 @@ mod tests {
             Request::InstallApp { path: "/x".into() },
             Request::WebTargets,
             Request::TaskList,
-            Request::SelectDevice { device: "auto".into() },
+            Request::SelectDevice { device: "auto".into(), exact: false },
         ] {
             let Plan::Unsupported(why) = plan(&r) else { panic!("{r:?}") };
             let t = ictl_l10n::with_lang(ictl_l10n::Lang::En, || unsupported_text(&r, why));

@@ -118,7 +118,7 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
         let listed = text(call(&d, Request::ListDevices).await);
         assert!(listed.contains("Android") && listed.contains("android:SERIAL") && listed.contains("RSA"), "{listed}");
         assert!(adb.commands.lock().unwrap().is_empty());
-        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into() }).await).contains("RSA"));
+        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into(), exact: false }).await).contains("RSA"));
         assert!(matches!(call(&d, Request::Tap { x: 10., y: 20., count: 1 }).await,
             Response::Error { failure: Some(ictl_protocol::ActionFailure { delivery: Delivery::NotSent, .. }), .. }));
 
@@ -150,7 +150,7 @@ async fn discovery_selection_and_dispatch_use_the_local_server() {
         assert_eq!(snapshot.peer_devices[0].platform, Platform::Android);
         assert!(snapshot.adb_available);
         assert!(text(call(&d, Request::Doctor).await).contains("Android"));
-        assert!(text(call(&d, Request::SelectDevice { device: "Pixel 9".into() }).await).contains("selected"));
+        assert!(text(call(&d, Request::SelectDevice { device: "Pixel 9".into(), exact: false }).await).contains("selected"));
         // PinCurrent uses the same identity and lease as instance registration.
         d.pin_current("android:SERIAL", &d.selection_token()).await.unwrap();
         assert!(matches!(crate::lease::try_claim(&d.cfg.devices_dir(), "android:SERIAL", crate::lease::Holder::instance("other")).unwrap(), crate::lease::Claim::Held(_)));
@@ -252,7 +252,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
             d.note_android(&mut g, &server, Ok(vec![entry("unauthorized")]));
         }
         assert!(text(call(&d, Request::ListDevices).await).contains("RSA"));
-        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into() }).await).contains("RSA"));
+        assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into(), exact: false }).await).contains("RSA"));
         {
             let mut g = d.inner.lock().await;
             d.note_android(&mut g, &server, Ok(vec![entry("device")]));
@@ -279,7 +279,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         assert_eq!(snapshot.device.unwrap().udid, "android:SERIAL");
         assert_eq!(snapshot.peer_devices[0].platform, Platform::Android);
         assert!(text(call(&d, Request::Doctor).await).contains("Android"));
-        assert!(text(call(&d, Request::SelectDevice { device: "Pixel".into() }).await).contains("selected"));
+        assert!(text(call(&d, Request::SelectDevice { device: "Pixel".into(), exact: false }).await).contains("selected"));
         d.pin_current("android:SERIAL", &d.selection_token()).await.unwrap();
         assert!(matches!(crate::lease::try_claim(&d.cfg.devices_dir(), "android:SERIAL", crate::lease::Holder::instance("other")).unwrap(), crate::lease::Claim::Held(_)));
         let tap = Request::Tap { x: 10., y: 20., count: 1 };
@@ -433,8 +433,8 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
                 d.online_peer(&mut g, "android:SERIAL").await;
                 d.publish(&g);
             }
-            assert!(d.select("IOS", &mut None).await.is_err(), "named instance stays pinned to Android");
-            assert!(d.select("auto", &mut None).await.is_err());
+            assert!(d.select("IOS", false, &mut None).await.is_err(), "named instance stays pinned to Android");
+            assert!(d.select("auto", false, &mut None).await.is_err());
             assert_eq!(d.controlled_udid().as_deref(), Some("android:SERIAL"));
             drop(d);
             std::fs::remove_dir_all(dir).unwrap();
@@ -493,7 +493,7 @@ async fn harmony_routes_through_peer_actor_and_reports_authorization_without_wai
         }
         let list = text(call(&d, Request::ListDevices).await);
         assert!(list.contains("HarmonyOS NEXT") && list.contains("允许 USB 调试"), "{list}");
-        call(&d, Request::SelectDevice { device: "MATE".into() }).await;
+        call(&d, Request::SelectDevice { device: "MATE".into(), exact: false }).await;
         let error = tokio::time::timeout(Duration::from_millis(200), call(&d, Request::Screenshot { region: None })).await.unwrap();
         assert!(matches!(error, Response::Error { message, .. } if message.contains("允许 USB 调试")));
         {
@@ -507,7 +507,7 @@ async fn harmony_routes_through_peer_actor_and_reports_authorization_without_wai
         assert!(text(call(&d, Request::PressButton { button: "home".into() }).await).contains("home"));
         let expected = if cfg!(feature = "ios-signing") { "is not supported on" } else { ictl_l10n::with_lang(ictl_l10n::Lang::En, ictl_l10n::ios_signing_unavailable) };
         assert!(matches!(call(&d, Request::Resign { force: true }).await, Response::Error { message, .. } if message.contains(expected)));
-        call(&d, Request::SelectDevice { device: "HUAWEI Mate".into() }).await;
+        call(&d, Request::SelectDevice { device: "HUAWEI Mate".into(), exact: false }).await;
         assert_eq!(d.controlled_udid().as_deref(), Some("harmony:MATE"));
         std::fs::remove_dir_all(dir).unwrap();
     }).await;
@@ -778,7 +778,7 @@ fn capabilities_preserve_actor_request_support_for_every_variant() {
         Request::PinCurrent { udid: "id".into(), expect_token: "token".into() },
         Request::WdaForward { udid: "id".into() },
         Request::ListDevices,
-        Request::SelectDevice { device: "auto".into() },
+        Request::SelectDevice { device: "auto".into(), exact: false },
         Request::AppLogs { process: String::new(), grep: String::new(), since_secs: 1, limit: 1, errors_only: false },
         Request::CrashReports { filter: String::new(), name: String::new() },
         Request::InstallApp { path: "app.ipa".into() },

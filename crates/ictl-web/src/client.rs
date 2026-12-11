@@ -327,10 +327,24 @@ impl BrowserClient {
             inner.refresh_sequence += 1;
             inner.refresh_sequence
         };
-        let request = self.session_promise("", "GET", JsValue::UNDEFINED);
+        // Keep the existing synchronous request start for standalone/browser sessions.
+        let viewer = attempt.as_ref().is_some_and(|a| embedded() && truth(&get(&a.borrow().session, "localAttached")));
+        let request = (!viewer).then(|| self.session_promise("", "GET", JsValue::UNDEFINED));
         let this = self.clone();
         future_to_promise(async move {
-            let result = resolved(request.into()).await;
+            if viewer
+                && let Some(a) = &attempt
+                && let Some(session) = this.follow_viewer_attachment(a, sequence).await?
+            {
+                return Ok(session);
+            }
+            if viewer
+                && attempt.as_ref().is_none_or(|a| !this.current(a) || sequence != this.inner.borrow().refresh_sequence)
+            {
+                return Ok(get(&this.snapshot(), "session"));
+            }
+            let result =
+                resolved(request.unwrap_or_else(|| this.session_promise("", "GET", JsValue::UNDEFINED)).into()).await;
             if let Some(a) = attempt {
                 let current = this.current(&a) && sequence == this.inner.borrow().refresh_sequence;
                 if current {
@@ -353,7 +367,9 @@ impl BrowserClient {
                         }
                         Err(e) => {
                             let status = number(e, "status");
-                            if status == 401.0 || status == 404.0 {
+                            if status == 401.0
+                                || (status == 404.0 && !truth(&get(&a.borrow().session, "localAttached")))
+                            {
                                 this.connection_lost(
                                     a,
                                     "error",
@@ -526,16 +542,39 @@ impl BrowserClient {
         })
     }
     pub(crate) fn viewer_task_fetch(&self, route: &str, body: Option<JsValue>, signal: JsValue) -> PendingFetch {
-        let session = get(&self.snapshot(), "session");
-        if !embedded()
-            || !truth(&get(&session, "localAttached"))
-            || text(&session, "deviceId").is_empty()
-            || !crate::local_tasks::route_allowed(route, body.is_some())
-        {
+        if !crate::local_tasks::route_allowed(route, body.is_some()) {
             return Err(error("Local task API unavailable"));
         }
+        self.viewer_fetch(route, body, signal, 9000)
+    }
+    /// Local device/setup API; the allowlist cannot route arbitrary host actions.
+    pub(crate) fn viewer_setup(&self, route: &str, body: Option<JsValue>, signal: JsValue) -> Promise {
+        let allowed = if body.is_some() {
+            matches!(route, "select" | "sign" | "wda-retry")
+        } else {
+            matches!(route, "daemon" | "status" | "info" | "devices")
+        };
+        let pending = if allowed {
+            self.viewer_fetch(route, body, signal, if route == "sign" { 16 * 60 * 1000 } else { 65000 })
+        } else {
+            Err(error("Local setup API unavailable"))
+        };
+        future_to_promise(async move {
+            let response = resolved(pending?).await?;
+            let value = invoke(&response, "json", &[]).await?;
+            if !truth(&get(&response, "ok")) || get(&value, "ok") == JsValue::FALSE {
+                return Err(error(text(&value, "message")));
+            }
+            Ok(value)
+        })
+    }
+    fn viewer_fetch(&self, route: &str, body: Option<JsValue>, signal: JsValue, timeout_ms: u32) -> PendingFetch {
+        let session = get(&self.snapshot(), "session");
+        if !embedded() || !truth(&get(&session, "localAttached")) || text(&session, "deviceId").is_empty() {
+            return Err(error("Local attachment required"));
+        }
         if body.is_some() && get(&session, "canOperate") == JsValue::FALSE {
-            return Err(error("只读登录：只能查看本机任务"));
+            return Err(error("只读登录：只能查看本机状态与任务"));
         }
         let headers = obj(&[("X-Ictl-Device", get(&session, "deviceId"))]);
         let options = obj(&[
@@ -551,7 +590,7 @@ impl BrowserClient {
         }
         if !signal.is_undefined() {
             set(&options, "signal", &signal);
-        } else if let Ok(timeout) = call(&get(&global(), "AbortSignal"), "timeout", &[9000.into()]) {
+        } else if let Ok(timeout) = call(&get(&global(), "AbortSignal"), "timeout", &[timeout_ms.into()]) {
             set(&options, "signal", &timeout);
         }
         apply(&self.fetch_impl(), &global(), &[format!("/api/{route}").into(), options])
@@ -785,6 +824,85 @@ impl BrowserClient {
         }
     }
 
+    /// Only the embedded daemon attachment follows physical selection. Session capabilities stay private.
+    async fn follow_viewer_attachment(
+        &self,
+        old: &Rc<RefCell<Attempt>>,
+        sequence: u64,
+    ) -> Result<Option<JsValue>, JsValue> {
+        let options = obj(&[
+            ("credentials", "same-origin".into()),
+            ("redirect", "error".into()),
+            ("cache", "no-store".into()),
+            ("headers", obj(&[("X-Ictl-Device", get(&old.borrow().session, "deviceId"))])),
+        ]);
+        if let Ok(signal) = call(&get(&global(), "AbortSignal"), "timeout", &[9000.into()]) {
+            set(&options, "signal", &signal);
+        }
+        let response = resolved(apply(&self.fetch_impl(), &global(), &["/console/api/fleet".into(), options])?).await?;
+        if !truth(&get(&response, "ok")) {
+            return Ok(None);
+        }
+        let fleet = invoke(&response, "json", &[]).await?;
+        if !self.current(old) || sequence != self.inner.borrow().refresh_sequence {
+            return Ok(None);
+        }
+        let devices = get(&fleet, "devices");
+        if !Array::is_array(&devices) {
+            return Ok(None);
+        }
+        let next = Array::from(&devices)
+            .iter()
+            .find(|s| truth(&get(s, "localAttached")) && text(s, "state") != "disconnected");
+        let Some(next) = next else { return Ok(None) };
+        let id = text(&next, "id");
+        if id.is_empty() || id == text(&old.borrow().session, "id") {
+            return Ok(None);
+        }
+        let session = self
+            .request(
+                "",
+                &format!("/api/sessions/{}", js_sys::encode_uri_component(&id)),
+                "",
+                "GET",
+                JsValue::UNDEFINED,
+                JsValue::UNDEFINED,
+            )
+            .await?;
+        if !truth(&get(&session, "localAttached"))
+            || !self.current(old)
+            || sequence != self.inner.borrow().refresh_sequence
+        {
+            return Ok(None);
+        }
+        let base = old.borrow().base.clone();
+        old.borrow_mut().cancelled = true;
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.next_id += 1;
+            inner.attempt = Some(Rc::new(RefCell::new(Attempt {
+                id: inner.next_id,
+                base,
+                platform: text(&session, "platform"),
+                session: session.clone(),
+                ..Default::default()
+            })));
+        }
+        self.update(obj(&[
+            ("phase", "connected".into()),
+            ("session", session.clone()),
+            (
+                "device",
+                obj(&[("productName", get(&session, "productName")), ("serialNumber", get(&session, "deviceId"))]),
+            ),
+        ]));
+        let _ = call(
+            &get(&global(), "history"),
+            "replaceState",
+            &[JsValue::NULL, "".into(), format!("/console/session/{id}").into()],
+        );
+        Ok(Some(session))
+    }
     async fn request(
         &self,
         base: &str,
@@ -803,6 +921,7 @@ impl BrowserClient {
             ("headers", headers.clone()),
             ("cache", "no-store".into()),
             ("redirect", "error".into()),
+            ("credentials", "same-origin".into()),
         ]);
         if !data.is_undefined() {
             set(&headers, "Content-Type", &"application/json".into());

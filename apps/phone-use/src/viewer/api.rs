@@ -91,6 +91,12 @@ pub(super) async fn daemon(ctx: &Ctx) -> Result<Value, String> {
         "last_error": last_error,
         "device": s.device.as_ref().map(device_json),
         "auto_unlock": s.auto_unlock && !s.unlock_disabled,
+        "native": s.native,
+        "adb_available": s.adb_available,
+        "hdc_available": s.hdc_available,
+        "device_profile": s.device_profile,
+        "profile_expires": s.persisted.profile_expires,
+        "wda_bundle": s.persisted.wda_bundle,
         // the page offers to sign and install WDA (NeedsSigning) only with an Apple ID to sign with
         "signed_in": crate::account::signed_in(&ctx.data_dir).await,
         // whose viewer this is (`instance add` checks it reaches its own daemon)
@@ -125,18 +131,29 @@ fn devices_of(s: &ictl_daemon::Snapshot) -> Value {
 
 /// `{ wda_ready, locked, foreground, foreground_id, width, height, route }`
 pub(super) async fn status(ctx: &Ctx) -> Result<Value, String> {
-    let status = match polled(&ctx.socket, Request::Status).await? {
+    status_for(ctx, None).await
+}
+
+pub(super) async fn status_for(ctx: &Ctx, device: Option<&str>) -> Result<Value, String> {
+    let data = if device.is_some() {
+        panel_data(ctx, Request::Status, device, true).await?
+    } else {
+        polled(&ctx.socket, Request::Status).await?
+    };
+    let status = match data {
         Some(protocol::Data::Status(s)) => s,
         // the phone was busy with an action: the page keeps what it showed and asks again
         Some(protocol::Data::Busy) => return Ok(json!({"busy": true})),
         _ => protocol::StatusData::default(),
     };
     // the HID fallback needs iOS 27; an older device without WDA can't be operated at all
-    let hid =
-        crate::client::snapshot(&ctx.socket).await.ok().and_then(|s| s.device).is_some_and(|d| d.major_version() >= 27);
+    let hid = crate::client::snapshot(&ctx.socket).await.ok().and_then(|s| s.device).is_some_and(|d| {
+        d.major_version() >= 27
+            && device.is_none_or(|id| if id.contains(':') { d.udid == id } else { d.udid.eq_ignore_ascii_case(id) })
+    });
     let mut v = status_json(&status, hid);
     if let Some(id) = v["foreground_id"].as_str().map(str::to_owned) {
-        v["foreground"] = app_name(ctx, &id).await.into();
+        v["foreground"] = app_name_for(ctx, &id, device).await.into();
     }
     Ok(v)
 }
@@ -176,7 +193,7 @@ impl AppNames {
 }
 
 /// The display name of an installed app (the home screen for SpringBoard); the bundle id when unknown
-pub(super) async fn app_name(ctx: &Ctx, bundle: &str) -> String {
+async fn app_name_for(ctx: &Ctx, bundle: &str, device: Option<&str>) -> String {
     if bundle == SPRINGBOARD {
         return ictl_l10n::tr!("主屏幕", "Home Screen").into();
     }
@@ -185,7 +202,9 @@ pub(super) async fn app_name(ctx: &Ctx, bundle: &str) -> String {
     if names.wants_lists(bundle, now) {
         let mut both = true;
         for system in [false, true] {
-            match list_apps(ctx, system).await {
+            let list =
+                if device.is_some() { panel_apps(ctx, system, device).await } else { list_apps(ctx, system).await };
+            match list {
                 Ok(list) => names.known.extend(list.into_iter().map(|(n, b)| (b, n))),
                 Err(_) => both = false,
             }

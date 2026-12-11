@@ -556,7 +556,7 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
-        Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device }).await,
+        Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device, exact: false }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, console_dir, action } => {
             let tls = viewer::tls::Setting { mode: tls, cert: tls_cert, key: tls_key };

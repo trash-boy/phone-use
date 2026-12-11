@@ -90,7 +90,7 @@ impl ParsedInvocation {
         match self {
             Self::Device { request, .. } => Ok(request),
             Self::Host(HostCommand::ListDevices) => Ok(Request::ListDevices),
-            Self::Host(HostCommand::SelectDevice(device)) => Ok(Request::SelectDevice { device }),
+            Self::Host(HostCommand::SelectDevice(device)) => Ok(Request::SelectDevice { device, exact: false }),
             _ => Err(invalid()),
         }
     }
@@ -383,7 +383,7 @@ pub fn convert_tool_call(
     if matches!(request, Request::ListDevices) {
         return Ok(ParsedInvocation::Host(HostCommand::ListDevices));
     }
-    if let Request::SelectDevice { device } = request {
+    if let Request::SelectDevice { device, .. } = request {
         return Ok(ParsedInvocation::Host(HostCommand::SelectDevice(device)));
     }
     Ok(ParsedInvocation::Device { request, then, settle })
