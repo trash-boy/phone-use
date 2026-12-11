@@ -22,7 +22,8 @@ use axum::{
 use bytes::Bytes;
 use http_body_util::Full;
 use ictl_mcp::{
-    Step, Then, ThenOpts, batch_steps, check_args, instructions, parse_then, tap_missed, to_request, to_result, tools,
+    BatchOptions, Then, ThenOpts, ToolBackend, batch_steps, check_args, execute_batch, execute_request, instructions,
+    parse_then, to_request, to_result, tools,
 };
 use ictl_protocol::{Request, Response};
 use rmcp::{
@@ -46,6 +47,9 @@ use std::{
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+mod backend;
+use backend::GatewayBackend;
 
 /// Maximum JSON-RPC request body accepted on `/mcp` and `/api/sessions/{id}/mcp`.
 pub const MAX_MCP_BODY: usize = 1024 * 1024;
@@ -532,13 +536,10 @@ impl GatewayMcp {
                     } else {
                         match to_request(name, &args) {
                             Err(e) => to_result(Response::error(e)),
-                            Ok(req) => match validate_remote_request(&req, session.device.platform) {
-                                Err(e) => to_result(Response::error(e)),
-                                Ok(()) => {
-                                    let resp = self.dispatch(&session, &req, cancel.clone()).await;
-                                    self.finish_response(&session, &req, resp, then, cancel).await
-                                }
-                            },
+                            Ok(req) => {
+                                let backend = GatewayBackend { session: &session, cancel };
+                                execute_request(&backend, &req, then, &backend.context()).await
+                            }
                         }
                     }
                 }),
@@ -807,23 +808,6 @@ impl GatewayMcp {
         }
     }
 
-    async fn dispatch(&self, session: &Session, req: &Request, cancel: CancellationToken) -> Response {
-        match session.execute_mcp_request(req, cancel).await {
-            Ok(resp) => resp,
-            Err(api_err) => {
-                if let Some(error) = api_err.execution {
-                    let mut response = Response::execution_error(*error);
-                    if let Response::Error { message, .. } = &mut response {
-                        *message = api_err.message;
-                    }
-                    response
-                } else {
-                    Response::error(api_err.message)
-                }
-            }
-        }
-    }
-
     async fn handle_batch(
         &self,
         session: &Session,
@@ -835,67 +819,8 @@ impl GatewayMcp {
             Ok(s) => s,
             Err(e) => return to_result(Response::error(e)),
         };
-        for (i, step) in steps.iter().enumerate() {
-            if let Step::Request { req, .. } = step
-                && let Err(e) = validate_remote_request(req, session.device.platform)
-            {
-                return to_result(Response::error(format!("Step {}: {e}", i + 1)));
-            }
-        }
-        let mut delivery = ictl_mcp::BatchDelivery::default();
-        let mut lines = Vec::with_capacity(steps.len());
-        let mut failed = false;
-        let mut last_outcome = None;
-        for (i, step) in steps.iter().enumerate() {
-            let n = i + 1;
-            match step {
-                Step::Wait(duration) => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => {
-                            lines.push(format!("{n}. wait: cancelled"));
-                            failed = true;
-                            break;
-                        }
-                        _ = session.cancel.cancelled() => {
-                            lines.push(format!("{n}. wait: session closed"));
-                            failed = true;
-                            break;
-                        }
-                        _ = tokio::time::sleep(*duration) => {
-                            lines.push(format!("{n}. waited {:.1}s", duration.as_secs_f64()));
-                        }
-                    }
-                }
-                Step::Request { tool, req } => {
-                    let response = self.dispatch(session, req, cancel.clone()).await;
-                    delivery.record(req, &response);
-                    match response {
-                        Response::Text { text, outcome, .. } => {
-                            lines.push(format!("{n}. {tool}: {text}"));
-                            last_outcome = outcome;
-                            if tap_missed(outcome) {
-                                failed = true;
-                                break;
-                            }
-                        }
-                        Response::Image { caption, .. } => {
-                            lines.push(format!("{n}. {tool}: {caption}"));
-                            last_outcome = None;
-                        }
-                        Response::Error { message, .. } => {
-                            lines.push(format!("{n}. {tool} failed: {message}"));
-                            failed = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        let check =
-            !failed && session.device.platform == Platform::Ios && !last_outcome.is_some_and(|o| o.alert_reported);
-        let settle = !failed && !tap_missed(last_outcome);
-        delivery.finish(self.finish(session, lines.join("\n"), failed, then, check, settle, cancel).await)
+        let backend = GatewayBackend { session, cancel };
+        execute_batch(&backend, steps, then, BatchOptions::GATEWAY, &backend.context()).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -909,13 +834,13 @@ impl GatewayMcp {
         settle: bool,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        ictl_mcp::finish_action(text, failed, opts, alert_check, settle, None, None, |req| {
-            let cancel = cancel.clone();
-            async move { self.dispatch(session, &req, cancel).await }
-        })
-        .await
+        let backend = GatewayBackend { session, cancel };
+        let cx = backend.context();
+        ictl_mcp::finish_action(text, failed, opts, alert_check, settle, None, None, |req| backend.execute(req, &cx))
+            .await
     }
 
+    #[cfg(test)]
     async fn finish_response(
         &self,
         session: &Session,
@@ -924,11 +849,9 @@ impl GatewayMcp {
         opts: ThenOpts,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        ictl_mcp::finish_response(req, resp, opts, session.device.platform == Platform::Ios, None, |read| {
-            let cancel = cancel.clone();
-            async move { self.dispatch(session, &read, cancel).await }
-        })
-        .await
+        let backend = GatewayBackend { session, cancel };
+        let cx = backend.context();
+        ictl_mcp::finish_response(req, resp, opts, cx.alert_checks, cx.udid, |read| backend.execute(read, &cx)).await
     }
 }
 
