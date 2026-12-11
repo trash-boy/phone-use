@@ -1,0 +1,294 @@
+name: GitHub Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/trash-boy/phone-use
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate tag and bilingual changelogs
+        run: |
+          set -euo pipefail
+          version=$(python3 -c '
+          import tomllib
+          with open("Cargo.toml", "rb") as manifest:
+              workspace = tomllib.load(manifest)
+          with open("apps/phone-use/Cargo.toml", "rb") as manifest:
+              package = tomllib.load(manifest)
+          assert package["package"]["version"]["workspace"] is True, "phone-use must inherit the workspace version"
+          print(workspace["workspace"]["package"]["version"])
+          ')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match phone-use version v$version" >&2
+            exit 1
+          fi
+          section() {
+            awk -v v="${GITHUB_REF_NAME#v}" '
+              /^## \[/ {
+                if (found) exit
+                if ($0 == "## [" v "]" || index($0, "## [" v "] ") == 1) { found = 1; next }
+              }
+              found && !/^\[[^]]+\]:[[:space:]]/ {
+                if ($0 ~ /^[[:space:]]*$/) { if (started) blank = blank $0 "\n"; next }
+                printf "%s%s\n", blank, $0
+                blank = ""; started = 1
+              }
+              END { if (!started) exit 1 }
+            ' "$1"
+          }
+          for changelog in CHANGELOG.md CHANGELOG.zh-CN.md; do
+            if ! section "$changelog" > /dev/null; then
+              echo "$changelog has no non-empty ## [${GITHUB_REF_NAME#v}] section" >&2
+              exit 1
+            fi
+          done
+
+  linux-binaries:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            arch: x86_64
+            debarch: amd64
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: aarch64
+            debarch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked -p phone-use
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3,cargo-deb
+      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - name: Package archive and Debian package
+        run: |
+          set -euo pipefail
+          name="phone-use-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/release/phone-use LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md "dist/$name/"
+          cp packaging/env.example "dist/$name/env.example"
+          cp packaging/70-phone-use-hdc.rules "dist/$name/70-phone-use-hdc.rules"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          deb="phone-use_${GITHUB_REF_NAME#v}_${{ matrix.debarch }}.deb"
+          cargo deb -p phone-use --no-build --output "dist/$deb"
+          (cd dist && sha256sum "$deb" > "$deb.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz*
+            dist/*.deb*
+          if-no-files-found: error
+
+  macos-binaries:
+    needs: validate
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - run: cargo build --release --locked -p phone-use --target ${{ matrix.target }}
+      - name: Ad-hoc signature (x86_64)
+        if: matrix.arch == 'x86_64'
+        run: codesign --sign - --force target/${{ matrix.target }}/release/phone-use
+      - name: Verify binary, deployment target and signature
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/phone-use"
+          file "$bin"
+          file "$bin" | grep "${{ matrix.arch }}" > /dev/null
+          otool -l "$bin" | grep -A3 LC_BUILD_VERSION | grep 'minos 11\.0' > /dev/null
+          codesign --verify --verbose "$bin"
+          if [[ "${{ matrix.arch }}" == x86_64 ]] && ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -${{ matrix.arch }} "$bin" --version
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - name: Package archive
+        run: |
+          set -euo pipefail
+          name="phone-use-${GITHUB_REF_NAME}-macos-${{ matrix.arch }}"
+          mkdir -p "dist/$name"
+          cp target/${{ matrix.target }}/release/phone-use LICENSE THIRD_PARTY.md THIRD_PARTY_LICENSES.html README.md README.zh-CN.md CHANGELOG.md CHANGELOG.zh-CN.md "dist/$name/"
+          cp packaging/env.example "dist/$name/env.example"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.tar.gz*
+          if-no-files-found: error
+
+  docker-image:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Count build CPUs
+        id: cpus
+        run: echo "jobs=$(nproc)" >> "$GITHUB_OUTPUT"
+      - name: Build complete web and native image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: browser-control/Dockerfile
+          platforms: linux/amd64
+          build-args: |
+            ICTL_BUILD_REVISION=${{ github.sha }}
+            WEB_BASE=/iphone/
+            CARGO_BUILD_JOBS=${{ steps.cpus.outputs.jobs }}
+          load: true
+          tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=web-vps-amd64
+          cache-to: type=gha,mode=max,scope=web-vps-amd64
+      - name: Smoke test the built image before publishing
+        env:
+          EXPECTED_BUILD_REVISION: ${{ github.sha }}
+          RELEASE_IMAGE: ${{ env.IMAGE }}:sha-${{ github.sha }}
+        run: bash deploy/smoke-image.sh "$RELEASE_IMAGE"
+      - name: Push SHA and release tags to GHCR
+        env:
+          RELEASE_IMAGE: ${{ env.IMAGE }}:sha-${{ github.sha }}
+        run: |
+          set -euo pipefail
+          docker push "$RELEASE_IMAGE"
+          digest=$(docker image inspect "$RELEASE_IMAGE" --format '{{index .RepoDigests 0}}')
+          [[ "$digest" =~ ^ghcr.io/trash-boy/phone-use@sha256:[0-9a-f]{64}$ ]]
+          docker tag "$RELEASE_IMAGE" "${IMAGE}:${GITHUB_REF_NAME}"
+          docker push "${IMAGE}:${GITHUB_REF_NAME}"
+          {
+            echo "### Published GHCR Image"
+            echo "- Digest: \`${digest}\`"
+            echo "- SHA tag: \`${RELEASE_IMAGE}\`"
+            echo "- Release tag: \`${IMAGE}:${GITHUB_REF_NAME}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Push latest for stable releases
+        if: ${{ !contains(github.ref_name, '-') }}
+        run: |
+          set -euo pipefail
+          docker tag "${IMAGE}:sha-${GITHUB_SHA}" "${IMAGE}:latest"
+          docker push "${IMAGE}:latest"
+
+  publish-release:
+    needs: [linux-binaries, macos-binaries, docker-image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: linux-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: macos-*
+          path: dist
+          merge-multiple: true
+      - name: Generate combined checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          printf '%s\n' *.tar.gz *.deb | LC_ALL=C sort | xargs sha256sum > SHA256SUMS.txt
+      - name: Generate bilingual release notes
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          section() {
+            awk -v v="${GITHUB_REF_NAME#v}" '
+              /^## \[/ {
+                if (found) exit
+                if ($0 == "## [" v "]" || index($0, "## [" v "] ") == 1) { found = 1; next }
+              }
+              found && !/^\[[^]]+\]:[[:space:]]/ {
+                if ($0 ~ /^[[:space:]]*$/) { if (started) blank = blank $0 "\n"; next }
+                printf "%s%s\n", blank, $0
+                blank = ""; started = 1
+              }
+              END { if (!started) exit 1 }
+            ' "$1"
+          }
+          en=$(section CHANGELOG.md)
+          zh=$(section CHANGELOG.zh-CN.md)
+          {
+            printf '## English\n\n%s\n\n## 中文\n\n%s\n\n---\n\n' "$en" "$zh"
+            # Keep this footer marker for clients that display changelog sections.
+            echo '**Binaries / 二进制:** macOS 11+ (arm64, x86_64); Linux glibc 2.35+ (x86_64, aarch64).'
+            echo
+            base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+            for platform in macos-arm64 macos-x86_64 linux-x86_64 linux-aarch64; do
+              asset="phone-use-${GITHUB_REF_NAME}-${platform}.tar.gz"
+              printf -- '- [%s](%s/%s)\n' "$asset" "$base" "$asset"
+            done
+            for debarch in amd64 arm64; do
+              asset="phone-use_${version}_${debarch}.deb"
+              printf -- '- [%s](%s/%s) (Debian 12+, Ubuntu 22.04+)\n' "$asset" "$base" "$asset"
+            done
+            printf -- '- [SHA256SUMS.txt](%s/SHA256SUMS.txt)\n\n' "$base"
+            printf "**Docker:** \`docker pull ghcr.io/trash-boy/phone-use:%s\`\n" "$GITHUB_REF_NAME"
+          } > notes.md
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          flags=(--title "$GITHUB_REF_NAME" --notes-file notes.md)
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" "${flags[@]}"
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"
+          fi

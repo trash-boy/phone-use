@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+- Fix real-device iOS 26.3.1 regressions (#56): filter textless `scroll_collect` rows and use content-anchor overlap so repeated structural children do not stop scans; preserve `CONTACT_RELEASED` after post-scroll readback errors. Scope `then=elements` to tree settle with `VISUAL_STILL` pixel-anchor tolerance; localize phase-specific control-fence messages and expose reconciliation generation in errors and `phone-use status`.
+- Fix real-device Android 14 / MIUI and HDC regressions (#57): add configurable `ScrollBackend::landing_budget()` (10s on Android), stabilize `UiNode.window_key` across incrementing Android 14 `<window id>` values, and retain `--windows` through transient errors. Share `ictl_execution_core::collection` overlap handling with stationary split-screen pane filtering on Android/HDC; allow 20s for Android text and normalize `*EditText` subclass identity (`ClearableEditText` ↔ `EditText`). Report actionable ADBKeyBoard preflight failures as `NotSent` and scope Android Tree/Pixels settle.
+- Rewrite the English and Chinese READMEs for clearer setup, capabilities and usage (#55, #59).
+
 - **BREAKING:** iOS daemon and browser native/WDA now use the execution core exclusively. Remove `PHONE_USE_IOS_EXECUTION_CORE`, its localStorage key and session setter, plus `PHONE_USE_LEGACY_TOOL_PARSER` and the old tool parsers. M1 contract parsing is the only path, retaining Compatible inputs; no legacy execution or parser fallback remains.
 
 - **BREAKING:** Android and HarmonyOS now use the execution core exclusively. Remove `PHONE_USE_ANDROID_EXECUTION_CORE`, `PHONE_USE_HDC_EXECUTION_CORE`, their localStorage keys and the `executionCore` constructor option; delete legacy execution with no fallback. Maintainers accept incomplete device baselines; iOS is unchanged.
@@ -617,7 +623,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/Derrors/iphone-control/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Derrors/iphone-control/compare/v0.3.0...v0.3.1
