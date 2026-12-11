@@ -3,6 +3,7 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use ictl_adb::{AndroidExecutor, Images, NativeImages, Shell, server::AdbServer};
+use ictl_daemon::platform::Platform;
 use ictl_mcp::{Then, ThenOpts};
 use ictl_protocol::{Data, Request, Response};
 use serde::Deserialize;
@@ -447,8 +448,13 @@ async fn run(c: Config, output: &str) -> Result<()> {
         bail!("cold runs require samples=1 and cold_reset_confirmed=true; externally reset before every invocation");
     }
     let meter = Shared::default();
-    let mut backend = match (c.platform.as_str(), c.route.as_str()) {
-        ("android", "adb") => {
+    let platform = match c.platform.as_str() {
+        "ios" => Platform::Ios,
+        "android" => Platform::Android,
+        _ => bail!("supported routes: android/adb, ios/native, ios/wda"),
+    };
+    let mut backend = match (platform, c.route.as_str()) {
+        (Platform::Android, "adb") => {
             let server = AdbServer::default();
             if !server.devices().await?.iter().any(|d| d.ready() && d.serial == c.device) {
                 bail!("requested Android device is not connected");
@@ -459,7 +465,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
                 CountImages(meter.clone()),
             )))
         }
-        ("ios", "native" | "wda") => {
+        (Platform::Ios, "native" | "wda") => {
             Backend::Ios { socket: c.socket.clone().context("socket required for iOS")?, device: c.device.clone() }
         }
         _ => bail!("supported routes: android/adb, ios/native, ios/wda"),
@@ -519,7 +525,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
             continue;
         }
         // Existing daemon wait/screenshot can auto-unlock, including a phone that relocks mid-run.
-        if c.platform == "ios"
+        if platform == Platform::Ios
             && !c.allow_auto_unlock
             && !matches!(name.as_str(), "tree" | "focus_tree")
             && !name.starts_with("wda_")
@@ -552,7 +558,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
                     () = tokio::time::sleep(Duration::from_millis(100)) => {
                         let cancelled = Instant::now();
                         meter.borrow_mut().cancel = true;
-                        if c.platform == "android" {
+                        if platform == Platform::Android {
                             let _ = pending.await;
                             cancel_to_idle = Some(cancelled.elapsed().as_secs_f64() * 1000.);
                             device_quiescence = if meter.borrow().stages.iter()
@@ -615,7 +621,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
                     (error, timed_out, Value::Null)
                 }
             };
-            if name == "cancel" && c.platform == "ios" && facts["cancelled"] == true {
+            if name == "cancel" && platform == Platform::Ios && facts["cancelled"] == true {
                 let barrier = Instant::now();
                 let r = backend.call(elements(), &meter).await;
                 cancel_to_idle = Some(barrier.elapsed().as_secs_f64() * 1000.);
@@ -638,7 +644,7 @@ async fn run(c: Config, output: &str) -> Result<()> {
                 "settle_quality": if name == "settle" { json!("unverified_legacy_text") } else { Value::Null },
                 "cancel_to_host_idle_ms": cancel_to_idle, "device_quiescence": device_quiescence,
                 "io": {"host_requests": stages.iter().filter(|s| s["name"].as_str().is_some_and(|n| n.starts_with("request_") || n == "wda_read")).count(),
-                    "device_calls": if c.platform == "android" { json!(device_calls) }
+                    "device_calls": if platform == Platform::Android { json!(device_calls) }
                         else if name.starts_with("wda_") && !error { json!(stages.iter().filter(|s| s["name"] == "wda_read").count()) }
                         else { Value::Null }}, "stages": stages}));
         }

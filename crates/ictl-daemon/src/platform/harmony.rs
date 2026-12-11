@@ -1,5 +1,5 @@
-//! One native HDC connection owned by the existing foreign-device LocalSet actor.
-use super::{Actor, Device, Executor, Identity};
+//! One native HDC connection owned by the shared device LocalSet actor.
+use super::{Actor, Device, DeviceRecord, Executor, Platform};
 use crate::core::{Daemon, Inner};
 use ictl_hdc::{
     Abort, HdcDevice, Host,
@@ -13,7 +13,7 @@ type Connection = Session<NativeUsb, NativeHost>;
 
 pub(super) struct HarmonyExecutor {
     connection: Rc<RefCell<Option<Connection>>>,
-    identity: watch::Receiver<Identity>,
+    identity: watch::Receiver<DeviceRecord>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for HarmonyExecutor {
@@ -23,7 +23,7 @@ impl Drop for HarmonyExecutor {
 }
 
 impl HarmonyExecutor {
-    fn new(serial: String, dir: PathBuf, status: watch::Sender<Identity>) -> Self {
+    fn new(serial: String, dir: PathBuf, status: watch::Sender<DeviceRecord>) -> Self {
         let connection = Rc::new(RefCell::new(None));
         let saved = connection.clone();
         let identity = status.subscribe();
@@ -141,7 +141,7 @@ impl<T: ictl_hdc::Transport + 'static, H: Host + 'static> Executor for HdcDevice
 
 impl Daemon {
     pub(super) fn note_harmony(&self, g: &mut Inner, found: Vec<native::DeviceInfo>) {
-        for device in g.foreign.values_mut().filter(|d| d.identity.platform == "HarmonyOS NEXT") {
+        for device in g.peers.values_mut().filter(|d| d.identity.platform == Platform::Harmony) {
             if let Some(status) = device.actor.as_ref().and_then(|a| a.1.as_ref()) {
                 device.identity = status.borrow().clone();
             }
@@ -150,8 +150,8 @@ impl Daemon {
                 device.actor = None;
             }
         }
-        g.foreign.retain(|id, d| {
-            d.identity.platform != "HarmonyOS NEXT"
+        g.peers.retain(|id, d| {
+            d.identity.platform != Platform::Harmony
                 || found.iter().any(|e| id == &format!("harmony:{}", e.serial))
                 // Keep the actor and its original authorization deadline across a USB function reset.
                 || matches!(d.identity.state.as_str(), "connecting" | "unauthorized")
@@ -165,14 +165,14 @@ impl Daemon {
             let blocked = self.cfg.udid.as_ref().is_some_and(|p| !p.eq_ignore_ascii_case(&id))
                 || switchable.no_switch
                 || switchable.elsewhere.contains_key(&id);
-            let identity = Identity {
-                platform: "HarmonyOS NEXT".into(),
+            let identity = DeviceRecord {
+                platform: Platform::Harmony,
                 id: id.clone(),
                 name: e.product.clone(),
                 model: e.product,
                 state: "connecting".into(),
             };
-            let device = g.foreign.entry(id).or_insert_with(|| Device { identity, actor: None });
+            let device = g.peers.entry(id).or_insert_with(|| Device { identity, actor: None });
             if blocked {
                 device.actor = None;
                 device.identity.state = "USB 接口留给控制此设备的实例".into();

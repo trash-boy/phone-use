@@ -137,11 +137,13 @@ impl Daemon {
             self.gate.reopen();
             return Err(e);
         }
+        // Retire old input grants and observations; the new device must be observed before input.
+        self.tasks.fence.revoke();
         // 8. the old lease goes with the new one taken; the snapshot says the new device before anything is let in
         //    again (a task opened, or a stream, right after this answer goes by it)
         self.took(&mut g, lease);
-        if g.foreign.contains_key(&target_id) {
-            self.online_foreign(&mut g, &target_id).await;
+        if g.peers.contains_key(&target_id) {
+            self.online_peer(&mut g, &target_id).await;
         } else if let Some(usb) = g.connected.iter().find(|d| d.udid == target_id).cloned() {
             self.online(&mut g, &usb).await;
         }
@@ -344,8 +346,13 @@ impl Daemon {
         }
         // 6. the old device's session closes
         let mut g = self.inner.lock().await;
+        // A drained executor may have reported unknown input while the switch waited.
+        if !self.selection_ready() {
+            self.gate.reopen();
+            return Err(self.control_refusal());
+        }
         if g.current_id().is_some() {
-            g.foreign_selected = None;
+            g.selected = None;
             g.offline_target = None;
             g.device = None;
             g.info = None;
@@ -355,7 +362,7 @@ impl Daemon {
     }
 
     fn switched(&self, g: &Inner, target: &ictl_device::DeviceInfo, label: &str) -> String {
-        if let Some(d) = g.foreign.get(&target.udid) {
+        if let Some(d) = g.peers.get(&target.udid) {
             return ictl_l10n::trf!(
                 "已切换到 {label}，之后固定控制这台。{}",
                 "Switched to {label}; it stays selected. {}",
@@ -423,6 +430,172 @@ mod tests {
         g.device = Some(Device::from_usb(&usb(A, 1)));
         drop(g);
         (d, dir)
+    }
+
+    const ANDROID: &str = "android:HEALTHY";
+
+    async fn with_android(tag: &str) -> (Arc<Daemon>, std::path::PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+        use crate::platform::{Actor, DeviceRecord, Executor, Platform};
+        use crate::protocol::{Request, Response};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct HealthyAndroid(Arc<AtomicUsize>);
+        impl Executor for HealthyAndroid {
+            async fn handle(&mut self, req: Request) -> Response {
+                match req {
+                    Request::ListElements { .. } => Response::text("New device elements"),
+                    Request::Tap { .. } => {
+                        ictl_execution_core::control::input_boundary().unwrap();
+                        self.0.fetch_add(1, Ordering::SeqCst);
+                        Response::text("Tapped")
+                    }
+                    _ => panic!("unexpected Android request: {req:?}"),
+                }
+            }
+            fn take_timing(&self) -> String {
+                String::new()
+            }
+        }
+        let (d, dir) = controlling_a(tag).await;
+        let inputs = Arc::new(AtomicUsize::new(0));
+        let sent = inputs.clone();
+        let actor = Actor::spawn(move || HealthyAndroid(sent)).unwrap();
+        {
+            let mut g = d.inner.lock().await;
+            g.peers.insert(
+                ANDROID.into(),
+                crate::platform::Device {
+                    identity: DeviceRecord {
+                        platform: Platform::Android,
+                        id: ANDROID.into(),
+                        name: "Healthy Android".into(),
+                        model: "Pixel".into(),
+                        state: "device".into(),
+                    },
+                    actor: Some(actor),
+                },
+            );
+            d.publish(&g);
+        }
+        (d, dir, inputs)
+    }
+
+    async fn request(d: &Arc<Daemon>, req: crate::protocol::Request) -> crate::protocol::Response {
+        ictl_l10n::scope(ictl_l10n::Lang::En, d.handle(req, std::time::Instant::now(), Default::default())).await
+    }
+
+    #[tokio::test]
+    async fn select_device_leaves_a_dead_ios_backend_while_reobserving() {
+        use crate::protocol::{Request, Response};
+        use ictl_execution_core::control::ControlPhase;
+        local(async {
+            let (d, dir, _) = with_android("select-reobserving").await;
+            d.tasks.fence.backend_lost();
+            assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+            let old_observation = d.tasks.fence.observation();
+            let generation = d.tasks.fence.snapshot().generation;
+            let response = request(&d, Request::SelectDevice { device: ANDROID.into() }).await;
+            assert!(matches!(&response, Response::Text { text, .. } if text.contains("Switched")), "{response:?}");
+            assert_eq!(d.controlled_udid().as_deref(), Some(ANDROID));
+            assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+            assert_eq!(d.tasks.fence.snapshot().in_flight, 0);
+            assert!(d.tasks.fence.snapshot().generation > generation);
+            assert!(!old_observation.observed(), "the old device's read cannot authorize the new one");
+            // The exemption does not bypass task admission.
+            let task = d.tasks.open("busy", "test", Some(ANDROID), vec![], None).unwrap();
+            let response = request(&d, Request::SelectDevice { device: A.into() }).await;
+            assert!(
+                matches!(&response, Response::Error { message, .. } if message.contains("stop it first")),
+                "{response:?}"
+            );
+            assert_eq!(d.controlled_udid().as_deref(), Some(ANDROID));
+            task.end(crate::tasks::End::Completed, "done");
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn select_device_keeps_unknown_old_input_behind_reconciliation() {
+        use crate::protocol::{Delivery, FailureStage, Request, Response};
+        use ictl_execution_core::control::{ContactRelease, ControlPhase, Owner};
+        local(async {
+            for (tag, release) in [("select-unknown-input", ContactRelease::Unreported), ("select-unknown-contact", ContactRelease::Unknown)] {
+                let (d, dir, _) = with_android(tag).await;
+                let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
+                d.tasks.fence.start(&lease).unwrap().finish(Delivery::Unknown, release);
+                let generation = d.tasks.fence.snapshot().generation;
+                assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
+                let req = Request::SelectDevice { device: ANDROID.into() };
+                let response = request(&d, req.clone()).await;
+                let expected = format!("Previous input or contact release is unknown; confirm the executor stopped and contacts released, then run phone-use reconcile --generation {generation} --executor-stopped --contact-released and observe; this input was not sent");
+                assert!(matches!(&response, Response::Error { message, .. } if message == &expected), "{response:?}");
+                assert_eq!(response.delivery(&req), Delivery::NotSent);
+                assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+                assert_eq!(d.controlled_udid().as_deref(), Some(A));
+                assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
+                assert_eq!(d.tasks.fence.snapshot().generation, generation);
+                assert!(free(&d, ANDROID));
+                drop(d);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn select_device_preserves_old_device_if_drained_input_becomes_unknown() {
+        use crate::protocol::{Request, Response};
+        use ictl_execution_core::control::{ContactRelease, ControlPhase, Owner};
+        local(async {
+            let (d, dir, _) = with_android("select-drained-unknown").await;
+            let pass = d.gate.admit(None).unwrap();
+            let lease = d.tasks.fence.lease(Owner::Actor).unwrap();
+            let flight = d.tasks.fence.start(&lease).unwrap();
+            let response = {
+                let pending = request(&d, Request::SelectDevice { device: ANDROID.into() });
+                tokio::pin!(pending);
+                assert!(tokio::time::timeout(std::time::Duration::from_millis(30), &mut pending).await.is_err());
+                assert!(d.gate.check_open().is_err(), "the switch waits for known work to drain");
+                flight.finish(crate::protocol::Delivery::Unknown, ContactRelease::Unreported);
+                drop(pass);
+                pending.await
+            };
+            assert!(matches!(&response, Response::Error { message, .. } if message.contains("phone-use reconcile --generation")), "{response:?}");
+            assert_eq!(d.controlled_udid().as_deref(), Some(A));
+            assert_eq!(d.inner.lock().await.current_id(), Some(A));
+            assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
+            assert!(free(&d, ANDROID));
+            d.gate.check_open().unwrap();
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn select_device_requires_a_fresh_observation_before_new_device_input() {
+        use crate::protocol::{Delivery, FailureStage, Request, Response};
+        use ictl_execution_core::control::ControlPhase;
+        use std::sync::atomic::Ordering;
+        local(async {
+            for reobserving in [false, true] {
+                let (d, dir, inputs) = with_android(if reobserving { "select-new-view-lost" } else { "select-new-view-owned" }).await;
+                if reobserving { d.tasks.fence.backend_lost(); }
+                assert!(matches!(request(&d, Request::SelectDevice { device: ANDROID.into() }).await, Response::Text { .. }));
+                assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+                let tap = Request::Tap { x: 10., y: 20., count: 1 };
+                let response = request(&d, tap.clone()).await;
+                assert!(matches!(&response, Response::Error { message, .. } if message.contains("take a screenshot or read elements first")), "{response:?}");
+                assert_eq!(response.delivery(&tap), Delivery::NotSent);
+                assert_eq!(response.failure_stage(), Some(FailureStage::Preflight));
+                assert_eq!(inputs.load(Ordering::SeqCst), 0);
+                assert!(matches!(request(&d, Request::ListElements { filter: String::new(), limit: 10, max_age_ms: 0, keep_locked: false }).await, Response::Text { .. }));
+                assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::ActorOwned);
+                assert!(matches!(request(&d, tap).await, Response::Text { .. }));
+                assert_eq!(inputs.load(Ordering::SeqCst), 1);
+                drop(d);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }).await;
     }
 
     fn free(d: &Daemon, udid: &str) -> bool {

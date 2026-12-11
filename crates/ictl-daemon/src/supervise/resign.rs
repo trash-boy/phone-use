@@ -31,15 +31,15 @@ impl Daemon {
             return;
         }
         g.cert_heals.insert(udid.clone(), Instant::now());
-        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.foreign_wda));
+        tokio::task::spawn_local(self.clone().heal_certificate(udid, g.dev.wda_signed_elsewhere));
     }
 
-    async fn heal_certificate(self: Arc<Self>, udid: String, foreign: Option<bool>) {
+    async fn heal_certificate(self: Arc<Self>, udid: String, wda_signed_elsewhere: Option<bool>) {
         let Ok(_lease) = crate::maintenance::shared() else { return };
         if self.account().selected_email().await.is_err() {
             return;
         }
-        let why = if foreign == Some(true) {
+        let why = if wda_signed_elsewhere == Some(true) {
             ictl_l10n::tr!(
                 "这台设备上的 WDA 不是本机的签名证书签的（别的机器或旧的数据目录签的，签它的证书多半已被吊销）",
                 "the WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it, and that certificate was most likely revoked)"
@@ -224,9 +224,7 @@ impl Daemon {
         let (device, name, pass) = {
             let mut g = self.inner.lock().await;
             let g = &mut *g;
-            if g.foreign_selected.is_some() {
-                return Err(crate::foreign::iphone_only_error());
-            }
+            g.require(crate::platform::Capability::Signing)?;
             // 看这台手机上装的那份，不看最近一次签名：给别的手机签过之后，这台装的还是更早签的、更早到期
             if !force && g.persisted.wda_bundle.is_some() {
                 self.refresh_device_profile(g).await;

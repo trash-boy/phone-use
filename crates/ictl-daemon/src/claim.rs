@@ -29,7 +29,7 @@ const PROBE_RETRY: Duration = Duration::from_millis(200);
 pub(crate) enum Round {
     /// This device, its lease held
     Device(UsbDevice),
-    Foreign(String),
+    Peer(String),
     /// None connected that it may take: offline
     Offline,
     /// None, and the state says why ([`DeviceState::ClaimedElsewhere`], [`DeviceState::NeedsSelection`]), or a probe
@@ -78,7 +78,7 @@ impl Daemon {
         // whatever is waited for in the background is for the device chosen, or for none any more
         match &r {
             Round::Device(d) => self.cancel_claim_unless(Some(&d.udid)),
-            Round::Foreign(id) => self.cancel_claim_unless(Some(id)),
+            Round::Peer(id) => self.cancel_claim_unless(Some(id)),
             Round::Offline => self.cancel_claim_unless(None),
             Round::Held => {}
         }
@@ -121,8 +121,8 @@ impl Daemon {
             let id = &infos[i].udid;
             match self.lease_for(g, id).await {
                 Leased::Yes => {
-                    if g.foreign.contains_key(id) {
-                        return Round::Foreign(id.clone());
+                    if g.peers.contains_key(id) {
+                        return Round::Peer(id.clone());
                     }
                     let d = g.connected.iter().find(|d| &d.udid == id).cloned().expect("connected iOS device");
                     self.read_leased(g, &d).await;
@@ -252,7 +252,7 @@ impl Daemon {
     /// `Daemon::select` (`crate::switch`), which waits for that work
     pub(crate) async fn let_go(&self, g: &mut Inner) {
         if g.current_id().is_some() {
-            g.foreign_selected = None;
+            g.selected = None;
             g.offline_target = Some(ictl_l10n::in_own_lang(|| crate::notify::Target::of(g.info.as_ref())));
             g.device = None;
             g.info = None;

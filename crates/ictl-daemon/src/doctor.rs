@@ -23,9 +23,9 @@ impl Daemon {
         let mut out: Vec<String> = Vec::new();
         let mut fails = 0;
         if !g.adb_available {
-            out.push(crate::foreign::adb_hint().into());
+            out.push(crate::platform::adb_hint().into());
         }
-        for d in g.foreign.values() {
+        for d in g.peers.values() {
             out.push(format!("{} {} {} {}", d.identity.platform, d.identity.id, d.identity.model, d.identity.hint()));
         }
 
@@ -237,7 +237,7 @@ impl Daemon {
                 }
                 // 描述文件有效不代表能启动：签 WDA 的证书一被吊销（同一个 Apple ID 在别处新建证书、满了吊销旧的），
                 // 每台设备上用它签的 WDA 都起不来
-                match (g.device.is_some(), g.dev.foreign_wda) {
+                match (g.device.is_some(), g.dev.wda_signed_elsewhere) {
                     (true, Some(true)) if g.state == DeviceState::Ready => out.push(ictl_l10n::tr!(
                         "⚠️  这台设备上的 WDA 不是本机的签名证书签的(别的机器或旧的数据目录签的)  现在能用;签它的证书一被吊销就起不来,那时守护进程会自动重签",
                         "⚠️  The WDA on this device wasn't signed with this machine's certificate (another machine or an old data directory signed it)  works now; once that certificate is revoked it won't start, and the daemon re-signs it then"

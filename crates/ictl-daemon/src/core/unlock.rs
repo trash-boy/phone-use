@@ -62,8 +62,8 @@ impl Daemon {
             ))
             .with_failure(Delivery::NotSent, FailureStage::Preflight);
         };
-        if g.foreign_selected.is_some() || udid.is_some_and(|id| id.contains(':')) {
-            return crate::foreign::iphone_only();
+        if let Err(e) = g.request_platform(udid).require(crate::platform::Capability::Unlock) {
+            return e.response();
         }
         match self.unlock_reset(&g, udid, expect) {
             Ok(text) => Response::text_with(text, crate::protocol::Outcome::default()),

@@ -103,9 +103,9 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     let p = &s.persisted;
     let foreign = s.device.as_ref().is_some_and(|d| d.udid.contains(':'));
     if !s.adb_available {
-        println!("{}", ictl_daemon::foreign::adb_hint());
+        println!("{}", ictl_daemon::platform::adb_hint());
     }
-    for d in &s.foreign_devices {
+    for d in &s.peer_devices {
         let hint = d.hint();
         if !hint.is_empty() {
             println!("{}: {hint}", d.id);

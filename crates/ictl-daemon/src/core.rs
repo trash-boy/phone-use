@@ -121,7 +121,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub devices: Vec<DeviceInfo>,
     #[serde(default)]
-    pub foreign_devices: Vec<crate::foreign::Identity>,
+    // Wire key kept from before the platform rename; status clients read it.
+    #[serde(rename = "foreign_devices")]
+    pub peer_devices: Vec<crate::platform::DeviceRecord>,
     #[serde(default)]
     pub adb_available: bool,
     #[serde(default)]
@@ -222,7 +224,7 @@ pub(crate) struct PerDevice {
     /// 那份描述文件里没有本机签名私钥的证书（Some(true)）：WDA 是别的机器、旧的数据目录签的，或本机的证书是后来才
     /// 新建的。这时 WDA 起不来多半是签它的证书被吊销了，用本机的证书重签就好（[`Daemon::heal_certificate`]）。
     /// None：不知道（没读到描述文件、本机还没签过名）
-    pub foreign_wda: Option<bool>,
+    pub wda_signed_elsewhere: Option<bool>,
     /// 最近一次由 WDA 或 SpringBoard 确认的界面旋转及读取时间。只在短暂掉线时给 HID 使用，不持久化
     pub last_rotation: Option<(Instant, Rotation)>,
     /// 开发者镜像连续挂载失败次数，到 3 次清缓存重新下载
@@ -323,8 +325,8 @@ pub(crate) struct Inner {
     pub info: Option<DeviceInfo>,
     /// 最近一轮巡检时 USB 上接着的全部设备
     pub connected: Vec<UsbDevice>,
-    pub foreign: std::collections::BTreeMap<String, crate::foreign::Device>,
-    pub foreign_selected: Option<String>,
+    pub peers: std::collections::BTreeMap<String, crate::platform::Device>,
+    pub selected: Option<crate::platform::DeviceRef>,
     pub adb_available: bool,
     /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
     pub lease: Option<crate::lease::Lease>,
@@ -585,8 +587,8 @@ impl Daemon {
             device: None,
             info: None,
             connected: Vec::new(),
-            foreign: Default::default(),
-            foreign_selected: None,
+            peers: Default::default(),
+            selected: None,
             adb_available: false,
             lease: None,
             infos: HashMap::new(),
@@ -629,7 +631,7 @@ impl Daemon {
             state: DeviceState::Absent,
             device: None,
             devices: Vec::new(),
-            foreign_devices: Vec::new(),
+            peer_devices: Vec::new(),
             adb_available: false,
             display: None,
             pinned: cfg.udid.clone().or_else(|| inner.persisted.selected_udid.clone()),
@@ -710,7 +712,7 @@ impl Daemon {
                     .and_then(|entry| entry.value.clone())
                     .unwrap_or_else(|| DeviceInfo { udid: d.udid.clone(), ..Default::default() })
             })
-            .chain(g.foreign.values().map(|d| d.identity.info()))
+            .chain(g.peers.values().map(|d| d.identity.info()))
             .collect()
     }
 
@@ -751,12 +753,12 @@ impl Daemon {
             g.dev.device_profile = DeviceProfile::Missing;
             return;
         };
-        g.dev.foreign_wda = None;
+        g.dev.wda_signed_elsewhere = None;
         g.dev.device_profile = match d.installed_profiles().await {
             Ok(ps) => match wda_profile(&ps, g.persisted.team_id.as_deref(), &bundle, &d.udid) {
                 Some(p) => {
                     let keys = self.account().local_public_keys();
-                    g.dev.foreign_wda = (!keys.is_empty()).then(|| !p.signed_with_any(&keys));
+                    g.dev.wda_signed_elsewhere = (!keys.is_empty()).then(|| !p.signed_with_any(&keys));
                     DeviceProfile::Expires(p.expires.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
                 }
                 None => DeviceProfile::Missing,
@@ -905,7 +907,7 @@ impl Daemon {
             state: g.state.clone(),
             device,
             devices,
-            foreign_devices: g.foreign.values().map(|d| d.identity.clone()).collect(),
+            peer_devices: g.peers.values().map(|d| d.identity.clone()).collect(),
             adb_available: g.adb_available,
             display: g.dev.display.clone(),
             pinned,

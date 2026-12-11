@@ -187,8 +187,13 @@ pub(crate) async fn relay(
 impl Daemon {
     /// Serves one [`crate::protocol::Request::WdaForward`] connection until either side closes it
     pub(crate) async fn wda_forward(&self, reader: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, udid: &str) {
-        if udid.contains(':') || self.controlled_udid().is_some_and(|id| id.contains(':')) {
-            answer(&mut w, crate::foreign::iphone_only()).await;
+        use crate::platform::{Capability, Platform};
+        let platform = match self.controlled_udid().as_deref().map_or(Platform::Ios, Platform::of_id) {
+            Platform::Ios => Platform::of_id(udid),
+            platform @ (Platform::Android | Platform::Harmony) => platform,
+        };
+        if let Err(e) = platform.require(Capability::PortForward) {
+            answer(&mut w, e.response()).await;
             return;
         }
         use ictl_execution_core::control::{ContactRelease, InputScope, Owner};
@@ -259,6 +264,38 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unsupported_bridge_uses_the_published_device_or_named_target() {
+        use crate::platform::{Capability, Platform, unsupported_on};
+        let (d, dir) = crate::core::tests::test_daemon("bridge-capability");
+        for (platform, id) in [(Platform::Android, "android:SERIAL"), (Platform::Harmony, "harmony:MATE")] {
+            for named in [false, true] {
+                // The bridge has always checked the published identity without taking the device lock.
+                if !named {
+                    d.fake_controlled(id);
+                }
+                let (mut client, server) = tokio::net::UnixStream::pair().unwrap();
+                let (reader, writer) = server.into_split();
+                ictl_l10n::scope(
+                    ictl_l10n::Lang::En,
+                    d.wda_forward(BufReader::new(reader), writer, if named { id } else { "ios-id" }),
+                )
+                .await;
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).await.unwrap();
+                let response: Response = serde_json::from_slice(&bytes).unwrap();
+                let expected = ictl_l10n::scope(ictl_l10n::Lang::En, async {
+                    unsupported_on(platform, Capability::PortForward).response()
+                })
+                .await;
+                assert_eq!(serde_json::to_value(response).unwrap(), serde_json::to_value(expected).unwrap());
+                d.fake_controlled("ios-id");
+            }
+        }
+        drop(d);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// A forward passes bytes both ways, and ends when the client goes
     #[tokio::test]

@@ -1,8 +1,8 @@
 # 2026-12-09：沙箱禁止监听 TCP/Unix socket；包括依赖该 socket 的子进程测试。
 # 未修改测试的 ignore 属性；仅本次验证通过 --skip 排除，按完整测试名列出。
 apple_posts_use_fresh_connections_when_a_peer_rejects_keep_alive_reuse
-foreign::tests::discovery_selection_and_dispatch_use_the_local_server
-foreign::tests::stalled_discovery_is_bounded_and_missing_server_is_quiet
+platform::tests::discovery_selection_and_dispatch_use_the_local_server
+platform::tests::stalled_discovery_is_bounded_and_missing_server_is_quiet
 mcp_bridge::tests::interrupted_tool_reply_reports_unknown_instead_of_hanging_or_retrying
 mcp_bridge::tests::rejected_or_unreachable_input_is_not_sent_but_a_gateway_failure_is_unknown
 model::cc_tests::both_bridges_forward_only_the_sanitized_error_and_fallback_on_invalid_bodies
