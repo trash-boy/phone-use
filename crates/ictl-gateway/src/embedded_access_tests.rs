@@ -82,6 +82,7 @@ async fn local_attachment_roles_are_scoped_and_remote_sessions_keep_capabilities
         assert_eq!(status, 200);
         assert_eq!(state["localAttached"], true);
         assert_eq!(state["canOperate"], role != Role::View);
+        assert_eq!(state["canAdmin"], role == Role::Owner);
         for route in ["screen", "screen.jpg", "frame.jpg", "preview", "diagnostics"] {
             assert_eq!(
                 cookie_call(&g, &cookie, Method::GET, &format!("{base}/{route}"), None).await.0,

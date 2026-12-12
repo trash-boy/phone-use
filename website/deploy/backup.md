@@ -40,7 +40,7 @@ phone-use service start
 
 ## 从 Docker 部署迁过来
 
-从 0.2.0 起不再提供 Docker 镜像。原来的数据在 compose 文件旁边的 `./data`（或 `DATA_DIR` 指的目录），属于 root。装好新版本后、第一次运行 `phone-use` 之前：
+从本机 Docker 部署迁移到宿主机安装时，守护进程的数据在 Compose 文件旁边的 `./data`（或 `DATA_DIR` 指定的目录），属于 root。在宿主机装好后、第一次运行 `phone-use` 之前：
 
 ```bash
 docker compose down                                  # 在原来的 compose.yaml 所在目录
@@ -53,4 +53,4 @@ sudo chown -R "$(id -un)": ~/.local/share/phone-use
 
 - 原来 `.env` 里的设置搬到 `~/.config/phone-use/env`（格式一样，`KEY=value`），权限设成 0600，见[配置](../guide/configuration#settings-file)。也可以直接运行 `phone-use`，让引导重新问一遍。
 - 容器里的配对记录在 `./data/lockdown/`，系统的 usbmuxd 不读这里。第一次运行时手机会再问一次「要信任此电脑吗？」，引导会带你点「信任」。
-- `ICTL_MANAGE_USBMUXD`、`ICTL_USBMUXD_BIN` 已经去掉。Linux 上装系统的 usbmuxd（`sudo apt install usbmuxd`；deb 包会自动装），以前为 Docker 做过 `sudo systemctl mask usbmuxd` 的，先 `sudo systemctl unmask usbmuxd`。
+- 宿主机配置中省略 `ICTL_MANAGE_USBMUXD` 和 `ICTL_USBMUXD_BIN`。Linux 上装系统的 usbmuxd（`sudo apt install usbmuxd`；deb 包会自动装），以前为 Docker 做过 `sudo systemctl mask usbmuxd` 的，先 `sudo systemctl unmask usbmuxd`。

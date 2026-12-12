@@ -56,7 +56,7 @@ pub(super) fn TakeoverBanner(c: Console) -> impl IntoView {
                     <input
                         id="takeover-note"
                         type="text"
-                        placeholder="可选附言（如：已输完短信验证码）"
+                        placeholder=move || tr("可选附言（如：已输完短信验证码）")
                         maxlength="500"
                         prop:value=move || note.get()
                         disabled=move || submitting.get()
@@ -155,7 +155,7 @@ fn CommandBlock(
     view! {
         <div class="command-block">
             <div class="command-head">
-                <strong>{title}</strong>
+                <strong>{move || tr(title)}</strong>
                 <button
                     class="button secondary small"
                     type="button"
@@ -172,11 +172,11 @@ fn CommandBlock(
                         });
                     }
                 >
-                    {move || if copied.get() { tr("已复制") } else { "复制命令" }}
+                    {move || if copied.get() { tr("已复制") } else { tr("复制命令") }}
                 </button>
             </div>
-            <pre class="command"><code>{move || display.get().unwrap_or_else(|| "连接设备后可用".into())}</code></pre>
-            <p class="hint">{note}</p>
+            <pre class="command"><code>{move || display.get().unwrap_or_else(|| tr("连接设备后可用").into())}</code></pre>
+            <p class="hint">{move || tr(note)}</p>
         </div>
     }
 }

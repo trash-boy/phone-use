@@ -56,3 +56,7 @@ mod viewer_panels;
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod local_tasks;
+
+#[cfg(test)]
+#[path = "ui/translations.rs"]
+mod ui_translations;

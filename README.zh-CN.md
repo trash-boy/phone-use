@@ -4,6 +4,7 @@
   </a>
   <p><strong>插上 iPhone/iPad、Android 或 HarmonyOS NEXT，让 Claude Code、Codex、Cursor 或任意 MCP 客户端操作你手边的真机。</strong><br>
   无需 Xcode、越狱或 root。用 Chrome/Edge 通过 WebUSB 直接连接，或让 Rust daemon 在 macOS / Linux 后台常驻。</p>
+  <p>Phone Use 在本仓库独立维护。</p>
   <p align="center">
     <img src="https://img.shields.io/badge/%E8%AE%BE%E5%A4%87-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="设备：iPhone、安卓、鸿蒙">
     <img src="https://img.shields.io/badge/%E6%B5%8F%E8%A7%88%E5%99%A8-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="浏览器：Chrome / Edge（WebUSB）">

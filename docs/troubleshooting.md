@@ -26,7 +26,7 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 - **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`phone-use setup --reconfigure`, pick *Proxy*).
 - **The phone is locked:** keep it unlocked while it gets ready.
-- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/Derrors/iphone-control/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
+- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
 
 ## WebDriverAgent won't start
 

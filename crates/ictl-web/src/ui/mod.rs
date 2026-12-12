@@ -37,8 +37,9 @@ use console::{Console, Tab};
 use icons::Icon;
 use js_sys::Promise;
 use leptos::prelude::*;
-use preferences::tr;
+use preferences::{tr, trf};
 use serde_json::{Value, json as value};
+use translations::UiText;
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::{future_to_promise, spawn_local};
 
@@ -188,8 +189,8 @@ fn Workspace(c: Console) -> impl IntoView {
                     <h1>{move || tr("设备工作台")}</h1>
                     <span class="build-tag" title=move || {
                         let server = c.server_build.get();
-                        if server.is_empty() { format!("页面版本 {}", crate::BUILD) }
-                        else { format!("页面版本 {}，服务器版本 {server}", crate::BUILD) }
+                        if server.is_empty() { trf("页面版本 {}", &[(crate::BUILD).to_string()]) }
+                        else { trf("页面版本 {}，服务器版本 {}", &[(crate::BUILD).to_string(), (server).to_string()]) }
                     }>{crate::BUILD}</span>
                 </div>
                 <span class=move || format!("status-pill {}", d.state.with(|s| s.tone())) role="status">
@@ -217,11 +218,7 @@ fn Workspace(c: Console) -> impl IntoView {
             </header>
             <Show when=move || c.stale()>
                 <div class="stale-banner" role="alert">
-                    <span>{move || format!(
-                        "页面是旧版本（{}），服务器已更新到 {}。请刷新页面后重新连接手机，否则手机仍按旧代码运行。",
-                        crate::BUILD,
-                        c.server_build.get()
-                    )}</span>
+                    <span>{move || trf("页面是旧版本（{}），服务器已更新到 {}。请刷新页面后重新连接手机，否则手机仍按旧代码运行。", &[(crate::BUILD).to_string(), (c.server_build.get()).to_string()])}</span>
                     <button class="button" on:click=move |_| {
                         let _ = crate::js::call(&crate::js::get(&crate::js::global(), "location"), "reload", &[]);
                     }>{move || tr("刷新页面")}</button>
@@ -235,16 +232,16 @@ fn Workspace(c: Console) -> impl IntoView {
             <mcp::TakeoverBanner c />
             <main class="workspace" id="workspace" tabindex="-1">
                 <stage::Stage c />
-                <aside class="panel" aria-label="控制面板">
+                <aside class="panel" aria-label=move || tr("控制面板")>
                     <button
                         class="sheet-handle"
-                        aria-label=move || if c.sheet_expanded.get() { "收起面板" } else { "展开面板" }
+                        aria-label=move || if c.sheet_expanded.get() { tr("收起面板") } else { tr("展开面板") }
                         aria-expanded=move || c.sheet_expanded.get().to_string()
                         on:click=move |_| c.sheet_expanded.update(|v| *v = !*v)
                     >
                         <span aria-hidden="true" />
                     </button>
-                    <nav class="tabs" role="tablist" aria-label="面板">
+                    <nav class="tabs" role="tablist" aria-label=move || tr("面板")>
                         {tab_button(Tab::Task, "任务", "sparkles")}
                         {tab_button(Tab::Mcp, "MCP 活动", "activity")}
                         {tab_button(Tab::Device, "设备", "phone")}
@@ -287,16 +284,16 @@ fn Toasts(c: Console) -> impl IntoView {
             <For each=move || c.toasts.get() key=|t| item_key("toast", &[&t.id.to_string()]) let:toast>
                 <div class="toast" class:error=toast.error role=if toast.error { "alert" } else { "status" }>
                     <Icon name=if toast.error { "info" } else { "check" } />
-                    <p>{toast.text.clone()}</p>
+                    <p>{let text = toast.text.clone(); move || text.render().trim().to_owned()}</p>
                     {
-                        let claim = toast.text.to_lowercase();
+                        let claim = toast.text.render().to_lowercase();
                         (claim.contains("claim") || claim.contains("exclusive usb")).then(|| view! {
                             <p class="toast-hint">
                                 {move || tr("请保持手机解锁，关闭占用设备的其他标签页或 adb / hdc，然后重新连接。")}
                             </p>
                         })
                     }
-                    <button class="icon-button" aria-label="关闭提示" on:click=move |_| c.dismiss(toast.id)>
+                    <button class="icon-button" aria-label=move || tr("关闭提示") on:click=move |_| c.dismiss(toast.id)>
                         <Icon name="close" />
                     </button>
                 </div>
@@ -326,12 +323,12 @@ fn RecoveryNotice(c: Console) -> impl IntoView {
             <section class="recovery-notice" role="status" aria-live="polite" aria-atomic="true"
                 data-recovery-stage=stage>
                 <span>{move || match stage() {
-                    "reconnect" => "正在重连…请连接设备；仅恢复阅读上下文",
-                    "hello" => "正在重连…等待 hello 身份",
-                    "capabilities" => "正在重连…等待能力快照",
-                    "observe" => "正在重新观察…旧画面不可操作",
-                    "review" => "已恢复，请先核对；任务不会自动续跑",
-                    _ => "新观察已核对；可操作性仍受控制权约束",
+                    "reconnect" => tr("正在重连…请连接设备；仅恢复阅读上下文"),
+                    "hello" => tr("正在重连…等待 hello 身份"),
+                    "capabilities" => tr("正在重连…等待能力快照"),
+                    "observe" => tr("正在重新观察…旧画面不可操作"),
+                    "review" => tr("已恢复，请先核对；任务不会自动续跑"),
+                    _ => tr("新观察已核对；可操作性仍受控制权约束"),
                 }}</span>
                 <small>{move || d.recovery_timing_text()}</small>
                 <Show when=move || stage() == "review" && d.recovery_review.get() && d.control_available() && !d.input.with(|s|s.blocked)>

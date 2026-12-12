@@ -10,6 +10,7 @@
 //! and its summary when it exits. When the task ends some other way (stopped on the page or with
 //! `phone-use task stop`), the agent is stopped too.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,11 +53,98 @@ impl Backend {
         Self::ALL.into_iter().find(|b| b.id() == s)
     }
 
-    /// The CLI on `PATH`
+    /// Prefer `PATH`, then the same standard toolchain locations for either backend.
     pub fn find(self) -> Option<PathBuf> {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).map(|d| d.join(self.id())).find(|p| is_executable(p))
+        CliPaths::from_env().find(self.id())
     }
+}
+
+/// Agent discovery and child runtime lookup use the same ordered bin roots.
+struct CliPaths {
+    caller: Vec<PathBuf>,
+    fallback: Vec<PathBuf>,
+}
+
+impl CliPaths {
+    fn from_env() -> Self {
+        Self::new(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            &[PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")],
+        )
+    }
+
+    fn new(path: Option<&OsStr>, home: Option<&Path>, system: &[PathBuf]) -> Self {
+        // These commands can run in a different working directory from the caller.
+        let caller = path.into_iter().flat_map(std::env::split_paths).filter(|dir| dir.is_absolute()).collect();
+        let mut fallback = Vec::new();
+        if let Some(home) = home.filter(|dir| dir.is_absolute()) {
+            fallback.extend(
+                [
+                    ".local/bin",
+                    ".npm-global/bin",
+                    ".volta/bin",
+                    ".pnpm-global/bin",
+                    "Library/pnpm",
+                    ".local/share/pnpm",
+                ]
+                .map(|dir| home.join(dir)),
+            );
+            for (root, prefix, bin) in [
+                (".local/opt", "node", "bin"),
+                (".nvm/versions/node", "", "bin"),
+                (".fnm/node-versions", "", "installation/bin"),
+            ] {
+                let mut versions: Vec<_> = std::fs::read_dir(home.join(root))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(prefix) && e.path().is_dir())
+                    .map(|e| {
+                        let name = e.file_name();
+                        let (version, release) = node_version(&name.to_string_lossy());
+                        (version, release, name, e.path().join(bin))
+                    })
+                    .collect();
+                // Newest numeric version first, with stable ordering for suffixes and unknown names.
+                versions.sort_unstable_by(|a, b| b.cmp(a));
+                fallback.extend(versions.into_iter().map(|(_, _, _, bin)| bin));
+            }
+        }
+        fallback.extend(system.iter().filter(|dir| dir.is_absolute()).cloned());
+        Self { caller, fallback }
+    }
+
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        self.caller.iter().chain(&self.fallback).map(|d| d.join(name)).find(|p| is_executable(p))
+    }
+
+    fn child_path(&self, program: &Path) -> Result<OsString, std::env::JoinPathsError> {
+        let mut dirs = self.caller.clone();
+        if let Some(parent) = program.parent().filter(|dir| dir.is_absolute() && !dirs.iter().any(|d| d == dir)) {
+            dirs.insert(0, parent.to_path_buf());
+        }
+        // An npm shim can live in a different prefix than node. A newly prepended sibling
+        // directory wins first, then the caller's PATH, then the same fallback bins.
+        if !dirs.iter().any(|dir| is_executable(&dir.join("node")))
+            && let Some(runtime) = self.fallback.iter().find(|dir| is_executable(&dir.join("node")))
+        {
+            dirs.push(runtime.clone());
+        }
+        std::env::join_paths(dirs)
+    }
+}
+
+fn node_version(name: &str) -> (Vec<u64>, bool) {
+    let name = name.strip_prefix("node").unwrap_or(name).trim_start_matches('-');
+    let name = name.strip_prefix('v').unwrap_or(name);
+    let end = name.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(name.len());
+    let parts = name[..end].split('.').map(str::parse).collect::<Result<Vec<_>, _>>().unwrap_or_default();
+    (parts, end == name.len())
+}
+
+pub(crate) fn backend_child_path(program: &Path) -> Result<OsString, std::env::JoinPathsError> {
+    CliPaths::from_env().child_path(program)
 }
 
 fn is_executable(p: &Path) -> bool {
@@ -344,6 +432,7 @@ impl Agents {
         let token_file = TokenFile::new(&self.tokens, token)?;
         let mut cmd = tokio::process::Command::new(program);
         cmd.args(self.agent_args(backend, &token_file.0, prompt, apps));
+        cmd.env("PATH", backend_child_path(program)?);
         for k in HIDDEN_FROM_AGENT {
             cmd.env_remove(k);
         }
@@ -638,6 +727,118 @@ fn guidance(apps: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn install(dir: &Path, name: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let program = dir.join(name);
+        std::fs::write(&program, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        program
+    }
+
+    #[test]
+    fn backend_discovery_is_symmetric_and_path_always_wins() {
+        for backend in Backend::ALL {
+            for fallback in [
+                ".local/bin",
+                ".npm-global/bin",
+                ".volta/bin",
+                ".pnpm-global/bin",
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".local/opt/node-v22.23.4-darwin-arm64/bin",
+                ".nvm/versions/node/v22.23.4/bin",
+                ".fnm/node-versions/v22.23.4/installation/bin",
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let home = temp.path().join("home");
+                let expected = install(&home.join(fallback), backend.id());
+                let minimal = temp.path().join("empty");
+                for path in [None, Some(std::ffi::OsStr::new("")), Some(minimal.as_os_str())] {
+                    assert_eq!(CliPaths::new(path, Some(&home), &[]).find(backend.id()), Some(expected.clone()));
+                }
+                let preferred = install(&temp.path().join("path"), backend.id());
+                assert_eq!(
+                    CliPaths::new(preferred.parent().map(Path::as_os_str), Some(&home), &[]).find(backend.id()),
+                    Some(preferred)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backend_discovery_prefers_newer_toolchains_then_system_bins() {
+        for backend in Backend::ALL {
+            for (root, old, new, bin) in [
+                (".local/opt", "node-v22.9.0-darwin-arm64", "node-v22.10.0-darwin-arm64", "bin"),
+                (".nvm/versions/node", "v22.9.0", "v22.10.0", "bin"),
+                (".fnm/node-versions", "v22.9.0", "v22.10.0", "installation/bin"),
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let system = temp.path().join("system");
+                let system_program = install(&system, backend.id());
+                let home = temp.path().join("home");
+                assert_eq!(
+                    CliPaths::new(None, Some(&home), std::slice::from_ref(&system)).find(backend.id()),
+                    Some(system_program)
+                );
+                install(&home.join(root).join(old).join(bin), backend.id());
+                let expected = install(&home.join(root).join(new).join(bin), backend.id());
+                assert_eq!(CliPaths::new(None, Some(&home), &[system]).find(backend.id()), Some(expected));
+            }
+            let temp = tempfile::tempdir().unwrap();
+            let file = temp.path().join(backend.id());
+            std::fs::write(file, "not executable").unwrap();
+            assert_eq!(CliPaths::new(Some(temp.path().as_os_str()), None, &[]).find(backend.id()), None);
+        }
+    }
+
+    #[test]
+    fn child_path_preserves_entries_and_adds_the_program_directory_only_when_missing() {
+        let program = Path::new("/tools/node/bin/codex");
+        for (path, expected) in [
+            (None, "/tools/node/bin"),
+            (Some("/usr/bin:/bin"), "/tools/node/bin:/usr/bin:/bin"),
+            (Some("/usr/bin:/tools/node/bin:/bin"), "/usr/bin:/tools/node/bin:/bin"),
+        ] {
+            assert_eq!(CliPaths::new(path.map(OsStr::new), None, &[]).child_path(program).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn split_prefix_backends_use_sibling_caller_or_fallback_node_in_order() {
+        for backend in Backend::ALL {
+            let temp = tempfile::tempdir().unwrap();
+            let npm = temp.path().join(".npm-global/bin");
+            let program = install(&npm, backend.id());
+            let caller = temp.path().join("caller/bin");
+            let old = temp.path().join(".nvm/versions/node/v22.9.0/bin");
+            let new = temp.path().join(".nvm/versions/node/v22.10.0/bin");
+            let prerelease = temp.path().join(".nvm/versions/node/v22.10.0-rc.1/bin");
+            for dir in [&old, &new, &prerelease] {
+                install(dir, "node");
+            }
+            let path = std::env::join_paths([Path::new("."), Path::new("relative/bin"), &caller]).unwrap();
+            let paths = CliPaths::new(Some(&path), Some(temp.path()), &[PathBuf::from("relative/system")]);
+            assert_eq!(paths.find(backend.id()), Some(program.clone()));
+            let child_dirs = || std::env::split_paths(&paths.child_path(&program).unwrap()).collect::<Vec<_>>();
+            assert_eq!(child_dirs(), [npm.clone(), caller.clone(), new]);
+            install(&caller, "node");
+            assert_eq!(child_dirs(), [npm.clone(), caller.clone()]);
+            install(&npm, "node");
+            assert_eq!(child_dirs(), [npm, caller.clone()]);
+            let caller_program = install(&caller, backend.id());
+            assert_eq!(paths.find(backend.id()), Some(caller_program));
+        }
+    }
+
+    #[test]
+    fn cli_lookup_excludes_empty_and_relative_paths() {
+        let paths = CliPaths::new(Some(OsStr::new(":.:relative/bin")), Some(Path::new("relative/home")), &[]);
+        assert!(paths.caller.is_empty());
+        assert!(paths.fallback.is_empty());
+    }
 
     #[test]
     fn a_scope_from_the_page_is_checked_and_told_to_the_agent() {

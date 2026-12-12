@@ -86,9 +86,11 @@ You normally leave these alone. If you do change them, put them in the [settings
 | `ICTL_SOCKET` | root: `/run/phone-use/ctl.sock`<br>regular user: `$XDG_RUNTIME_DIR/phone-use/ctl.sock`, or in the data directory without that variable (macOS) | The daemon's control socket; same as the CLI's `--socket` |
 | `XDG_DATA_HOME` / `XDG_RUNTIME_DIR` | set by the system | Not this project's variables; they only change the two defaults above for a regular user |
 
-### Fork gateway and container settings
+### Native Docker settings
 
-`ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native phone-use executable used by the browser gateway. Native installations continue to use the system usbmuxd service.
+The native Docker image sets `ICTL_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `ICTL_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md).
+
+`ICTL_BIN` selected the native executable in the legacy gateway. The current gateway does not launch a local daemon, so the variable can be removed from older deployment configurations.
 
 Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; override its port with `ANDROID_ADB_SERVER_PORT`.
 

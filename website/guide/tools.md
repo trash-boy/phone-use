@@ -101,4 +101,4 @@ iOS 27 及以上默认原生控制，工具和返回格式保持一致，agent �
 
 agent 在 [AI 任务](./remote#给-agent-平台用-ai-任务)里时（控制台交给它的任务，或 `task run` 启动的），工具列表里多一个 `phone_confirm`：付款、删除、发消息、改账号或隐私设置之前，它用这个工具请你确认，等你在控制台上或用 `phone-use task approve`/`reject` 回答；拒绝时它停下，不做这一步。任务限定了 App 时，到了别的 App 也会停下来问你。任务进行中，别的客户端只能看，操作手机会被拒绝。
 
-完整参数见仓库里的 [docs/tools.md](https://github.com/Derrors/iphone-control/blob/main/docs/tools.md)（英文）。
+完整参数见仓库里的 [docs/tools.md](https://github.com/trash-boy/phone-use/blob/main/docs/tools.md)（英文）。

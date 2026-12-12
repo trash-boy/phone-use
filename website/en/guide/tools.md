@@ -101,4 +101,4 @@ For devices on WDA only. When WDA can't be reached, screenshots, taps, swipes an
 
 When the agent works in an [AI task](./remote#for-agent-platforms-ai-tasks) (one the control page gave it, or one `task run` started), its tool list has one more, `phone_confirm`: before paying, deleting, sending a message or changing account or privacy settings it asks you with it and waits for your answer, on the control page or with `phone-use task approve`/`reject`; when you reject, it stops and doesn't do the step. A task limited to some apps also stops and asks in any other app. While a task runs, other clients can look but not act on the phone.
 
-All parameters: [docs/tools.md](https://github.com/Derrors/iphone-control/blob/main/docs/tools.md) in the repository.
+All parameters: [docs/tools.md](https://github.com/trash-boy/phone-use/blob/main/docs/tools.md) in the repository.

@@ -26,11 +26,11 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
                 </span>
             </header>
             <dl class="info-list">
-                {row(tr("系统"), Signal::derive(move || d.platform.get().map_or("", Platform::label).into()), false)}
-                {row(tr("名称"), Signal::derive(move || d.info.with(|i| i.name.clone())), false)}
+                {row("系统", Signal::derive(move || d.platform.get().map_or("", Platform::label).into()), false)}
+                {row("名称", Signal::derive(move || d.info.with(|i| i.name.clone())), false)}
                 {row("序列号", Signal::derive(move || d.info.with(|i| i.serial.clone())), true)}
                 {row("会话", Signal::derive(move || d.info.with(|i| i.session_id.clone())), true)}
-                {row("链路", Signal::derive(move || d.info.with(|i| i.transport.clone())), false)}
+                {row("链路", Signal::derive(move || d.info.with(|i| tr(&i.transport).to_owned())), false)}
                 <Show when=move || d.occupied()>
                     {row("服务器", Signal::derive(move || c.origin()), true)}
                 </Show>
@@ -41,7 +41,7 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
                     <input
                         id="server-url"
                         type="url"
-                        placeholder="留空使用当前网站"
+                        placeholder=move || tr("留空使用当前网站")
                         autocomplete="off"
                         spellcheck="false"
                         prop:value=move || c.base.get()
@@ -60,13 +60,11 @@ pub(super) fn DevicePanel(c: Console) -> impl IntoView {
                 <super::local_setup::LocalSetup c />
                 <super::local_panels::LocalPanels c />
             </Show>
-            <Show when=move || !d.viewer_attached()>
-                <super::apple::ApplePanel c />
-            </Show>
+            <super::apple::ApplePanel c />
             <div class="button-row">
                 <Show when=move || d.occupied()>
                     <button class="button secondary" on:click=move |_| d.disconnect()>
-                        {move || if d.state.with(LinkState::connecting) { tr("取消连接") } else { "断开连接" }}
+                        {move || if d.state.with(LinkState::connecting) { tr("取消连接") } else { tr("断开连接") }}
                     </button>
                 </Show>
                 <button class="button ghost" on:click=move |_| c.logout()>{move || tr("退出登录")}</button>

@@ -17,7 +17,7 @@ const FEED: usize = 60;
 use crate::mount::{api_url, embedded as embedded_console};
 
 /// `fetch` with the controller token; JSON in and out. Errors carry the gateway's message.
-async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, UiText> {
     let headers = object();
     if !token.is_empty() {
         set(&headers, "Authorization", &format!("Bearer {token}").into());
@@ -27,9 +27,9 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         set(&headers, "Content-Type", &"application/json".into());
         set(&init, "body", &body.to_string().into());
     }
-    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(|e| message(&e))?)
+    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(UiText::from)?)
         .await
-        .map_err(|e| format!("网络错误：{}", message(&e)))?;
+        .map_err(|e| UiText::Format("网络错误：{}", vec![message(&e).into()]))?;
     let status = number(&response, "status") as u16;
     let value = match invoke(&response, "json", &[]).await {
         Ok(v) => value_from_js(v),
@@ -41,7 +41,10 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         clear_access_token();
         Err("访问令牌无效".into())
     } else {
-        Err(value["error"].as_str().map(str::to_owned).unwrap_or_else(|| format!("服务器返回 {status}")))
+        Err(value["error"]
+            .as_str()
+            .map(|s| UiText::Raw(s.to_owned()))
+            .unwrap_or_else(|| UiText::Format("服务器返回 {}", vec![status.to_string().into()])))
     }
 }
 
@@ -75,12 +78,12 @@ fn platform_label(p: &str) -> &'static str {
 
 fn task_label(state: &str) -> &'static str {
     match state {
-        "observing" => "观察屏幕",
-        "thinking" => "思考中",
+        "observing" => tr("观察屏幕"),
+        "thinking" => tr("思考中"),
         "executing" => tr("执行中"),
         "awaiting_confirmation" => tr("等待确认"),
-        "awaiting_reply" => "等待回复",
-        "recovering" => "恢复中",
+        "awaiting_reply" => tr("等待回复"),
+        "recovering" => tr("恢复中"),
         "completed" => tr("已完成"),
         "failed" => tr("失败"),
         "stopped" => tr("已停止"),
@@ -109,11 +112,11 @@ fn tool_name(tool: &Value) -> String {
 struct Fleet {
     token: RwSignal<String>,
     devices: RwSignal<Vec<Value>>,
-    error: RwSignal<String>,
+    error: RwSignal<UiText>,
     selected: RwSignal<HashSet<String>>,
     /// stable device key → (object URL, capture session, revision)
     frames: RwSignal<HashMap<String, (String, String, u64)>>,
-    notice: RwSignal<Option<(bool, String)>>,
+    notice: RwSignal<Option<(bool, UiText)>>,
     sending: RwSignal<bool>,
     updated_at: RwSignal<f64>,
     clock: RwSignal<f64>,
@@ -178,7 +181,7 @@ impl Fleet {
                     .collect();
                 self.updated_at.set(requested_at);
                 self.devices.set(devices);
-                self.error.set(String::new());
+                self.error.set(UiText::Empty);
                 for (key, id, revision) in stale {
                     let token = token.clone();
                     spawn_local(async move {
@@ -210,7 +213,7 @@ impl Fleet {
                 if self.token.get_untracked() != token {
                     return;
                 }
-                if e == "访问令牌无效" {
+                if e == UiText::Key("访问令牌无效") {
                     self.token.set(String::new());
                 }
                 self.error.set(e);
@@ -224,7 +227,7 @@ impl Fleet {
         if instruction.trim().is_empty()
             || sessions.is_empty()
             || self.sending.get_untracked()
-            || !self.error.with_untracked(String::is_empty)
+            || !self.error.with_untracked(UiText::is_empty)
         {
             return false;
         }
@@ -242,23 +245,36 @@ impl Fleet {
                 Ok(out) => {
                     let results = out["results"].as_array().cloned().unwrap_or_default();
                     let started = results.iter().filter(|r| r["ok"] == true).count();
-                    let failed: Vec<String> = results
+                    let failed: Vec<_> = results
                         .iter()
                         .filter(|r| r["ok"] != true)
                         .map(|r| {
-                            format!(
+                            UiText::Format(
                                 "{}：{}",
-                                self.device_name(r["session"].as_str().unwrap_or("")),
-                                r["error"].as_str().unwrap_or(tr("失败"))
+                                vec![
+                                    self.device_name(r["session"].as_str().unwrap_or("")).into(),
+                                    r["error"]
+                                        .as_str()
+                                        .map(|s| UiText::Raw(s.to_owned()))
+                                        .unwrap_or_else(|| "失败".into()),
+                                ],
                             )
                         })
                         .collect();
+                    let has_failures = !failed.is_empty();
                     let text = if failed.is_empty() {
-                        format!("已下达给 {started} 台设备")
+                        UiText::Format("已下达给 {} 台设备", vec![started.to_string().into()])
                     } else {
-                        format!("已下达给 {started} 台；{} 台未开始 —— {}", failed.len(), failed.join("；"))
+                        UiText::Format(
+                            "已下达给 {} 台；{} 台未开始 —— {}",
+                            vec![
+                                started.to_string().into(),
+                                failed.len().to_string().into(),
+                                UiText::Join("；", failed),
+                            ],
+                        )
                     };
-                    self.notice.set(Some((!failed.is_empty(), text)));
+                    self.notice.set(Some((has_failures, text)));
                 }
                 Err(e) => self.notice.set(Some((true, e))),
             }
@@ -272,7 +288,7 @@ impl Fleet {
         spawn_local(async move {
             let route = format!("/api/sessions/{session}/{path}");
             if let Err(e) = api(&self.token.get_untracked(), "POST", &route, Some(body)).await {
-                self.notice.set(Some((true, format!("{}：{e}", self.device_name(&session)))));
+                self.notice.set(Some((true, UiText::Format("{}：{}", vec![self.device_name(&session).into(), e]))));
             }
             self.refresh().await;
         });
@@ -295,7 +311,7 @@ pub fn FleetApp() -> impl IntoView {
     let f = Fleet {
         token: RwSignal::new(remembered),
         devices: RwSignal::new(Vec::new()),
-        error: RwSignal::new(String::new()),
+        error: RwSignal::new(UiText::Empty),
         selected: RwSignal::new(HashSet::new()),
         frames: RwSignal::new(HashMap::new()),
         notice: RwSignal::new(None),
@@ -315,7 +331,7 @@ pub fn FleetApp() -> impl IntoView {
             frames.clear();
         });
         f.notice.set(None);
-        f.error.set(String::new());
+        f.error.set(UiText::Empty);
         f.sending.set(false);
     });
     spawn_local(async move {
@@ -352,7 +368,7 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
             match api(&value, "GET", "/api/fleet", None).await {
                 Ok(_) => {
                     save_access_token(&value, remember.get_untracked());
-                    f.error.set(String::new());
+                    f.error.set(UiText::Empty);
                     f.token.set(value);
                     f.refresh().await;
                 }
@@ -374,12 +390,12 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
                 <input id="fleet-token" type="password" placeholder="CONTROL_ACCESS_TOKEN" autocomplete="current-password"
                     spellcheck="false" prop:value=move || token.get() on:input=move |e| token.set(event_target_value(&e)) />
                 <label class="check"><input type="checkbox" prop:checked=move || remember.get() on:change=move |e| remember.set(event_target_checked(&e)) />{move || tr("记住令牌")}</label>
-                <Show when=move || !f.error.get().is_empty()>
-                    <p class="inline-error" role="alert">{move || f.error.get()}</p>
+                <Show when=move || !f.error.with(UiText::is_empty)>
+                    <p class="inline-error" role="alert">{move || f.error.with(UiText::render)}</p>
                 </Show>
                 <button class="button primary block" type="submit"
                     disabled=move || checking.get() || token.get().trim().is_empty()>
-                    {move || if checking.get() { "正在验证…" } else { "进入" }}
+                    {move || if checking.get() { tr("正在验证…") } else { tr("进入") }}
                 </button>
                 <p class="hint">{move || tr("令牌默认只保存在本页内存中；勾选「记住令牌」后最多保留 30 天。")}</p>
             </form>
@@ -428,7 +444,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                 </div>
                 <span class="status-pill ok" role="status">
                     <span class="dot" aria-hidden="true" />
-                    <span class="status-text">{move || format!("{} 台在线 · {} 个任务进行中", count.get(), running.get())}</span>
+                    <span class="status-text">{move || trf("{} 台在线 · {} 个任务进行中", &[(count.get()).to_string(), (running.get()).to_string()])}</span>
                 </span>
                 <div class="topbar-actions"><preferences::Preferences />
                     <a class="button ghost" href=move || crate::mount::page_url(if embedded_console() { "/connect" } else { "/" })><Icon name="phone" /><span class="hide-narrow">{move || tr("设备工作台")}</span></a>
@@ -440,17 +456,17 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     </Show>
                 </div>
             </header>
-            <Show when=move || !f.error.get().is_empty()>
-                <div class="stale-banner" role="alert"><span>{move || f.error.get()}</span></div>
+            <Show when=move || !f.error.with(UiText::is_empty)>
+                <div class="stale-banner" role="alert"><span>{move || f.error.with(UiText::render)}</span></div>
             </Show>
-            <section class="fleet-command" aria-label="批量下达任务">
+            <section class="fleet-command" aria-label=move || tr("批量下达任务")>
                 <form on:submit=move |e| {
                     e.prevent_default();
                     send();
                 }>
                     <label class="sr-only" for="fleet-instruction">{move || tr("任务")}</label>
                     <textarea id="fleet-instruction" rows="2"
-                        placeholder="一句话描述任务，下达给选中的手机，例如：打开设置，查看系统版本"
+                        placeholder=move || tr("一句话描述任务，下达给选中的手机，例如：打开设置，查看系统版本")
                         prop:value=move || instruction.get()
                         on:input=move |e| instruction.set(event_target_value(&e))
                         on:keydown=move |e: web_sys::KeyboardEvent| {
@@ -468,9 +484,9 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                                     if on { s.extend(ready_ids.get_untracked()); } else { s.clear(); }
                                 });
                             } />
-                            {move || format!("全选可用设备（已选 {}）", f.selected.with(HashSet::len))}
+                            {move || trf("全选可用设备（已选 {}）", &[(f.selected.with(HashSet::len)).to_string()])}
                         </label>
-                        <label class="check" title="敏感操作（付款、删除、发送）不再逐个等待确认">
+                        <label class="check" title=move || tr("敏感操作（付款、删除、发送）不再逐个等待确认")>
                             <input type="checkbox" prop:checked=move || auto_confirm.get()
                                 on:change=move |e| auto_confirm.set(event_target_checked(&e)) />
                             {move || tr("自动确认敏感操作")}
@@ -481,16 +497,16 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             <Icon name="stop" />{move || tr("全部停止")}
                         </button>
                         <button type="submit" class="button primary"
-                            disabled=move || f.sending.get() || !f.error.with(String::is_empty) || instruction.get().trim().is_empty()
+                            disabled=move || f.sending.get() || !f.error.with(UiText::is_empty) || instruction.get().trim().is_empty()
                                 || f.selected.with(HashSet::is_empty)>
                             <Icon name="send" />
-                            {move || if f.sending.get() { "正在下达…".to_string() }
-                                else { format!("下达给 {} 台", f.selected.with(HashSet::len)) }}
+                            {move || if f.sending.get() { tr("正在下达…").to_string() }
+                                else { trf("下达给 {} 台", &[(f.selected.with(HashSet::len)).to_string()]) }}
                         </button>
                     </div>
                 </form>
                 {move || f.notice.get().map(|(error, text)| view! {
-                    <p class=if error { "inline-error" } else { "fleet-ok" } role="status">{text}</p>
+                    <p class=if error { "inline-error" } else { "fleet-ok" } role="status">{move || text.render()}</p>
                 })}
             </section>
             <main class="fleet-body" id="workspace">
@@ -520,7 +536,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
         })
     });
     let id = move || device.with(|d| string(d, "id"));
-    let ready = move || f.error.with(String::is_empty) && device.with(|d| d["ready"] == true);
+    let ready = move || f.error.with(UiText::is_empty) && device.with(|d| d["ready"] == true);
     let task = Memo::new(move |_| device.with(|d| d["task"].clone()));
     let steps = Memo::new(move |_| {
         device.with(|d| {
@@ -571,7 +587,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                 })>
                     <span class="frame-stale" role="status">{move || tr("过期 · 缓存画面")}</span>
                 </Show>
-                <img alt="手机画面" hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_,_)|url.clone())) />
+                <img alt=move || tr("手机画面") hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_,_)|url.clone())) />
                 <Show when=move || !f.frames.with(|m| m.contains_key(&key.get_value()))><div class="fleet-noframe"><Icon name="image" /><span>{move || tr("暂无画面")}</span></div></Show>
                 <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">{move || tr("请求人工接管")}</span></Show>
             </div>
@@ -593,13 +609,13 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                     </ol>
                     <p class="fleet-outcome">{move || task.with(|t|t["message"].as_str().or(t["error"].as_str()).or(t["question"].as_str()).unwrap_or("").to_owned())}</p>
                     <div class="fleet-confirm" role="status" aria-live="polite" hidden=move || !task.with(|t|t["confirmation"].is_object())>
-                        <p>{move || task.with(|t|format!("确认执行 {}？{}",tool_name(&t["confirmation"]["tool"]),string(&t["confirmation"],"reason")))}</p>
+                        <p>{move || task.with(|t|trf("确认执行 {}？{}", &[(tool_name(&t["confirmation"]["tool"])).to_string(), (string(&t["confirmation"],"reason")).to_string()]))}</p>
                         <div class="button-row"><button class="button primary small" disabled=move || !ready() on:click=move |_|confirm(true)>{move || tr("允许")}</button><button class="button secondary small" disabled=move || !ready() on:click=move |_|confirm(false)>{move || tr("拒绝")}</button></div>
                     </div>
                     <Show when=move || task.with(task_running)><button class="button danger small" on:click=move |_|f.task_action(id(),format!("tasks/{}/stop",task.with_untracked(|t|string(t,"id"))),value!({}))><Icon name="stop" />{move || tr("停止")}</button></Show>
                 </div>
                 <details class="fleet-mcp" hidden=move || events.with(Vec::is_empty)>
-                    <summary>{move ||format!("外部 MCP 调用 {} 条",events.with(Vec::len))}</summary>
+                    <summary>{move ||trf("外部 MCP 调用 {} 条", &[(events.with(Vec::len)).to_string()])}</summary>
                     <ul data-reading-key=move ||format!("{}/mcp",key.get_value()) data-reading-direction="newest">
                         <For each={move || events.get().into_iter().rev().map(|e|string(&e,"_key")).collect::<Vec<_>>()} key=|id|id.clone() children=move |event_id| {
                             let row_id=event_id.clone(); let event=Memo::new(move |_|events.with(|es|es.iter().find(|e|e["_key"]==row_id).cloned().unwrap_or(Value::Null)));

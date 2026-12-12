@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+- Complete the console’s English labels and live language switching; preserve owner-only Apple ID setup for browser USB and discover either local agent CLI under a service’s restricted PATH.
+
+- Phone Use is independently maintained in [trash-boy/phone-use](https://github.com/trash-boy/phone-use). Both Docker builds package unsigned WDA directly from the same checksum-pinned Appium release and ship the applicable notices.
+
 - **Migration:** `phone-use viewer` now serves the console (`/` → `/console/`); the old UI is removed. Release binaries and the native Docker image embed the complete console/WASM assets; `--console-dir` is only needed for development builds without embedded assets. Existing `/?token=` bookmarks, login, MCP, media and host APIs keep working. Standalone gateway behavior and local AI backend selection are unchanged.
 
 - Embed the gateway fleet console at `phone-use viewer`’s `/console/` on the same port and login. Attach the daemon’s selected device through the existing relay codec over in-memory channels; preserve the host APIs and standalone gateway/node. Add `--console-dir` / `PHONE_USE_CONSOLE_DIR` and asset build instructions; no Python/OCR startup requirement. Complete mounted workbench/WebUSB URL handling and cookie access to attached local sessions, with view/operate/owner grants and remote capability isolation.
@@ -636,7 +642,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Derrors/iphone-control/compare/v0.3.1...v0.3.2

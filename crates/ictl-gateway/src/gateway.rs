@@ -2038,6 +2038,7 @@ async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<Response> {
             let mut snapshot = s.snapshot().await;
             if local_access && let Some(who) = who {
                 snapshot["canOperate"] = json!(role_allows(who.role, Role::Operate));
+                snapshot["canAdmin"] = json!(role_allows(who.role, Role::Owner));
                 snapshot["canApprove"] = json!(who.role == Role::Owner);
             }
             Ok(reply(200, snapshot))

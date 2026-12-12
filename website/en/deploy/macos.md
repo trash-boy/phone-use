@@ -92,7 +92,7 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 ## Upgrade
 
-Read the upgrade notes in the [changelog](https://github.com/Derrors/iphone-control/blob/main/CHANGELOG.md) first.
+Read the upgrade notes in the [changelog](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.md) first.
 
 For a managed script installation, let AI tasks finish, then run `phone-use update`. A Viewer running as a background service is stopped for the upgrade and started again afterwards, and idle MCP clients can stay open (they hold the device only during a tool call); a `viewer`, `wda-bridge` or `task run` you started by hand in a terminal has to be closed first. On Homebrew the same command upgrades the executable on disk through the tap. A running `brew services` service is restarted afterwards. Reconnect your MCP client once (in Claude Code, run `/mcp`) to get the new version's tools.
 
@@ -129,4 +129,4 @@ If WDA was used, delete the WebDriverAgent app on the phone; its profile under *
 | Control page H.264 video | Requires `ffmpeg` (GPU encoding preferred) | Calls VideoToolbox directly, **no ffmpeg needed** (ffmpeg only needed for HEVC-to-H.264 transcoding) |
 | Local HTTP anti-self-control | Identifies caller process via `/proc` | Identifies caller process via `libproc` |
 
-Not yet verified on a Mac: whether Xcode's *Devices and Simulators* window competes for the connection, pairing a phone with the Mac for the first time, iPads, several devices, and a real Intel Mac (the Intel package was only tested under Rosetta). [Reports](https://github.com/Derrors/iphone-control/issues) are welcome.
+Not yet verified on a Mac: whether Xcode's *Devices and Simulators* window competes for the connection, pairing a phone with the Mac for the first time, iPads, several devices, and a real Intel Mac (the Intel package was only tested under Rosetta). [Reports](https://github.com/trash-boy/phone-use/issues) are welcome.

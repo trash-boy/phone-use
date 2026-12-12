@@ -1,31 +1,31 @@
 use super::*;
 pub(super) fn tool_label(name: &str) -> String {
     match name {
-        "phone_tap" => "点按屏幕",
+        "phone_tap" => tr("点按屏幕"),
         "phone_swipe" => tr("滑动屏幕"),
         "phone_long_press" => tr("长按"),
-        "phone_press_button" => "按下设备按键",
+        "phone_press_button" => tr("按下设备按键"),
         "phone_type_text" => tr("输入文字"),
-        "phone_tap_element" => "点按界面元素",
-        "phone_launch_app" => "打开应用",
+        "phone_tap_element" => tr("点按界面元素"),
+        "phone_launch_app" => tr("打开应用"),
         "phone_open_url" => tr("打开链接"),
-        "phone_terminate_app" => "关闭应用",
-        "phone_wait_for" => "等待界面",
+        "phone_terminate_app" => tr("关闭应用"),
+        "phone_wait_for" => tr("等待界面"),
         other => other,
     }
     .to_string()
 }
 pub(super) fn state_label(state: &str) -> String {
     match state {
-        "observing" => "正在查看屏幕",
-        "thinking" => "正在规划下一步",
-        "awaiting_confirmation" => "等待你的确认",
-        "awaiting_reply" => "等待你的回复",
-        "executing" => "正在操作",
-        "recovering" => "正在等待设备恢复",
-        "completed" => "任务已完成",
-        "failed" => "任务失败",
-        "stopped" => "任务已停止",
+        "observing" => tr("正在查看屏幕"),
+        "thinking" => tr("正在规划下一步"),
+        "awaiting_confirmation" => tr("等待你的确认"),
+        "awaiting_reply" => tr("等待你的回复"),
+        "executing" => tr("正在操作"),
+        "recovering" => tr("正在等待设备恢复"),
+        "completed" => tr("任务已完成"),
+        "failed" => tr("任务失败"),
+        "stopped" => tr("任务已停止"),
         other => other,
     }
     .to_string()
@@ -34,7 +34,9 @@ pub(super) fn state_label(state: &str) -> String {
 pub(super) fn timing_text(timings: &Value) -> String {
     [("观察", "observationMs"), ("模型", "modelMs"), ("操作", "actionMs")]
         .into_iter()
-        .filter_map(|(label, key)| timings[key].as_f64().map(|ms| format!("{label} {:.2} 秒", ms / 1000.0)))
+        .filter_map(|(label, key)| {
+            timings[key].as_f64().map(|ms| trf("{} {} 秒", &[tr(label).to_owned(), format!("{:.2}", ms / 1000.0)]))
+        })
         .collect::<Vec<_>>()
         .join(" · ")
 }
@@ -42,12 +44,12 @@ pub(super) fn step_label(state: &str) -> String {
     match state {
         "pending" => tr("等待"),
         "awaiting_confirmation" => tr("待确认"),
-        "executing" => "操作中",
-        "succeeded" => "已执行",
-        "missed" => "未命中",
+        "executing" => tr("操作中"),
+        "succeeded" => tr("已执行"),
+        "missed" => tr("未命中"),
         "failed" => tr("失败"),
-        "cancelled" => "已取消",
-        "uncertain" => "结果不确定",
+        "cancelled" => tr("已取消"),
+        "uncertain" => tr("结果不确定"),
         other => other,
     }
     .to_string()
@@ -57,11 +59,11 @@ pub(super) fn step_label(state: &str) -> String {
 pub(super) fn continue_instruction(task: &Value) -> String {
     let goal = string(task, "instruction");
     let reason = [string(task, "error"), string(task, "message")].into_iter().find(|s| !s.is_empty());
-    let mut text = format!("继续完成上一个任务：{goal}\n");
+    let mut text = trf("继续完成上一个任务：{}\n", &[goal]);
     if let Some(reason) = reason {
-        text.push_str(&format!("上次结束原因：{reason}\n"));
+        text.push_str(&trf("上次结束原因：{}\n", &[reason]));
     }
-    text.push_str("请先查看当前屏幕，从中断的地方接着做，不要重复已经完成的步骤。");
+    text.push_str(tr("请先查看当前屏幕，从中断的地方接着做，不要重复已经完成的步骤。"));
     text.chars().take(3900).collect()
 }
 

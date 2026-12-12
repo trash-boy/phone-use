@@ -2,7 +2,7 @@
 
 phone-use 本质上是一个手机遥控器：能访问它的人，就能在手机解锁时做机主能做的任何事。像对待手机本身一样对待运行它的主机。
 
-这一页是要点。存了什么、谁能访问、每项风险的细节见完整的 [SECURITY.md](https://github.com/Derrors/iphone-control/blob/main/SECURITY.md)。
+这一页是要点。存了什么、谁能访问、每项风险的细节见完整的 [SECURITY.md](https://github.com/trash-boy/phone-use/blob/main/SECURITY.md)。
 
 ## 存了什么
 

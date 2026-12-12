@@ -45,6 +45,9 @@ function capture(node, info) {
   }
   schedule();
 }
+function unreadLabel(count) {
+  return count ? (document.documentElement.lang === 'en' ? `${count} new` : `新增${count}条`) : '';
+}
 function update(node, info) {
   if (!node.clientHeight || !scope) return;
   const items=rows(node), ids=items.map(n=>n.dataset.itemKey);
@@ -68,7 +71,7 @@ function update(node, info) {
   if (!info.follow && info.ids.size && added) info.unread+=added;
   info.ids=new Set(ids);
   node.dataset.readingFollow=String(info.follow);
-  info.notice.textContent=info.unread ? `新增${info.unread}条` : '';
+  info.notice.textContent=unreadLabel(info.unread);
   info.notice.hidden=!info.unread;
   capture(node,info);
 }
@@ -111,6 +114,7 @@ export function startContinuity() {
     if (e.shiftKey && (document.activeElement===first || !dialog.contains(document.activeElement))) { e.preventDefault(); last.focus(); }
     else if (!e.shiftKey && document.activeElement===last) { e.preventDefault(); first.focus(); }
   });
+  new MutationObserver(() => { for (const info of lists.values()) info.notice.textContent=unreadLabel(info.unread); }).observe(document.documentElement,{attributes:true,attributeFilter:['lang']});
   addEventListener('pagehide',persist);
   scan();
 }

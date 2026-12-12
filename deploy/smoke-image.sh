@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a credential-free HTTP/authentication check against the final release image.
+# Check packaged assets and run a credential-free HTTP/authentication smoke test.
 set -euo pipefail
 image=${1:?Usage: smoke-image.sh IMAGE}
 container=phone-use-ci-smoke
@@ -19,6 +19,37 @@ docker run --detach --name "$container" \
   -e "CONTROL_ACCESS_TOKEN=${smoke_token}" \
   -e ALLOWED_ORIGINS=https://phone.invalid -e PUBLIC_BASE_URL=https://phone.invalid \
   "$image"
+docker exec -i "$container" python3 - <<'PYTHON'
+from pathlib import Path
+from zipfile import ZipFile
+
+with ZipFile("/usr/share/iphone-control/WDA-unsigned.ipa") as ipa:
+    runner = "Payload/WebDriverAgentRunner-Runner.app/"
+    assert ipa.getinfo(runner + "Info.plist").file_size > 0
+    assert ipa.getinfo(runner + "WebDriverAgentRunner-Runner").file_size > 0
+    assert ipa.testzip() is None
+
+for notice in (
+    "/usr/share/licenses/WebDriverAgent/LICENSE",
+    "/usr/share/licenses/plume_core/LICENSE",
+    "/usr/share/licenses/plume_store/LICENSE",
+    "/usr/share/licenses/omnisette/LICENSE",
+    "/usr/share/licenses/apple-codesign/LICENSE",
+    "/usr/share/licenses/idevice/LICENSE.txt",
+    "/usr/share/licenses/jktcp/LICENSE",
+    "/usr/share/doc/iphone-control/LICENSE",
+    "/usr/share/doc/iphone-control/THIRD_PARTY.md",
+    "/usr/share/doc/iphone-control/GATEWAY_LICENSES.html",
+    "/app/THIRD_PARTY.md",
+    "/app/dist/licenses/rust-wasm.html",
+    "/app/dist/licenses/scrcpy-LICENSE.txt",
+    "/app/dist/licenses/scrcpy-NOTICE.txt",
+    "/app/dist/licenses/tango-MIT.txt",
+):
+    assert Path(notice).stat().st_size > 0, notice
+
+assert not Path("/usr/share/doc/iphone-control/THIRD_PARTY_LICENSES.html").exists()
+PYTHON
 # Docker may accept the connection before the gateway starts listening, then reset it.
 # Keep retry output in a file so a partial response cannot corrupt the JSON check.
 curl --fail --silent --show-error --retry 30 --retry-delay 2 --retry-connrefused \

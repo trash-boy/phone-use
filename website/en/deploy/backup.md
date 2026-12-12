@@ -40,7 +40,7 @@ Install on the new host first (see [Getting Started](../guide/getting-started#in
 
 ## Moving from the Docker deployment
 
-There is no Docker image since 0.2.0. Your data is in `./data` next to the compose file (or wherever `DATA_DIR` pointed), owned by root. After installing the new version, and before running `phone-use` for the first time:
+To move from the native Docker deployment to a host installation, copy the daemon's data from `./data` next to the Compose file (or the directory set by `DATA_DIR`). The files belong to root. After installing on the host and before running `phone-use` for the first time:
 
 ```bash
 docker compose down                                  # in the directory of your old compose.yaml
@@ -53,4 +53,4 @@ If `~/.local/share/phone-use` already exists (for example because you already ra
 
 - Move the settings from `.env` to `~/.config/phone-use/env` (same `KEY=value` format) with mode 0600; see [Configuration](../guide/configuration#settings-file). Or just run `phone-use` and let the guide ask again.
 - The container's pairing records are in `./data/lockdown/`, which the system usbmuxd doesn't read. On the first run the phone asks "Trust This Computer?" once more, and the guide walks you through it.
-- `ICTL_MANAGE_USBMUXD` and `ICTL_USBMUXD_BIN` are gone. On Linux, install the system usbmuxd (`sudo apt install usbmuxd`; the .deb pulls it in). If you ran `sudo systemctl mask usbmuxd` for Docker, run `sudo systemctl unmask usbmuxd` first.
+- Omit `ICTL_MANAGE_USBMUXD` and `ICTL_USBMUXD_BIN` from the host settings. On Linux, install the system usbmuxd (`sudo apt install usbmuxd`; the .deb pulls it in). If you ran `sudo systemctl mask usbmuxd` for Docker, run `sudo systemctl unmask usbmuxd` first.

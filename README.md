@@ -4,6 +4,7 @@
   </a>
   <p><strong>Plug in an iPhone/iPad, Android, or HarmonyOS NEXT device and let Claude Code, Codex, Cursor, or any MCP client operate the real phone.</strong><br>
   Connect from Chrome/Edge over WebUSB or a local Rust daemon running quietly on macOS or Linux—no Xcode, jailbreak, or root required.</p>
+  <p>Phone Use is independently maintained in this repository.</p>
   <p align="center">
     <img src="https://img.shields.io/badge/devices-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="Devices: iPhone, Android, HarmonyOS">
     <img src="https://img.shields.io/badge/browser-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="Browser: Chrome / Edge (WebUSB)">

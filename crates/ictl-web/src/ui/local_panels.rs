@@ -55,8 +55,8 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
     let app_query = RwSignal::new(String::new());
     let element_query = RwSignal::new(String::new());
     let system = RwSignal::new(false);
-    let app_status = RwSignal::new("读取已安装的 App。".to_owned());
-    let element_status = RwSignal::new("读取当前界面的元素。".to_owned());
+    let app_status = RwSignal::new(UiText::Key("读取已安装的 App。"));
+    let element_status = RwSignal::new(UiText::Key("读取当前界面的元素。"));
     let revision = RwSignal::new(0u64);
     let url = RwSignal::new(String::new());
     let target = RwSignal::new(String::new());
@@ -78,7 +78,7 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
         let expected = untrack(|| key(d));
         let include_system = system.get_untracked();
         let version = revision.get_untracked();
-        app_status.set(tr("正在读取 App…").into());
+        app_status.set("正在读取 App…".into());
         spawn_local(async move {
             let result = async {
                 let user = d.panel_read("phone_list_apps", value!({"include_system":false})).await?;
@@ -87,7 +87,7 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
                 } else {
                     Value::Null
                 };
-                Ok::<_, String>(app_rows(&user, &extra))
+                Ok::<_, UiText>(app_rows(&user, &extra))
             }
             .await;
             if !active.load(Ordering::Relaxed)
@@ -99,7 +99,7 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
             }
             match result {
                 Ok(rows) => {
-                    app_status.set(format!("{} 个 App", rows.len()));
+                    app_status.set(UiText::count(rows.len() as u64, "1 个 App", "{} 个 App"));
                     apps.set(rows);
                 }
                 Err(e) => {
@@ -127,15 +127,12 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
             match result {
                 Ok(data) => {
                     let rows = element_rows(&data);
-                    element_status.set(format!(
-                        "{} 个元素{}",
-                        rows.len(),
-                        if data["truncated"] == true || data["incomplete"] == true {
-                            " · 列表不完整"
-                        } else {
-                            ""
-                        }
-                    ));
+                    let (one, many) = if data["truncated"] == true || data["incomplete"] == true {
+                        ("1 个元素 · 列表不完整", "{} 个元素 · 列表不完整")
+                    } else {
+                        ("1 个元素", "{} 个元素")
+                    };
+                    element_status.set(UiText::count(rows.len() as u64, one, many));
                     elements.set(rows);
                 }
                 Err(e) => {
@@ -155,7 +152,7 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
             <input id="local-app-query" type="search" prop:value=move || app_query.get() on:input=move |e| app_query.set(event_target_value(&e)) />
             <label><input type="checkbox" prop:checked=move || system.get() on:change=move |e| {system.set(event_target_checked(&e)); apps.set(vec![]); app_status.set("请重新读取 App。".into());} />{move || tr("包含系统 App")}</label>
             <button class="button secondary small" disabled=move || !d.ready() || d.busy.get() on:click=load_apps>{move || tr("读取 App")}</button>
-            <p class="hint" role="status">{move || app_status.get()}</p>
+            <p class="hint" role="status">{move || app_status.with(UiText::render)}</p>
             <ul class="step-list">{move || {
                 let q = app_query.get().to_lowercase();
                 let expected = key(d);
@@ -175,7 +172,7 @@ pub(super) fn LocalPanels(c: Console) -> impl IntoView {
             <label class="field-label" for="local-element-query">{move || tr("筛选元素")}</label>
             <input id="local-element-query" type="search" prop:value=move || element_query.get() on:input=move |e| { element_query.set(event_target_value(&e)); d.element_highlight.set(Value::Null); } />
             <button class="button secondary small" disabled=move || !d.ready() || d.busy.get() on:click=load_elements>{move || tr("读取元素")}</button>
-            <p class="hint" role="status">{move || element_status.get()}</p>
+            <p class="hint" role="status">{move || element_status.with(UiText::render)}</p>
             <ul class="step-list">{move || {
                 let q = element_query.get().to_lowercase();
                 let expected = key(d);
@@ -319,9 +316,9 @@ pub(super) fn UpdateBanner(c: Console) -> impl IntoView {
     });
     view! {
         <details class="notice" aria-label=move || tr("版本更新")>
-            <summary>{move || report.with(|r| if r["availability"] == "available" {format!("可更新到 {}",string(r,"available_version"))} else {tr("版本更新").into()})}</summary>
+            <summary>{move || report.with(|r| if r["availability"] == "available" {trf("可更新到 {}", &[(string(r,"available_version")).to_string()])} else {tr("版本更新").into()})}</summary>
             <div class="field">
-                <p>{move || report.with(|r| format!("Viewer {} · 已安装 {} · daemon {}",string(r,"running_version"),string(r,"installed_version"),string(r,"daemon_version")))}</p>
+                <p>{move || report.with(|r| trf("Viewer {} · 已安装 {} · daemon {}", &[(string(r,"running_version")).to_string(), (string(r,"installed_version")).to_string(), (string(r,"daemon_version")).to_string()]))}</p>
                 <p role="status">{move || if checking.get() || report.with(|r| r["checking"] == true) {tr("检查中…").into()} else {report.with(|r| [string(r,"availability"),string(r,"error_code"),string(r,"check_error"),string(r,"guidance")].into_iter().filter(|s|!s.is_empty()).collect::<Vec<_>>().join(" · "))}}</p>
                 <p class="hint">{move || error_text.get()}</p>
                 <p class="update-excerpt">{move || report.with(|r| crate::viewer_panels::update_excerpt(&string(r,"release_notes")))}</p>

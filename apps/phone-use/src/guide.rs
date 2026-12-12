@@ -548,7 +548,7 @@ async fn send_test(cfg: &ictl_daemon::config::NotifyConfig) {
     );
 }
 
-/// Registers the MCP server with the AI clients found on PATH
+/// Registers the MCP server with the installed AI clients.
 fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
     let exe = service::stable_exe()?;
     let socket = cli.socket.to_string_lossy().into_owned();
@@ -578,10 +578,16 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
         if !ask_yes(&ictl_l10n::trf!("  注册到 {name}？", "  Register with {name}?"), true)? {
             continue;
         }
-        let mut cmd = std::process::Command::new(&program);
+        let path = crate::agent::backend_child_path(&program)?;
+        let command = || {
+            let mut cmd = std::process::Command::new(&program);
+            cmd.env("PATH", &path);
+            cmd
+        };
+        let mut cmd = command();
         match backend {
             crate::agent::Backend::Claude => {
-                let _ = std::process::Command::new(&program)
+                let _ = command()
                     .args(["mcp", "remove", server_name, "-s", "user"])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
@@ -592,7 +598,7 @@ fn register_mcp(cli: &Cli, force: bool) -> anyhow::Result<()> {
                 }
             }
             crate::agent::Backend::Codex => {
-                let _ = std::process::Command::new(&program)
+                let _ = command()
                     .args(["mcp", "remove", server_name])
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())

@@ -9,7 +9,7 @@ Phone Use 让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机，三个�
 
 本页以下内容介绍本机路线。浏览器路线见 [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md)。
 
-Phone Use 源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
+Phone Use 由 [Phone Use 仓库](https://github.com/trash-boy/phone-use)独立维护，源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
 
 ## 本机路线：phone-use
 
@@ -54,7 +54,7 @@ phone-use 让 AI agent（例如 Claude）操作一台用数据线接在 Linux �
 | 已在真机验证 | iPhone 15 Pro Max，iOS 27.2.1，原生控制（Linux）<br>iPhone 15 Pro Max，iOS 27.0.1，WDA（Linux、macOS）<br>iPhone 12 mini，iOS 26.4.1（Linux）<br>iPad mini 5，iOS 26.6.1 / 26.7.3（Linux） |
 | 账号 | iOS 27 及以上（原生控制）不需要；iOS 26 及以下要一个免费 Apple ID，建议专门注册一个 |
 
-其他机型和 iOS 版本应该也能用，但还没测过，欢迎[反馈](https://github.com/Derrors/iphone-control/issues)。
+其他机型和 iOS 版本应该也能用，但还没测过，欢迎[反馈](https://github.com/trash-boy/phone-use/issues)。
 
 ::: tip 输出语言
 命令行、`doctor` 的输出和 MCP 工具返回的文字默认是简体中文，设 `PHONE_USE_LANG=en` 切换英文，见[配置](./configuration)。

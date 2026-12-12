@@ -132,6 +132,22 @@ impl BrowserClient {
             .await
         })
     }
+    /// The embedded viewer authenticates this legacy endpoint with its same-origin cookie.
+    pub(crate) async fn viewer_login_role(&self) -> Option<String> {
+        let options = obj(&[
+            ("method", "GET".into()),
+            ("cache", "no-store".into()),
+            ("redirect", "error".into()),
+            ("credentials", "same-origin".into()),
+        ]);
+        let response =
+            resolved(apply(&self.fetch_impl(), &global(), &["/api/info".into(), options]).ok()?).await.ok()?;
+        if !truth(&get(&response, "ok")) {
+            return None;
+        }
+        let info = invoke(&response, "json", &[]).await.ok()?;
+        get(&get(&info, "login"), "role").as_string()
+    }
     /// The gateway's Apple ID (signs WDA for iOS 26 and earlier) with the access token: `action` is
     /// `status` (GET `/api/apple`), `login` (`{email,password}`), `code` (`{code}`) or `logout`.
     pub fn apple(&self, api_base: Option<String>, token: String, action: String, data: JsValue) -> Promise {

@@ -60,7 +60,7 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 
 - **开发者镜像下载失败：** 要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」）。
 - **手机锁着：** 准备时手机要保持解锁。
-- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose)。临时可以在 `~/.config/phone-use/env` 里设 `ICTL_IOS_BACKEND=wda` 改回 WDA，再 `phone-use service restart`（要 Apple ID，见下一节）。
+- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/trash-boy/phone-use/issues/new/choose)。临时可以在 `~/.config/phone-use/env` 里设 `ICTL_IOS_BACKEND=wda` 改回 WDA，再 `phone-use service restart`（要 Apple ID，见下一节）。
 
 ## WDA 起不来
 
@@ -116,7 +116,7 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 
 0.2.2 及以前的版本会这样：画面来自 WDA 截图时（iOS 27 以下，或浏览器解不了 HEVC、改用 H.264/MJPEG），WDA 要把每一帧缩小、重新编码，CPU 超过 iOS 给一个进程的限额（一分钟平均 80%），被 iOS 杀掉。守护进程记「WDA 不可用」，约 10 秒后重新拉起，期间操作会失败。之后的版本画面改用原尺寸，WDA 直接转发手机用硬件编好的截图，不再超限。旧版本上不看的时候关掉控制台页面就能避开；iOS 27 及以上、浏览器能解 HEVC 时用手机自己的视频，本来就没有这个问题。
 
-新版本上还这样的话，在手机的 设置 → 隐私与安全性 → 分析与改进 → 分析数据 里找 `WebDriverAgentRunner-Runner.cpu_resource_fatal` 开头的报告（开着开发者工具时也可以用 `phone_crash_reports` 读），连同手机型号、iOS 版本、画面下方写的编码方式一起[提 issue](https://github.com/Derrors/iphone-control/issues)。
+新版本上还这样的话，在手机的 设置 → 隐私与安全性 → 分析与改进 → 分析数据 里找 `WebDriverAgentRunner-Runner.cpu_resource_fatal` 开头的报告（开着开发者工具时也可以用 `phone_crash_reports` 读），连同手机型号、iOS 版本、画面下方写的编码方式一起[提 issue](https://github.com/trash-boy/phone-use/issues)。
 
 ## 灵动岛一直显示「配对的电脑」、手机不自动锁屏
 
@@ -132,4 +132,4 @@ HID 后备路线使用时，iOS 27 及以上原生控制下的点击、滑动和
 
 ## 报告问题
 
-[提 issue](https://github.com/Derrors/iphone-control/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令、Homebrew、deb 或源码）和 `doctor` 的输出，先去掉 UDID、Apple ID、通知密钥等隐私信息。
+[提 issue](https://github.com/trash-boy/phone-use/issues/new/choose) 时请附上机型、iOS 版本、安装方式（一行命令、Homebrew、deb 或源码）和 `doctor` 的输出，先去掉 UDID、Apple ID、通知密钥等隐私信息。
