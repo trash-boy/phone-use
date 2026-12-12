@@ -924,6 +924,10 @@ test("the device tab signs in to the gateway's Apple ID with a verification code
   await page.locator("#apple-password").fill("pw-123");
   await login.click();
   await page.locator("#apple-code").waitFor();
+  await setConsoleLanguage(page, 'en');
+  await page.getByRole('button', {name:'Verify', exact:true}).waitFor();
+  await assertEnglishChrome(page, '.device-panel');
+  await setConsoleLanguage(page, 'zh');
   assert.deepEqual(posted[0], ["/api/apple/login", { email: "me@example.com", password: "pw-123" }]);
   await page.locator("#apple-code").fill("000000");
   await page.getByRole("button", { name: "验证", exact: true }).click();
@@ -1991,4 +1995,266 @@ test('F3c-3 update details, copy fallback and persistent appearance/language do 
   await page.locator('.console-preferences summary').click();
   await page.locator('#console-language').selectOption('zh');
   await page.getByRole('button',{name:'回车',exact:true}).waitFor();
+});
+
+
+async function setConsoleLanguage(page, lang) {
+  await page.locator('.console-preferences').evaluate(node => { node.open = true; });
+  await page.locator('#console-language').selectOption(lang);
+  const documentLang = lang === 'zh' ? 'zh-CN' : lang;
+  await page.waitForFunction(expected => document.documentElement.lang === expected, documentLang);
+}
+async function assertEnglishChrome(page, selector) {
+  const chrome = await page.locator(selector).evaluate(node => {
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll('#console-language option[value="zh"]').forEach(node => node.remove());
+    return copy.textContent + [...copy.querySelectorAll('*')].flatMap(node =>
+      ['aria-label', 'placeholder', 'title', 'alt'].map(attr => node.getAttribute(attr) || '')).join(' ');
+  });
+  assert.doesNotMatch(chrome, /[\u4e00-\u9fff]/u, 'tested console chrome is fully English');
+}
+
+test('follow-up: attached task/device labels and app/element statuses translate live', async t => {
+  const page = await attachedPanelPage(t);
+  await page.evaluate(() => fixture.localRecords.push({id:'translation-task',owner:'external-runner',title:'Inspect fixture',
+    udid:fixture.state.deviceId,state:'takeover',started:Date.now(),apps:['test.fixture']}));
+  const task = page.locator('[data-local-task="translation-task"]');
+  await task.getByText('执行步骤（0）', {exact:true}).waitFor();
+  await setConsoleLanguage(page, 'en');
+  await task.getByText('Execution steps (0)', {exact:true}).waitFor();
+  await task.getByText('Apps only: test.fixture', {exact:true}).waitFor();
+  assert.match(await task.textContent(), /external-runner · external task/);
+  await assertEnglishChrome(page, '.local-tasks');
+  await setConsoleLanguage(page, 'zh');
+  await task.getByText('执行步骤（0）', {exact:true}).waitFor();
+  await openTab(page, '设备');
+  await page.getByText('读取已安装的 App。', {exact:true}).waitFor();
+  await page.getByText('读取当前界面的元素。', {exact:true}).waitFor();
+  await setConsoleLanguage(page, 'en');
+  await page.getByText('Read installed apps.', {exact:true}).waitFor();
+  await page.getByText('Read elements on the current screen.', {exact:true}).waitFor();
+  const rows = page.locator('.device-panel > .info-list dt');
+  assert.deepEqual(await rows.allTextContents(), ['System','Name','Serial number','Session','Server']);
+  await page.getByRole('button', {name:'Disconnect',exact:true}).waitFor();
+  await assertEnglishChrome(page, '.device-panel');
+  assert.equal(await page.locator('#console-language option[value="zh"]').textContent(), '中文');
+
+  const apps = page.getByRole('region',{name:'Apps',exact:true});
+  const elements = page.getByRole('region',{name:'Elements',exact:true});
+  await page.evaluate(() => { fixture.holdNextCommand = true; });
+  await apps.getByRole('button',{name:'Read apps',exact:true}).click();
+  await apps.getByText('Reading apps…',{exact:true}).waitFor();
+  await setConsoleLanguage(page, 'zh');
+  await page.getByText('正在读取 App…',{exact:true}).waitFor();
+  await page.waitForFunction(() => fixture.heldCommand);
+  await page.evaluate(() => fixture.releaseCommand());
+  await page.getByText('1 个 App',{exact:true}).waitFor();
+  await setConsoleLanguage(page, 'en');
+  await apps.getByText('1 app',{exact:true}).waitFor();
+  await apps.getByRole('checkbox',{name:'Include system apps'}).check();
+  await apps.getByText('Read apps again.',{exact:true}).waitFor();
+  await page.evaluate(() => {fixture.holdNextCommand=true;fixture.heldCommand=null;
+    fixture.panelElements={elements:[{type:'Button',label:'Save',x:1,y:2,width:20,height:10}],incomplete:true};});
+  await elements.getByRole('button',{name:'Read elements',exact:true}).click();
+  await elements.getByText('Reading elements…',{exact:true}).waitFor();
+  await setConsoleLanguage(page, 'zh');
+  await page.getByText('正在读取元素…',{exact:true}).waitFor();
+  await page.waitForFunction(() => fixture.heldCommand);
+  await page.evaluate(() => fixture.releaseCommand());
+  await page.getByText('1 个元素 · 列表不完整',{exact:true}).waitFor();
+  await setConsoleLanguage(page, 'en');
+  await elements.getByText('1 element · incomplete list',{exact:true}).waitFor();
+  await assertEnglishChrome(page, '.device-panel');
+  await elements.getByRole('button',{name:'Tap',exact:true}).click();
+  await elements.getByText('The screen may have changed. Read elements again.',{exact:true}).waitFor();
+  await setConsoleLanguage(page, 'zh');
+  await page.getByText('界面可能已变化，请重新读取。',{exact:true}).waitFor();
+  assert.deepEqual(await rows.allTextContents(), ['系统','名称','序列号','会话','服务器']);
+  await page.getByRole('button',{name:'断开连接',exact:true}).waitFor();
+});
+
+test('follow-up: daemon attachments never request Apple admin, including on Device', async t => {
+  for (const role of ['operate','view','owner']) {
+    await t.test(role, async t => {
+      const page = await attachedPanelPage(t, role);
+      await openTab(page, '设备');
+      await page.locator('#local-device-select').waitFor();
+      assert.equal(await page.locator('.apple-panel').count(), 0);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => /\/api\/apple(?:$|\/)/.test(c.url || '')).length), 0);
+    });
+  }
+});
+
+const appleCalls = page => page.evaluate(() =>
+  fixture.calls.filter(c => /\/api\/apple(?:\/|$)/.test(c.url || '')));
+const settlePage = page => page.evaluate(() =>
+  new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+test('embedded WebUSB Apple setup uses the host cookie role and skips non-owners', async t => {
+  for (const role of ['owner', 'operate', 'view', 'unknown']) {
+    await t.test(role, async t => {
+      const page = await pageFor(t, true, {login:false});
+      await page.addInitScript(role => { window.fixtureRole = role === 'unknown' ? undefined : role; }, role);
+      await page.goto(base + '/console/connect');
+      await openTab(page, 'MCP');
+      if (role === 'unknown') await page.evaluate(() => { fixture.appleStatus = 403; });
+      assert.deepEqual(await appleCalls(page), []);
+      assert.equal(await page.evaluate(() => fixture.calls.some(c => c.url === '/api/info')), false);
+      await openTab(page, '设备');
+      await page.waitForFunction(() => fixture.calls.some(c => c.url === '/api/info'));
+      const roleProbe = await page.evaluate(() => fixture.calls.find(c => c.url === '/api/info'));
+      assert.equal(roleProbe.credentials, 'same-origin');
+      assert.equal(roleProbe.redirect, 'error');
+      assert.equal(roleProbe.headers?.Authorization, undefined);
+      if (role === 'owner') {
+        await page.locator('#apple-email').waitFor();
+        assert.deepEqual((await appleCalls(page)).map(c => [c.method, c.url]), [['GET', '/console/api/apple']]);
+        await page.evaluate(() => {
+          fixture.appleReply = (url, options) => {
+            if (url.endsWith('/login') && options.method === 'POST') {
+              fixture.applePending = true;
+              return Response.json({state:'needs_code'});
+            }
+            return Response.json({signedIn:false, pending:fixture.applePending ? 'code' : null});
+          };
+        });
+        await page.locator('#apple-email').fill('owner@example.com');
+        await page.locator('#apple-password').fill('fixture-password');
+        await page.getByRole('button', {name:'登录 Apple ID', exact:true}).click();
+        await page.locator('#apple-code').waitFor();
+        const posted = (await appleCalls(page)).filter(c => c.method === 'POST');
+        assert.deepEqual(posted.map(c => c.url), ['/console/api/apple/login']);
+        assert.equal(posted[0].credentials, 'same-origin');
+        assert.equal(posted[0].headers.Authorization, undefined);
+      } else {
+        if (role === 'unknown') await page.waitForFunction(() => fixture.calls.some(c => c.url === '/console/api/apple'));
+        await settlePage(page);
+        assert.equal(await page.locator('.apple-panel').count(), 0);
+        assert.equal((await appleCalls(page)).length, role === 'unknown' ? 1 : 0);
+      }
+    });
+  }
+});
+
+test('Apple setup skips known non-iOS devices', async t => {
+  const page = await pageFor(t);
+  await connect(page, 'android', false);
+  await openTab(page, '设备');
+  await settlePage(page);
+  assert.deepEqual(await appleCalls(page), []);
+  assert.equal(await page.locator('.apple-panel').count(), 0);
+});
+
+test('a delayed Apple 403 for server A cannot hide server B or show its old state during a switch', async t => {
+  const page = await pageFor(t);
+  await page.evaluate(() => {
+    fixture.releaseApple = {};
+    fixture.appleReply = url => new Promise(resolve => {
+      const server = new URL(url, location.origin).hostname;
+      fixture.releaseApple[server] = (status, body) => resolve(Response.json(body, {status}));
+    });
+  });
+  await openTab(page, '设备');
+  await page.locator('#server-url').fill('https://apple-a.example');
+  await page.waitForFunction(() => fixture.releaseApple['apple-a.example']);
+  await page.locator('#server-url').fill('https://apple-b.example');
+  await page.waitForFunction(() => fixture.releaseApple['apple-b.example']);
+  assert.equal(await page.locator('.apple-panel').count(), 0, 'waits for the current server');
+  await page.evaluate(() => fixture.releaseApple['apple-b.example'](200, {signedIn:true,email:'b@example.com'}));
+  await page.getByText('b@example.com', {exact:true}).waitFor();
+  await page.evaluate(() => fixture.releaseApple['apple-a.example'](403, {error:'Forbidden'}));
+  await settlePage(page);
+  assert.equal(await page.getByText('b@example.com', {exact:true}).isVisible(), true);
+
+  await page.locator('#server-url').fill('https://apple-c.example');
+  await page.waitForFunction(() => fixture.releaseApple['apple-c.example']);
+  assert.equal(await page.getByText('b@example.com', {exact:true}).count(), 0);
+  assert.equal(await page.locator('.apple-panel').count(), 0, 'no stored account displayed during authorization');
+  await page.evaluate(() => fixture.releaseApple['apple-c.example'](200, {signedIn:false}));
+  await page.locator('#apple-email').waitFor();
+  assert.equal((await appleCalls(page)).every(c => c.method === 'GET'), true);
+});
+
+test('a delayed Apple login cannot mutate a different token or replay the action', async t => {
+  const page = await pageFor(t);
+  await page.evaluate(() => {
+    fixture.appleReply = (_url, options) => options.method === 'GET'
+      ? Response.json({signedIn:false})
+      : new Promise(resolve => { fixture.finishAppleLogin = () => resolve(Response.json({state:'signed_in'})); });
+  });
+  await openTab(page, '设备');
+  await page.locator('#apple-email').fill('a@example.com');
+  await page.locator('#apple-password').fill('fixture-password');
+  await page.getByRole('button', {name:'登录 Apple ID', exact:true}).click();
+  await page.waitForFunction(() => fixture.finishAppleLogin);
+  await page.getByRole('button', {name:'退出登录', exact:true}).click();
+  await signIn(page, 'fixture-token-b');
+  await openTab(page, '设备');
+  await page.locator('#apple-email').waitFor();
+  assert.equal(await page.locator('#apple-email').inputValue(), '');
+  assert.equal(await page.locator('#apple-password').inputValue(), '');
+  const callsForB = await appleCalls(page);
+  assert.equal(callsForB.at(-1).headers.Authorization, 'Bearer fixture-token-b');
+  await page.evaluate(() => fixture.finishAppleLogin());
+  await settlePage(page);
+  assert.deepEqual(await appleCalls(page), callsForB, 'the old action neither replays nor refreshes the new panel');
+  assert.equal(callsForB.filter(c => c.method === 'POST').length, 1);
+  assert.equal(await page.getByText('Apple ID 已登录', {exact:true}).count(), 0);
+  assert.equal(await page.locator('#apple-email').isVisible(), true);
+});
+
+test('follow-up: Apple admin loads only on Device and hides for canAdmin false or HTTP 403', async t => {
+  for (const mode of ['canAdmin', '403']) {
+    await t.test(mode, async t => {
+      const page = await pageFor(t);
+      await page.evaluate(mode => {fixture.appleStatus=mode==='403'?403:200;
+        if(mode==='canAdmin') fixture.state.canAdmin=false;}, mode);
+      await connect(page);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/api/apple')).length), 0);
+      await openTab(page, 'MCP');
+      await page.locator('#mcp-heading').waitFor();
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/api/apple')).length), 0);
+      await openTab(page, '设备');
+      if (mode === '403') await page.waitForFunction(() => fixture.calls.some(c => c.url?.endsWith('/api/apple')));
+      await page.locator('.apple-panel').waitFor({state:'detached'});
+      assert.equal(await page.locator('#apple-email').count(), 0);
+      assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/api/apple')).length), mode==='403'?1:0);
+    });
+  }
+});
+
+
+test('follow-up: browser USB device rows, Apple chrome and transport labels translate live', async t => {
+  const page = await pageFor(t);
+  await page.evaluate(() => { fixture.transportLogs = true; });
+  await connect(page);
+  await openTab(page, '设备');
+  const rows = page.locator('.device-panel > .info-list dt');
+  assert.deepEqual(await rows.allTextContents(), ['系统','名称','序列号','会话','链路','服务器']);
+  await setConsoleLanguage(page, 'en');
+  assert.deepEqual(await rows.allTextContents(), ['System','Name','Serial number','Session','Transport','Server']);
+  await page.getByRole('button',{name:'Disconnect',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Sign in to Apple ID',exact:true}).waitFor();
+  await assertEnglishChrome(page, '.device-panel');
+  await setConsoleLanguage(page, 'zh');
+  await page.getByRole('button',{name:'断开连接',exact:true}).waitFor();
+  assert.deepEqual(await rows.allTextContents(), ['系统','名称','序列号','会话','链路','服务器']);
+});
+
+test('starter suggestions translate their labels and insert the displayed language live', async t => {
+  const page = await pageFor(t);
+  await connect(page, 'ios', false);
+  const suggestions = page.locator('.suggestions button');
+  const composer = page.locator('#task-instruction');
+  const zh = ['打开设置，查看系统版本', '打开时钟，查看已有闹钟', '回到主屏幕'];
+  const en = ['Open Settings and check the system version', 'Open Clock and check existing alarms', 'Back to the Home Screen'];
+  assert.deepEqual(await suggestions.allTextContents(), zh);
+  for (const [lang, labels] of [['en', en], ['zh', zh]]) {
+    await setConsoleLanguage(page, lang);
+    await page.locator('.console-preferences').evaluate(node => { node.open = false; });
+    for (const label of labels) {
+      await page.getByRole('button', {name:label, exact:true}).click();
+      assert.equal(await composer.inputValue(), label);
+    }
+  }
 });

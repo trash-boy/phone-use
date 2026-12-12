@@ -102,7 +102,7 @@ pub enum LinkState {
     Ready,
     /// The gateway session exists but the device is not reachable.
     Offline,
-    Error(String),
+    Error(UiText),
 }
 impl LinkState {
     pub fn label(&self) -> String {
@@ -111,10 +111,10 @@ impl LinkState {
             LinkState::Releasing => tr("等待 USB 释放").into(),
             LinkState::Selecting => tr("等待 USB 授权").into(),
             LinkState::Pairing => tr("正在配对与准备").into(),
-            LinkState::Setup(label) => (*label).into(),
+            LinkState::Setup(label) => tr(label).into(),
             LinkState::Ready => tr("可以控制").into(),
             LinkState::Offline => tr("设备离线").into(),
-            LinkState::Error(reason) => reason.clone(),
+            LinkState::Error(reason) => reason.render(),
         }
     }
     /// CSS tone for status pills.
@@ -164,7 +164,7 @@ impl Button {
     pub fn label(self) -> &'static str {
         match self {
             Button::Home => tr("主屏幕"),
-            Button::Back => "返回",
+            Button::Back => tr("返回"),
             Button::Lock => tr("锁屏"),
             Button::VolumeDown => tr("音量减"),
             Button::VolumeUp => tr("音量加"),
@@ -242,15 +242,15 @@ pub struct DeviceSession {
     geometry_revision: StoredValue<u64, LocalStorage>,
     still: RwSignal<Option<Still>>,
     stream: RwSignal<String>,
-    /// The page-local live screen's rate, as `"3.2 帧/秒"` (HarmonyOS reports it; empty otherwise)
-    pub live_rate: RwSignal<String>,
+    /// The page-local live screen rate and whether it uses screenshots (HarmonyOS), if reported.
+    pub live_rate: RwSignal<Option<(f64, bool)>>,
     pending_platform: RwSignal<Option<Platform>>,
     /// Discards image loads that finish after a newer screen or a session change.
     frame_generation: StoredValue<u64, LocalStorage>,
     /// Session whose gateway has no `screen.jpg` route; skip straight to base64.
     screen_jpg_unsupported: StoredValue<String, LocalStorage>,
     /// Operation errors go here (the console shows them as toasts).
-    report: StoredValue<Rc<dyn Fn(String)>, LocalStorage>,
+    report: StoredValue<Rc<dyn Fn(UiText)>, LocalStorage>,
 }
 
 /// Release an object URL created for a screenshot; data URLs need no cleanup.
@@ -265,7 +265,7 @@ impl DeviceSession {
         client: BrowserClient,
         actions: JsValue,
         busy: RwSignal<bool>,
-        report: Rc<dyn Fn(String)>,
+        report: Rc<dyn Fn(UiText)>,
     ) -> Self {
         let view = RwSignal::new(value_from_js(client.snapshot()));
         let session = Memo::new(move |_| view.with(|v| v["session"].clone()));
@@ -280,8 +280,8 @@ impl DeviceSession {
                 let s = &v["session"];
                 if !v["error"].is_null() {
                     return LinkState::Error(match &v["error"] {
-                        Value::String(e) => e.clone(),
-                        other => string(other, "message"),
+                        Value::String(e) => UiText::Raw(e.clone()),
+                        other => UiText::Raw(string(other, "message")),
                     });
                 }
                 match v["phase"].as_str().unwrap_or_default() {
@@ -299,8 +299,8 @@ impl DeviceSession {
                         LinkState::Error(
                             s["health"]["capabilities"]["entries"]["wda"]["reason"]
                                 .as_str()
-                                .unwrap_or("WDA 恢复失败，需要人工重试")
-                                .into(),
+                                .map(|s| UiText::Raw(s.to_owned()))
+                                .unwrap_or_else(|| "WDA 恢复失败，需要人工重试".into()),
                         )
                     }
                     _ if s["health"]["capabilities"]["entries"]["wda"]["constraints"]["phase"] == "recovering" => {
@@ -310,8 +310,8 @@ impl DeviceSession {
                         LinkState::Error(
                             s["health"]["capabilities"]["entries"]["wda"]["reason"]
                                 .as_str()
-                                .unwrap_or("WDA 等待人工处理")
-                                .into(),
+                                .map(|s| UiText::Raw(s.to_owned()))
+                                .unwrap_or_else(|| "WDA 等待人工处理".into()),
                         )
                     }
                     _ if s["ready"] != true => LinkState::Setup("原生服务启动中"),
@@ -337,7 +337,7 @@ impl DeviceSession {
         });
         let still = RwSignal::new(None::<Still>);
         let stream = RwSignal::new(String::new());
-        let live_rate = RwSignal::new(String::new());
+        let live_rate = RwSignal::new(None);
         let frame = Memo::new(move |_| {
             let url = stream.get();
             if !url.is_empty() { Frame::Stream(url) } else { still.get().map_or(Frame::Empty, Frame::Still) }
@@ -452,7 +452,7 @@ impl DeviceSession {
     pub(super) fn actions(self) -> JsValue {
         self.actions.get_value()
     }
-    fn report(self, message: String) {
+    fn report(self, message: UiText) {
         if !message.is_empty() {
             (self.report.get_value())(message);
         }
@@ -514,22 +514,24 @@ impl DeviceSession {
             let t = &v["recoveryTimings"];
             let start = t["reconnect"].as_f64();
             let point = |at: Option<f64>| {
-                start.zip(at).map(|(s, a)| format!("{:.0}ms", (a - s).max(0.0))).unwrap_or_else(|| "待完成".into())
+                start.zip(at).map(|(s, a)| format!("{:.0}ms", (a - s).max(0.0))).unwrap_or_else(|| tr("待完成").into())
             };
             let human = self
                 .recovery_observed
                 .get()
                 .zip(self.recovery_actionable.get())
                 .map(|(a, b)| format!("{:.0}ms", (b - a).max(0.0)))
-                .unwrap_or_else(|| "待核对（无时限）".into());
-            format!(
+                .unwrap_or_else(|| tr("待核对（无时限）").into());
+            trf(
                 "重连 {} → hello {} → 能力 {} → 新观察 {} → 可操作 {}；核对/授权等待 {}（不计技术预算）",
-                point(start),
-                point(t["hello"].as_f64()),
-                point(t["capabilities"].as_f64()),
-                point(self.recovery_observed.get()),
-                point(self.recovery_actionable.get()),
-                human
+                &[
+                    (point(start)).to_string(),
+                    (point(t["hello"].as_f64())).to_string(),
+                    (point(t["capabilities"].as_f64())).to_string(),
+                    (point(self.recovery_observed.get())).to_string(),
+                    (point(self.recovery_actionable.get())).to_string(),
+                    (human).to_string(),
+                ],
             )
         })
     }
@@ -724,17 +726,17 @@ impl DeviceSession {
                 .unwrap_or_else(|error| Promise::reject(&error))
         }));
     }
-    pub async fn press(self, button: Button) -> Result<(), String> {
+    pub async fn press(self, button: Button) -> Result<(), UiText> {
         self.command("phone_press_button", value!({"button": button.id()})).await
     }
-    pub async fn type_text(self, text: String) -> Result<(), String> {
+    pub async fn type_text(self, text: String) -> Result<(), UiText> {
         self.type_text_submit(text, false).await
     }
-    pub async fn type_text_submit(self, text: String, submit: bool) -> Result<(), String> {
+    pub async fn type_text_submit(self, text: String, submit: bool) -> Result<(), UiText> {
         self.command("phone_type_text", value!({"text": text, "submit": submit})).await
     }
     /// Capture a fresh screen into `frame`.
-    pub async fn screenshot(self) -> Result<(), String> {
+    pub async fn screenshot(self) -> Result<(), UiText> {
         let session_id = self.session_id();
         if session_id.is_empty() {
             return Err("请先连接设备".into());
@@ -749,7 +751,7 @@ impl DeviceSession {
             let pending = client.screen(self.lean_screen(&session_id));
             future_to_promise(async move {
                 let result = resolved(pending.into()).await;
-                *slot.borrow_mut() = Some(result.as_ref().map(|_| ()).map_err(message));
+                *slot.borrow_mut() = Some(result.as_ref().map(|_| ()).map_err(|e| UiText::from(e.clone())));
                 self.accept_screen(&session_id, result?);
                 Ok(JsValue::UNDEFINED)
             })
@@ -759,11 +761,11 @@ impl DeviceSession {
     }
 
     /// One manual device operation, then a fresh screen.
-    async fn command(self, tool: &'static str, args: Value) -> Result<(), String> {
+    async fn command(self, tool: &'static str, args: Value) -> Result<(), UiText> {
         self.command_reply(tool, args).await.map(|_| ())
     }
 
-    pub(super) async fn command_reply(self, tool: &'static str, args: Value) -> Result<Value, String> {
+    pub(super) async fn command_reply(self, tool: &'static str, args: Value) -> Result<Value, UiText> {
         if self.input.with_untracked(|s| s.blocked) {
             self.input.update(|s| s.notice = "操作结果未知，先核对并刷新画面后再输入".into());
             return Err("Unknown · 先核对".into());
@@ -819,7 +821,7 @@ impl DeviceSession {
                     Ok(value_from_js(result))
                 }
                 .await;
-                *slot.borrow_mut() = Some(result.as_ref().cloned().map_err(message));
+                *slot.borrow_mut() = Some(result.as_ref().cloned().map_err(|e| UiText::from(e.clone())));
                 result.map(|_| JsValue::UNDEFINED)
             })
         })
@@ -829,7 +831,7 @@ impl DeviceSession {
 
     /// Panel reads use ordinary commands for operators. View visitors use the host's
     /// existing read endpoints, which preserve keep_locked without widening command grants.
-    pub(super) async fn panel_read(self, tool: &'static str, args: Value) -> Result<Value, String> {
+    pub(super) async fn panel_read(self, tool: &'static str, args: Value) -> Result<Value, UiText> {
         let session_id = self.session_id();
         let device_id = self.info.with_untracked(|i| i.device_id.clone());
         if !self.viewer_attached() || !self.ready() || self.busy.get_untracked() {
@@ -851,13 +853,13 @@ impl DeviceSession {
             let pending =
                 if view_only { client.viewer_panel(route, false) } else { client.command(tool.into(), json(args)) };
             future_to_promise(async move {
-                let result = resolved(pending.into()).await.map(value_from_js).map_err(|e| message(&e));
+                let result = resolved(pending.into()).await.map(value_from_js).map_err(UiText::from);
                 let result = result.and_then(|v| {
                     if !self.is_current(&session_id) || self.info.with_untracked(|i| i.device_id != device_id) {
                         return Err("设备已切换，请重新读取".into());
                     }
                     if v["kind"] == "error" {
-                        return Err(string(&v, "message"));
+                        return Err(string(&v, "message").into());
                     }
                     let data = if view_only { v } else { v["data"].clone() };
                     let field = if tool == "phone_list_apps" { "apps" } else { "elements" };
@@ -876,7 +878,7 @@ impl DeviceSession {
 
     /// Start the live screen: the phone's own video, decoded in this page (see [`LOCAL_LIVE`]); nothing is
     /// streamed through the gateway.
-    pub async fn start_live(self) -> Result<(), String> {
+    pub async fn start_live(self) -> Result<(), UiText> {
         if self.viewer_attached() {
             self.invalidate_frame();
             self.stream.set(VIEWER_LIVE.into());
@@ -901,7 +903,7 @@ impl DeviceSession {
         let was_live = self.stream_is_local();
         self.invalidate_frame();
         self.stream.set(String::new());
-        self.live_rate.set(String::new());
+        self.live_rate.set(None);
         // the shown screenshot is from before the live view (commands skip theirs meanwhile): take a fresh one
         if was_live && untrack(|| self.can_control()) {
             spawn_local(async move {
@@ -1162,7 +1164,7 @@ impl DeviceSession {
                     (
                         "onError",
                         callback(move |e| {
-                            self.report(e.as_string().unwrap_or_default());
+                            self.report(e.as_string().unwrap_or_default().into());
                             JsValue::UNDEFINED
                         }),
                     ),

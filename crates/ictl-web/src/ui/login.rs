@@ -6,14 +6,14 @@ pub(super) fn Login(c: Console) -> impl IntoView {
     let token = RwSignal::new(String::new());
     let remember = RwSignal::new(false);
     let checking = RwSignal::new(false);
-    let failure = RwSignal::new(String::new());
+    let failure = RwSignal::new(UiText::Empty);
     let submit = move || {
         let value = token.get_untracked().trim().to_string();
         if value.is_empty() || checking.get_untracked() {
             return;
         }
         checking.set(true);
-        failure.set(String::new());
+        failure.set(UiText::Empty);
         spawn_local(async move {
             match c.check_token(&value).await {
                 Ok(()) => {
@@ -42,7 +42,7 @@ pub(super) fn Login(c: Console) -> impl IntoView {
                 <input
                     id="access-token"
                     type="password"
-                    placeholder="由服务器管理员提供"
+                    placeholder=move || tr("由服务器管理员提供")
                     autocomplete="current-password"
                     spellcheck="false"
                     prop:value=move || token.get()
@@ -62,22 +62,22 @@ pub(super) fn Login(c: Console) -> impl IntoView {
                     <input
                         id="server-url"
                         type="url"
-                        placeholder="留空使用当前网站"
+                        placeholder=move || tr("留空使用当前网站")
                         autocomplete="off"
                         spellcheck="false"
                         prop:value=move || c.base.get()
                         on:input=move |e| c.base.set(event_target_value(&e))
                     />
                 </details>
-                <Show when=move || !failure.get().is_empty()>
-                    <p class="inline-error" role="alert">{move || failure.get()}</p>
+                <Show when=move || !failure.with(UiText::is_empty)>
+                    <p class="inline-error" role="alert">{move || failure.with(UiText::render)}</p>
                 </Show>
                 <button
                     class="button primary block"
                     type="submit"
                     disabled=move || checking.get() || token.get().trim().is_empty()
                 >
-                    {move || if checking.get() { "正在验证…" } else { "进入" }}
+                    {move || if checking.get() { tr("正在验证…") } else { tr("进入") }}
                 </button>
                 <p class="hint">{move || tr("令牌只保存在本页内存中；勾选「记住」后才会存入此浏览器。")}</p>
             </form>

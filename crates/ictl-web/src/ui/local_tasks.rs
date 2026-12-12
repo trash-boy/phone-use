@@ -30,7 +30,7 @@ struct Tasks {
     apps: RwSignal<Vec<Value>>,
     app_query: RwSignal<String>,
     pending: RwSignal<bool>,
-    error: RwSignal<String>,
+    error: RwSignal<UiText>,
     daemon: RwSignal<Value>,
     delete: RwSignal<String>,
     clear: RwSignal<bool>,
@@ -64,11 +64,11 @@ impl Tasks {
             .local_task_guard
             .set(self.history.with(|h| h.records.iter().any(|t| active(t) && t["state"] != "takeover")));
     }
-    async fn request(self, route: &str, body: Option<Value>) -> Result<Value, String> {
+    async fn request(self, route: &str, body: Option<Value>) -> Result<Value, UiText> {
         resolved(self.c.device.client().viewer_task(route, body.map(json)).into())
             .await
             .map(value_from_js)
-            .map_err(|e| message(&e))
+            .map_err(UiText::from)
     }
     fn act(self, route: String, body: Value) {
         if !untrack(|| self.allowed()) || self.pending.get_untracked() {
@@ -86,7 +86,7 @@ impl Tasks {
                 if let Err(e) = result {
                     self.error.set(e);
                 } else {
-                    self.error.set(String::new());
+                    self.error.set(UiText::Empty);
                 }
             }
         });
@@ -111,12 +111,12 @@ impl Tasks {
                 }
                 self.daemon.set(snapshot.clone());
                 if snapshot["control"]["phase"] != "NeedsReconciliation" {
-                    return Err("控制状态已变化，请重新核对。".to_owned());
+                    return Err("控制状态已变化，请重新核对。".into());
                 }
                 let generation = snapshot["control"]["generation"]
                     .as_u64()
                     .filter(|g| *g <= 9_007_199_254_740_991)
-                    .ok_or_else(|| "缺少有效的控制 generation，请刷新状态。".to_owned())?;
+                    .ok_or(UiText::Key("缺少有效的控制 generation，请刷新状态。"))?;
                 self.request("reconcile", Some(value!({"generation":generation}))).await
             }
             .await;
@@ -152,7 +152,7 @@ impl Tasks {
             match result {
                 Ok(_) => {
                     self.prompt.set(String::new());
-                    self.error.set(String::new());
+                    self.error.set(UiText::Empty);
                 }
                 Err(e) => self.error.set(e),
             }
@@ -192,7 +192,7 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
         apps: RwSignal::new(vec![]),
         app_query: RwSignal::new(String::new()),
         pending: RwSignal::new(false),
-        error: RwSignal::new(String::new()),
+        error: RwSignal::new(UiText::Empty),
         daemon: RwSignal::new(Value::Null),
         delete: RwSignal::new(String::new()),
         clear: RwSignal::new(false),
@@ -324,7 +324,7 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
                 Ok(v) if tasks.current(&session_id) => {
                     tasks.apps.set(value_from_js(v)["apps"].as_array().cloned().unwrap_or_default())
                 }
-                Err(e) if tasks.current(&session_id) => tasks.error.set(message(&e)),
+                Err(e) if tasks.current(&session_id) => tasks.error.set(e.into()),
                 _ => {}
             }
         });
@@ -333,7 +333,7 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
         <section class="chat-panel local-tasks" aria-label=move || tr("本机 Agent 任务")>
             <header class="panel-header"><h2>{move || tr("本机 Agent 任务")}</h2><span class="ai-notice">{move || tr("本机后端 · 守护进程任务")}</span></header>
             <Show when=move || !tasks.allowed()><p class="ai-notice">{move || tr("只读登录：可以查看任务和进度。")}</p></Show>
-            <Show when=move || !tasks.error.get().is_empty()><p role="alert" class="ai-notice">{move || tasks.error.get()}</p></Show>
+            <Show when=move || !tasks.error.with(UiText::is_empty)><p role="alert" class="ai-notice">{move || tasks.error.with(UiText::render)}</p></Show>
             <Show when=move || tasks.daemon.with(|v| v["control"]["phase"] == "NeedsReconciliation")>
                 <div class="notice"><p>{move || tr("控制状态需要人工核对，请确认设备后恢复控制。")}</p><button class="button secondary" disabled=disabled on:click=move |_| tasks.reconcile()>{move || tr("核对并恢复本机控制")}</button></div>
             </Show>
@@ -354,10 +354,10 @@ pub(super) fn LocalTasks(c: Console) -> impl IntoView {
                 <select id="local-task-backend" disabled=move || disabled() || tasks.busy() on:change=move |e| tasks.backend.set(event_target_value(&e))>
                     <For each=move || tasks.backends.get() key=|b| string(b,"id") children=move |b| {
                         let id=string(&b,"id"); let available=b["available"] == true;
-                        view!{ <option value=id.clone() selected=move || tasks.backend.get()==id disabled=!available>{format!("{}{}",string(&b,"name"),if available {""} else {tr("（未安装）")})}</option> }
+                        view!{ <option value=id.clone() selected=move || tasks.backend.get()==id disabled=!available>{move || format!("{}{}",string(&b,"name"),if available {""} else {tr("（未安装）")})}</option> }
                     } />
                 </select>
-                <details class="operation-card"><summary>{move || tr("允许操作的 App：")}{move || if tasks.scope.with(Vec::is_empty) { tr("所有 App").into() } else { tasks.scope.get().join("、") }}</summary>
+                <details class="operation-card"><summary>{move || tr("允许操作的 App：")}{move || if tasks.scope.with(Vec::is_empty) { tr("所有 App").into() } else { tasks.scope.get().join(tr("、")) }}</summary>
                     <button type="button" class="button secondary small" disabled=move || disabled() || tasks.busy() on:click=load_apps>{move || tr("读取范围 App")}</button>
                     <input id="local-scope-query" aria-label=move || tr("搜索范围 App") placeholder=move || tr("名称或 bundle ID") on:keydown=move |e| { if e.key() == "Enter" { e.prevent_default(); } } prop:value=move || tasks.app_query.get() on:input=move |e| tasks.app_query.set(event_target_value(&e)) />
                     <button type="button" class="button ghost small" disabled=move || disabled() || tasks.busy() on:click=move |_| tasks.scope.set(vec![])>{move || tr("不限 App")}</button>
@@ -426,11 +426,14 @@ fn LocalTask(tasks: Tasks, id: String) -> impl IntoView {
             <h3>{move || task.with(|t| string(t,"title"))}</h3>
             <p class="ai-notice">{move || task.with(|t| {
                 let owner=string(t,"owner"); let label=tasks.backends.with(|b| b.iter().find(|b| b["id"]==owner).map(|b|string(b,"name")));
-                format!("{} · {} · {}",label.unwrap_or_else(||format!("{owner} · 外部任务")),local_state(&string(t,"state")),started_label(t))
+                format!("{} · {} · {}",label.unwrap_or_else(||trf("{} · 外部任务", &[owner])),local_state(&string(t,"state")),started_label(t))
             })}</p>
-            <p class="ai-notice">{move || task.with(|t| t["apps"].as_array().filter(|a|!a.is_empty()).map(|a|format!("仅限 App：{}",a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、"))).unwrap_or_default())}</p>
+            <p class="ai-notice">{move || task.with(|t| t["apps"].as_array().filter(|a|!a.is_empty()).map(|a|trf("仅限 App：{}", &[(a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(tr("、"))).to_string()])).unwrap_or_default())}</p>
             <Show when=move || task.with(|t| !t["summary"].as_str().unwrap_or_default().is_empty())><p class="local-task-summary">{move || task.with(|t| string(t,"summary"))}</p></Show>
-            <details class="operation-card" open=move || task.with(active)><summary>{move || task.with(|t|format!("执行步骤（{}）",t["steps"].as_array().map_or(0,Vec::len)))}</summary>
+            <details class="operation-card" open=move || task.with(active)><summary>{move || task.with(|t| {
+                let count = t["steps"].as_array().map_or(0,Vec::len);
+                UiText::count(count as u64, "执行步骤（1）", "执行步骤（{}）").render()
+            })}</summary>
                 <ol class="step-list"><For each=move || task.with(|t|t["steps"].as_array().cloned().unwrap_or_default()) key=|s|s["id"].to_string() children=move |step| {
                     let step_id=step["id"].clone(); let task_id=id;
                     let detail=Memo::new(move |_| task.with(|t|t["steps"].as_array().into_iter().flatten().find(|s| s["id"]==step_id).cloned().unwrap_or(Value::Null)));

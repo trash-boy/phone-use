@@ -17,7 +17,7 @@ pub enum Tab {
 pub struct Toast {
     pub id: u64,
     pub error: bool,
-    pub text: String,
+    pub text: UiText,
 }
 
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ pub struct Console {
     /// API origin; empty means this website.
     pub base: RwSignal<String>,
     pub ai: RwSignal<Value>,
-    pub config_error: RwSignal<String>,
+    pub config_error: RwSignal<UiText>,
     pub config_revision: RwSignal<u64>,
     /// The server's build (`/api/config`'s `build`), checked again every minute: another than this page's means
     /// the page is stale
@@ -49,7 +49,7 @@ impl Console {
         let toasts = RwSignal::new(Vec::<Toast>::new());
         let next_toast = StoredValue::new_local(0u64);
         let stop_key = RwSignal::new(String::new());
-        let push = move |text: String| push_toast(toasts, next_toast, text, true);
+        let push = move |text: UiText| push_toast(toasts, next_toast, text, true);
         let actions = create_task_actions(
             client.clone().into(),
             obj(&[
@@ -63,7 +63,7 @@ impl Console {
                 (
                     "onError",
                     callback(move |v| {
-                        push(v.as_string().unwrap_or_default());
+                        push(v.as_string().unwrap_or_default().into());
                         JsValue::UNDEFINED
                     }),
                 ),
@@ -83,7 +83,7 @@ impl Console {
             token: RwSignal::new(remembered),
             base: RwSignal::new(String::new()),
             ai: RwSignal::new(Value::Null),
-            config_error: RwSignal::new(String::new()),
+            config_error: RwSignal::new(UiText::Empty),
             config_revision: RwSignal::new(0),
             server_build: RwSignal::new(String::new()),
             stop_key,
@@ -98,7 +98,7 @@ impl Console {
         console
     }
 
-    pub fn toast(self, text: impl Into<String>, error: bool) {
+    pub fn toast(self, text: impl Into<UiText>, error: bool) {
         push_toast(self.toasts, self.next_toast, text.into(), error);
     }
     pub fn dismiss(self, id: u64) {
@@ -127,7 +127,7 @@ impl Console {
     }
     /// Check the token against `GET /api/sessions`. Only an explicit 401/403 is
     /// treated as wrong; anything else is re-checked when a device connects.
-    pub async fn check_token(self, token: &str) -> Result<(), String> {
+    pub async fn check_token(self, token: &str) -> Result<(), UiText> {
         let url = api_url(&self.base.get_untracked(), "/api/sessions");
         let init =
             obj(&[("method", "GET".into()), ("headers", obj(&[("Authorization", format!("Bearer {token}").into())]))]);
@@ -220,7 +220,7 @@ impl Console {
             epoch.update_value(|e| *e += 1);
             let current = epoch.get_value();
             self.ai.set(Value::Null);
-            self.config_error.set(String::new());
+            self.config_error.set(UiText::Empty);
             spawn_local(async move {
                 let _ = resolved(timeout(350.0).into()).await;
                 if epoch.get_value() != current {
@@ -269,9 +269,9 @@ impl Console {
     }
 }
 
-fn push_toast(toasts: RwSignal<Vec<Toast>>, next: StoredValue<u64, LocalStorage>, text: String, error: bool) {
-    let text = text.trim().to_string();
-    if text.is_empty() || toasts.with_untracked(|list| list.iter().any(|t| t.text == text)) {
+fn push_toast(toasts: RwSignal<Vec<Toast>>, next: StoredValue<u64, LocalStorage>, text: UiText, error: bool) {
+    let Some(key) = text.toast_key() else { return };
+    if toasts.with_untracked(|list| list.iter().any(|t| t.text.toast_key().as_ref() == Some(&key))) {
         return;
     }
     next.update_value(|n| *n += 1);

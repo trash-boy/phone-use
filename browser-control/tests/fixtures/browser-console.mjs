@@ -59,7 +59,8 @@ const sdk = {
   },
   getPairRecord: async () => undefined,
   putPairRecord: async () => {},
-  async pairDevice({ target }) {
+  async pairDevice({ target, log }) {
+    if (fixture.transportLogs) log("Connected WebSocket relay");
     fixture.target = target;
     if (fixture.localLive) {
       target.session = {
@@ -135,7 +136,14 @@ const fetchImpl = async (url, options = {}) => {
     if (fixture.holdSetupStatus) return new Promise(resolve => { fixture.releaseSetupStatus=()=>resolve(reply({foreground:'STALE FOREGROUND',locked:true})); });
     return reply({foreground:'Fixture App',locked:false,route:'wda',wda_ready:false});
   }
-  if (url === '/api/info') return reply({udid:fixture.state.deviceId,width:100,height:200});
+  if (url === '/api/info') return reply({
+    udid:fixture.state.deviceId, width:100, height:200,
+    ...(window.fixtureRole && {login:{name:'fixture-user', role:window.fixtureRole}}),
+  });
+  if (/\/api\/apple(?:\/|$)/.test(url)) {
+    if (fixture.appleReply) return fixture.appleReply(url, options);
+    return new Response(JSON.stringify({signedIn:false}), {status:fixture.appleStatus || 200, headers:{'Content-Type':'application/json'}});
+  }
   if (url.endsWith('/api/fleet')) return reply({devices:fixture.state.localAttached ? [fixture.state] : []});
   if (url === '/api/select') {
     if (fixture.rejectSetup) return reply({ok:false,message:'Device is not connected',failure:{delivery:'not_sent',stage:'preflight'}});
@@ -203,7 +211,7 @@ const fetchImpl = async (url, options = {}) => {
   if (url === '/api/alert') return reply(fixture.alertReply ?? {alert:{text:'Fixture permission prompt', buttons:[
     {label:'允许',x:25,y:60,width:50},{label:'不允许',x:25,y:80,width:50}]}});
   const appData = {apps:[{name:'Fixture App',bundle_id:'test.fixture'}, ...(body?.args?.include_system || url.includes('system=1') ? [{name:'Settings',bundle_id:'com.apple.Preferences'}] : [])]};
-  const elementData = {elements:[{type:'Button',label:'Save',x:1,y:2,width:20,height:10},{type:'Text',label:'Save',x:1,y:20,width:20,height:10}]};
+  const elementData = fixture.panelElements || {elements:[{type:'Button',label:'Save',x:1,y:2,width:20,height:10},{type:'Text',label:'Save',x:1,y:20,width:20,height:10}]};
   if (url.startsWith('/api/apps')) return reply(appData);
   if (url.startsWith('/api/elements')) return reply(elementData);
   if (url.endsWith('/command') && fixture.state.localAttached && !fixture.commandReply) {
@@ -354,7 +362,7 @@ const fetchImpl = async (url, options = {}) => {
 // The embedded workbench opens an existing session, without WebUSB registration.
 // Its very first snapshot must include the immutable local-attachment metadata.
 if (window.__PHONE_USE_CONSOLE__ && location.pathname === '/console/session/fixture-local') {
-  Object.assign(fixture.state, { id: 'fixture-local', platform: 'ios', localAttached: true, canOperate: window.fixtureRole !== 'view', canApprove: window.fixtureRole === 'owner' });
+  Object.assign(fixture.state, { id: 'fixture-local', productName: 'Fixture iPhone', platform: 'ios', localAttached: true, canOperate: window.fixtureRole !== 'view', canApprove: window.fixtureRole === 'owner' });
 }
 mount({
   sdk,

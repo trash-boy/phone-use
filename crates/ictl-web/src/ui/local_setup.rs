@@ -11,8 +11,8 @@ struct Setup {
     daemon: RwSignal<Value>,
     status: RwSignal<Value>,
     info: RwSignal<Value>,
-    result: RwSignal<String>,
-    error: RwSignal<String>,
+    result: RwSignal<UiText>,
+    error: RwSignal<UiText>,
     pending: RwSignal<bool>,
 }
 impl Setup {
@@ -29,13 +29,13 @@ impl Setup {
             && !self.c.device.busy.get()
             && !self.c.device.local_task_guard.get()
     }
-    async fn request(self, route: &str, body: Option<Value>, signal: JsValue) -> Result<Value, String> {
+    async fn request(self, route: &str, body: Option<Value>, signal: JsValue) -> Result<Value, UiText> {
         resolved(self.c.device.client().viewer_setup(route, body.map(json), signal).into())
             .await
             .map(value_from_js)
-            .map_err(|e| message(&e))
+            .map_err(UiText::from)
     }
-    async fn read(self, expected: &(String, String), signal: JsValue) -> Result<(), String> {
+    async fn read(self, expected: &(String, String), signal: JsValue) -> Result<(), UiText> {
         let daemon = self.request("daemon", None, signal.clone()).await?;
         if !self.current(expected) {
             return Ok(());
@@ -69,16 +69,16 @@ impl Setup {
         }
         let expected = untrack(|| self.key());
         self.pending.set(true);
-        self.error.set(String::new());
+        self.error.set(UiText::Empty);
         self.result.set(
             match route {
-                "sign" => tr("正在签名并安装 WebDriverAgent，大约 1–2 分钟，保持手机解锁…"),
+                "sign" => "正在签名并安装 WebDriverAgent，大约 1–2 分钟，保持手机解锁…",
                 "select" => "正在切换设备，等待本机会话更新…",
                 _ => "正在请求 WDA 恢复…",
             }
             .into(),
         );
-        self.c.device.cancel_input(tr("本机设备设置"));
+        self.c.device.cancel_input("本机设备设置");
         spawn_local(async move {
             let result = async {
                 let body = if route == "wda-retry" {
@@ -95,7 +95,7 @@ impl Setup {
                     let generation = daemon["control"]["generation"]
                         .as_u64()
                         .filter(|g| *g <= 9_007_199_254_740_991)
-                        .ok_or_else(|| "缺少有效的控制 generation，请刷新状态。".to_owned())?;
+                        .ok_or(UiText::Key("缺少有效的控制 generation，请刷新状态。"))?;
                     value!({"generation":generation})
                 } else {
                     body
@@ -112,10 +112,15 @@ impl Setup {
             self.pending.set(false);
             match result {
                 Ok(v) => {
-                    self.result.set(v["message"].as_str().unwrap_or("请求已完成；请核对设备状态。").to_owned());
+                    self.result.set(
+                        v["message"]
+                            .as_str()
+                            .map(|s| UiText::Raw(s.to_owned()))
+                            .unwrap_or_else(|| "请求已完成；请核对设备状态。".into()),
+                    );
                 }
                 Err(e) => {
-                    self.result.set(format!("请求失败：{e}"));
+                    self.result.set(UiText::Format("请求失败：{}", vec![e.clone()]));
                     self.error.set(e);
                 }
             }
@@ -143,8 +148,8 @@ pub(super) fn LocalSetup(c: Console) -> impl IntoView {
         daemon: RwSignal::new(Value::Null),
         status: RwSignal::new(Value::Null),
         info: RwSignal::new(Value::Null),
-        result: RwSignal::new(String::new()),
-        error: RwSignal::new(String::new()),
+        result: RwSignal::new(UiText::Empty),
+        error: RwSignal::new(UiText::Empty),
         pending: RwSignal::new(false),
     };
     Effect::new(move |_| {
@@ -153,8 +158,8 @@ pub(super) fn LocalSetup(c: Console) -> impl IntoView {
         s.status.set(Value::Null);
         s.info.set(Value::Null);
         s.pending.set(false);
-        s.result.set(String::new());
-        s.error.set(String::new());
+        s.result.set(UiText::Empty);
+        s.error.set(UiText::Empty);
         let active = Arc::new(AtomicBool::new(true));
         let cleanup = active.clone();
         let controller = web_sys::AbortController::new().ok();
@@ -191,7 +196,7 @@ pub(super) fn LocalSetup(c: Console) -> impl IntoView {
                 }>
                 <option value="">{move || if s.daemon.with(|d| d["auto"] == true) {tr("自动选择")} else {tr("选择已连接设备")}}</option>
                 {move || s.daemon.with(|d| d["devices"].as_array().cloned().unwrap_or_default()).into_iter().map(|d| {
-                    let id=string(&d,"udid"); let label=format!("{} · {}{}",string(&d,"name"),id,if d["controlled"] == true {" · 当前"} else {""});
+                    let id=string(&d,"udid"); let label=format!("{} · {}{}",string(&d,"name"),id,if d["controlled"] == true {tr(" · 当前")} else {""});
                     view! { <option value=id>{label}</option> }
                 }).collect_view()}
             </select>
@@ -234,8 +239,8 @@ pub(super) fn LocalSetup(c: Console) -> impl IntoView {
                 <button class="button secondary small" disabled=move || !s.allowed() || s.daemon.with(|d| !matches!(d["wda_supervisor"]["phase"].as_str(),Some("failed"|"needs_human"))) on:click=move |_| s.act("wda-retry",value!({}))>{move || tr("重试 WDA")}</button>
                 </Show>
             </Show>
-            <p role="status">{move || s.result.get()}</p>
-            <p role="alert" class="hint">{move || s.error.get()}</p>
+            <p role="status">{move || s.result.with(UiText::render)}</p>
+            <p role="alert" class="hint">{move || s.error.with(UiText::render)}</p>
         </section>
     }
 }

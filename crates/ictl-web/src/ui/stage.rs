@@ -96,7 +96,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                     <button
                         class="button ghost small"
                         aria-pressed=move || d.live().to_string()
-                        title="连续画面会持续占用 USB 链路；拥塞时自动暂停并改回截图"
+                        title=move || tr("连续画面会持续占用 USB 链路；拥塞时自动暂停并改回截图")
                         disabled=move || live_pending.get() || (!d.live() && !d.ready())
                         on:click=toggle_live
                     >
@@ -163,10 +163,13 @@ fn DeviceView(c: Console) -> impl IntoView {
                         let rate = d.live_rate.get();
                         if !d.live_fresh() {
                             tr("实时画面连接中").to_string()
-                        } else if rate.is_empty() {
+                        } else if rate.is_none() {
                             tr("实时画面").to_string()
                         } else {
-                            format!("实时画面 · {rate}")
+                            let (fps, screenshots) = rate.unwrap();
+                            let how = if screenshots { tr("（逐张截图）") } else { "" };
+                            let rate = trf("{} 帧/秒{}", &[format!("{fps:.1}"), how.into()]);
+                            trf("实时画面 · {}", &[rate])
                         }
                     } else if c.running() {
                         tr("任务最近一次观察").into()
@@ -180,7 +183,7 @@ fn DeviceView(c: Console) -> impl IntoView {
                     meta()["timings"]["screenshotMs"]
                         .as_f64()
                         .filter(|ms| ms.is_finite() && !d.live())
-                        .map(|ms| view! { <span title="采集设备画面的耗时，不含模型推理">{format!(" · 采图 {ms:.0} ms")}</span> })
+                        .map(|ms| view! { <span title=move || tr("采集设备画面的耗时，不含模型推理")>{trf(" · 采图 {} ms", &[format!("{:.0}", ms)])}</span> })
                 }}
             </span>
             <code>{move || if position.get().is_empty() { tr("坐标随指针显示").into() } else { position.get() }}</code>

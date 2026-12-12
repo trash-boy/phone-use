@@ -13,21 +13,21 @@ struct Image {
 pub(super) struct TaskImages {
     entries: RwSignal<Vec<Image>>,
     pub uploading: RwSignal<bool>,
-    error: RwSignal<String>,
+    error: RwSignal<UiText>,
 }
 impl TaskImages {
     pub fn new(c: Console) -> Self {
         let images = Self {
             entries: RwSignal::new(vec![]),
             uploading: RwSignal::new(false),
-            error: RwSignal::new(String::new()),
+            error: RwSignal::new(UiText::Empty),
         };
         let session = Memo::new(move |_| c.device.session.with(|s| string(s, "id")));
         Effect::new(move |_| {
             let _ = session.get();
             images.entries.set(vec![]);
             images.uploading.set(false);
-            images.error.set(String::new());
+            images.error.set(UiText::Empty);
         });
         images
     }
@@ -52,7 +52,7 @@ impl TaskImages {
             return;
         }
         self.uploading.set(true);
-        self.error.set(String::new());
+        self.error.set(UiText::Empty);
         spawn_local(async move {
             for file in files {
                 if !c.device.is_current(&session) {
@@ -61,16 +61,16 @@ impl TaskImages {
                 let result = async {
                     let mime = file.type_();
                     if !["image/jpeg", "image/png"].contains(&mime.as_str()) {
-                        return Err(error("仅支持 JPEG、PNG 图片"));
+                        return Err(UiText::Key("仅支持 JPEG、PNG 图片"));
                     }
                     let size = file.size();
                     let entries = self.entries.get_untracked();
                     if size <= 0.0 || size > 5.0 * 1024.0 * 1024.0 {
-                        return Err(error("单张图片不能超过 5 MiB"));
+                        return Err(UiText::Key("单张图片不能超过 5 MiB"));
                     }
                     if entries.len() >= 6 || entries.iter().map(|i| i.size).sum::<f64>() + size > 20.0 * 1024.0 * 1024.0
                     {
-                        return Err(error("最多添加 6 张图片，总计不能超过 20 MiB"));
+                        return Err(UiText::Key("最多添加 6 张图片，总计不能超过 20 MiB"));
                     }
                     let bytes = resolved(file.array_buffer().into()).await?;
                     if !c.device.is_current(&session) {
@@ -92,12 +92,12 @@ impl TaskImages {
                             })
                         });
                     }
-                    Ok::<_, JsValue>(())
+                    Ok::<_, UiText>(())
                 }
                 .await;
                 if let Err(e) = result {
                     if c.device.is_current(&session) {
-                        self.error.set(message(&e));
+                        self.error.set(e);
                     }
                     break;
                 }
@@ -113,7 +113,7 @@ impl TaskImages {
         }
         let session = c.device.session_id();
         self.uploading.set(true);
-        self.error.set(String::new());
+        self.error.set(UiText::Empty);
         let pending = c.device.client().delete_attachment(id.clone());
         spawn_local(async move {
             let result = resolved(pending.into()).await;
@@ -122,7 +122,7 @@ impl TaskImages {
             }
             match result {
                 Ok(_) => self.entries.update(|entries| entries.retain(|image| image.id != id)),
-                Err(e) => self.error.set(message(&e)),
+                Err(e) => self.error.set(e.into()),
             }
             self.uploading.set(false);
         });
@@ -133,14 +133,14 @@ impl TaskImages {
 #[component]
 pub(super) fn ImagePicker(c: Console, images: TaskImages) -> impl IntoView {
     view! {
-        <label class="image-picker icon-button" title="添加图片（也可粘贴或拖入）">
+        <label class="image-picker icon-button" title=move || tr("添加图片（也可粘贴或拖入）")>
             <Icon name="image" />
             <span class="sr-only">{move || tr("添加图片")}</span>
             <input
                 type="file"
                 accept="image/jpeg,image/png"
                 multiple
-                aria-label="添加任务图片"
+                aria-label=move || tr("添加任务图片")
                 disabled=move || images.uploading.get() || c.device.session.with(Value::is_null)
                 on:change=move |event| {
                     if let Some(input) = event.current_target().and_then(|v| v.dyn_into::<HtmlInputElement>().ok()) {
@@ -169,7 +169,7 @@ pub(super) fn Thumbnails(c: Console, images: TaskImages) -> impl IntoView {
                             <figcaption>{image.name}</figcaption>
                             <button
                                 type="button"
-                                aria-label="移除图片"
+                                aria-label=move || tr("移除图片")
                                 disabled=move || images.uploading.get()
                                 on:click=move |_| images.remove(c, id.clone())
                             >
@@ -183,8 +183,8 @@ pub(super) fn Thumbnails(c: Console, images: TaskImages) -> impl IntoView {
                 </Show>
             </div>
         </Show>
-        <Show when=move || !images.error.get().is_empty()>
-            <p class="inline-error" role="alert">{move || images.error.get()}</p>
+        <Show when=move || !images.error.with(UiText::is_empty)>
+            <p class="inline-error" role="alert">{move || images.error.with(UiText::render)}</p>
         </Show>
     }
 }

@@ -170,7 +170,7 @@ fn LocalLive(
         // the video stopped by itself (decoder error, stream ended): back to screenshots
         let on_end = crate::js::callback(move |_| {
             if d.live() {
-                c.toast("实时画面中断，已改回截图".to_string(), true);
+                c.toast("实时画面中断，已改回截图", true);
                 d.stop_live();
             }
             JsValue::UNDEFINED
@@ -178,15 +178,14 @@ fn LocalLive(
         // HarmonyOS reports its frame rate (its frames are screenshots, not video)
         let on_stats = crate::js::callback2(move |fps, mode| {
             let fps = fps.as_f64().unwrap_or(0.0);
-            let how = if mode.as_string().as_deref() == Some("screenshots") { "（逐张截图）" } else { "" };
-            d.live_rate.set(format!("{fps:.1} 帧/秒{how}"));
+            d.live_rate.set(Some((fps, mode.as_string().as_deref() == Some("screenshots"))));
             JsValue::UNDEFINED
         });
         let canvas: JsValue = canvas.into();
         if let Ok(pending) = crate::js::call(&session, "startLive", &[canvas, on_size, on_end, on_stats]) {
             spawn_local(async move {
                 if let Err(e) = crate::js::resolved(pending).await {
-                    c.toast(format!("实时画面不可用：{}", crate::js::message(&e)), true);
+                    c.toast(UiText::Format("实时画面不可用：{}", vec![crate::js::message(&e).into()]), true);
                     d.stop_live();
                 }
             });
@@ -549,9 +548,9 @@ pub(super) fn LiveScreen(
                         <strong>{move || d.state.with(|s| s.label())}</strong>
                         <p>
                             {move || if d.ready() {
-                                "点击刷新获取当前屏幕。"
+                                tr("点击刷新获取当前屏幕。")
                             } else {
-                                "设备准备好后即可查看和操作屏幕。"
+                                tr("设备准备好后即可查看和操作屏幕。")
                             }}
                         </p>
                     </div>
@@ -630,7 +629,7 @@ fn TouchOverlay(c: Console, size: RwSignal<(f64, f64)>, loaded: RwSignal<bool>) 
                     let p=&e["point"]; let (x,y)=(p["x"].as_f64()?,p["y"].as_f64()?);
                     let status= match e["status"].as_str() { Some("ok")=>Status::Sent, Some("running")=>Status::Queued, _=>Status::Unknown };
                     Some(view! { <g class=format!("input-mark {:?}",status).to_lowercase() data-operation=format!("external-{}",e["id"]) data-state=status.as_str()>
-                        <circle cx=x cy=y r="12" /><text x=x+16.0 y=y>{status.label()}</text>
+                        <circle cx=x cy=y r="12" /><text x=x+16.0 y=y>{move || tr(status.label())}</text>
                     </g> })
                 })
             }}
@@ -649,7 +648,7 @@ fn InputMark(d: DeviceSession, id: u64, size: RwSignal<(f64, f64)>) -> impl Into
             <line x1=move || mark.with(|o| o.as_ref().map_or(0.0,|o|o.from.x))
                 y1=move || mark.with(|o| o.as_ref().map_or(0.0,|o|o.from.y)) x2=x y2=y />
             <circle cx=x cy=y r=move || { let(w,h)=size.get(); (w.min(h)*0.025).clamp(8.0,22.0) } />
-            <text x=move || x()+20.0 y=y>{move || status().label()}</text>
+            <text x=move || x()+20.0 y=y>{move || tr(status().label())}</text>
         </g>
     }
 }
@@ -679,6 +678,6 @@ pub(super) fn InputControls(c: Console) -> impl IntoView {
             </Show>
         </div>
         <p id="keyboard-ownership" class="keyboard-ownership">{move || tr("键盘归浏览器；手机文字仅通过输入框显式发送，未启用键盘转发。")}</p>
-        <p class="input-notice" role="status" aria-live="polite">{move || d.input.with(|s| s.notice.clone())}</p>
+        <p class="input-notice" role="status" aria-live="polite">{move || d.input.with(|s| preferences::input_notice(&s.notice))}</p>
     }
 }

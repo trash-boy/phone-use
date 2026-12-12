@@ -22,14 +22,14 @@ fn Operations(entry: Memo<Value>) -> impl IntoView {
     };
     view! {
         <details class="operation-card">
-            <summary>{move || format!("执行了 {} 步", actions().len())}</summary>
+            <summary>{move || UiText::count(actions().len() as u64, "执行了 1 步", "执行了 {} 步").render()}</summary>
             <ol class="step-list">
                 <For each={move || actions().into_iter().map(|s| string(&s,"_key")).collect::<Vec<_>>()} key=|id| id.clone() children=move |id| {
                     let row_id=id.clone();
                     let step=Memo::new(move |_| actions().into_iter().find(|s| s["_key"]==row_id).unwrap_or(Value::Null));
                     view! { <li data-item-key=id>
                         <span class="step-number">{move || step.with(|s| s["number"].as_u64().unwrap_or(0))}</span>
-                        <div><strong>{move || tool_label(&step.with(|s| string(s,"tool")))}{move || step.with(|s| (s["planned"] == true).then_some(" · 连续执行"))}</strong>
+                        <div><strong>{move || tool_label(&step.with(|s| string(s,"tool")))}{move || step.with(|s| (s["planned"] == true).then(|| tr(" · 连续执行")))}</strong>
                             <p>{move || step.with(|s| string(s,"text"))}</p>
                             <Show when=move || step.with(|s| !timing_text(&s["timings"]).is_empty())><small class="step-timing">{move || step.with(|s| timing_text(&s["timings"]))}</small></Show>
                         </div>
@@ -161,9 +161,9 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
         }));
     };
     let unavailable = move || match c.ai.with(|ai| ai["backend"].as_str().map(str::to_owned)).as_deref() {
-        Some("cc") => "Claude 暂不可用，请检查 CC 桥接服务",
-        Some("codex") => "Codex 暂不可用，请检查 Codex 桥接服务",
-        _ => "AI 尚未配置",
+        Some("cc") => tr("Claude 暂不可用，请检查 CC 桥接服务"),
+        Some("codex") => tr("Codex 暂不可用，请检查 Codex 桥接服务"),
+        _ => tr("AI 尚未配置"),
     };
     view! {
         <section class="chat-panel" aria-labelledby="chat-heading">
@@ -175,17 +175,18 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                 class="chat-messages"
                 node_ref=list
                 role="log"
-                aria-label="聊天记录"
+                aria-label=move || tr("聊天记录")
                 data-reading-key=move || d.info.with(|i| if i.device_id.is_empty() { String::new() } else { format!("{}/chat",i.device_id) })
                 aria-live="polite"
             >
                 <Show when=move || groups(c).is_empty()>
                     <div class="empty-progress">
                         <h3>{move || tr("把想做的事交给手机")}</h3>
-                        <p>{move || format!("描述一个目标，{} 会查看屏幕并一步步完成。", c.backend_name())}</p>
+                        <p>{move || trf("描述一个目标，{} 会查看屏幕并一步步完成。", &[(c.backend_name()).to_string()])}</p>
                         <div class="suggestions">
-                            {["打开设置，查看系统版本", "打开时钟，查看已有闹钟", tr("回到主屏幕")].into_iter().map(move |text| view! {
-                                <button type="button" on:click=move |_| instruction.set(text.into())>{text}</button>
+                            {["打开设置，查看系统版本", "打开时钟，查看已有闹钟", "回到主屏幕"].into_iter().map(move |key| {
+                                let label = Memo::new(move |_| tr(key));
+                                view! { <button type="button" on:click=move |_| instruction.set(label.get_untracked().into())>{move || label.get()}</button> }
                             }).collect_view()}
                         </div>
                     </div>
@@ -200,7 +201,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     <div class="task-status" role="status">
                         <span class="typing-dots" aria-hidden="true"><i /><i /><i /></span>
                         {move || d.task.with(|t| state_label(&string(t, "state")))}
-                        <span class="step-count">{move || d.task.with(|t| format!("{} 步", total_steps(t)))}</span>
+                        <span class="step-count">{move || d.task.with(|t| UiText::count(total_steps(t), "1 步", "{} 步").render())}</span>
                     </div>
                     <Show when=move || d.task.with(|t| t["state"] == "recovering")>
                         <p class="hint">{move || d.task.with(|t| string(t, "message"))}</p>
@@ -230,7 +231,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             >
                 <Show when=move || !c.ai_ready()>
                     <p class="inline-error" role="status">
-                        {move || if c.config_error.with(String::is_empty) { unavailable().to_string() } else { c.config_error.get() }}
+                        {move || if c.config_error.with(UiText::is_empty) { unavailable().to_string() } else { c.config_error.with(UiText::render) }}
                     </p>
                 </Show>
                 <attachments::Thumbnails c images />
@@ -239,7 +240,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     id="task-instruction"
                     maxlength="4000"
                     rows="2"
-                    placeholder=move || format!("告诉 {}，你想做什么…", c.backend_name())
+                    placeholder=move || trf("告诉 {}，你想做什么…", &[(c.backend_name()).to_string()])
                     prop:value=move || instruction.get()
                     disabled=move || !c.ai_ready()
                     on:compositionstart=move |_| composing.set(true)
@@ -261,7 +262,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                 <div class="composer-bar">
                     <attachments::ImagePicker c images />
                     <details class="task-options">
-                        <summary aria-label="任务选项" title="任务选项"><Icon name="settings" /></summary>
+                        <summary aria-label=move || tr("任务选项") title=move || tr("任务选项")><Icon name="settings" /></summary>
                         <div class="options-menu">
                             <label class="check">
                                 <input
@@ -300,7 +301,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                             <span class="hide-narrow">{move || tr("停止")}</span>
                         </button>
                     </Show>
-                    <button type="submit" class="send-button" aria-label=move || tr("发送") title="发送（Enter）" disabled=move || !can_send()>
+                    <button type="submit" class="send-button" aria-label=move || tr("发送") title=move || tr("发送（Enter）") disabled=move || !can_send()>
                         <Icon name="send" />
                     </button>
                 </div>

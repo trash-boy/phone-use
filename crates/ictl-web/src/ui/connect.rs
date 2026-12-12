@@ -29,14 +29,14 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
     let blocker = webusb_blocker();
     let releasing = move || d.state.with(|s| *s == LinkState::Releasing);
     let failure = move || match d.state.get() {
-        LinkState::Error(e) => Some(e),
+        LinkState::Error(e) => Some(e.render()),
         _ => None,
     };
     view! {
         <section class="connect" aria-labelledby="connect-title">
             <h2 id="connect-title">{move || tr("连接设备")}</h2>
             <p class="muted">{move || tr("用 USB 数据线把手机接到这台设备，选择系统后在浏览器弹窗中选中它。")}</p>
-            {blocker.map(|reason| view! { <p class="notice warn" role="alert"><Icon name="info" />{reason}</p> })}
+            {blocker.map(|reason| view! { <p class="notice warn" role="alert"><Icon name="info" />{move || tr(reason)}</p> })}
             <Show when=move || failure().is_some()>
                 <div class="notice error" role="alert">
                     <Icon name="info" />
@@ -65,14 +65,14 @@ pub(super) fn ConnectView(c: Console) -> impl IntoView {
                                     </span>
                                     <strong>{platform.label()}</strong>
                                 </div>
-                                <p>{platform.hint()}</p>
+                                <p>{move || tr(platform.hint())}</p>
                                 <button
                                     class="button primary"
                                     disabled=move || blocker.is_some() || releasing()
                                     on:click=move |_| c.connect(platform)
                                 >
                                     <Icon name="plug" />
-                                    {move || if releasing() { tr("等待 USB 释放") } else { platform.connect_label() }}
+                                    {move || if releasing() { tr("等待 USB 释放") } else { tr(platform.connect_label()) }}
                                 </button>
                             </li>
                         }
@@ -112,14 +112,14 @@ pub(super) fn ConnectProgress(c: Console) -> impl IntoView {
                                 class:done={move || step.get() > index}
                                 class:current=move || step.get() == index
                             >
-                                {label}
+                                {move || tr(label)}
                             </li>
                         }
                     })
                     .collect_view()}
             </ol>
             <Show when=move || !d.info.with(|i| i.transport.is_empty())>
-                <p class="muted">{move || d.info.with(|i| i.transport.clone())}</p>
+                <p class="muted">{move || d.info.with(|i| tr(&i.transport).to_owned())}</p>
             </Show>
             <Show when=move || !d.info.with(|i| i.warning.is_empty())>
                 <p class="notice warn">{move || d.info.with(|i| i.warning.clone())}</p>

@@ -29,6 +29,34 @@ pub(super) fn tr(s: &str) -> &str {
     super::translations::english(s)
 }
 
+pub(super) fn trf(template: &str, values: &[String]) -> String {
+    super::translations::interpolate(tr(template), values)
+}
+
+impl From<JsValue> for UiText {
+    fn from(value: JsValue) -> Self {
+        Self::Raw(message(&value))
+    }
+}
+
+impl UiText {
+    pub fn render(&self) -> String {
+        self.resolve(tr)
+    }
+}
+
+/// Interaction notices originate in the local input state machine, never in device/backend replies.
+pub(super) fn input_notice(s: &str) -> String {
+    if let Some(reason) = s
+        .strip_prefix("输入已取消并清空缓冲（")
+        .and_then(|s| s.strip_suffix("）；已发出的当前手势待结束，未知结果请先核对"))
+    {
+        trf("输入已取消并清空缓冲（{}）；已发出的当前手势待结束，未知结果请先核对", &[tr(reason).to_owned()])
+    } else {
+        tr(s).to_owned()
+    }
+}
+
 #[component]
 pub(super) fn Preferences() -> impl IntoView {
     let language = expect_context::<Language>();
