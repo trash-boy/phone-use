@@ -35,7 +35,7 @@ phone-use service restart
 | 变量 | 默认 | 含义 |
 |---|---|---|
 | `PHONE_USE_VIEWER_PORT` | `8200` | 控制台的端口，同 `viewer --port`（控制台服务也读它） |
-| `PHONE_USE_CONSOLE_DIR` | 自动查找 | Viewer `/console/` 的资源目录，同 `--console-dir`；默认查找可执行文件旁的 `console/`，再查 `/usr/share/phone-use/console` |
+| `PHONE_USE_CONSOLE_DIR` | 自动 | Viewer 控制台资源覆盖目录，同 `--console-dir`；发行版内嵌资源。未指定且没有内嵌资源时查找可执行文件旁的 `console/`，再查 `/usr/share/phone-use/console` |
 | `PHONE_USE_VIEWER_LAN` | 关 | 设为 `1` 时控制台也对局域网开放，同 `viewer --lan`，局域网里用 HTTPS。和本机一样要令牌登录（`phone-use viewer token`） |
 | `PHONE_USE_VIEWER_LAN_HOSTS` | 空 | `--lan` 时还认可的主机名，逗号分隔，同 `--lan-host` |
 | `PHONE_USE_VIEWER_TLS` | `auto` | 控制台的 HTTPS，同 `--tls`：`auto` 在对局域网开放或给了证书时开启，`on`、`off`。本机的 `http://127.0.0.1` 一直能用 |

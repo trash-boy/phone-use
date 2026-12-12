@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- **迁移说明：** `phone-use viewer` 现在提供统一控制台（`/` → `/console/`），旧界面已移除。发行二进制和本机 Docker 镜像内嵌完整控制台/WASM 资源；`--console-dir` 仅用于未内嵌资源的开发构建。旧 `/?token=` 书签、登录、MCP、画面与本机 API 保持可用；独立网关行为与本机 AI 后端选择不变。
+
 - 在 `phone-use viewer` 的同一端口 `/console/` 内嵌网关舰队控制台，共用登录。通过原 relay 编解码及内存通道接入守护进程当前设备，跟随切换，保留旧 Viewer 和独立网关/node。新增 `--console-dir` / `PHONE_USE_CONSOLE_DIR` 与资源构建说明，启动无需 Python/OCR。 补全工作台与 WebUSB 的挂载路径，以及本地接入会话按 view/operate/owner 角色使用 Cookie 的权限；远程会话仍保持能力令牌隔离。
 
 - 新增原生共享认证库 `ictl-auth`，统一 viewer 与网关认证：网关命名角色令牌（operate 使用全局 MCP/舰队任务，view 读取舰队/缓存画面，owner 保留原全局管理与审批权限；会话专属路由仍需会话凭据）及 CLI、兼容原控制令牌的 owner、限速 Cookie 登录与 256 位随机会话口令。保留 viewer 文件/迁移及控制台原令牌登录，新签发 Cookie 收紧为 `SameSite=Strict`。

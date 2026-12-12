@@ -46,3 +46,12 @@ jobs:
       - name: Optimized production build
         run: npm run build -- --base=/iphone/
         working-directory: browser-control
+      - name: Build native viewer with embedded console
+        run: |
+          npm run build
+          PHONE_USE_CONSOLE_EMBED="$GITHUB_WORKSPACE/browser-control/dist" cargo build --locked -p phone-use --manifest-path ../Cargo.toml
+        working-directory: browser-control
+      - name: Viewer login and console browser smoke
+        run: node --test tests/viewer/*.test.mjs
+        env:
+          RUST_VIEWER_BIN: ${{ github.workspace }}/target/debug/phone-use

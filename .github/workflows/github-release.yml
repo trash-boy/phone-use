@@ -77,7 +77,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use
+        env:
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@0.9.3,cargo-deb
@@ -122,7 +125,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+      - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use --target ${{ matrix.target }}
+        env:
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
       - name: Ad-hoc signature (x86_64)
         if: matrix.arch == 'x86_64'
         run: codesign --sign - --force target/${{ matrix.target }}/release/phone-use

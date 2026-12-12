@@ -7,6 +7,36 @@ ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e
 # so the image's toolchain is used as is).
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 
+ARG NODE_IMAGE=node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64
+
+FROM ${RUST_IMAGE} AS wasm-build
+WORKDIR /src
+COPY . .
+RUN rustup target add wasm32-unknown-unknown
+RUN tool="wasm-bindgen-0.2.130-$(uname -m)-unknown-linux-musl" \
+    && curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/${tool}.tar.gz" -o "/tmp/${tool}.tar.gz" \
+    && curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/${tool}.tar.gz.sha256sum" -o "/tmp/${tool}.tar.gz.sha256sum" \
+    && (cd /tmp && awk -v file="${tool}.tar.gz" '{print $1 "  " file}' "${tool}.tar.gz.sha256sum" | sha256sum -c -) \
+    && tar -xzf "/tmp/${tool}.tar.gz" -C /tmp \
+    && install -m 755 "/tmp/${tool}/wasm-bindgen" /usr/local/bin/wasm-bindgen
+COPY browser-control/scripts/build-wasm.sh browser-control/scripts/build-wasm.sh
+# The WASM build has its own target cache (separate id and CARGO_TARGET_DIR), so
+# it never reuses artifacts written by the native rust-build stage above.
+ENV CARGO_TARGET_DIR=/src/target-wasm
+ARG ICTL_BUILD_REVISION=dev
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=phone-use-wasm-target,target=/src/target-wasm,sharing=locked \
+    WASM_BUILD_PROFILE=release sh browser-control/scripts/build-wasm.sh
+
+FROM ${NODE_IMAGE} AS web-build
+WORKDIR /web
+COPY browser-control/package.json browser-control/package-lock.json ./
+RUN npm ci
+COPY browser-control/ ./
+COPY --from=wasm-build /src/browser-control/pkg/ ./pkg/
+RUN npm run build:assets -- --base=./
+
 # ---- 编译 ----
 # 依赖下载和编译产物放在构建缓存里：改 README、compose 等不再从头编译约 570 个 crate
 # registry、git 缓存用 sharing=locked：build 和 notices 两个阶段会并行，缓存是空的时候（CI 上每次都是）
@@ -14,10 +44,11 @@ ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a5
 FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY . .
+COPY --from=web-build /web/dist/ /console-dist/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p phone-use \
+    PHONE_USE_CONSOLE_EMBED=/console-dist cargo build --release --locked -p phone-use \
  && cp target/release/phone-use /phone-use
 
 # ---- 第三方许可证清单（cargo-about，按 Cargo.lock 生成，含 MIT/Apache 等要求随附的许可证全文）----

@@ -1,6 +1,4 @@
-import './viewer-video.mjs';
-
-const video = globalThis.IctlViewerVideo;
+import * as video from './viewer-video.mjs';
 
 // Embedded local sessions only. This adapter owns all I/O for one immutable device
 // and returns a synchronous disposer, including during an outstanding fetch/decode.

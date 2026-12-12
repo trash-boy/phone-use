@@ -185,6 +185,7 @@ pub const ALL: &[Var] = &[
     var(TASK_TOKEN, Kind::Given, false),
     var(TASK_ID, Kind::Given, false),
     var(MCP_URL, Kind::Given, false),
+    var("PHONE_USE_CONSOLE_EMBED", Kind::Build, false),
     var("ICTL_UPDATE_PUBLISHER", Kind::Build, false),
     var("ICTL_UPDATE_PUBLIC_KEYS", Kind::Build, false),
     var("ICTL_UPDATE_TAP", Kind::Build, false),
@@ -354,8 +355,8 @@ mod tests {
     }
 
     /// The code reads them through the names here (`env::VIEWER_PORT`), so this list is all there is: a name in a
-    /// string elsewhere fails this. Build-time ones (`option_env!` takes only a literal) and the test harnesses'
-    /// own (`ICTL_TEST_…`, integration tests) are the exceptions
+    /// string elsewhere fails this. Build-time ones (`env!` / `option_env!`, or registered Build variables in build.rs)
+    /// and the test harnesses' own (`ICTL_TEST_…`, integration tests) are the exceptions
     #[test]
     fn the_code_uses_the_names_from_here() {
         let mut files = Vec::new();
@@ -377,7 +378,7 @@ mod tests {
             }
             let text = std::fs::read_to_string(&f).unwrap();
             for (n, l) in text.lines().enumerate() {
-                if l.contains("option_env!") || l.trim_start().starts_with("//") {
+                if l.contains("env!(") || l.trim_start().starts_with("//") {
                     continue;
                 }
                 for quoted in l.split('"').skip(1).step_by(2) {
@@ -385,7 +386,9 @@ mod tests {
                         || (quoted.starts_with("PHONE_USE_") || quoted.starts_with("ICTL_"))
                             && quoted.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
                             && !quoted.starts_with("ICTL_TEST_");
-                    if ours {
+                    let build_input = f.file_name().is_some_and(|name| name == "build.rs")
+                        && ALL.iter().any(|v| v.name == quoted && v.kind == Kind::Build);
+                    if ours && !build_input {
                         found.push(format!("{rel}:{}: \"{quoted}\"", n + 1));
                     }
                 }

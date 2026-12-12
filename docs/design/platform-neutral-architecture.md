@@ -336,7 +336,7 @@ preview/diagnostics, operate for session commands/tasks/messages/attachments/pin
 Other sessions retain scoped capabilities and the F1 override whitelist. The full workbench is available at
 `/console/session/:id` and browser-owned WebUSB connection at `/console/connect`; shared Rust/JS mount helpers
 cover API, media and relay paths while `/iphone/` static deployments keep origin-root APIs.
-See [viewer/console deployment and API notes](../viewer-console.md). F3a and the completed F3c-3 parity audit are described below; F4 remains a separate change.
+See [viewer/console deployment and API notes](../viewer-console.md). F3a and the completed F3c-3 parity audit are described below; F4 retirement is implemented below.
 
 **F3 — port the viewer's unique features into the console**, one PR each as needed: live H.264/HEVC screen from the
 daemon (F3a: existing viewer routes + shared console player), app list / element panel / alert, local agent tasks (the viewer's
@@ -345,7 +345,7 @@ they had no old viewer setup UI and do not gate F4 (commands in the viewer inven
 
 F3a implementation: embedded `localAttached` sessions automatically show the viewer's device-pinned
 `/video` stream (native HEVC when supported, then host H.264), with `/stream` MJPEG and screenshot
-polling fallbacks. The old viewer and console share JS framing, WebCodecs, ACK pacing and geometry.
+polling fallbacks. The console uses the shared JS framing, WebCodecs, ACK pacing and geometry.
 Pointer gestures retain the console's session command path and daemon device fence. Standalone
 and non-local sessions are unchanged; see [live-screen notes](../viewer-console.md).
 
@@ -355,7 +355,11 @@ the console. The [viewer feature inventory](../viewer-console.md#viewer-feature-
 records all parity rows and explicit non-gates; no row remains deferred to F3c.
 
 **F4 — retire the old viewer UI** (`apps/phone-use/web/**`, viewer HTML routes) once F3 is complete; `/` serves the
-console. CHANGELOG + migration notes.
+console. Implemented: the authenticated `/` redirects to `/console/`; token-link login, login/logout,
+MCP, `/video`, `/stream` MJPEG fallback and viewer APIs remain. The inline page, assembly and page-only
+Rust state are removed. Release binaries embed the relative-base Vite dist (including WASM) through
+`PHONE_USE_CONSOLE_EMBED`; runtime directory overrides, filesystem search and source-build guidance
+remain. Standalone gateway behavior is unchanged. See CHANGELOG and [migration/build notes](../viewer-console.md).
 
 ## Verification list (every phase)
 

@@ -190,7 +190,7 @@ Viewer 在 `http://127.0.0.1:8200` 提供控制台和 `/mcp`，本机访问也�
 
 </details>
 
-网关舰队控制台也可从 Viewer 的 `/console/` 打开，共用登录和当前设备。先在 `browser-control` 中运行 `npm ci && npm run build`，再使用 `phone-use viewer --console-dir browser-control/dist`（或 `PHONE_USE_CONSOLE_DIR`）。参见 [Viewer 控制台说明](docs/viewer-console.md)。
+Viewer 的 `/` 现在跳转到 `/console/` 舰队控制台，共用登录和当前设备，旧界面已移除。发行版内嵌完整资源；仅开发/源码构建需要在 `browser-control` 运行 `npm ci && npm run build` 后指定 `--console-dir browser-control/dist`（或 `PHONE_USE_CONSOLE_DIR`），也可通过 `PHONE_USE_CONSOLE_EMBED` 在编译时内嵌。参见 [Viewer 控制台说明](docs/viewer-console.md)。
 
 ## 支持设备与环境要求
 

@@ -15,3 +15,11 @@ rust-toolchain.toml
 
 browser-control/pkg/
 browser-control/pkg-node/
+
+# Native image now builds the console from source; never copy host build/runtime output.
+browser-control/node_modules/
+browser-control/dist/
+browser-control/.runtime/
+browser-control/.venv/
+browser-control/.env
+browser-control/.env.*
