@@ -2,25 +2,33 @@
 
 ## 1. 总览
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/arch-system-dark.svg">
-    <img src="images/arch-system-light.svg" alt="系统进程模型与通信架构：AI 客户端、控制台、task run 与命令行经 Unix Socket 汇入独占设备的守护进程，再经系统 usbmuxd 与 CoreDeviceProxy 用户态隧道连接 iPhone/iPad" width="100%">
-  </picture>
-</p>
+Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad、安卓及 HarmonyOS NEXT 真机。连接手机的守护进程或浏览器运行设备协议栈。网关协调会话、鉴权、API、MCP 工具目录和可选的模型任务，经中继转发高层请求和结果。
 
-和早期脚本工具集（`iphone-control-toolkit`）的根本区别：toolkit 每条 HID 命令都要重新建一次隧道（3～5 秒），WDA 端口转发需要单独进程，各工具各建各的隧道。本项目采用**守护进程独占设备**架构：隧道、HID 会话（含显示媒体流）、无障碍会话与 WDA 会话均由守护进程常驻复用；MCP 与命令行只是薄客户端。
+![Phone Use 的四条请求路径及共享模块。下表提供文字说明。](images/phone-use-topology.zh-CN.svg)
+
+| 入口 | 请求路径 | 执行位置 |
+|---|---|---|
+| 本机 CLI / stdio MCP | `phone-use` → Unix socket → 守护进程 | 手机旁的守护进程 |
+| 本机 Viewer | 浏览器 → `/console/` 下的嵌入网关 → 进程内转发 → Unix socket → 守护进程 | 同一个本机守护进程 |
+| 独立网关 + node | 控制台或 HTTP MCP → 网关 → WebSocket → `phone-use node` → Unix socket → 守护进程 | node 所在主机的守护进程 |
+| 独立网关 + WebUSB | 控制台或 HTTP MCP → 网关 → WebSocket → 浏览器设备栈 → WebUSB → 手机 | 连接手机的浏览器 |
+
+两种网页控制台共用 `ictl-web`。本机和网关的 MCP 使用 `ictl-mcp` 的工具契约和 `ictl-protocol` 的请求响应类型。Viewer 宿主和网关复用 `ictl-auth`。见[模块划分](#4-模块划分)。
 
 ## 2. 进程模型
 
-| 进程 | 生命周期 | 职责 |
-|---|---|---|
-| `phone-use daemon` | 常驻，作为用户服务运行（macOS 为 launchd，Linux 为 systemd 用户服务；由 `install.sh`、`service install`、`brew services` 或 `.deb` 装好），也可前台运行 | 唯一与设备通信的进程。维护设备状态机，独占隧道与设备会话，提供本地控制接口 |
-| `phone-use mcp` | 每个 agent 会话一个 | MCP stdio 服务，将工具调用转为守护进程请求；`--url` 时转为把 stdio 桥接到另一台机器控制台的 `/mcp`（`mcp_bridge.rs`） |
-| `phone-use viewer` | 显式开启，可装为独立后台服务（`service viewer install`） | 基于 `hyper` HTTP/1.1 的控制台网页与同端口 HTTP MCP（`/mcp`）；强制令牌登录，`--lan` 时按首字节分流 HTTPS；负责实时画面编码/转码与内建 AI 任务编排 |
-| `phone-use task run` | 每个外部 AI 任务一个 | 开任务、以连接持有租约、在独立进程组里运行命令（`task.rs`、`procgroup.rs`）；`--url` 时经远端控制台执行（`remote.rs`） |
-| `usbmuxd` | 系统服务（Linux 发行版包由 udev 拉起，macOS 内置）；守护进程不启停它 | GPL-3.0 独立进程，不链接；提供 USB 设备列表、`Listen` 热插拔事件流与端口复用 |
-| `phone-use`（无子命令）、`setup`、`service`、`doctor`、`sign` 等 | 一次性 | 首次运行引导（`guide.rs`）、服务管理与运维命令。除 `completions` 外启动时自动加载 `~/.config/phone-use/env`（已有环境变量优先） |
+| 进程或运行环境 | 生命周期与职责 |
+|---|---|
+| `phone-use daemon` | 在设备旁运行，本机每个实例维护一台选中的设备及其连接、就绪状态和设备协议。可前台运行，或用 `phone-use service install` 安装 launchd / systemd 用户服务。 |
+| `phone-use mcp` / CLI | 本机 stdio MCP 进程和 CLI 调用各自通过 Unix socket 请求守护进程。`mcp --url` 可将 stdio 桥接到另一台机器的 Viewer 宿主 `/mcp`。 |
+| `phone-use viewer` | 显式启动或由 `service viewer install` 常驻。提供宿主 HTTP/MCP、媒体和本机 Agent API，并在 `/console/` 挂载网关。同进程中继用内存通道接入嵌入会话，再经 socket 调用守护进程。 |
+| 独立网关 `iphone-control-gateway` | 运行在同机或远端，托管网页和会话 API，提供 HTTP MCP、WebSocket 中继及可选的模型循环。另提供 iOS WDA 签名服务。 |
+| `phone-use node` | 与守护进程同机，向独立网关注册其当前设备，收到 WebSocket 请求后经 Unix socket 转发。切换或断开设备时更新会话。 |
+| Chrome / Edge 的 WebUSB 标签页 | 除显示控制台外，也可运行浏览器设备栈。Rust/WASM 和浏览器传输适配器执行设备请求，直接通过 WebUSB 连接手机。USB 断开或标签页关闭时，会话随之结束。 |
+| `phone-use task run` / Viewer 本机 Agent | 每个任务在独立进程组运行 Agent 命令，由守护进程管理租约、事件和控制权。网关模型循环使用独立的会话状态。 |
+| 主机传输服务 | 本机 iOS 使用系统 `usbmuxd`（macOS 内置、Linux 由发行版提供），安卓使用本机 ADB server。HarmonyOS NEXT 的 USB HDC 由守护进程直接处理。 |
+
+**HTTP 入口。** 只有 Viewer 在 `/` 重定向到 `/console/`。Viewer 的宿主 `/mcp` 使用 Viewer 令牌，嵌入网关的 `/console/mcp` 与 `/console/api/*` 沿用 Viewer 登录和网关会话权限。独立网关使用根路径 `/mcp` 和 `/api/*`，其中 `/api/sessions/{id}/mcp` 仅授权指定会话。见 [Viewer 控制台](viewer-console.md)和[浏览器与 node 的中继协议](v2-browser-stack.md#executor-protocol-all-platforms)。
 
 ### 多实例
 
@@ -37,7 +45,7 @@
 
 ### 实时画面管线与流控
 
-除 `wda-bridge` 外，只有守护进程直接连接手机；控制台的实时画面统一由守护进程转发，按设备系统与浏览器解码能力自动选路与回退：
+以下图表记录本机 Viewer 宿主的 iOS 媒体管线及早期前端的流控实现。嵌入控制台可使用 Viewer 媒体路由，独立网关的 WebUSB 画面则由浏览器设备栈取得。守护进程接入独立网关时可按请求取截图。
 
 <p align="center">
   <picture>
@@ -57,7 +65,9 @@
 
 ### AI 任务执行模型
 
-任务由守护进程集中管理（`tasks/`，完整设计见 [task-control.md](task-control.md)、[D17](decisions.md#d17任务和租约放进守护进程2026-11-12)）：
+网关模型循环在独立网关或嵌入网关的会话内运行，调用已配置的模型后端，再将步骤发给设备执行端。手动操作和外部 MCP 可以直接使用会话。
+
+Viewer 本机 Agent 面板和 `phone-use task run` 使用宿主机 Agent 进程。本机任务由守护进程集中管理（`tasks/`，完整设计见 [task-control.md](task-control.md)、[D17](decisions.md#d17任务和租约放进守护进程2026-11-12)）：
 
 - **租约与准入**：`task_open` 的连接即租约，断连立即转 `abandoned`；`Daemon::handle` 在排队拿锁前先过 `Tasks::admit`，拿锁后再由 `Tasks::still` 二次核对。任务绑定创建时的设备 UDID；非 `Running` 时任务动作挂起等待，其余客户端只读（人接管期间可操作，交还后要求 Agent 重新观察）；限定 App（`apps`）越界时与 `phone_confirm` 复用同一套人工确认机制。
 - **内建 Runner 与落盘**：控制台 `agent.rs` 在独立进程组中拉起本地 Claude Code（`--tools ""`、`--strict-mcp-config`）或 Codex（只读沙箱，`default_tools_approval_mode="approve"`，由 `phone_confirm` 把关）并注入 `PHONE_USE_TASK_TOKEN`。事件追加落盘到 `tasks/<id>.jsonl`（最多 50 个任务，单任务上限 16,384 条或 16 MiB，满额后仍保底写首条 `task` 与终态 `done`）；重放采用「持锁拍快照 + 放锁 `spawn_blocking` 读精确前缀」，不阻塞主循环。
@@ -91,7 +101,7 @@
 
 ## 3. 守护进程状态机
 
-状态定义在 `crates/ictl-daemon/src/machine.rs`（`DeviceState`），推进在 `supervise.rs`。同一时间只控制一台设备（[D11](decisions.md#d11接多台设备时同一时间只控制一台)），优先级为 `IPHONE_UDID` > `select` 持久化选择 > 自动选；选定的设备离线时停在 `Absent`，绝不静默切换。
+以下是本机守护进程的 iOS 就绪流程。状态定义在 `crates/ictl-daemon/src/machine.rs`（`DeviceState`），推进在 `supervise.rs`。同一时间只控制一台设备（[D11](decisions.md#d11接多台设备时同一时间只控制一台)），优先级为 `IPHONE_UDID` > `select` 持久化选择 > 自动选；选定的设备离线时停在 `Absent`，绝不静默切换。
 
 <p align="center">
   <picture>
@@ -100,7 +110,10 @@
   </picture>
 </p>
 
-### 原生控制（iOS 27+）运行时细节
+### WDA 路线就绪流程（iOS 17–26）
+
+下图记载早期本机 WDA 巡检流程。当前的重启预算与代次规则见[执行内核设计](design/execution-core.md)。
+
 ```
   usbmuxd 看得到手机？ ──────── 否 ─▶ Absent（离线超过 10 分钟推送通知）
         │ 是
@@ -121,6 +134,8 @@
         └─ 镜像或 WDA 其它失败 ─────────────────▶ WdaStarting { last_error }，按退避重试
 ```
 
+### 原生控制（iOS 27+）运行时细节
+
 iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-native.md)），不签名、不启动 WDA：
 
 - **读界面**：每次向 `remoteAXService` 按层流水线走一遍前台 App 元素树（类型 4 取前台 → 按层批量并发类型 5 属性请求并按返回对象配对，上限 400 元素 / 4 秒），WebKit WebContent 元素原样保留屏幕坐标，再叠加读取 SpringBoard 弹窗层（上限 80 元素 / 2 秒），直接构造 `ictl_ui::Source`（零 XML 转换）交给 `ictl_ui::Tree::of`，与 WDA 共享查找、遮挡、弹窗与密码栏判定逻辑。手机仅在前台 App 切换时推送树，因此不依赖推送。
@@ -139,37 +154,17 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 ## 4. 模块划分
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="images/arch-crate-deps-dark.svg">
-    <img src="images/arch-crate-deps-light.svg" alt="Workspace 12 个 Crate 分层与依赖关系图" width="100%">
-  </picture>
-</p>
-| crate | 职责 | 主要依赖 |
-|---|---|---|
-| `ictl-device` | `Device` 句柄：usbmux 发现与监听、lockdown、配对状态、开发者模式状态、隧道（`Tunnel`，持有 HID 会话和显示媒体流）、开发者镜像（含下载缓存）、截图、App 列表/启动/结束、安装 IPA；所有设备调用都有时限 | `idevice`（锁上游 git 提交） |
-| `ictl-wda` | `WdaRunner`（XCUITestService 启动/停止）、`WdaClient`（会话、点击、W3C actions、keys、source、screenshot、appium settings、锁屏核对）、经 usbmuxd 直连设备 8100 端口的 HTTP 传输（区分连不上和请求超时）、元素树解析（纯函数，可单测） | `idevice`（`xctest`）、`quick-xml` |
-| `ictl-protocol` | 控制接口的 `Request`/`Response` 类型和客户端 `call(socket, req, timeout)`；工具参数范围与 `Request::validate` 检查；工具转换由 `ictl-mcp::contract` 唯一负责；组合请求 `Request::Then`（操作 + 等稳定 + 看界面，守护进程一次持锁做完） | `serde`、`tokio` |
-| `ictl-sign` | Apple ID 登录（含双重认证交互）、会话持久化、注册设备、App ID、描述文件、签名 `.app`/`.ipa`（**包括 `.xctest`**；bundle 逻辑改写自 plume_utils）、签后自检 | vendored 的 `plume_core`/`plume_store`（MPL-2.0/MIT；经 plume_core 用 vendored 的 `omnisette` 和打过补丁的 `apple-codesign`） |
-| `ictl-unlock` | 锁屏密码键盘定位、逐位输入并核对密码栏、从第 2 位起先写停用标记 | `ictl-wda` |
-| `ictl-daemon` | `core`（共享状态、请求分发、快照）、`supervise`（巡检、usbmuxd 看护、后台启动 WDA、重签、会话检查）、`tools`（工具的实现、HID 后备）、`devices`（列出、选择设备）、`doctor`；通知（Bark/Telegram）、截图缩放/裁剪、控制接口服务端 | 以上全部、`tokio`、`reqwest`、`image` |
-| `ictl-mcp` | MCP stdio 服务，17 个 `phone_*` 工具：toolkit 的 13 个 + `phone_wait_for`、`phone_batch`、`phone_list_devices`、`phone_select_device`；操作类工具可带 `then` 顺带返回操作后的界面；经控制接口调用守护进程 | `ictl-protocol`、`rmcp`（`server`、`transport-io`） |
-| `apps/phone-use` | CLI 入口：`daemon`、`mcp`、`mcp-config`、`status`、`doctor`、`setup`、`login`、`sign`、`resign`、`passcode`、`unlock-reset`、`devices`、`select`、`wda-bridge`、`notify-test`；隐藏的 `debug <ddi\|hid\|screenshot\|soak\|wda\|e2e>` 真机诊断（原第 0 步 spike，不经守护进程；feature `debug-cmds`，默认不编译） | `clap` |
+[Cargo workspace](../Cargo.toml) 是成员清单。下表按职责列出入口和共享代码。
 
-| Crate | 职责 | 关键依赖 |
-|---|---|---|
-| `ictl-l10n` | 界面与日志双语基础层：`tr!` / `trf!` / `log_tr!` / `log_trf!` 宏，及同时保留中英双语、渲染时按读取方语言选择的 `Text`（`text!` / `textf!`，见 [D12](decisions.md#d12代码内嵌双语文字)） | `tokio`（仅 `rt`） |
-| `ictl-ui` | 统一界面元素树（`Source` / `Tree`，原生与 WDA 共用）、按文本查找、遮挡检测、系统弹窗与密码栏判定；屏幕尺寸与四向旋转类型 | `ictl-l10n` |
-| `ictl-protocol` | 控制接口 `Request`（`request.rs`）、`Response` / `Outcome` / `Data` / `ScreenMsg`（`response.rs`）、Unix socket 客户端与任务流（`client.rs`）、默认路径与权限判断（`paths.rs`）、环境变量总表与文档对账单测（`env.rs`） | `serde`、`serde_json`、`tokio`、`libc`、`ictl-l10n` |
-| `ictl-ax` | iOS 27+ `remoteAXService` DTX 会话：握手、帧读取、按层流水线走树，直接输出 `ictl_ui::Source`（`node.rs`，零 XML） | `idevice`、`plist`、`ictl-ui` |
-| `ictl-webinspector` | Web Inspector 服务（`com.apple.webinspector`）客户端：列出可调试网页与 WebView、执行 JS（支持 `Target` 域与旧版直发，Promise 走 `Runtime.awaitPromise`） | `idevice`、`plist` |
-| `ictl-device` | usbmuxd 枚举与 `Listen` 热插拔流（`watch.rs`）、配对、lockdown、CoreDeviceProxy 用户态隧道、DDI 下载与挂载、HID 与按键、截图、HEVC 屏幕媒体流（`media.rs`）、App 管理、os_trace 日志、崩溃报告、型号表 | `idevice`、`ictl-ax`、`ictl-webinspector`、`ictl-ui`、`ictl-l10n`、`reqwest`、`image` |
-| `ictl-wda` | 后台 WDA 启动/接管与密码框识别、WDA HTTP 客户端（区分写前/写后失败防误重放）、XML `/source` 解析为 `ictl_ui::Tree` | `ictl-device`、`ictl-ui`、`ictl-l10n`、`quick-xml` |
-| `ictl-sign` | Apple ID 登录（含 2FA）、会话持久化、设备注册、App ID 与描述文件、`.app`/`.ipa` 签名（含 `.xctest` 修复）、签后自检、Anisette / 苹果服务瞬断分类与退避重试 | vendored `plume_core` / `plume_store` / `omnisette` / `apple-codesign` |
-| `ictl-unlock` | 锁屏密码键盘定位、逐位输入核对、第 2 位前落盘这台设备的停用记录（`disable.rs`：按设备、加锁、每次改动先整理旧版本留下的标记，整理不成就不改；没整理好之前所有设备都按停用处理；中途断掉只会多停用）；`durable.rs`：落盘步骤（文件、所在目录、新建目录的上一级都 fsync），停用记录和锁屏密码文件共用；通过 `Screen` trait 抽象，分别由 WDA（`wda.rs`）与原生控制（守护进程）实现 | `ictl-ui`、`ictl-wda`（仅 `wda.rs`） |
-| `ictl-daemon` | `core/{persist,dispatch}`、`supervise/{native,wda,resign}`、`watch`、`watchdog`、`tools/{observe,input/*,keys,launch,scroll,native/*}`、`tasks/{task,scope,store}`、`screen`、`mjpeg`、`hidmark`、`detached`、`maintenance`、`devtools`、`web`、`devices`、`doctor`、`notify` | 以上全部、`tokio`、`reqwest`、`image` |
-| `ictl-mcp` | MCP 服务（18 核心 + 6 可选开发者工具 + 任务内 `phone_confirm`，支持 `then` 回读），同时提供 stdio 与给控制台复用的 Streamable HTTP（`http_service`）；完全不依赖设备与守护进程 crate | `ictl-protocol`、`ictl-l10n`、`rmcp`、`http` |
-| `apps/phone-use` | 单一可执行入口：`guide`、`setup`、`service`、`daemon`、`mcp` / `mcp_bridge`、`status`、`doctor`、`account`、`bridge`、`task` / `remote`、`update/`（签名校验与事务式替换）、`completions`、`viewer/`（`hyper` 服务、`head`/`io`/`routes`/`actions`/`stream`/`pipe`/`auth`/`lan`/`tls`/`mcp`/`peer`）、`video/`（`hub`/`mjpeg`/`ffmpeg`/`vt/`/`device`/`transcode`/`flv`/`sps`）、`agent`、`build.rs`（通过 `PHONE_USE_CONSOLE_EMBED` 内嵌控制台 dist）及 `debug-cmds` 特性 | `clap`、`hyper`、`ictl-daemon`、`ictl-mcp` 等 |
+| 职责 | 源码 |
+|---|---|
+| 本机入口与原生中继 | [`apps/phone-use`](../apps/phone-use) 提供 CLI、服务管理、stdio MCP、Viewer、本机 Agent 启动及 `phone-use node`。[`apps/phone-use-node`](../apps/phone-use-node) 提供中继循环及守护进程适配，也保留独立的安卓直连模式。 |
+| 本机与网关运行时 | [`ictl-daemon`](../crates/ictl-daemon) 持有原生设备会话、Unix socket、巡检与本机任务状态。[`ictl-gateway`](../crates/ictl-gateway) 提供独立服务和嵌入接口，负责会话、HTTP MCP、中继与模型循环。 |
+| 网页界面与浏览器设备栈 | [`ictl-web`](../crates/ictl-web) 提供共用的 Leptos 控制台、挂载路径与浏览器设备适配。[`browser-control`](../browser-control) 打包 WASM、样式和浏览器 SDK，并提供独立网关的构建与容器入口。 |
+| 共用契约和鉴权 | [`ictl-mcp`](../crates/ictl-mcp) 定义工具目录、参数和结果，供 stdio、HTTP 和浏览器 relay 复用。[`ictl-protocol`](../crates/ictl-protocol) 定义请求、响应、执行元数据、Unix socket 客户端和环境变量。[`ictl-auth`](../crates/ictl-auth) 提供 Viewer 与网关的令牌、Cookie、角色与限流。 |
+| 执行策略与观测 | [`ictl-execution-core`](../crates/ictl-execution-core) 提供选择器、等待、回读、滚动、输入交接和 WDA 监控策略。[`ictl-ui`](../crates/ictl-ui) 规范化元素树，[`ictl-look`](../crates/ictl-look) 提供画面几何与图像观测工具。 |
+| 平台适配 | [`ictl-ios`](../crates/ictl-ios) 处理原生与 WDA 执行，[`ictl-device`](../crates/ictl-device)、[`ictl-ax`](../crates/ictl-ax) 和 [`ictl-wda`](../crates/ictl-wda) 分别处理 Apple 设备服务、原生无障碍与 WDA。[`ictl-adb`](../crates/ictl-adb) 与 [`ictl-hdc`](../crates/ictl-hdc) 提供原生及浏览器使用的安卓和鸿蒙协议适配。 |
+| iOS 专项与共用基础 | [`ictl-sign`](../crates/ictl-sign)、[`ictl-unlock`](../crates/ictl-unlock)、[`ictl-webinspector`](../crates/ictl-webinspector) 提供签名、按需启用的自动解锁和 Web Inspector。[`ictl-rt`](../crates/ictl-rt) 适配计时与任务调度，[`ictl-l10n`](../crates/ictl-l10n) 提供双语消息。 |
 
 ## 5. 截图与坐标
 
@@ -214,9 +209,11 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 ### 分叉的远程链路配置
 
-网关（v2）不再启动原生守护进程，也不再设置 `ICTL_CAPTURE_POLICY` 或 `ICTL_AX_REQUEST_TIMEOUT_MS`：设备协议栈在用户浏览器里运行，网关只经会话 WebSocket 下发 `ictl_protocol::Request` 并取回结果（帧格式见 `docs/v2-browser-stack.md`）。
+下列变量作用于本机守护进程。WebUSB 路线在浏览器内运行设备协议栈，独立网关经会话 WebSocket 转发请求和结果。node 路线由用户单独运行守护进程，网关经 node 间接调用。帧格式见[中继协议](v2-browser-stack.md#executor-protocol-all-platforms)。
 
 这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
+
+<a id="m1-tool-contract-rollout"></a>
 
 ### M1 唯一工具契约路径
 
@@ -230,7 +227,7 @@ Native MCP, model commands, daemon payloads and the WASM relay use `ictl-mcp::co
 `DeviceBackend::snapshot` 和 `LocalFuture` 无 Send/Sync 要求，core 不 spawn、不读环境变量、不建立 socket。
 daemon 使用既有 foreign Actor 的 LocalSet；`phone-use-node` 也使用 current-thread + LocalSet；浏览器在页面线程执行同一个 `ictl-adb` 适配器。
 cx 只保存总截止时间与取消；binding、permit 和 trace 独立，delivery 在栈内累计并通过 WaitReport 返回。
-M2a 只有读取及 selector 排序，permit 是后续输入的接缝，尚未接入发送 fence，不宣称输入生命周期或 v2 已完成。
+M2a 阶段先接入读取和 selector 排序。当时 permit 为后续输入预留接口，发送 fence 在后续阶段接入。
 
 Android native daemon/node 与 WASM 浏览器的 selector/wait、文本、有限手势、scroll search/collect 和 settle 统一使用共享执行内核，已删除旧实现、环境变量与 localStorage／构造开关，不提供回退。
 精确组内应用 index，不越界回退包含组；EditText 不作为文本等待证据，显式结构等待可等待输入框。

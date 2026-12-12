@@ -1,195 +1,89 @@
-<div align="center">
-  <a href="https://github.com/trash-boy/phone-use">
-    <img src="docs/images/banner.svg" alt="Phone Use: AI tools for real devices" width="100%">
-  </a>
-  <p><strong>Plug in an iPhone/iPad, Android, or HarmonyOS NEXT device and let Claude Code, Codex, Cursor, or any MCP client operate the real phone.</strong><br>
-  Connect from Chrome/Edge over WebUSB or a local Rust daemon running quietly on macOS or Linux—no Xcode, jailbreak, or root required.</p>
-  <p>Phone Use is independently maintained in this repository.</p>
-  <p align="center">
-    <img src="https://img.shields.io/badge/devices-iPhone%20%C2%B7%20Android%20%C2%B7%20HarmonyOS-black?style=flat" alt="Devices: iPhone, Android, HarmonyOS">
-    <img src="https://img.shields.io/badge/browser-Chrome%20%2F%20Edge%20(WebUSB)-0E7490?style=flat" alt="Browser: Chrome / Edge (WebUSB)">
-    <img src="https://img.shields.io/badge/MCP-remote%20%2B%20local-8A2BE2?style=flat" alt="MCP">
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/Rust-1.89%2B-CE422B?style=flat&logo=rust&logoColor=white" alt="Rust"></a>
-    <a href="LICENSE"><img src="https://img.shields.io/github/license/trash-boy/phone-use?style=flat" alt="License"></a>
-  </p>
-  <p><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
-  <p><a href="#why-phone-use">Why Phone Use</a> · <a href="#quick-start">Quick Start</a> · <a href="#supported-devices--requirements">Devices</a> · <a href="#mcp-tools--cli">Tools</a> · <a href="#architecture--reliability">Architecture</a></p>
-  <img src="docs/images/demo-stopwatch.webp" alt="An AI client starts the stopwatch on a real iPhone." width="900">
-  <p><sub>An AI client starts the stopwatch on a real iPhone.</sub></p>
-</div>
+# Phone Use
 
-## What can you ask your AI to do?
+**Control real iPhone, iPad, Android, and HarmonyOS NEXT devices from AI tools over MCP or by hand in one browser console.** Inspect a screen, test an app flow, and take over when a step needs you.
 
-Give your agent a task you can watch unfold on the phone:
+**English** · [简体中文](README.zh-CN.md)
 
-- **Walk through mobile QA:** “Open the shopping app, find a product, and walk through checkout. Capture each screen and stop before payment.”
-- **Collect information across apps:** “Read the event listings in these two apps. Use `phone_scroll_collect` to gather the visible text rows, then summarize dates and locations.”
-- **Debug an iOS app:** “Start capturing app logs, reproduce this error, then inspect the WebView for clues.” Use the local route with `PHONE_USE_DEV_TOOLS=1`; WebViews must be inspectable.
-- **Let a remote agent use the phone on your desk:** “Check this flow while I watch the live preview. Ask me to take over for passwords, Face ID, or CAPTCHAs, then continue when I hand it back.” The browser gateway provides `phone_request_human_takeover`.
+**[Quick Start](#quick-start)** · **[Downloads](https://github.com/trash-boy/phone-use/releases)** · **[Docs](#documentation)** · [Devices](#supported-devices--requirements) · [MCP tools](#mcp-tools--cli) · [Architecture](#architecture--reliability)
+
+> **First test.** “List my connected phones. On the one I select, open Settings and tell me the OS version shown on screen.”
+
+<p align="center">
+  <img src="docs/images/demo-stopwatch.webp" alt="Live footage from an iPhone 13 shows the stopwatch starting, running, and stopping from the Phone Use console." width="780"><br>
+  <sub>Recorded on a real iPhone 13 (iOS 26.3.1) over USB. The Phone Use console starts and stops the stopwatch.</sub>
+</p>
 
 ## Why Phone Use?
 
-- **One toolset for iPhone, Android, and HarmonyOS NEXT.** iOS 27+ uses native control without WDA or an Apple ID; iOS 17–26 uses WDA. Android 8+ uses ADB (plus scrcpy in the browser); HarmonyOS NEXT uses built-in USB HDC, with no DevEco Studio.
-- **A browser tab or an always-on daemon.** Chrome/Edge runs the USB stack through Rust/WASM without a Phone Use daemon on the phone's host. For persistent local access, run the macOS/Linux daemon as a launchd/systemd user service.
-- **Read the UI tree; use vision where the tree ends.** Select by text, kind, or ID, and scroll to find a target. For games, maps, and canvases, use screenshot coordinates and zoomed crops.
-- **Fewer calls between seeing and doing.** `then=elements` or `then=screenshot` requests settling and returns the resulting screen in the action call. `phone_batch` validates up to 20 steps before running them in order, stopping on failure.
-- **Checks at the input boundary.** A shared Rust core, `ictl-execution-core`, tracks `NotSent` / `Sent` / `Unknown` and never blindly replays `Unknown`. Tree/pixel settle checks tolerate small changes such as blinking carets and clocks; `ControlFence` guards control handoffs.
-- **Keep a hand on the controls.** Pause tasks, take over, and hand them back from the browser console or local Viewer; local tasks can also ask for approval before sensitive steps. Claude Code, Codex, Cursor, and any MCP client use the same device tools and execution contract.
+- **Use the same console and tool contract across devices.** iOS, Android and HarmonyOS NEXT share the browser UI and core `phone_*` tool names. Device and route determine which capabilities are available.
+- **Work from the UI tree or the screen.** Select a button by text or ID when the app exposes it. Use screenshots, zoomed crops and coordinates for canvases, maps and other views with sparse accessibility data.
+- **Read the result of an action.** Request `then=elements` or `then=screenshot` for a follow-up observation in the same call. If delivery is `unknown`, inspect the phone before deciding how to continue. Phone Use keeps the delivery state explicit and avoids replaying ambiguous input.
+- **Choose your own AI client and stay in control.** Claude Code, Codex, Cursor and other MCP clients use the same tool contract. You can pause or take over a managed local task. A gateway MCP client can request a handoff with `phone_request_human_takeover`. Manual control and external MCP don't need an in-product model.
 
 ## Quick Start
 
-Choose your route in 60 seconds; first-time builds and device preparation take longer.
+| Route | Start here |
+| --- | --- |
+| **Local daemon** | Install `phone-use` on the Mac or Linux machine beside the phone. Use local MCP, or open Viewer for hands-on browser control. |
+| **Local daemon + standalone gateway** | Keep the native connection and attach it with `phone-use node` for remote console and HTTP MCP access. |
+| **WebUSB + standalone gateway** | Plug the phone into a computer running Chrome or Edge. The browser handles USB without a Phone Use daemon on that computer. |
 
-| | Browser route | Local route |
-| --- | --- | --- |
-| Best for | A phone on your desk, an agent anywhere | Persistent device access and local agents |
-| Host beside the phone | Chrome/Edge with WebUSB; no Phone Use daemon | macOS 11+ or Linux; `phone-use` installed |
-| Device owner / lifetime | Browser tab; keep it open and USB attached | Daemon; foreground or launchd/systemd user service |
-| USB transport | Rust/WASM stacks, with Android SDK bridges | System usbmuxd, local ADB server, native USB HDC |
-| MCP transport | Gateway Streamable HTTP | Local stdio through a Unix socket; optional Viewer HTTP or gateway node |
-| Default port / endpoint | **8787**: `/mcp` or `/api/sessions/{id}/mcp` | No daemon TCP port; Viewer **8200**: `/mcp` |
+### 1. Run locally on macOS or Linux
 
-Windows is browser-only; check the host's USB driver compatibility. The gateway host needs Docker with Compose and can be separate from the browser host.
+Download the matching native archive from the [stable releases](https://github.com/trash-boy/phone-use/releases). Extract it and put `phone-use` on your PATH. On Debian 12+ or Ubuntu 22.04+, you can install the matching `.deb` with `sudo apt install ./phone-use_VERSION_ARCH.deb` (substitute the filename). Archives target macOS 11+ (Apple Silicon or Intel) and Linux glibc 2.35+ (x86_64 or aarch64). Releases include SHA-256 checksums. Native packages from v0.6.0 onward bundle the Viewer console.
 
-### Option 1: Browser route (WebUSB, port 8787)
-
-1. **Build and start the gateway.** From your checkout, run:
-
-   ```bash
-   cd browser-control
-   cp .env.example .env
-   # Edit .env: replace CONTROL_ACCESS_TOKEN with your own long random token.
-   docker compose up --build -d
-   ```
-
-2. **Connect your phone.** Open `http://127.0.0.1:8787`, enter the token, and choose the platform. Connect USB, approve access in the browser and on the device, and follow any iOS pairing, Developer Mode, or signing prompts.
-3. **Connect your AI client.** Keep the page open. In Claude Code, Codex, Cursor, or any HTTP-capable MCP client, choose **Streamable HTTP**, the full endpoint URL, and its Bearer header:
-
-| Endpoint | Authentication | Scope |
-| --- | --- | --- |
-| `/mcp` | `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` | Connected-session pool; `phone_select_device` can switch sessions |
-| `/api/sessions/{id}/mcp` | `Authorization: Bearer <session token>` | One session; cannot switch devices; revoked when the session ends |
-
-To share just one phone, copy the session endpoint and token offered by the page. All clients use the same protocol and permissions; client-specific copy buttons are configuration helpers.
+1. **Connect with a data cable.** For iPhone/iPad, unlock it and run `phone-use setup`. Follow the pairing and Developer Mode prompts, and the WDA signing steps on iOS 17–26. On Linux, iOS requires system `usbmuxd`.
+2. **For Android or HarmonyOS NEXT**, enable USB debugging and approve the prompt on your phone. On Android, install platform-tools and run `adb start-server`. Run `phone-use service install`, then `phone-use devices` and `phone-use select <device-id>`.
+3. **Open the console or connect MCP.** Run `phone-use viewer`, then `phone-use viewer token` in another terminal for the login link. For a local AI client, run `phone-use mcp-config` and use the stdio command or paths it prints. Try the Settings prompt above. Check `phone-use status` or `phone-use doctor` if the phone is missing.
 
 <details>
-<summary>Browser development, HTTPS & remote setup</summary>
+<summary>Local stdio, Viewer HTTP and source builds</summary>
 
-Compose builds the gateway, browser assets, and signing assets. The phone stays connected to the browser host.
-
-**HTTPS and remote access.** Compose binds to loopback by default. Beyond localhost, serve the page, API, and WebSocket through the same HTTPS origin; set `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` for that address. WebUSB needs HTTPS or localhost.
-
-Manual control and external MCP do not require a model backend. The page's own AI task runner supports `LLM_BACKEND=cc`, `codex`, or `openai`; configure its bridge/provider separately. See [browser setup](browser-control/README.md) and [deployment](deploy/README.md).
-
-**Frontend development.** Use the pinned [Rust toolchain](rust-toolchain.toml), Node 22.13+, and wasm-bindgen CLI 0.2.130. From the repository root:
-
-```bash
-cargo install wasm-bindgen-cli --version 0.2.130 --locked
-cd browser-control
-npm ci
-npm run build
-npm start
-```
-
-Create `.env` as above before starting. `npm start` runs the Rust `iphone-control-gateway` binary through Cargo. `npm run web:dev` serves the development frontend on port 5173.
+- **Local stdio.** Register the command printed by `phone-use mcp-config`, in the form `/absolute/path/phone-use --socket /actual/ctl.sock mcp --local`. The output is for Claude Code. Codex, Cursor and other stdio clients use the same executable and arguments. Setup can register Claude Code and Codex when present. See [MCP client examples](website/en/guide/mcp-clients.md).
+- **Viewer HTTP.** At `http://127.0.0.1:8200`, `/` redirects to `/console/`. The Viewer host's Streamable HTTP `/mcp` uses a Viewer Bearer token from `phone-use viewer token`. The embedded gateway under `/console/` has its own mounted routes, including `/console/mcp` and `/console/api/*`, with the Viewer login and gateway session rules. `viewer --lan` enables LAN HTTPS. A stdio client on another machine can bridge to Viewer using `PHONE_USE_VIEWER_TOKEN` and `phone-use mcp --url https://HOST:8200 --ca cert.pem` for a self-signed certificate. See [Viewer console](docs/viewer-console.md).
+- **Local service and configuration.** Use `phone-use daemon` for a foreground session or the launchd/systemd user service for persistent access. Settings live in `~/.config/phone-use/env`. Run `phone-use service restart` after editing. See [configuration](website/en/guide/configuration.md) and [named instances](website/en/guide/instances.md).
+- **Build from source.** From the repository root, run `cargo install --path apps/phone-use --locked` with a C compiler and the [pinned Rust toolchain](rust-toolchain.toml) (workspace minimum Rust 1.89). For the console, build its assets with `npm ci && npm run build` in `browser-control`, then run `phone-use viewer --console-dir browser-control/dist` from the root. See [native build dependencies](website/en/deploy/source.md) and [WASM build requirements](docs/viewer-console.md).
 
 </details>
 
-### Option 2: Local route (macOS / Linux daemon)
+### 2. Attach the daemon to a standalone gateway
 
-From the repository root, install with Rust and a C compiler. The workspace minimum is Rust 1.89; the checkout's development toolchain is pinned in [rust-toolchain.toml](rust-toolchain.toml). See the [source guide](website/en/deploy/source.md) for native build dependencies.
-
-```bash
-cargo install --path apps/phone-use --locked
-```
-
-**iPhone / iPad:** attach and unlock the device, then run the guide. It installs the service, handles pairing and Developer Mode, and guides Apple login/signing when WDA is needed.
+Use a running standalone gateway or the GHCR release image (setup below). With the daemon running and a phone selected, set `CONTROL_ACCESS_TOKEN` to the gateway's controller token and run this beside the phone:
 
 ```bash
-phone-use setup
+phone-use node --gateway https://phones.example.com
 ```
 
-**Android / HarmonyOS NEXT:** authorize USB debugging. For Android, install platform-tools and run `adb start-server` first. Then:
+Keep the node running. It follows the daemon's selected device and relays tool requests and results, including screenshots for the preview. Open the gateway console or connect its HTTP MCP endpoint. See [node setup](docs/v2-browser-stack.md#connect-this-machines-phones-to-a-gateway).
 
-```bash
-phone-use service install
-phone-use devices
-phone-use select android:SERIAL
-# For HarmonyOS, use harmony:SERIAL from devices instead.
-```
+### 3. Connect straight from Chrome or Edge with WebUSB
 
-The device setup wizard is iOS-only. The service uses launchd on macOS and systemd on Linux; `phone-use daemon` is the foreground alternative. Check readiness and print your MCP registration paths:
-
-```bash
-phone-use status
-phone-use doctor
-phone-use mcp-config
-```
-
-Replace the executable and socket placeholders below with those actual paths.
-
-**Claude Code:**
-
-```bash
-claude mcp add phone -s user -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
-```
-
-**Codex:**
-
-```bash
-codex mcp add phone -- /absolute/path/phone-use --socket /actual/ctl.sock mcp --local
-```
-
-**Cursor and other MCP clients (JSON):**
-
-```json
-{
-  "mcpServers": {
-    "phone": {
-      "command": "/absolute/path/phone-use",
-      "args": ["--socket", "/actual/ctl.sock", "mcp", "--local"]
-    }
-  }
-}
-```
-
-Open a new client session after registration.
-
-### Try your first prompt
-
-> List my connected phones, inspect the current screen, open Settings, and check what OS version it's running.
-
-Want to watch and take control in your browser? Run `phone-use viewer`, then `phone-use viewer token` in another terminal for the login link. Viewer serves the local daemon at `http://127.0.0.1:8200`, with live screen control and token authentication. `/` now opens the fleet console at `/console/`, using the same login and device; the old UI has been removed. Release binaries include the console assets. Only development/source builds need `--console-dir browser-control/dist` (or `PHONE_USE_CONSOLE_DIR`) after `cd browser-control && npm ci && npm run build`, unless built with `PHONE_USE_CONSOLE_EMBED`. See [viewer console](docs/viewer-console.md).
+Open the standalone gateway console on the computer beside the phone. Sign in, choose the platform, plug in a data cable and approve USB access in the browser and on the device. Keep the tab open and follow the [platform setup requirements](#supported-devices--requirements).
 
 <details>
-<summary>Local configuration, registration notes & remote Viewer</summary>
+<summary>Run a standalone gateway, secure WebUSB and connect HTTP MCP</summary>
 
-The root `install.sh` only prints installation guidance; it is not a download installer. Publishers can build distributions with [packaging](packaging/release.py); use a distribution that actually supplies `phone-use`.
+- **Release image.** The tag workflow publishes a standalone gateway image for Linux amd64. Set `CONTROL_ACCESS_TOKEN`, `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` in `gateway.env` and substitute the tag from the release notes.
 
-Setup can register Claude Code and Codex when present. `mcp-config` currently prints a Claude Code command; its executable/socket paths work for Cursor and any other MCP client too.
+  ```bash
+  docker run --rm -p 127.0.0.1:8787:8787 --env-file gateway.env \
+    -v phone-use-gateway:/app/.runtime ghcr.io/trash-boy/phone-use:RELEASE_TAG
+  ```
 
-Settings are read from `~/.config/phone-use/env`. After editing, run `phone-use service restart`.
-Ordinary-user data defaults to `~/.local/share/phone-use`; root defaults to `/var/lib/phone-use`.
-Use `--data-dir`, `--socket` or `--instance` when isolating a device/service.
-`PHONE_USE_LANG=en` or `zh` selects message language. The complete environment registry is
-[`env.rs`](crates/ictl-protocol/src/env.rs); see [configuration](website/en/guide/configuration.md).
+  In your HTTPS proxy, strip the `/iphone/` prefix for the page and assets. Forward the API, MCP and WebSocket routes at the origin root. Open the console at `/iphone/`. See [browser deployment](browser-control/README.md#linux-部署).
 
-```bash
-phone-use viewer
-# In another terminal, print the login link/token:
-phone-use viewer token
-```
-
-Viewer serves `http://127.0.0.1:8200` and `/mcp`, with token authentication even locally.
-`viewer --lan` enables LAN access with HTTPS. For a stdio client on another machine,
-`phone-use mcp --url https://HOST:8200` bridges to Viewer; set `PHONE_USE_VIEWER_TOKEN`
-and use `--ca cert.pem` for its self-signed certificate. This bridge targets Viewer.
-
-To connect the daemon's current phone to a gateway, run `phone-use node --gateway https://GATEWAY`
-with `CONTROL_ACCESS_TOKEN` set. It follows device switches on iOS, Android and HarmonyOS;
-see [gateway node setup](docs/v2-browser-stack.md#connect-this-machines-phones-to-a-gateway).
+- **Build for localhost.** From `browser-control`, copy `.env.example` to `.env` and set a long random `CONTROL_ACCESS_TOKEN`. For this loopback HTTP setup, add `GATEWAY_COOKIE_SECURE=0` to `.env`. Run `docker compose up --build -d` and open `http://127.0.0.1:8787`.
+- **WebUSB and remote access.** Chrome/Edge needs HTTPS or localhost. For remote access, use one HTTPS origin for the console, API and WebSockets, and set `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` to match. The phone stays attached to the browser computer. See [gateway authentication and deployment](deploy/README.md#gateway-authentication).
+- **Gateway MCP.** Configure your client for Streamable HTTP. Send `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` to the standalone gateway's root `/mcp` for pool access. To share one phone, copy the console's `/api/sessions/{id}/mcp` URL and its session Bearer token. This access ends with the session.
+- **Optional gateway AI.** Manual control and external MCP work without a configured gateway model. For tasks started in the standalone console, configure a Claude Code or Codex bridge or an OpenAI-compatible endpoint. Local agent tasks in Viewer use installed and authenticated agents on the host. See [model configuration](browser-control/README.md#环境变量).
 
 </details>
+
+## What can you ask your AI to do?
+
+- **Test an app flow.** “In the test build, find a product, add it to the cart and capture the checkout screen. Stop before payment.”
+- **Repeat a smoke test.** “Launch the test build, wait for the home screen, open Settings and check that the build number is visible. Report the failed step with a screenshot.” Reuse the same checks across builds. Use `phone_batch` for up to 20 validated steps that stop on failure.
+- **Handle a step yourself.** “Check this flow and ask me to take over if login requires a code. Inspect the screen again after I hand it back.”
 
 ## Supported Devices & Requirements
 
@@ -316,59 +210,20 @@ Commands below are the public CLI operations; use `phone-use <command> --help` f
 
 ## Architecture & Reliability
 
-```text
-Remote MCP client -> gateway -> browser session (WebUSB/WASM) --+
-Local MCP client -> phone-use mcp -> daemon (Unix socket) ------+
-Local Viewer / CLI ----------------> daemon ------------------+
-                                                              v
-                           ictl_protocol::Request / Response
-                                                              |
-                           ictl-execution-core (shared policy)
-                           ControlFence | selectors | wait
-                           evidence settle | scroll | text | gestures
-                                                              |
-                     +--------------------+-------------------+
-                     v                    v                   v
-iOS: native HID / accessibility     Android: ADB         HarmonyOS NEXT:
-     (iOS 27+) or WDA               + browser scrcpy     USB HDC
-```
+![Four request paths for Phone Use, followed by the shared source code. The table below lists each path.](docs/images/phone-use-topology.svg)
 
-The gateway handles authentication, browser sessions, and remote task routing; the daemon owns local connections and device lifecycle. Browser requests execute beside the USB device. All three platforms use **one shared `ictl-execution-core`**, with host adapters supplying transport, image codecs, and runtime services; tool arguments share the `ictl-mcp` contract.
+| Entry point | Request path | Where device protocols run |
+| --- | --- | --- |
+| Local CLI or stdio MCP | `phone-use` → Unix socket → daemon | Daemon beside the phone |
+| Local Viewer console | Browser → embedded gateway at `/console/` → in-process relay → Unix socket → daemon | Same local daemon |
+| Standalone gateway + node | Console or HTTP MCP → gateway → WebSocket → `phone-use node` → Unix socket → daemon | Daemon on the node's host |
+| Standalone gateway + WebUSB | Console or HTTP MCP → gateway → WebSocket → browser device stack → WebUSB → phone | Browser connected to the phone |
 
-`ControlFence` checks control ownership when work is admitted and when input is actually sent. Handoffs wait for the executor to stop and contacts to release. Delivery stays explicit—`NotSent`, `Sent`, or `Unknown`—and **Unknown is never replayed**. Settle results say whether the evidence is a UI tree or pixels; a quiet picture alone cannot prove that the intended app, field, or business outcome is correct.
+The gateways coordinate sessions, authentication, APIs, the MCP catalog and optional model tasks. WebSocket relays carry high-level device requests and results. The daemon or browser beside the device runs iOS native HID/accessibility or WDA, Android ADB, or HarmonyOS NEXT USB HDC.
 
-The WDA supervisor verifies readiness and allows three automatic crash restarts with bounded delays. DDI preparation failures have a separate backoff and do not consume that crash budget; human retry uses the current generation.
+The two consoles reuse the `ictl-web` UI. The hosts reuse the `ictl-mcp` tool contract and `ictl-protocol` request/response types, while Viewer and gateway reuse `ictl-auth` for authentication. Device adapters use shared policies from `ictl-execution-core`. See the [process and workspace map](docs/architecture.md) and [Viewer mount and relay details](docs/viewer-console.md).
 
-<details>
-<summary>Cargo workspace crates (21 members)</summary>
-
-The following list follows the root [Cargo workspace](Cargo.toml); vendored dependencies are separate.
-
-| Workspace member | Responsibility |
-| --- | --- |
-| [`ictl-rt`](crates/ictl-rt/Cargo.toml) | Native/browser timers and task spawning. |
-| [`ictl-execution-core`](crates/ictl-execution-core/Cargo.toml) | Shared execution policies, control fencing and WDA supervision. |
-| [`ictl-ax`](crates/ictl-ax/Cargo.toml) | iOS 27+ native accessibility protocol and trees. |
-| [`ictl-ui`](crates/ictl-ui/Cargo.toml) | Parse, filter and normalize accessibility elements. |
-| [`ictl-look`](crates/ictl-look/Cargo.toml) | Screen geometry, image evidence and observation helpers. |
-| [`ictl-device`](crates/ictl-device/Cargo.toml) | Apple device discovery, pairing, tunnels, DDI and HID. |
-| [`ictl-ios`](crates/ictl-ios/Cargo.toml) | iOS request execution for native and WDA backends. |
-| [`ictl-wda`](crates/ictl-wda/Cargo.toml) | WebDriverAgent runner and device HTTP transport. |
-| [`ictl-protocol`](crates/ictl-protocol/Cargo.toml) | Requests, responses, execution metadata and environment registry. |
-| [`ictl-l10n`](crates/ictl-l10n/Cargo.toml) | Chinese/English messages for tools, CLI and services. |
-| [`ictl-webinspector`](crates/ictl-webinspector/Cargo.toml) | iOS Web Inspector discovery and JavaScript evaluation. |
-| [`ictl-sign`](crates/ictl-sign/Cargo.toml) | Apple account sessions, provisioning and WDA signing. |
-| [`ictl-unlock`](crates/ictl-unlock/Cargo.toml) | Opt-in iOS passcode unlock and failure lockout. |
-| [`ictl-daemon`](crates/ictl-daemon/Cargo.toml) | Local device ownership, supervision, tasks and Unix socket. |
-| [`ictl-mcp`](crates/ictl-mcp/Cargo.toml) | Tool catalog, shared argument contract and MCP results. |
-| [`phone-use`](apps/phone-use/Cargo.toml) | Local CLI, daemon entry point, stdio MCP, Viewer and `node --gateway`. |
-| [`ictl-gateway`](crates/ictl-gateway/Cargo.toml) | Browser sessions, authenticated HTTP MCP and task routing. |
-| [`ictl-web`](crates/ictl-web/Cargo.toml) | Rust/WASM browser UI and device transports. |
-| [`ictl-hdc`](crates/ictl-hdc/Cargo.toml) | Native/browser HarmonyOS USB HDC protocol and executor. |
-| [`ictl-adb`](crates/ictl-adb/Cargo.toml) | Shared Android executor and local ADB server client. |
-| [`phone-use-node`](apps/phone-use-node/Cargo.toml) | Shared relay backend API and Android-direct gateway node. |
-
-</details>
+**Two task runners.** The gateway model loop plans and issues session requests with a configured backend. Viewer’s local Agent panel and `phone-use task run` use host agent processes with daemon-managed task leases and control.
 
 <details>
 <summary>Reading structured reliability results (structuredContent)</summary>
@@ -437,7 +292,7 @@ Report reproducible device/platform details in [issues](https://github.com/trash
 
 ## License and acknowledgements
 
-Phone Use is [MIT licensed](LICENSE), derived from
+Phone Use is independently maintained in this repository. It is [MIT licensed](LICENSE), derived from
 [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT).
 It builds on [idevice](https://github.com/jkcoxson/idevice),
 [Impactor](https://github.com/claration/impactor),

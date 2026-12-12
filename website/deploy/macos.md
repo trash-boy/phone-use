@@ -8,13 +8,13 @@ phone-use 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 X
 
 ## 需要
 
-- macOS 11 及以上的 Mac，Apple Silicon 或 Intel（Intel 的包从 0.2.14 起提供；更早的版本要从源码编译，需 Xcode 命令行工具和 Rust 1.89 以上）。用脚本安装时，PATH 中需要有 Python 3 和 OpenSSL 3。
+- macOS 11 及以上的 Mac，Apple Silicon 或 Intel。源码编译需要 Xcode 命令行工具和 Rust 1.89 以上。
 - 一部 iPhone 或 iPad，用能**传数据**的线连接。推荐 iOS 27 及以上（原生控制）；iOS 17 起都能用
 - iOS 26 及以下还要一个免费 Apple ID（建议专门注册一个）
 
 ## 安装
 
-本仓库目前不发布 Release，请从源码编译本机命令 `phone-use`。
+从 [GitHub Releases](https://github.com/trash-boy/phone-use/releases) 下载 macOS 压缩包（Apple Silicon 选 `arm64`，Intel 选 `x86_64`）。解压后将 `phone-use` 放到 PATH 中。
 
 ### 从源码编译
 
@@ -52,7 +52,7 @@ phone-use setup         # 另开一个终端，重走引导，做过的步骤跳
 phone-use mcp-config    # 打印注册 MCP 的命令，复制运行即可
 ```
 
-`mcp-config` 打印的命令形如 `claude mcp add phone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`。Homebrew 装的，程序路径是 `/opt/homebrew/opt/phone-use/bin/phone-use`，升级后不变。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
+`mcp-config` 打印的命令形如 `claude mcp add phone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`。其他客户端见[接入 AI 客户端](../guide/mcp-clients)。
 
 ### 配置
 
@@ -60,7 +60,7 @@ phone-use mcp-config    # 打印注册 MCP 的命令，复制运行即可
 
 ### 保持运行
 
-一行命令、Homebrew 或引导装的后台服务，登录后自动启动守护进程，不用再管：
+引导安装的后台服务会在登录后自动启动守护进程。
 
 ```bash
 phone-use service status     # 服务和守护进程是否在运行
@@ -94,7 +94,7 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 升级前先看[更新日志](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
 
-受管脚本安装等 AI 任务做完，再运行 `phone-use update`：作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动，空闲的 MCP 客户端也不用关（它只在调用工具时占着）；在终端里手动开着的 `viewer`、`wda-bridge`、`task run` 要先关掉。Homebrew 安装也可使用这条命令，它会通过对应的 tap 升级磁盘上的程序。`brew services` 在运行的话，升级后会重启它。在 MCP 客户端里重连一次（Claude Code 里运行 `/mcp`），就能用上新版的工具。
+使用压缩包安装的，等任务完成后停止守护进程和 Viewer，换上新版可执行文件，再启动服务并重新连接 MCP 客户端。
 
 源码安装请运行以下命令。
 
@@ -106,7 +106,7 @@ phone-use service restart
 
 ## 卸载
 
-签名脚本安装的，运行 `sh phone-use-install.sh --uninstall`，若安装时指定了前缀，传入相同的前缀。Homebrew：`brew services stop phone-use && brew uninstall phone-use`。从源码编译的：`phone-use service uninstall && cargo uninstall phone-use`。
+先运行 `phone-use service uninstall`。使用压缩包安装的，从 PATH 中移除解压得到的可执行文件。使用源码安装的，运行 `cargo uninstall phone-use`。
 
 都会保留数据目录和设置。要彻底删除：
 
@@ -120,7 +120,7 @@ rm -rf ~/.local/share/phone-use ~/.config/phone-use   # 会删掉 Apple ID 会�
 
 | | Linux | macOS |
 |---|---|---|
-| 安装 | 一行命令、Homebrew、deb 或从源码编译 | 一行命令、Homebrew 或从源码编译（Apple Silicon 和 Intel 的包） |
+| 安装 | 发布压缩包、.deb 或源码编译 | 发布压缩包或源码编译（Apple Silicon 和 Intel） |
 | 常驻 | systemd 用户服务 | launchd 用户服务 |
 | usbmuxd | 系统包，插上手机时由 udev 拉起 | macOS 自带，一直在运行 |
 | 数据目录 | `~/.local/share/phone-use` | 同左（不是 Mac 习惯的 `~/Library/Application Support`） |
