@@ -15,13 +15,13 @@
 
 ## 1. 安装 {#install}
 
-以普通用户从本仓库编译，需要 Rust 1.89+ 和 C 编译器（见[从源码编译](../deploy/source)，Mac 细节见 [macOS](../deploy/macos)）：
+从 [GitHub Releases](https://github.com/trash-boy/phone-use/releases) 下载平台对应的压缩包，解压后将 `phone-use` 放到 PATH 中。Debian 12+ 或 Ubuntu 22.04+ 可用 `sudo apt install ./phone-use_VERSION_ARCH.deb` 安装，请替换为下载的文件名。
+
+源码安装需要 Rust 1.89+ 和 C 编译器。见[源码编译](../deploy/source)及 [macOS](../deploy/macos)。
 
 ```bash
 cargo install --path apps/phone-use --locked
 ```
-
-本仓库目前不发布 Release。发布者可通过 `packaging/` 生成签名安装器、Homebrew formula 和 Debian 软件包；仅使用提供 `phone-use` 的发行版。
 
 iPhone/iPad 在 Linux 上请安装系统的 usbmuxd（`sudo apt install usbmuxd`，其他发行版使用对应的包管理器）。可选装 ffmpeg，让控制台使用 H.264 画面；macOS 无需另装。见[控制台的画面](./cli#viewer-picture)。
 
@@ -31,7 +31,7 @@ iPhone/iPad 在 Linux 上请安装系统的 usbmuxd（`sudo apt install usbmuxd`
 
 - **iPhone / iPad：** iOS 17 起支持，推荐 iOS 27 及以上的原生控制，不用 Apple ID 和签名。需信任电脑、打开开发者模式；iOS 17–26 需免费 Apple ID 给 WebDriverAgent 签名。Linux 上需安装系统的 `usbmuxd`。
 - **安卓：** 安装 Android platform-tools（`adb`），运行 `adb start-server`，打开 USB 调试，并在手机上接受 RSA 授权提示。守护进程使用本地 ADB server，可与其他 adb 工具共存。
-- **HarmonyOS NEXT：** 电脑上什么都不用装，原生 USB HDC 不需要 `hdc` 或 DevEco Studio。打开 USB 调试，第一次在手机上点「允许 USB 调试」。本机路线有自己的密钥，与浏览器路线分开，保存在 `~/.local/share/phone-use/hdc`。Linux 的 Debian 包会安装 `70-phone-use-hdc.rules`；签名安装器会放好规则文件并打印需要提权执行的安装命令。从源码安装时，在仓库根目录执行一次，重载规则后重新插拔手机：
+- **HarmonyOS NEXT：** 电脑上什么都不用装，原生 USB HDC 不需要 `hdc` 或 DevEco Studio。打开 USB 调试，第一次在手机上点「允许 USB 调试」。本机路线有自己的密钥，与浏览器路线分开，保存在 `~/.local/share/phone-use/hdc`。Linux 的 Debian 包会安装 `70-phone-use-hdc.rules`。从源码安装时，在仓库根目录执行以下命令，然后重新插拔手机：
 
 ```bash
 sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
@@ -132,8 +132,7 @@ phone-use doctor   # 逐层诊断，每项失败都给出修复办法
 
 | 安装方式 | 卸载 |
 |---|---|
-| 签名安装器 | 用上面下载的脚本运行 `sh phone-use-install.sh --uninstall`，若安装时指定了前缀，传入相同的前缀 |
-| Homebrew | `brew services stop phone-use`，再 `brew uninstall phone-use` |
+| 压缩包 | 运行 `phone-use service uninstall`，再从 PATH 中移除解压得到的可执行文件 |
 | deb 包 | `systemctl --user disable --now phone-use`，再 `sudo apt remove phone-use` |
 
 数据目录 `~/.local/share/phone-use`（Apple ID 会话、签名、本机 HDC 密钥、自动解锁密码）会留着，不需要的话自己删除；用过 WDA 的话，手机上的 WebDriverAgent 在手机上删除。

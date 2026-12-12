@@ -1,6 +1,6 @@
 # Build from Source
 
-Build the local `phone-use` command from this repository. This repository currently publishes no releases. On a Mac, see [macOS](./macos).
+Build the local `phone-use` command from this repository. On a Mac, see [macOS](./macos).
 
 ## Requirements
 
@@ -24,7 +24,7 @@ sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-
 sudo udevadm control --reload-rules
 ```
 
-Debian packages install this rule; the signed installer stages it and prints the privileged install steps above. macOS needs no rule. HarmonyOS has one exclusive HDC controller: close browser-route, hdc and DevEco connections first. Android shares the ADB server and coexists with adb tools.
+Debian packages install this rule. macOS needs no rule. HarmonyOS has one exclusive HDC controller: close browser-route, hdc and DevEco connections first. Android shares the ADB server and coexists with adb tools.
 
 ## Run
 

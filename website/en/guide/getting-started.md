@@ -15,13 +15,13 @@ Don't run two copies of phone-use against the same phone. Avoid competing usbmux
 
 ## 1. Install {#install}
 
-Build this repository as your regular user with Rust 1.89+ and a C compiler (see [Build from Source](../deploy/source); Mac details: [macOS](../deploy/macos)):
+Download the archive for your Mac or Linux host from [GitHub Releases](https://github.com/trash-boy/phone-use/releases), extract it and put `phone-use` on your PATH. On Debian 12+ or Ubuntu 22.04+, install the matching `.deb` with `sudo apt install ./phone-use_VERSION_ARCH.deb` using the downloaded filename.
+
+For a source install, use Rust 1.89+ and a C compiler. See [Build from Source](../deploy/source) and [macOS](../deploy/macos).
 
 ```bash
 cargo install --path apps/phone-use --locked
 ```
-
-This repository currently publishes no releases. A publisher can generate signed installers, Homebrew formulae and Debian packages from `packaging/`; use those only for releases that provide `phone-use`.
 
 For iPhone/iPad on Linux, install the system usbmuxd (`sudo apt install usbmuxd`, or your distribution's package manager). Optionally install ffmpeg for H.264 control-page video; macOS supports H.264 without it. See [the control page's picture](./cli#viewer-picture).
 
@@ -31,7 +31,7 @@ Use a data cable and a Linux machine or Mac (macOS 11+, Apple Silicon or Intel).
 
 - **iPhone / iPad:** iOS 17+; iOS 27+ is recommended for native control without an Apple ID or signing. Trust the computer and enable Developer Mode. iOS 17–26 needs a free Apple ID to sign WebDriverAgent. On Linux, install the system `usbmuxd`.
 - **Android:** install Android platform-tools (`adb`), run `adb start-server`, enable USB debugging and accept the RSA prompt on the phone. The daemon uses the local ADB server, so it coexists with other adb tools.
-- **HarmonyOS NEXT:** nothing to install on the computer: native USB HDC, no `hdc` or DevEco Studio. Enable USB debugging and tap 「允许 USB 调试」 the first time. The local route has its own key, separate from the browser route, stored under `~/.local/share/phone-use/hdc`. On Linux, the Debian package installs `70-phone-use-hdc.rules`; the signed installer stages it and prints the privileged install command. From a source checkout, install it once, reload the rules and replug the phone:
+- **HarmonyOS NEXT:** nothing to install on the computer: native USB HDC, no `hdc` or DevEco Studio. Enable USB debugging and tap 「允许 USB 调试」 the first time. The local route has its own key, separate from the browser route, stored under `~/.local/share/phone-use/hdc`. On Linux, the Debian package installs `70-phone-use-hdc.rules`; For a source install, add the rule as follows, then replug the phone:
 
 ```bash
 sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-use-hdc.rules
@@ -132,8 +132,7 @@ For a source install, run `phone-use service uninstall`, then `cargo uninstall p
 
 | Installed with | Uninstall |
 |---|---|
-| Signed installer | Run `sh phone-use-install.sh --uninstall` using the publisher's release script and your original prefix |
-| Homebrew | `brew services stop phone-use`, then `brew uninstall phone-use` |
+| Archive | Run `phone-use service uninstall`, then remove the extracted executable from your PATH |
 | .deb | `systemctl --user disable --now phone-use`, then `sudo apt remove phone-use` |
 
 The data directory `~/.local/share/phone-use` (Apple ID session, signing, local HDC key, auto-unlock passcodes) stays; delete it if you no longer need it, and if WDA was used, remove WebDriverAgent on the phone.

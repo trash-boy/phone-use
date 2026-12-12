@@ -1,6 +1,6 @@
 # 从源码编译
 
-从本仓库编译本机命令 `phone-use`。本仓库目前不发布 Release。Mac 用户另见 [macOS](./macos)。
+从本仓库编译本机命令 `phone-use`。Mac 用户另见 [macOS](./macos)。
 
 ## 准备
 
@@ -24,7 +24,7 @@ sudo install -m 644 packaging/70-phone-use-hdc.rules /etc/udev/rules.d/70-phone-
 sudo udevadm control --reload-rules
 ```
 
-Debian 包会安装这条规则，签名安装器会放好文件并打印上述提权安装步骤。macOS 不需要规则。鸿蒙的 HDC 接口由一个控制方独占，需先关闭浏览器路线、hdc、DevEco 的连接；安卓共用 ADB server，可与 adb 工具共存。
+Debian 包会安装这条规则。macOS 不需要规则。鸿蒙的 HDC 接口由一个控制方独占，需先关闭浏览器路线、hdc、DevEco 的连接；安卓共用 ADB server，可与 adb 工具共存。
 
 ## 运行
 

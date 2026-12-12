@@ -8,13 +8,13 @@ Verified on a MacBook Pro (Apple M3 Pro) / macOS 26.6.2 with an iPhone 15 Pro Ma
 
 ## You need
 
-- A Mac on macOS 11 or later, Apple Silicon or Intel (Intel packages from 0.2.14; earlier versions build from source with Xcode Command Line Tools and Rust 1.89+). The script installer requires Python 3 and OpenSSL 3 on PATH. Full Xcode is **not** needed
+- A Mac on macOS 11 or later, Apple Silicon or Intel. Source builds use Xcode Command Line Tools and Rust 1.89+
 - An iPhone or iPad, connected with a cable that carries **data**. iOS 27 or later is recommended (native control); iOS 17 and later work
 - On iOS 26 and earlier, a free Apple ID (a dedicated one is recommended)
 
 ## Install
 
-This repository currently publishes no releases; build the local `phone-use` command from source.
+Download the macOS archive from [GitHub Releases](https://github.com/trash-boy/phone-use/releases) (`arm64` for Apple Silicon or `x86_64` for Intel). Extract it and put `phone-use` on your PATH.
 
 ### Build from source
 
@@ -32,7 +32,7 @@ The setup guide below sets up the background service.
 
 ## Run
 
-**Run everything as your regular user, never with sudo.** macOS's own usbmuxd is always running and the daemon uses it. As root, the daemon would switch to Linux system paths (`/var/lib`, `/run`) for its data and control socket, and the install script refuses to run as root.
+**Run everything as your regular user, never with sudo.** macOS's own usbmuxd is always running and the daemon uses it. As root, the daemon would switch to Linux system paths (`/var/lib`, `/run`) for its data and control socket.
 
 Connect the phone with a cable, then:
 
@@ -52,7 +52,7 @@ phone-use setup         # in a second terminal: the guide again, done steps skip
 phone-use mcp-config    # prints the MCP registration command; run it
 ```
 
-`mcp-config` prints something like `claude mcp add phone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`. With Homebrew the program path is `/opt/homebrew/opt/phone-use/bin/phone-use`, which stays the same across upgrades. Other clients: [Connect an AI Client](../guide/mcp-clients).
+`mcp-config` prints something like `claude mcp add phone -s user -- /Users/you/.local/bin/phone-use --socket /Users/you/.local/share/phone-use/ctl.sock mcp`. Other clients: [Connect an AI Client](../guide/mcp-clients).
 
 ### Configuration
 
@@ -60,7 +60,7 @@ Settings are in `~/.config/phone-use/env`; the guide and `phone-use setup --reco
 
 ### Keep it running
 
-The background service set up by the one command, Homebrew or the guide starts the daemon when you log in; nothing else to do:
+The background service set up by the guide starts the daemon when you log in.
 
 ```bash
 phone-use service status     # whether the service and the daemon run
@@ -94,7 +94,7 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 Read the upgrade notes in the [changelog](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.md) first.
 
-For a managed script installation, let AI tasks finish, then run `phone-use update`. A Viewer running as a background service is stopped for the upgrade and started again afterwards, and idle MCP clients can stay open (they hold the device only during a tool call); a `viewer`, `wda-bridge` or `task run` you started by hand in a terminal has to be closed first. On Homebrew the same command upgrades the executable on disk through the tap. A running `brew services` service is restarted afterwards. Reconnect your MCP client once (in Claude Code, run `/mcp`) to get the new version's tools.
+For an archive install, let tasks finish and stop the daemon and Viewer. Replace the installed executable with the one from the new release, then start the services again and reconnect your MCP client.
 
 For a source build, run the following commands.
 
@@ -106,7 +106,7 @@ phone-use service restart
 
 ## Uninstall
 
-For a signed script installation, run `sh phone-use-install.sh --uninstall` with your original prefix. Homebrew: `brew services stop phone-use && brew uninstall phone-use`. From source: `phone-use service uninstall && cargo uninstall phone-use`.
+Run `phone-use service uninstall`. For an archive install, remove the extracted executable from your PATH. For a source install, run `cargo uninstall phone-use`.
 
 All of them keep your data and settings. To remove them too:
 
@@ -120,7 +120,7 @@ If WDA was used, delete the WebDriverAgent app on the phone; its profile under *
 
 | | Linux | macOS |
 |---|---|---|
-| Install | One command, Homebrew, .deb or build from source | One command, Homebrew or build from source (packages for Apple Silicon and Intel) |
+| Install | Release archive, .deb or source build | Release archive or source build (Apple Silicon and Intel) |
 | Keep running | systemd user service | launchd user service |
 | usbmuxd | System package, started by udev on plug-in | Built into macOS, always running |
 | Data directory | `~/.local/share/phone-use` | Same (not the usual `~/Library/Application Support`) |
