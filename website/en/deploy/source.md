@@ -58,7 +58,7 @@ Every command reads `~/.config/phone-use/env` when it starts; a variable already
 
 ## Upgrade
 
-Read the upgrade notes in the [changelog](https://github.com/Derrors/iphone-control/blob/main/CHANGELOG.md) first.
+Read the upgrade notes in the [changelog](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.md) first.
 
 ```bash
 git pull && cargo install --path apps/phone-use --locked

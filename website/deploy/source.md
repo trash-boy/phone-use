@@ -58,7 +58,7 @@ phone-use daemon
 
 ## 升级
 
-升级前先看[更新日志](https://github.com/Derrors/iphone-control/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
+升级前先看[更新日志](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
 
 ```bash
 git pull && cargo install --path apps/phone-use --locked

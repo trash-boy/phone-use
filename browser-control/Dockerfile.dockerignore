@@ -2,10 +2,12 @@
 !Cargo.toml
 !Cargo.lock
 !LICENSE
+!THIRD_PARTY.md
 !docker/
 !docker/about.toml
 !docker/web-about.toml
 !docker/about.hbs
+!docker/package-wda.sh
 !crates/
 !crates/**
 !apps/

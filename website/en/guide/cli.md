@@ -145,7 +145,7 @@ See [Auto-unlock](./auto-unlock). `--device` takes a UDID or name, and the devic
 | `task list` / `task events <id>` | Recent tasks (`--json` for programs); follow a task's events, one JSON per line |
 | `task pause\|resume\|takeover\|handback\|stop <id>`, `task approve\|reject <id> [--step <n>]` | Control a task from the command line, like the buttons on the control page; `--step` answers only that step's confirmation. Only for a person: from inside the task (the agent's environment or a process it started) they are refused, except `stop`. Every `task` subcommand (`list` and `events` too) takes `--url <viewer> [--ca <PEM>]` (or `PHONE_USE_URL`) to work on another machine's phone through its viewer, with the login token in `PHONE_USE_VIEWER_TOKEN`; a command under `task run --url` has no login, so an agent is refused there as well |
 
-The `debug` subcommand for diagnostics isn't compiled by default; see the [contributing guide](https://github.com/Derrors/iphone-control/blob/main/CONTRIBUTING.md#testing-on-a-real-phone).
+The `debug` subcommand for diagnostics isn't compiled by default; see the [contributing guide](https://github.com/trash-boy/phone-use/blob/main/CONTRIBUTING.md#testing-on-a-real-phone).
 
 ## Notes
 

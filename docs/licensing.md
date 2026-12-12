@@ -19,15 +19,15 @@
 | apple-codesign 0.29.0 | 代码签名 | **MPL-2.0** | vendor 到 `vendor/apple-codesign`（Impactor 打过 0o755 权限补丁的副本；去掉了上游的 tests/、docs/、src/testdata/），经 `[patch.crates-io]` 替换 | 以 MPL-2.0 随仓库提供源码 |
 | rmcp 3.11.0 | MCP SDK | Apache-2.0（部分历史代码 MIT） | crates.io 依赖 | 保留 NOTICE/版权声明 |
 | tokio、reqwest、quick-xml、image、clap、serde 等 | 通用 | MIT / Apache-2.0 | crates.io 依赖 | 保留声明：`THIRD_PARTY_LICENSES.html` 由 cargo-about 按 Cargo.lock 生成，含许可证全文，放在每个发布的压缩包里（.deb 里在 `/usr/share/doc/phone-use/`），和 `LICENSE`、`THIRD_PARTY.md` 一起 |
-| WebDriverAgent（Appium） | 手机端代理 | BSD-3-Clause（Facebook 原始） | 第一次签名前在用户的机器上下载 Appium 官方的未签名真机包（v16.15.3，校验 sha256）打成 IPA，项目本身不分发；计划改为本项目 macOS CI 编译 | 不分发时没有义务；改为自己编译并分发时要保留 BSD 声明 |
-| usbmuxd | USB 守护进程 | **GPL-3.0**（以其 README 为准；GitHub 显示 GPL-2.0 有误） | 系统包（Linux 上用发行版的包，.deb 只声明依赖；macOS 自带），独立进程，不链接 | 不随项目分发，没有额外义务（以前的 Docker 镜像里带着它，要提供对应源码） |
+| WebDriverAgent（Appium） | 手机端代理 | BSD-3-Clause（Facebook 原始） | 本机和网关 Docker 镜像在构建时验证 Appium 官方 v16.15.3 真机包的 SHA-256，打成未签名 IPA 随镜像分发。非容器安装首次签名前按需下载并验证 | 镜像保留 `/usr/share/licenses/WebDriverAgent/LICENSE` |
+| usbmuxd | USB 守护进程 | **GPL-3.0**（以其 README 为准；GitHub 显示 GPL-2.0 有误） | 本机 Docker 镜像包含 Debian 系统包，作为独立进程运行。Linux 安装包 .deb 声明依赖，macOS 自带 | 镜像保留 Debian 包的版权文件，对应源码由 Debian 提供 |
 
 ## MPL-2.0 怎么处理
 
 MPL-2.0 是按文件计算的弱 copyleft：
 
 - 我们自己新写的文件可以是 MIT，与 MPL 文件编译进同一个二进制没问题。
-- 我们修改过的 MPL 文件（例如 `vendor/plume_core/src/auth/anisette_data.rs`、`vendor/omnisette/src/remote_anisette_v3.rs` 及 Impactor 打补丁后的 `vendor/apple-codesign`）必须继续保持 MPL-2.0，并在分发二进制时让接收者能拿到这些文件的源码。仓库公开即可满足。
+- 我们修改过的 MPL 文件（例如 `vendor/plume_core/src/auth/anisette_data.rs`、`vendor/omnisette/src/remote_anisette_v3.rs` 及 Impactor 打补丁后的 `vendor/apple-codesign`）继续以 MPL-2.0 提供。二进制接收者可从 [Phone Use 仓库](https://github.com/trash-boy/phone-use)的 `vendor/` 获取对应版本的源码。
 - 做法：`vendor/` 下每个上游目录保留原 `LICENSE` 和文件头；`THIRD_PARTY.md` 列出每个文件的来源、上游提交号和改动摘要。
 
 ## 依赖许可证检查

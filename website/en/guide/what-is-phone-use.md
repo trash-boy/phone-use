@@ -9,7 +9,7 @@ Phone Use lets AI agents operate real iPhone, Android and HarmonyOS phones, all 
 
 The rest of this page describes the local route. The browser route is documented in [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md).
 
-Phone Use grew out of [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT).
+Phone Use is independently maintained in the [Phone Use repository](https://github.com/trash-boy/phone-use). It grew out of [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT).
 
 ## The local route: phone-use
 
@@ -54,7 +54,7 @@ The core is device control: a long-running daemon owns the phone and keeps servi
 | Verified on | iPhone 15 Pro Max, iOS 27.2.1, native control (Linux)<br>iPhone 15 Pro Max, iOS 27.0.1, WDA (Linux, macOS)<br>iPhone 12 mini, iOS 26.4.1 (Linux)<br>iPad mini 5, iOS 26.6.1 / 26.7.3 (Linux) |
 | Account | None on iOS 27 and later (native control); on iOS 26 and earlier a free Apple ID, a dedicated one recommended |
 
-Other models and iOS versions should work but are untested — [reports](https://github.com/Derrors/iphone-control/issues) are welcome.
+Other models and iOS versions should work but are untested — [reports](https://github.com/trash-boy/phone-use/issues) are welcome.
 
 ::: tip Output language
 The CLI, `doctor` output and MCP tool results are in Simplified Chinese by default; set `PHONE_USE_LANG=en` for English, see [Configuration](./configuration).

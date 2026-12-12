@@ -181,7 +181,9 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 ## Linux 部署
 
-Dockerfile 从当前源码构建 Rust 网关和原生引擎，包含本地已验证的原生修复，复用 `ghcr.io/derrors/iphone-control:0.1.4` 的 Appium 未签名 WDA、资源和许可证，并为网关新增依赖生成许可证清单。Rust/WASM 阶段编译 Leptos 页面与浏览器控制逻辑，Node 阶段打包 SDK、WASM、CSS 和静态资源。运行阶段包含 Python CPU OCR 依赖、已下载的 OCR 模型和两个 Rust 可执行文件。服务端没有 USB 设备挂载，也不需要 privileged 或系统 usbmuxd；USB 在用户 Mac 浏览器中，通过 WSS 转发到各会话的虚拟 mux。服务器需要能访问 Apple、签名相关服务、设备支持资源以及模型服务商。
+Dockerfile 使用仓库根目录作为构建上下文，从当前源码构建 `iphone-control-gateway`。Rust/WASM 阶段编译 Leptos 页面与浏览器控制逻辑，Node 阶段打包 WASM、CSS 和静态资源。构建时下载与本机 Docker 镜像相同的 Appium 官方 WDA 真机包，核对固定的 SHA-256 后打成未签名 IPA，随 Appium 的 BSD 许可证一起放入镜像。网关在 `/usr/share/iphone-control/WDA-unsigned.ipa` 读取该文件用于签名。网关和浏览器的依赖声明见 [第三方声明](THIRD_PARTY.md)。
+
+运行镜像包含网关、网页资源、Python CPU OCR 依赖及已下载的 OCR 模型。服务端无需挂载 USB 设备、开启 privileged 或安装系统 usbmuxd。浏览器处理 USB 连接，并通过 WSS 与网关交换会话数据。服务器需要能访问 Apple、签名相关服务、设备支持资源以及模型服务商。
 
 在 `browser-control/.env` 中填写部署值，例如网站 origin `https://phone.example.com`；将 `ALLOWED_ORIGINS` 与 `PUBLIC_BASE_URL` 都设置成这个 origin。不要把真实凭证写入 Dockerfile 或镜像。然后：
 

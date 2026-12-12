@@ -64,20 +64,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       -o /THIRD_PARTY_LICENSES.html
 
 # ---- WebDriverAgent：Appium 官方构建的未签名真机包，重新打成 IPA ----
-# 计划改为本项目在 macOS CI 上自己编译（docs/dev/archive/roadmap.md 阶段 7）
 FROM ${DEBIAN_IMAGE} AS wda
-ARG WDA_VERSION=v16.15.3
-ARG WDA_SHA256=2176793538d902f6b1e61291e9997f68d306541f222ea715d256a7c6ce9d4fc5
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl unzip zip \
  && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL -o /tmp/wda.zip \
-      "https://github.com/appium/WebDriverAgent/releases/download/${WDA_VERSION}/WebDriverAgentRunner-Runner.zip" \
- && echo "${WDA_SHA256}  /tmp/wda.zip" | sha256sum -c - \
- && mkdir -p /w/Payload /out/licenses/WebDriverAgent && cd /w/Payload && unzip -q /tmp/wda.zip \
- && cd /w && zip -qry /out/WDA-unsigned.ipa Payload \
- && curl -fsSL -o /out/licenses/WebDriverAgent/LICENSE \
-      "https://raw.githubusercontent.com/appium/WebDriverAgent/${WDA_VERSION}/LICENSE"
+COPY docker/package-wda.sh /package-wda.sh
+RUN sh /package-wda.sh /out
 
 # ---- 运行镜像 ----
 FROM ${DEBIAN_IMAGE}
@@ -103,6 +95,6 @@ ENV MALLOC_ARENA_MAX=2
 LABEL org.opencontainers.image.title="phone-use" \
       org.opencontainers.image.description="Drive a real iPhone from Linux: WebDriverAgent + CoreDevice HID + MCP, single Rust binary" \
       org.opencontainers.image.licenses="MIT AND MPL-2.0" \
-      org.opencontainers.image.source="https://github.com/Derrors/iphone-control"
+      org.opencontainers.image.source="https://github.com/trash-boy/phone-use"
 ENTRYPOINT ["phone-use"]
 CMD ["daemon"]

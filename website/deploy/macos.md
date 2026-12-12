@@ -92,7 +92,7 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 ## 升级
 
-升级前先看[更新日志](https://github.com/Derrors/iphone-control/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
+升级前先看[更新日志](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
 
 受管脚本安装等 AI 任务做完，再运行 `phone-use update`：作为后台服务运行的 Viewer 会在升级时自动停下、升级后再启动，空闲的 MCP 客户端也不用关（它只在调用工具时占着）；在终端里手动开着的 `viewer`、`wda-bridge`、`task run` 要先关掉。Homebrew 安装也可使用这条命令，它会通过对应的 tap 升级磁盘上的程序。`brew services` 在运行的话，升级后会重启它。在 MCP 客户端里重连一次（Claude Code 里运行 `/mcp`），就能用上新版的工具。
 
@@ -129,4 +129,4 @@ rm -rf ~/.local/share/phone-use ~/.config/phone-use   # 会删掉 Apple ID 会�
 | 控制台 H.264 画面 | 需安装 `ffmpeg`（优先显卡硬编） | 本程序直调 VideoToolbox，**无需安装 ffmpeg**（仅 HEVC 转码 H.264 需 ffmpeg） |
 | 本机 HTTP 防自控 | 通过 `/proc` 识别调用方进程 | 通过 `libproc` 识别调用方进程 |
 
-还没在 Mac 上验证过的：Xcode 的「设备与模拟器」窗口开着时会不会抢连接、手机第一次在这台 Mac 上配对的流程、iPad、接多台设备、真正的 Intel Mac（Intel 的包只在 Rosetta 下测过）。遇到问题欢迎[反馈](https://github.com/Derrors/iphone-control/issues)。
+还没在 Mac 上验证过的：Xcode 的「设备与模拟器」窗口开着时会不会抢连接、手机第一次在这台 Mac 上配对的流程、iPad、接多台设备、真正的 Intel Mac（Intel 的包只在 Rosetta 下测过）。遇到问题欢迎[反馈](https://github.com/trash-boy/phone-use/issues)。

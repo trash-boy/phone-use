@@ -145,7 +145,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 | `task list` / `task events <id>` | 最近的任务（`--json` 给程序读）；跟着一个任务的事件，每行一个 JSON |
 | `task pause\|resume\|takeover\|handback\|stop <id>`、`task approve\|reject <id> [--step <n>]` | 在命令行里控制任务，和控制台上的按钮一样；`--step` 只回答这一步的确认。只能由人来做：在任务里面（Agent 的环境或它启动的进程）执行会被拒绝，`stop` 除外。`task` 的所有子命令（`list`、`events` 也是）都可以加 `--url <控制台> [--ca <PEM>]`（或设 `PHONE_USE_URL`），经另一台机器的控制台操作那里的手机，登录令牌放在 `PHONE_USE_VIEWER_TOKEN`；`task run --url` 启动的命令没有登录令牌，所以 Agent 在里面执行这些也会被拒绝 |
 
-调试用的 `debug` 子命令默认不编译，见[贡献指南](https://github.com/Derrors/iphone-control/blob/main/CONTRIBUTING.md#testing-on-a-real-phone)。
+调试用的 `debug` 子命令默认不编译，见[贡献指南](https://github.com/trash-boy/phone-use/blob/main/CONTRIBUTING.md#testing-on-a-real-phone)。
 
 ## 使用说明
 

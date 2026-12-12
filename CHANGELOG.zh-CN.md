@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+- Phone Use 在 [trash-boy/phone-use](https://github.com/trash-boy/phone-use) 独立维护。两个 Docker 构建均从同一 Appium 官方版本获取 WDA，核对固定的 SHA-256 后打成未签名 IPA，并随镜像附上相关许可证声明。
+
 - **迁移说明：** `phone-use viewer` 现在提供统一控制台（`/` → `/console/`），旧界面已移除。发行二进制和本机 Docker 镜像内嵌完整控制台/WASM 资源；`--console-dir` 仅用于未内嵌资源的开发构建。旧 `/?token=` 书签、登录、MCP、画面与本机 API 保持可用；独立网关行为与本机 AI 后端选择不变。
 
 - 在 `phone-use viewer` 的同一端口 `/console/` 内嵌网关舰队控制台，共用登录。通过原 relay 编解码及内存通道接入守护进程当前设备，跟随切换，保留旧 Viewer 和独立网关/node。新增 `--console-dir` / `PHONE_USE_CONSOLE_DIR` 与资源构建说明，启动无需 Python/OCR。 补全工作台与 WebUSB 的挂载路径，以及本地接入会话按 view/operate/owner 角色使用 Cookie 的权限；远程会话仍保持能力令牌隔离。

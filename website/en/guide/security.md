@@ -2,7 +2,7 @@
 
 phone-use is a remote control for a phone: whoever can reach it can do anything the owner can do while the phone is unlocked. Treat the host like the phone itself.
 
-This page has the essentials. What is stored, who can reach it and the details of each risk are in the full [SECURITY.md](https://github.com/Derrors/iphone-control/blob/main/SECURITY.md).
+This page has the essentials. What is stored, who can reach it and the details of each risk are in the full [SECURITY.md](https://github.com/trash-boy/phone-use/blob/main/SECURITY.md).
 
 ## What is stored
 

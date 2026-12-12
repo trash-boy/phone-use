@@ -62,7 +62,7 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 - **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`phone-use setup --reconfigure`, pick *Proxy*).
 - **The phone is locked:** keep it unlocked while it gets ready.
-- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/Derrors/iphone-control/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
+- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
 
 ## WDA won't start
 
@@ -118,7 +118,7 @@ On iOS 27 and later with a browser that decodes HEVC, the line under the picture
 
 Version 0.2.2 and earlier did this when the picture came from WDA's screenshots (below iOS 27, or a browser that can't decode HEVC and gets H.264 or MJPEG): WDA scaled down and re-encoded every frame, used more CPU than iOS allows a process (80 % averaged over a minute) and was killed. The daemon logs "WDA unavailable" and starts it again about 10 seconds later, and actions fail meanwhile. Later versions take the picture at full size, so WDA passes on the screenshot the phone encodes in hardware and stays under the limit. On an older version, close the control page when you aren't watching; on iOS 27 and later with a browser that decodes HEVC, the phone's own video never had this problem.
 
-If it still happens on a newer version, look on the phone under Settings → Privacy & Security → Analytics & Improvements → Analytics Data for reports starting with `WebDriverAgentRunner-Runner.cpu_resource_fatal` (with the developer tools on, `phone_crash_reports` reads them too) and [open an issue](https://github.com/Derrors/iphone-control/issues) with the phone model, iOS version and the encoding shown under the picture.
+If it still happens on a newer version, look on the phone under Settings → Privacy & Security → Analytics & Improvements → Analytics Data for reports starting with `WebDriverAgentRunner-Runner.cpu_resource_fatal` (with the developer tools on, `phone_crash_reports` reads them too) and [open an issue](https://github.com/trash-boy/phone-use/issues) with the phone model, iOS version and the encoding shown under the picture.
 
 ## "Paired computer" icon stays and the phone won't auto-lock
 
@@ -134,4 +134,4 @@ If `~/.config/phone-use/env` or the environment still has a non-empty value for 
 
 ## Reporting a problem
 
-[Open an issue](https://github.com/Derrors/iphone-control/issues/new/choose) with the phone model, iOS version, how you installed it (one command, Homebrew, .deb or source), and the `doctor` output — with UDID, Apple ID and notification keys removed.
+[Open an issue](https://github.com/trash-boy/phone-use/issues/new/choose) with the phone model, iOS version, how you installed it (one command, Homebrew, .deb or source), and the `doctor` output — with UDID, Apple ID and notification keys removed.

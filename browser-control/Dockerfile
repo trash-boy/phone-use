@@ -2,14 +2,20 @@
 # Base images are pinned by multi-arch index digest (tag kept for readability).
 # The Rust image matches rust-toolchain.toml; update tag and digest together, e.g.
 #   docker buildx imagetools inspect rust:1.99.1-trixie
-ARG ASSETS_IMAGE=ghcr.io/derrors/iphone-control:0.1.4@sha256:eacd305229fc825872f386010a86191c2f3172c660835e3d74cff77c77766e7e
+ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 ARG NODE_IMAGE=node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64
 ARG PYTHON_IMAGE=python:3.11-slim-trixie@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
-# Reuse the published WDA assets (kept for the gateway's coming WDA signing service).
+
+FROM ${DEBIAN_IMAGE} AS wda
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip zip \
+ && rm -rf /var/lib/apt/lists/*
+COPY docker/package-wda.sh /package-wda.sh
+RUN sh /package-wda.sh /out
+
 # Only the gateway executable is built: device stacks run in the browser, so no
 # per-device iphone-control daemon is spawned any more.
-FROM ${ASSETS_IMAGE} AS assets
 FROM ${RUST_IMAGE} AS rust-build
 # Parallel rustc jobs. 2 keeps peak memory within a small VPS; CI passes $(nproc).
 ARG CARGO_BUILD_JOBS=2
@@ -18,7 +24,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
 COPY apps/ ./apps/
 COPY vendor/ ./vendor/
-# The CLI embeds the settings template (apps/iphone-control/src/envfile.rs).
+# The CLI embeds the settings template (apps/phone-use/src/envfile.rs).
 COPY packaging/env.example ./packaging/env.example
 # The source revision (the deploy passes the commit): /api/config reports it and the page compares it with its
 # own, so a tab left open across a deploy says to reload. Only the crates reading it rebuild when it changes
@@ -79,10 +85,16 @@ RUN python3 -m venv /opt/ocr \
     && /opt/ocr/bin/python3 -m pip install --no-cache-dir -r /app/ocr/requirements.txt
 COPY browser-control/ocr/worker.py /app/ocr/worker.py
 COPY --from=rust-build /usr/local/bin/iphone-control-gateway /usr/local/bin/
-COPY --from=assets /usr/share/iphone-control/ /usr/share/iphone-control/
-COPY --from=assets /usr/share/licenses/ /usr/share/licenses/
-COPY --from=assets /usr/share/doc/iphone-control/ /usr/share/doc/iphone-control/
+COPY --from=wda /out/WDA-unsigned.ipa /usr/share/iphone-control/WDA-unsigned.ipa
+COPY --from=wda /out/licenses/ /usr/share/licenses/
+COPY LICENSE THIRD_PARTY.md /usr/share/doc/iphone-control/
 COPY --from=gateway-notices /GATEWAY_LICENSES.html /usr/share/doc/iphone-control/GATEWAY_LICENSES.html
+COPY vendor/plume_core/LICENSE /usr/share/licenses/plume_core/LICENSE
+COPY vendor/plume_store/LICENSE-MIT-Impactor /usr/share/licenses/plume_store/LICENSE
+COPY vendor/omnisette/LICENSE /usr/share/licenses/omnisette/LICENSE
+COPY vendor/apple-codesign/LICENSE /usr/share/licenses/apple-codesign/LICENSE
+COPY vendor/idevice/LICENSE.txt /usr/share/licenses/idevice/LICENSE.txt
+COPY vendor/jktcp/LICENSE /usr/share/licenses/jktcp/LICENSE
 COPY --from=web-build /web/dist/ ./dist/
 COPY --from=gateway-notices /WEB_LICENSES.html ./dist/licenses/rust-wasm.html
 COPY LICENSE ./LICENSE

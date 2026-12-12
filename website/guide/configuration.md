@@ -86,9 +86,9 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 | `ICTL_SOCKET` | root：`/run/phone-use/ctl.sock`<br>普通用户：`$XDG_RUNTIME_DIR/phone-use/ctl.sock`，没有这个变量时（macOS）放在数据目录里 | 守护进程的控制接口，同命令行的 `--socket` |
 | `XDG_DATA_HOME` / `XDG_RUNTIME_DIR` | 系统设置 | 不是本项目的变量，只影响普通用户时上面两项的默认位置 |
 
-### Fork gateway and container settings
+### 本机 Docker 配置
 
-`ICTL_MANAGE_USBMUXD=1` enables container-only usbmuxd supervision (default off; enabled in the fork Docker image). `ICTL_USBMUXD_BIN` selects its binary, default `usbmuxd`. `ICTL_BIN` selects the native phone-use executable used by the browser gateway. Native installations continue to use the system usbmuxd service.
+本机 Docker 镜像设置 `ICTL_MANAGE_USBMUXD=1`，由守护进程管理容器内的 usbmuxd。`ICTL_USBMUXD_BIN` 指定其可执行文件（默认 `usbmuxd`）。宿主机安装使用系统的 usbmuxd 服务。浏览器网关的配置见 [网关 README](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md)。
 
 Android: `adb start-server`；本地 ADB server 地址为 `127.0.0.1:5037`，端口可用 `ANDROID_ADB_SERVER_PORT` 修改。
 
