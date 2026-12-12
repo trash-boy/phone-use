@@ -7,8 +7,8 @@ services:
       args:
         HTTP_PROXY: ${HTTP_PROXY:-}
         HTTPS_PROXY: ${HTTPS_PROXY:-}
-    image: ${IMAGE:-iphone-control:local}
-    container_name: ${CONTAINER_NAME:-iphone-control}
+    image: ${IMAGE:-phone-use:local}
+    container_name: ${CONTAINER_NAME:-phone-use}
     # 只开放 USB 设备（字符设备主号 189），不再整个 privileged；隧道走用户态 TCP 栈，不建网卡、不改宿主机网络。
     # /dev/bus/usb 用绑定挂载（见 volumes）而不是 devices：拔插后新出现的设备节点在容器里也看得到
     device_cgroup_rules:

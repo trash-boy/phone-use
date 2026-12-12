@@ -20,7 +20,7 @@ Download the archive for your Mac or Linux host from [GitHub Releases](https://g
 For a source install, use Rust 1.89+ and a C compiler. See [Build from Source](../deploy/source) and [macOS](../deploy/macos).
 
 ```bash
-cargo install --path apps/phone-use --locked
+cargo install --path apps/cli --locked
 ```
 
 For iPhone/iPad on Linux, install the system usbmuxd (`sudo apt install usbmuxd`, or your distribution's package manager). Optionally install ffmpeg for H.264 control-page video; macOS supports H.264 without it. See [the control page's picture](./cli#viewer-picture).

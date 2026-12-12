@@ -1,5 +1,5 @@
 # Single toolchain for local development and CI (ci.yml, browser.yml) and the
-# Docker builder images (browser-control/Dockerfile, docker/Dockerfile use the
+# Docker builder images (console/Dockerfile, docker/Dockerfile use the
 # matching rust:1.99.1 image). The MSRV job overrides this with
 # `cargo +1.89.0`; Cargo.toml's rust-version stays the supported minimum.
 [toolchain]

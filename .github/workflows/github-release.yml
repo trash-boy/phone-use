@@ -26,7 +26,7 @@ jobs:
           import tomllib
           with open("Cargo.toml", "rb") as manifest:
               workspace = tomllib.load(manifest)
-          with open("apps/phone-use/Cargo.toml", "rb") as manifest:
+          with open("apps/cli/Cargo.toml", "rb") as manifest:
               package = tomllib.load(manifest)
           assert package["package"]["version"]["workspace"] is True, "phone-use must inherit the workspace version"
           print(workspace["workspace"]["package"]["version"])
@@ -80,11 +80,11 @@ jobs:
       - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use
         env:
-          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/console/dist
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@0.9.3,cargo-deb
-      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - run: cargo about generate --locked -m apps/cli/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
       - name: Package archive and Debian package
         run: |
           set -euo pipefail
@@ -128,7 +128,7 @@ jobs:
       - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use --target ${{ matrix.target }}
         env:
-          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/console/dist
       - name: Ad-hoc signature (x86_64)
         if: matrix.arch == 'x86_64'
         run: codesign --sign - --force target/${{ matrix.target }}/release/phone-use
@@ -147,7 +147,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-about@0.9.3
-      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - run: cargo about generate --locked -m apps/cli/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
       - name: Package archive
         run: |
           set -euo pipefail
@@ -185,7 +185,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: browser-control/Dockerfile
+          file: console/Dockerfile
           platforms: linux/amd64
           build-args: |
             ICTL_BUILD_REVISION=${{ github.sha }}

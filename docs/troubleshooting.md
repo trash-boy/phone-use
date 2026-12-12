@@ -73,7 +73,7 @@ The HID fallback keeps a screen-mirroring session open while it is in use (the D
 - A daemon started by hand logs to its terminal.
 - macOS system logs: use `/usr/bin/log` (zsh has a built-in `log`).
 - `phone-use service status` shows which service is set up and whether the daemon runs.
-- More detail: set `ICTL_LOG=info,ictl_wda::http=debug` in `~/.config/phone-use/env` and run `phone-use service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
+- More detail: set `ICTL_LOG=info,phone_use_ios_wda::http=debug` in `~/.config/phone-use/env` and run `phone-use service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
 
 ## Reporting a bug
 

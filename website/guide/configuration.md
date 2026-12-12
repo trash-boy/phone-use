@@ -73,7 +73,7 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 | `ICTL_WDA_UNSIGNED` | 未签名 WDA 的路径。默认是数据目录的 `wda/WDA-unsigned.ipa`，第一次签名前下载。自己指定的路径不会下载 |
 | `ICTL_APPLE_ACCOUNT_DIR` | 仅浏览器网关：用一个已登录的账号目录（例如 v1 的 `<数据目录>/account`）为所有访问账号签 WDA，不用在网页上再登录 Apple ID |
 | `SCREEN_W` / `SCREEN_H` | HID 后备路线换算坐标用的屏幕尺寸（点）：WDA 不可用、又没有这台设备的尺寸记录时才用，比如 WDA 从没连上过，或切到记录里没有尺寸的设备。不分设备，接多台时要小心 |
-| `ICTL_LOG` | 日志级别，例如 `info,ictl_wda::http=debug` 记录每个 WDA 请求的耗时 |
+| `ICTL_LOG` | 日志级别，例如 `info,phone_use_ios_wda::http=debug` 记录每个 WDA 请求的耗时 |
 | `ICTL_FFMPEG` | ffmpeg 的路径（控制台的 H.264 画面；macOS 上只是 VideoToolbox 的备用）。默认在 `PATH` 里找，macOS 上还会找 Homebrew 的位置 |
 
 ## 目录和控制接口
@@ -88,7 +88,7 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 
 ### 本机 Docker 配置
 
-本机 Docker 镜像设置 `ICTL_MANAGE_USBMUXD=1`，由守护进程管理容器内的 usbmuxd。`ICTL_USBMUXD_BIN` 指定其可执行文件（默认 `usbmuxd`）。宿主机安装使用系统的 usbmuxd 服务。浏览器网关的配置见 [网关 README](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md)。
+本机 Docker 镜像设置 `ICTL_MANAGE_USBMUXD=1`，由守护进程管理容器内的 usbmuxd。`ICTL_USBMUXD_BIN` 指定其可执行文件（默认 `usbmuxd`）。宿主机安装使用系统的 usbmuxd 服务。浏览器网关的配置见 [网关 README](https://github.com/trash-boy/phone-use/blob/main/console/README.md)。
 
 `ICTL_BIN` 是旧网关选择本机程序路径时使用的变量；现行网关不启动本机守护进程，因此无需设置。可从旧部署配置中删去。
 
@@ -101,3 +101,16 @@ Android: `adb start-server`；本地 ADB server 地址为 `127.0.0.1:5037`，端
 HarmonyOS NEXT 不用安装 `hdc` 或 DevEco；打开 USB 调试并在首次连接时点「允许 USB 调试」。本机密钥在数据目录的 `hdc/` 中，与浏览器的密钥分开。Linux 需 `70-phone-use-hdc.rules`（Debian 包安装，签名安装器打印手动安装命令；源码安装方法见[快速开始](./getting-started)）。本机守护进程占用 HDC 接口期间，浏览器路线、hdc 和 DevEco 不能用同一台手机。
 
 签名/WDA、自动解锁、Web Inspector、App 日志、崩溃报告、安装/卸载 App 仅支持 iPhone/iPad。
+
+## 网关容量与超时
+
+独立网关和嵌入控制台在启动时读取以下环境变量。数值必须为正整数。
+
+| 变量 | 默认 | 最大 | 用途 |
+|---|---:|---:|---|
+| `PHONE_USE_MAX_SESSIONS` | 32 | 1024 | 同时在线的网关会话数 |
+| `PHONE_USE_QUEUE_DEPTH` | 256 | 4096 | 每个会话的队列长度 |
+| `PHONE_USE_REPLY_CACHE` | 256 | 4096 | 每个会话可缓存的命令结果数 |
+| `PHONE_USE_COMMAND_ID_LIMIT` | 1000000 | 10000000 | 每个会话保留的命令 ID 数量上限，达到时需重新连接 |
+| `PHONE_USE_DEVICE_TIMEOUT_SECS` | 45 | 600 | 设备回执等待时间（秒），不延长动作有效期 |
+| `PHONE_USE_TASK_TIMEOUT_SECS` | 1800 | 86400 | 单次网关模型任务时限（秒） |

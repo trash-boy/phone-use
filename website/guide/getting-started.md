@@ -20,7 +20,7 @@
 源码安装需要 Rust 1.89+ 和 C 编译器。见[源码编译](../deploy/source)及 [macOS](../deploy/macos)。
 
 ```bash
-cargo install --path apps/phone-use --locked
+cargo install --path apps/cli --locked
 ```
 
 iPhone/iPad 在 Linux 上请安装系统的 usbmuxd（`sudo apt install usbmuxd`，其他发行版使用对应的包管理器）。可选装 ffmpeg，让控制台使用 H.264 画面；macOS 无需另装。见[控制台的画面](./cli#viewer-picture)。

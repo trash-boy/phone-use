@@ -19,11 +19,11 @@ TCP 测试使用有界全双工内存传输，人为阻塞发送方向，同时�
 常规验证命令（Rust >= 1.88；本次使用 1.90.0）：
 
 ```sh
-cargo test --locked -p ictl-wda -p ictl-gateway -p ictl-device -p ictl-daemon --lib
+cargo test --locked -p phone-use-ios-wda -p phone-use-gateway -p phone-use-ios-device -p phone-use-daemon --lib
 cargo test --locked --manifest-path vendor/jktcp/Cargo.toml --lib -- --skip tests::local_tcp --skip tests::handle_speed
-cargo clippy --locked -p ictl-wda -p ictl-gateway --all-targets -- -D warnings
+cargo clippy --locked -p phone-use-ios-wda -p phone-use-gateway --all-targets -- -D warnings
 cargo clippy --locked --manifest-path vendor/jktcp/Cargo.toml --all-targets -- -D warnings
-cargo fmt -p ictl-wda -p ictl-gateway -- --check
+cargo fmt -p phone-use-ios-wda -p phone-use-gateway -- --check
 cargo fmt --manifest-path vendor/jktcp/Cargo.toml -- --check
 ```
 
@@ -35,4 +35,4 @@ cargo fmt --manifest-path vendor/jktcp/Cargo.toml -- --check
 
 历史日志证明健康检查连续失败触发了 WDA 重启，但未证明 USB 物理连接频繁断开。`/status` 直接走 usbmux，XCTest 才走软件 TCP；合成回归通过不等于已经确认或消除了当时所有重启原因。
 
-扩大到 daemon 的严格 Clippy 检查会遇到未改动的 `ictl-unlock/src/lib.rs:120` 上 `nonminimal_bool` 告警；全仓格式检查包含既有第三方 vendor 的格式差异。上述命令分别检查本次修改的包和 jktcp，不把它们描述为全仓静态检查通过。
+扩大到 daemon 的严格 Clippy 检查会遇到未改动的 `phone-use-ios-unlock/src/lib.rs:120` 上 `nonminimal_bool` 告警；全仓格式检查包含既有第三方 vendor 的格式差异。上述命令分别检查本次修改的包和 jktcp，不把它们描述为全仓静态检查通过。

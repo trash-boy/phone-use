@@ -1,6 +1,6 @@
 # iOS 27 上不用 WDA（原生控制）
 
-状态：0.2.7 起，iOS 27 及以上的手机默认走原生控制（#123）；设 `ICTL_IOS_BACKEND=wda` 可切回 WDA，iOS 26 及以下照旧使用 WDA。核心代码在 `crates/ictl-ax`、`crates/ictl-device/src/ax.rs` 和 `crates/ictl-daemon/src/tools/native/`（`ax.rs`、`hid.rs`、`app.rs`、`unlock.rs`），整体架构见[架构](../architecture.md)。早期探索背景见 [WDA 依赖调研](wda-dependency-research.md)。
+状态：0.2.7 起，iOS 27 及以上的手机默认走原生控制（#123）；设 `ICTL_IOS_BACKEND=wda` 可切回 WDA，iOS 26 及以下照旧使用 WDA。核心代码在 `platforms/ios-ax`、`platforms/ios-device/src/ax.rs` 和 `apps/daemon/src/tools/native/`（`ax.rs`、`hid.rs`、`app.rs`、`unlock.rs`），整体架构见[架构](../architecture.md)。早期探索背景见 [WDA 依赖调研](wda-dependency-research.md)。
 
 ## 1. 技术原理总览
 
@@ -28,8 +28,8 @@
 | 能力 | WDA 路线（iOS 17–26） | 原生路线（iOS 27+ 默认） |
 |---|---|---|
 | 截图 | `/screenshot`，约 0.4 秒 | CoreDevice `screencaptureservice`，约 0.5 秒 |
-| 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` 按层流水线走树：类型 4 取前台 App，再按层并发请求类型 5 属性（上限 400 元素 / 4 秒）。直接拼成 `ictl_ui::Source`（零 XML，#211）交给 `ictl_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
-| 跨进程元素（小组件、网页） | `ictl_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置 |
+| 读元素（`list_elements`、`then=elements`、按名点击） | `/source` XML | `remoteAXService` 按层流水线走树：类型 4 取前台 App，再按层并发请求类型 5 属性（上限 400 元素 / 4 秒）。直接拼成 `phone_use_ui::Source`（零 XML，#211）交给 `phone_use_ui::Tree::of`，复用全部查找、遮挡、弹窗与密码栏逻辑 |
+| 跨进程元素（小组件、网页） | `phone_use_ui::Tree::of` 换算相对坐标 | traits 标出宿主视图并叠加宿主位置；WebKit WebContent 网页元素已为屏幕坐标，原样放置 |
 | 系统弹窗、通知横幅、权限请求 | `/alert/text`、SpringBoard 树 | 另读 SpringBoard 应用元素（类型 1，带其 PID）：除状态栏外即为遮盖层，上限 80 元素 / 2 秒 |
 | 点击、长按、滑动 | W3C actions | CoreDevice HID（0..65535 归一化坐标）；按名点击使用无障碍提供的点击点 |
 | 等界面稳定、界面变化判定 | 轮询 `/source` | 同机制轮询（连续两次树一致且无加载圈）；操作后首次读取前等 **0.3 秒**（`REACT`） |
@@ -40,14 +40,14 @@
 | 结束 App | `/wda/apps/terminate` | AppService 发 `SIGKILL` 并等待进程真正退出（上限 2 秒） |
 | 打开链接 | `/url` | AppService 启动处理该链接的 App 并带 `payloadURL`（同 `devicectl --payload-url`） |
 | 锁屏状态 | `/wda/locked` + 树核对 | Lockdown `PasswordProtected`（须先建会话） |
-| 自动解锁 | `ictl-unlock` 经 WDA 读密码栏并逐位核对 | 复用同一套 `ictl-unlock`（`tools/native/unlock.rs` 实现 `Screen`）：无障碍读界面、HID 点击；停用标记与逐位核对规则完全一致 |
+| 自动解锁 | `phone-use-ios-unlock` 经 WDA 读密码栏并逐位核对 | 复用同一套 `phone-use-ios-unlock`（`tools/native/unlock.rs` 实现 `Screen`）：无障碍读界面、HID 点击；停用标记与逐位核对规则完全一致 |
 | 屏幕尺寸、方向 | `/wda/screen`、`/rotation` | 每次读界面记录尺寸；方向问 Lockdown `springboardservices` |
 | 控制台实时画面 | WDA 9100 MJPEG → 本机 H.264 / MJPEG | 手机硬件 HEVC 媒体流（`ScreenStream`，~60fps；浏览器不支持 HEVC 时由 ffmpeg 转 H.264） |
 | 开发者工具（日志、崩溃、安装、Web Inspector） | 不经 WDA | 完全一致 |
 
 ## 4. 架构与模块分工
 
-- **`crates/ictl-ax`**：`remoteAXService` 的 DTX 会话。握手流程：`_notifyOfPublishedCapabilities:` → 等待 `deviceAPIVersion` → `clientNeedsAccessibility: true`；应答 `hostAPIVersion = 7`；对手机要求回执的消息逐条回空回执。自研帧读取（避免上游 `RemoteServerClient` 遇未知消息直接退出）与两层 `NSKeyedArchive` 解码（含环检测与预算上限，仅解所需字段）；`tree::assemble` 按阅读顺序装配，`node::to_node` 直转 `ictl_ui::Source`。
+- **`platforms/ios-ax`**：`remoteAXService` 的 DTX 会话。握手流程：`_notifyOfPublishedCapabilities:` → 等待 `deviceAPIVersion` → `clientNeedsAccessibility: true`；应答 `hostAPIVersion = 7`；对手机要求回执的消息逐条回空回执。自研帧读取（避免上游 `RemoteServerClient` 遇未知消息直接退出）与两层 `NSKeyedArchive` 解码（含环检测与预算上限，仅解所需字段）；`tree::assemble` 按阅读顺序装配，`node::to_node` 直转 `phone_use_ui::Source`。
 - **会话归属与自愈**：无障碍会话与 HID 会话一样归 `Tunnel` 持有并常驻复用，空闲 60 秒关闭（`AX_IDLE`）；连接断开重建但不重放写操作。若手机端 `axauditd` 偶发卡死导致读屏持续超时，守护进程自动通过 AppService 结束 `axauditd` 后重试（#152）。
 - **守护进程路由与子模块**：`ICTL_IOS_BACKEND`（`auto` / `native` / `wda`）决定 iOS 27+ 路线（iOS 26 及以下始终 WDA）；原生工具实现拆分为 `tools/native/{ax,hid,app,unlock}.rs`。
 - **状态机与向导**：原生就绪 = 已配对 + 开发者模式 + DDI 完整挂载 + 隧道 + 无障碍首读成功，跳过 `NeedsSigning` / `WdaStarting` / `NeedsAutomationPin`；就绪后持续巡检 DDI 与无障碍活体。`setup` 自动跳过 Apple ID 与 WDA 签名，`status` / `doctor` / 控制台均标明「原生」。
@@ -66,7 +66,7 @@
 | 推送事件漏发或延迟 | 不依赖推送，每次读界面主动流水线走树并设元素数与时间上限 |
 | 长期挂无障碍会话影响手机 | 空闲 60 秒自动关闭会话，仅操作期间保持 |
 | 锁屏后 `axauditd` 偶发卡死 | 读屏超时自动终止手机端 `axauditd` 后重试恢复（#152） |
-| 自动解锁输错锁屏密码 | 与 WDA 共享 `ictl-unlock` 全局停用标记与逐位核对，绝不二次盲试 |
+| 自动解锁输错锁屏密码 | 与 WDA 共享 `phone-use-ios-unlock` 全局停用标记与逐位核对，绝不二次盲试 |
 
 ## 附：真机协议实测笔记（iPhone 15 Pro Max，iOS 27.2.1）
 

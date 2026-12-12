@@ -13,7 +13,7 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 | 独立网关 + node | 控制台或 HTTP MCP → 网关 → WebSocket → `phone-use node` → Unix socket → 守护进程 | node 所在主机的守护进程 |
 | 独立网关 + WebUSB | 控制台或 HTTP MCP → 网关 → WebSocket → 浏览器设备栈 → WebUSB → 手机 | 连接手机的浏览器 |
 
-两种网页控制台共用 `ictl-web`。本机和网关的 MCP 使用 `ictl-mcp` 的工具契约和 `ictl-protocol` 的请求响应类型。Viewer 宿主和网关复用 `ictl-auth`。见[模块划分](#4-模块划分)。
+两种网页控制台共用 `phone-use-console`。本机和网关的 MCP 使用 `phone-use-mcp` 的工具契约和 `phone-use-protocol` 的请求响应类型。Viewer 宿主和网关复用 `phone-use-auth`。见[模块划分](#4-模块划分)。
 
 ## 2. 进程模型
 
@@ -22,7 +22,7 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 | `phone-use daemon` | 在设备旁运行，本机每个实例维护一台选中的设备及其连接、就绪状态和设备协议。可前台运行，或用 `phone-use service install` 安装 launchd / systemd 用户服务。 |
 | `phone-use mcp` / CLI | 本机 stdio MCP 进程和 CLI 调用各自通过 Unix socket 请求守护进程。`mcp --url` 可将 stdio 桥接到另一台机器的 Viewer 宿主 `/mcp`。 |
 | `phone-use viewer` | 显式启动或由 `service viewer install` 常驻。提供宿主 HTTP/MCP、媒体和本机 Agent API，并在 `/console/` 挂载网关。同进程中继用内存通道接入嵌入会话，再经 socket 调用守护进程。 |
-| 独立网关 `iphone-control-gateway` | 运行在同机或远端，托管网页和会话 API，提供 HTTP MCP、WebSocket 中继及可选的模型循环。另提供 iOS WDA 签名服务。 |
+| 独立网关 `phone-use-gateway` | 运行在同机或远端，托管网页和会话 API，提供 HTTP MCP、WebSocket 中继及可选的模型循环。另提供 iOS WDA 签名服务。 |
 | `phone-use node` | 与守护进程同机，向独立网关注册其当前设备，收到 WebSocket 请求后经 Unix socket 转发。切换或断开设备时更新会话。 |
 | Chrome / Edge 的 WebUSB 标签页 | 除显示控制台外，也可运行浏览器设备栈。Rust/WASM 和浏览器传输适配器执行设备请求，直接通过 WebUSB 连接手机。USB 断开或标签页关闭时，会话随之结束。 |
 | `phone-use task run` / Viewer 本机 Agent | 每个任务在独立进程组运行 Agent 命令，由守护进程管理租约、事件和控制权。网关模型循环使用独立的会话状态。 |
@@ -32,13 +32,13 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 
 ### 多实例
 
-一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`PHONE_USE_INSTANCE` 找到实例（`ictl-daemon/src/instance.rs` 的 `resolve`），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`ictl-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `update/fleet.rs` 一起处理所有实例。
+一台设备一个守护进程（[D19](decisions.md#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)、[multi-instance-plan.md](dev/multi-instance-plan.md)）。命令行、服务、MCP 在读设置之前按 `--instance`/`PHONE_USE_INSTANCE` 找到实例（`apps/daemon/src/instance.rs` 的 `resolve`），命名实例的 socket、数据目录、设备、端口、ID 只取自登记。共用的东西在数据根（默认实例的数据目录）：账号目录（账号锁、凭据代次，`platforms/ios-sign/src/account.rs`）、密码和停用记录、设备租约（`lease.rs`）、后台 WDA 的接管记录（`adopt.rs`）、控制台令牌和证书包。设备的租约由巡检拿（`claim.rs`）；不持设备锁做事的拿准入凭据（`admission.rs`），`select` 换台按 `switch.rs` 的 8 步走；每日会话检查由领导实例做（`supervise/session.rs`）；有命名实例时升级经 `update/fleet.rs` 一起处理所有实例。
 
 ### 本地控制接口与网络边界
 
-控制接口使用权限 `0600` 的 Unix socket（普通用户默认 `$XDG_RUNTIME_DIR/phone-use/ctl.sock`，macOS 等无该变量时在数据目录下；root 为 `/run/phone-use/ctl.sock`），采用 JSON 行协议（流式画面与任务事件在同一连接上转为二进制帧或行流）。请求/响应类型与客户端在 `ictl-protocol`，供 MCP、CLI 与控制台共用：
+控制接口使用权限 `0600` 的 Unix socket（普通用户默认 `$XDG_RUNTIME_DIR/phone-use/ctl.sock`，macOS 等无该变量时在数据目录下；root 为 `/run/phone-use/ctl.sock`），采用 JSON 行协议（流式画面与任务事件在同一连接上转为二进制帧或行流）。请求/响应类型与客户端在 `phone-use-protocol`，供 MCP、CLI 与控制台共用：
 
-- **默认零监听端口**：不对外开放 TCP 端口。WDA 经 `idevice` provider 直连手机端口，且启动时强制带 `USE_IP=127.0.0.1`（`ictl_wda::runner::WDA_BIND_IP`），8100/9100 仅监听手机回环地址，防止手机连 Wi-Fi 时被局域网直接访问。
+- **默认零监听端口**：不对外开放 TCP 端口。WDA 经 `idevice` provider 直连手机端口，且启动时强制带 `USE_IP=127.0.0.1`（`phone_use_ios_wda::runner::WDA_BIND_IP`），8100/9100 仅监听手机回环地址，防止手机连 Wi-Fi 时被局域网直接访问。
 - **可选端口均显式开启并加固**：
   - `wda-bridge`：显式开启，仅绑 `127.0.0.1`，校验回环 `Host` 防 DNS rebinding（无认证，本机任意用户可连，用完即停）。
   - `viewer`：默认仅绑 `127.0.0.1`，所有 HTTP 访问（含本机，防反向代理伪装本地）均须登录令牌；校验 `Host`、`Origin`、JSON `Content-Type` 与 `Sec-Fetch-Site`，且动作附带页面所跟设备的 UDID；`--lan` 仅放行回环与私网/链路本地/Tailscale（`100.64/10`）来源并启用 HTTPS（详情见 [task-control.md](task-control.md#7-远程控制面与局域网访问) 与 [D3](decisions.md#d3wda-不在本机监听端口)）。
@@ -56,7 +56,7 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 
 | 路线 | 适用场景 | 传输与编码细节 | 流控与弱网模式 |
 |---|---|---|---|
-| **手机硬件 HEVC 直通**（`/video?src=device`） | iOS 27+ 且浏览器支持 WebCodecs HEVC（macOS Chrome / Safari） | `ictl-device/media.rs` 用 `HevcDepacketizer` 还原 Annex-B、补全参数集（VPS/SPS/PPS）并回传 RTCP（帧确认 / 50ms RCTL / 1s RR / 按需 PLI+FIR）；`screen.rs` 通过 `ScreenStream` 广播给多页并共享每秒一次方向采样；页面裁掉 16px 对齐边并按方向转正 | 落后时丢非关键帧并请求新关键帧；弱网模式与手机重协商上限（6 → 2 Mbit/s，同机共享） |
+| **手机硬件 HEVC 直通**（`/video?src=device`） | iOS 27+ 且浏览器支持 WebCodecs HEVC（macOS Chrome / Safari） | `platforms/ios-device/src/media.rs` 用 `HevcDepacketizer` 还原 Annex-B、补全参数集（VPS/SPS/PPS）并回传 RTCP（帧确认 / 50ms RCTL / 1s RR / 按需 PLI+FIR）；`screen.rs` 通过 `ScreenStream` 广播给多页并共享每秒一次方向采样；页面裁掉 16px 对齐边并按方向转正 | 落后时丢非关键帧并请求新关键帧；弱网模式与手机重协商上限（6 → 2 Mbit/s，同机共享） |
 | **手机 HEVC → H.264 转码**（`/video`） | iOS 27+ 但浏览器不支持 HEVC（Firefox / 多数 Linux Chrome） | `video/transcode.rs` 为每页起一个 ffmpeg 将 HEVC 转为 H.264，同时上限 4 路（超限回 503，页面自动重试） | 落后时暂停送帧，追上后请求关键帧重新对齐；弱网模式单页提高 QP 至 26 |
 | **WDA MJPEG → 本机 H.264**（`/video`） | iOS 17–26，或显式指定 WDA / H.264 编码器 | 守护进程 `mjpeg.rs` 不持设备锁透传 WDA 9100；`video/hub.rs` 每机单路共享并丢弃静止重复帧（防 WDA 多路截图超 80% CPU 被 iOS 杀掉）。macOS 直调原生 VideoToolbox（`video/vt.rs`，硬件解 JPEG→NV12→avcC，免 ffmpeg）；Linux 经 ffmpeg 按序探测 NVENC → VAAPI → QSV → V4L2 → x264（FLV 即时出帧 + 探测期测出 K 帧补刷 + `sps.rs` 改写零重排避免 Chrome 扣帧） | 浏览器每 100ms 发 `POST /api/video/ack` 上报已读字节；落后超 `RTT + 300ms + P90抖动` 或在途超带宽预算时停送新帧、追上只送最新帧（保帧链完整免重发关键帧）；弱网单页 QP 20 → 26 |
 | **MJPEG 兜底**（`/stream`） | Linux 未装 ffmpeg、无可用编码器或旧浏览器不支持 WebCodecs | 复用 `MjpegHub` 去掉静止重复帧，只发最新一帧，帧尾补下一段分隔符与头（满足 Chrome 即时显示） | 链路慢时自动跳帧只发最新图 |
@@ -65,7 +65,12 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 
 ### AI 任务执行模型
 
-网关模型循环在独立网关或嵌入网关的会话内运行，调用已配置的模型后端，再将步骤发给设备执行端。手动操作和外部 MCP 可以直接使用会话。
+网关模型循环在独立网关或嵌入网关的会话内运行，调用已配置的模型后端，再将步骤发给设备执行端。手动操作和外部 MCP 可以直接使用空闲会话。
+
+- **跨进程租约**：对已协商 `taskLease` 的 Node，网关在开始模型任务之前还要拿到设备侧守护进程的独占租约。Node 在本地开任务、核对设备并保管任务口令，释放得到确认后网关才重新开放控制。旧版 Node 只有会话级互斥，应与网关一同升级。
+- **操作回执**：网关在入队、设备就绪、获得发送槽后检查动作有效期，执行端还会扣除排队时间。未发出的动作不会锁死控制权；已发出但没有设备回执的操作不能视为已撤销。人工接管期间若执行状态未知，需要核对设备，不自动重试。
+- **恢复记录**：网关在运行目录原子写入 `task-history-v1.json`，保存活动任务和最近 128 条终态，不写指令、图片、模型输出和口令。重启后未完成任务标为 `stopped`，执行中的步骤标为 `uncertain`。全局所有者可通过 `GET /api/tasks/history` 查阅（嵌入网关加 `/console` 前缀）；不会自动恢复授权或重放输入。每个网关应独占自己的持久化运行目录。
+- **模块边界**：`apps/gateway/src/gateway.rs` 管理设备和会话；`gateway/routes.rs` 处理 HTTP；`gateway/transport.rs` 维护中继；`gateway/scheduler.rs` 负责排队与回执；`gateway/ledger.rs` 在结果缓存淘汰后仍保留命令 ID 摘要以阻止重复执行。
 
 Viewer 本机 Agent 面板和 `phone-use task run` 使用宿主机 Agent 进程。本机任务由守护进程集中管理（`tasks/`，完整设计见 [task-control.md](task-control.md)、[D17](decisions.md#d17任务和租约放进守护进程2026-11-12)）：
 
@@ -74,7 +79,7 @@ Viewer 本机 Agent 面板和 `phone-use task run` 使用宿主机 Agent 进程�
 
 ### 并发模型与锁隔离
 
-主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `crates/ictl-daemon/src/core.rs` 顶注；`plume_core` 签名等阻塞操作已放进 `spawn_blocking`）。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `ictl-ax` / `ictl-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
+主循环全部运行在单线程 `tokio::task::LocalSet` 中（详见 `apps/daemon/src/core.rs` 顶注；`plume_core` 签名等阻塞操作已放进 `spawn_blocking`）。2026-11 评估过迁移多线程 runtime，但 rustc 对跨 `await` 泛型高阶生命周期的 `Send` 推断存在局限，会连带波及 `phone-use-ios-ax` / `phone-use-ios-device`，且实测单线程并未拖慢实时视频转发，因此保持单线程 `LocalSet` 并通过精细车道隔离保证低延迟：
 
 | 请求 / 任务类型（`core/dispatch.rs`） | 锁策略 | 保护与兜底机制 |
 |---|---|---|
@@ -101,7 +106,7 @@ Viewer 本机 Agent 面板和 `phone-use task run` 使用宿主机 Agent 进程�
 
 ## 3. 守护进程状态机
 
-以下是本机守护进程的 iOS 就绪流程。状态定义在 `crates/ictl-daemon/src/machine.rs`（`DeviceState`），推进在 `supervise.rs`。同一时间只控制一台设备（[D11](decisions.md#d11接多台设备时同一时间只控制一台)），优先级为 `IPHONE_UDID` > `select` 持久化选择 > 自动选；选定的设备离线时停在 `Absent`，绝不静默切换。
+以下是本机守护进程的 iOS 就绪流程。状态定义在 `apps/daemon/src/machine.rs`（`DeviceState`），推进在 `supervise.rs`。同一时间只控制一台设备（[D11](decisions.md#d11接多台设备时同一时间只控制一台)），优先级为 `IPHONE_UDID` > `select` 持久化选择 > 自动选；选定的设备离线时停在 `Absent`，绝不静默切换。
 
 <p align="center">
   <picture>
@@ -138,14 +143,14 @@ Viewer 本机 Agent 面板和 `phone-use task run` 使用宿主机 Agent 进程�
 
 iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-native.md)），不签名、不启动 WDA：
 
-- **读界面**：每次向 `remoteAXService` 按层流水线走一遍前台 App 元素树（类型 4 取前台 → 按层批量并发类型 5 属性请求并按返回对象配对，上限 400 元素 / 4 秒），WebKit WebContent 元素原样保留屏幕坐标，再叠加读取 SpringBoard 弹窗层（上限 80 元素 / 2 秒），直接构造 `ictl_ui::Source`（零 XML 转换）交给 `ictl_ui::Tree::of`，与 WDA 共享查找、遮挡、弹窗与密码栏判定逻辑。手机仅在前台 App 切换时推送树，因此不依赖推送。
-- **操作与稳定**：等稳定与 WDA 同样轮询（连续两次树一致且无加载指示器），操作后首次读取前等待 **0.3 秒**（`tools/native/ax.rs` 的 `REACT`）。触控/按键走 HID，输入一律走剪贴板粘贴并自动点「允许粘贴」后还原剪贴板；App 启停与 URL 走 CoreDevice AppService；锁屏状态问 lockdown（`PasswordProtected`，须先建会话）；自动解锁经 `ictl_unlock::Screen` 复用同一套规则，读锁屏前先关 HID 会话（媒体流开着时锁屏对无障碍是空的）。无障碍会话归 `Tunnel`，空闲 60 秒关闭；遇到手机端 `axauditd` 卡死自动重启该进程后重试（#152）。
+- **读界面**：每次向 `remoteAXService` 按层流水线走一遍前台 App 元素树（类型 4 取前台 → 按层批量并发类型 5 属性请求并按返回对象配对，上限 400 元素 / 4 秒），WebKit WebContent 元素原样保留屏幕坐标，再叠加读取 SpringBoard 弹窗层（上限 80 元素 / 2 秒），直接构造 `phone_use_ui::Source`（零 XML 转换）交给 `phone_use_ui::Tree::of`，与 WDA 共享查找、遮挡、弹窗与密码栏判定逻辑。手机仅在前台 App 切换时推送树，因此不依赖推送。
+- **操作与稳定**：等稳定与 WDA 同样轮询（连续两次树一致且无加载指示器），操作后首次读取前等待 **0.3 秒**（`tools/native/ax.rs` 的 `REACT`）。触控/按键走 HID，输入一律走剪贴板粘贴并自动点「允许粘贴」后还原剪贴板；App 启停与 URL 走 CoreDevice AppService；锁屏状态问 lockdown（`PasswordProtected`，须先建会话）；自动解锁经 `phone_use_ios_unlock::Screen` 复用同一套规则，读锁屏前先关 HID 会话（媒体流开着时锁屏对无障碍是空的）。无障碍会话归 `Tunnel`，空闲 60 秒关闭；遇到手机端 `axauditd` 卡死自动重启该进程后重试（#152）。
 
 ### 关键恢复与防坑机制
 
 以下每条均来自真实设备长期运行经验：
 
-- **毫秒级热插拔与容错**：守护进程后台维护一条 `usbmuxd` `Listen` 长连接（`ictl-device/watch.rs` + `ictl-daemon/watch.rs`），收到 USB 接入/断开事件立即唤醒巡检（`Daemon::wake`），发现延迟从最多 10 秒降至毫秒级；用上限 1024 的有界集合滤除 Wi-Fi 等非 USB 噪音，断连按 1s → 30s 指数退避（稳定存活满 10 秒重置）静默重连，停机时立即取消并释放 socket。同时保留 10 秒定时巡检兜底；列设备连续 3 轮失败才判离线。`doctor` 另核对 sysfs（Linux）或 IORegistry（macOS）的 Apple USB 设备（`05ac`），区分「线没接好」与「usbmuxd 异常」。
+- **毫秒级热插拔与容错**：守护进程后台维护一条 `usbmuxd` `Listen` 长连接（`platforms/ios-device/src/watch.rs` + `apps/daemon/src/watch.rs`），收到 USB 接入/断开事件立即唤醒巡检（`Daemon::wake`），发现延迟从最多 10 秒降至毫秒级；用上限 1024 的有界集合滤除 Wi-Fi 等非 USB 噪音，断连按 1s → 30s 指数退避（稳定存活满 10 秒重置）静默重连，停机时立即取消并释放 socket。同时保留 10 秒定时巡检兜底；列设备连续 3 轮失败才判离线。`doctor` 另核对 sysfs（Linux）或 IORegistry（macOS）的 Apple USB 设备（`05ac`），区分「线没接好」与「usbmuxd 异常」。
 - **用户态隧道（无 root）**：基于 CoreDeviceProxy + `jktcp` 用户态 TCP 栈，不创建 TUN 网卡。重启后首次解锁（BFU）前建隧道报 `PasswordProtected` → `NeedsUnlock`（每 20 秒重试）。WDA 掉线或 usbmuxd 重启时一并丢弃旧隧道，避免复用失效句柄白白退避。
 - **HID 会话与残留清理**：HID 会话归 `Tunnel` 所有，空闲 30 秒关闭，重开约 0.5 秒。关闭时必须先停媒体流再断隧道，否则手机灵动岛常驻「正在被查看」且不自动锁屏。若上次守护进程异常退出遗留 `hid-open/<UDID>` 标记，新进程就绪后自动开关一次 HID 清理手机状态（`hidmark.rs`）。
 - **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
@@ -154,17 +159,25 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 ## 4. 模块划分
 
-[Cargo workspace](../Cargo.toml) 是成员清单。下表按职责列出入口和共享代码。
+[Cargo workspace](../Cargo.toml) 是成员清单。包名采用 `phone-use-*`，CLI 仍为 `phone-use`。功能边界由 `python3 -I tests/check_architecture.py` 和 CI 检查（含可选依赖、按目标启用的依赖；不限制仅用于测试的依赖）。
+
+- `core/` 只依赖其他核心库。平台驱动在 `platforms/`，传输与调用契约在 `interfaces/`，二者之间不直接依赖。
+- `apps/` 和 `console/` 组合上述库。CLI 可以承载守护进程及嵌入网关；独立网关不链接设备驱动，只可选引入签名库。浏览器的设备适配器不依赖任何原生应用。
+- 任务启动在写回执前注册取消清理，拿到所有发布锁后才公开任务与第一条消息，直至启动执行循环之间不再挂起。未发布的任务不会操作设备。
+- 每个设备的队列只合并同一组共享读；不可合并的请求成功入队后即隔断旧读组。群控单次可提交到会话配置上限，每次提交最多并发启动 16 个任务，结果按输入顺序返回；重复会话在下发前整批拒绝。
 
 | 职责 | 源码 |
 |---|---|
-| 本机入口与原生中继 | [`apps/phone-use`](../apps/phone-use) 提供 CLI、服务管理、stdio MCP、Viewer、本机 Agent 启动及 `phone-use node`。[`apps/phone-use-node`](../apps/phone-use-node) 提供中继循环及守护进程适配，也保留独立的安卓直连模式。 |
-| 本机与网关运行时 | [`ictl-daemon`](../crates/ictl-daemon) 持有原生设备会话、Unix socket、巡检与本机任务状态。[`ictl-gateway`](../crates/ictl-gateway) 提供独立服务和嵌入接口，负责会话、HTTP MCP、中继与模型循环。 |
-| 网页界面与浏览器设备栈 | [`ictl-web`](../crates/ictl-web) 提供共用的 Leptos 控制台、挂载路径与浏览器设备适配。[`browser-control`](../browser-control) 打包 WASM、样式和浏览器 SDK，并提供独立网关的构建与容器入口。 |
-| 共用契约和鉴权 | [`ictl-mcp`](../crates/ictl-mcp) 定义工具目录、参数和结果，供 stdio、HTTP 和浏览器 relay 复用。[`ictl-protocol`](../crates/ictl-protocol) 定义请求、响应、执行元数据、Unix socket 客户端和环境变量。[`ictl-auth`](../crates/ictl-auth) 提供 Viewer 与网关的令牌、Cookie、角色与限流。 |
-| 执行策略与观测 | [`ictl-execution-core`](../crates/ictl-execution-core) 提供选择器、等待、回读、滚动、输入交接和 WDA 监控策略。[`ictl-ui`](../crates/ictl-ui) 规范化元素树，[`ictl-look`](../crates/ictl-look) 提供画面几何与图像观测工具。 |
-| 平台适配 | [`ictl-ios`](../crates/ictl-ios) 处理原生与 WDA 执行，[`ictl-device`](../crates/ictl-device)、[`ictl-ax`](../crates/ictl-ax) 和 [`ictl-wda`](../crates/ictl-wda) 分别处理 Apple 设备服务、原生无障碍与 WDA。[`ictl-adb`](../crates/ictl-adb) 与 [`ictl-hdc`](../crates/ictl-hdc) 提供原生及浏览器使用的安卓和鸿蒙协议适配。 |
-| iOS 专项与共用基础 | [`ictl-sign`](../crates/ictl-sign)、[`ictl-unlock`](../crates/ictl-unlock)、[`ictl-webinspector`](../crates/ictl-webinspector) 提供签名、按需启用的自动解锁和 Web Inspector。[`ictl-rt`](../crates/ictl-rt) 适配计时与任务调度，[`ictl-l10n`](../crates/ictl-l10n) 提供双语消息。 |
+| 本机入口与原生中继 | [`apps/cli`](../apps/cli) 提供 CLI、服务管理、stdio MCP、Viewer、本机 Agent 启动及 `phone-use node`。[`apps/node`](../apps/node) 只负责独立的 Android ADB 直连进程及适配器。守护进程适配在 `apps/cli/src/node.rs`。 |
+| 接口适配 | [`interfaces/relay`](../interfaces/relay) 只负责连接、请求转发、取消及回执。[`interfaces/http`](../interfaces/http) 定义 HTTP 角色和路由策略；应用层负责鉴别身份并调用策略。 |
+| 能力和调度 | [`core/capabilities`](../core/capabilities) 定义能力、健康快照和新鲜度；[`core/scheduler`](../core/scheduler) 管理准入、任务租约和异步释放，网关负责将拒绝原因转换为 HTTP 错误。 |
+| 任务与存储 | [`core/tasks`](../core/tasks) 定义任务阶段、步骤、快照和持久化回执。[`core/storage`](../core/storage) 仅接收脱敏回执，负责原子写入、保留和重启恢复，不持有设备、模型客户端或会话。 |
+| 本机与网关运行时 | [`phone-use-daemon`](../apps/daemon) 持有原生设备会话、Unix socket、巡检与本机任务状态。[`phone-use-gateway`](../apps/gateway) 提供独立服务和嵌入接口，负责会话、HTTP MCP、中继与模型循环。 |
+| 网页界面与浏览器设备栈 | [`phone-use-console`](../console/wasm) 提供共用的 Leptos 控制台、挂载路径与浏览器设备适配。[`console`](../console) 打包 WASM、样式和浏览器 SDK，并提供独立网关的构建与容器入口。 |
+| 共用契约和鉴权 | [`phone-use-mcp`](../interfaces/mcp) 定义工具目录、参数和结果，供 stdio、HTTP 和浏览器 relay 复用。[`phone-use-protocol`](../core/protocol) 定义请求、响应、执行元数据、Unix socket 客户端和环境变量。[`phone-use-auth`](../core/auth) 提供 Viewer 与网关的令牌、Cookie、角色与限流。 |
+| 执行策略与观测 | [`phone-use-execution`](../core/execution) 提供选择器、等待、回读、滚动、输入交接和 WDA 监控策略。[`phone-use-ui`](../core/ui) 规范化元素树，[`phone-use-perception`](../core/perception) 提供画面几何与图像观测工具。 |
+| 平台适配 | [`phone-use-ios`](../platforms/ios) 处理原生与 WDA 执行，[`phone-use-ios-device`](../platforms/ios-device)、[`phone-use-ios-ax`](../platforms/ios-ax) 和 [`phone-use-ios-wda`](../platforms/ios-wda) 分别处理 Apple 设备服务、原生无障碍与 WDA。[`phone-use-android`](../platforms/android) 与 [`phone-use-harmony`](../platforms/harmony) 提供原生及浏览器使用的安卓和鸿蒙协议适配。 |
+| iOS 专项与共用基础 | [`phone-use-ios-sign`](../platforms/ios-sign)、[`phone-use-ios-unlock`](../platforms/ios-unlock)、[`phone-use-ios-inspector`](../platforms/ios-inspector) 提供签名、按需启用的自动解锁和 Web Inspector。[`phone-use-runtime`](../core/runtime) 适配计时与任务调度，[`phone-use-l10n`](../core/l10n) 提供双语消息。 |
 
 ## 5. 截图与坐标
 
@@ -193,12 +206,12 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 配对记录由系统 `usbmuxd` 保管（Linux 在 `/var/lib/lockdown`，macOS 在 `/var/db/lockdown` 与 Finder 共用），不在数据目录内（旧版容器遗留的 `lockdown/` 不再使用）。
 
-**环境变量治理**：守护进程配置全部来自环境变量（`crates/ictl-daemon/src/config.rs`）。全项目所有环境变量集中登记在 `crates/ictl-protocol/src/env.rs`（含已移除配置项 `REMOVED` 表），单测自动对账代码、`website/guide/configuration.md` 与 `packaging/env.example` 三者一致。设置文件 `~/.config/phone-use/env`（`0600`）由向导与 `setup --reconfigure` 维护，后台服务和命令行启动时均加载（已有进程环境变量优先）。残留的非空已移除项在守护进程启动日志与 `doctor` 中给出温和提示而不报错。
+**环境变量治理**：守护进程配置全部来自环境变量（`apps/daemon/src/config.rs`）。全项目所有环境变量集中登记在 `core/protocol/src/env.rs`（含已移除配置项 `REMOVED` 表），单测自动对账代码、`website/guide/configuration.md` 与 `packaging/env.example` 三者一致。设置文件 `~/.config/phone-use/env`（`0600`）由向导与 `setup --reconfigure` 维护，后台服务和命令行启动时均加载（已有进程环境变量优先）。残留的非空已移除项在守护进程启动日志与 `doctor` 中给出温和提示而不报错。
 
 ## 7. 重签、瞬断容错与通知
 
 - **定时维护（仅 WDA 设备，`supervise::wda_upkeep`）**：每 `RESIGN_CHECK_HOURS`（默认 6 小时）检查一次当前控制设备的描述文件，剩余 `< RESIGN_MIN_DAYS`（默认 2 天）才重签；手机重连或切设备后 1 分钟内补查一次。另每 24 小时校验一次 Apple ID 会话。正在控制的设备走原生控制时两项均跳过；未连设备但装过 WDA 时照常校验会话。
-- **Anisette / 苹果服务端瞬断容错（#224）**：`vendor/omnisette` 增加 15s 连接 / 30s 请求超时并消除服务端异常导致的 `panic!` 与 WebSocket 死循环；`ictl-sign` 以 `SignError::Transient` 区分网络/Anisette/408/429/5xx 瞬断与真实会话失效，对 `session()` 与 `login()` 初始拉取 Anisette 做最多 3 次退避重试（`2s → 5s`，单次上限 45s，不重放密码与 2FA）；例行 `check_session` 遇瞬断或总超时仅记日志并将复查缩短为 1 小时，**不误发 `Event::SessionExpired`**。
+- **Anisette / 苹果服务端瞬断容错（#224）**：`vendor/omnisette` 增加 15s 连接 / 30s 请求超时并消除服务端异常导致的 `panic!` 与 WebSocket 死循环；`phone-use-ios-sign` 以 `SignError::Transient` 区分网络/Anisette/408/429/5xx 瞬断与真实会话失效，对 `session()` 与 `login()` 初始拉取 Anisette 做最多 3 次退避重试（`2s → 5s`，单次上限 45s，不重放密码与 2FA）；例行 `check_session` 遇瞬断或总超时仅记日志并将复查缩短为 1 小时，**不误发 `Event::SessionExpired`**。
 - **签名证书自愈**：免费团队最多 2 张开发证书，他处新建证书导致旧证书被吊销时，描述文件看似仍有效但 WDA 拒绝启动（`unexpected response`）。守护进程结合离线检查设备 WDA 公钥（`wda_signed_elsewhere`）与联网检查本机证书在列情况（`own_cert`），任一异常即自动重签该设备（每台 6 小时最多一次）；新建或吊销证书均推送 `cert` 通知并在 `doctor` 展示。
 - **通知与去重**：支持 Bark 与 Telegram。设备相关通知标题均带设备名（无名时回退为设备类型，离线取离线前记录）：
   - `resign` / `session`：20 小时内不重复；
@@ -217,15 +230,15 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 ### M1 唯一工具契约路径
 
-`ictl-mcp::contract` owns tool conversion, including host tools, batch and then fields. Native MCP uses Compatible types; remote model commands use Strict types. URL trust is selected independently by the authenticated host: Compatible never grants remote app/file URL schemes. Both modes reject unknown tool fields and treat optional tool arguments set to null as omitted; required null arguments return `Invalid <field>`. Compatible additionally reads string numbers/booleans and empty `then`. Native v1 Request payloads still ignore unknown optional metadata.
+`phone-use-mcp::contract` owns tool conversion, including host tools, batch and then fields. Native MCP uses Compatible types; remote model commands use Strict types. URL trust is selected independently by the authenticated host: Compatible never grants remote app/file URL schemes. Both modes reject unknown tool fields and treat optional tool arguments set to null as omitted; required null arguments return `Invalid <field>`. Compatible additionally reads string numbers/booleans and empty `then`. Native v1 Request payloads still ignore unknown optional metadata.
 
-Native MCP, model commands, daemon payloads and the WASM relay use `ictl-mcp::contract` exclusively. `PHONE_USE_LEGACY_TOOL_PARSER` and the previous parsers have been removed with no rollback. Compatible input remains part of the current contract. The WASM relay disables `ictl-mcp` default features; `server` isolates rmcp, HTTP and native client code.
+Native MCP, model commands, daemon payloads and the WASM relay use `phone-use-mcp::contract` exclusively. `PHONE_USE_LEGACY_TOOL_PARSER` and the previous parsers have been removed with no rollback. Compatible input remains part of the current contract. The WASM relay disables `phone-use-mcp` default features; `server` isolates rmcp, HTTP and native client code.
 
 ### Android 唯一执行内核路径
 
-`ictl-execution-core` 是设计 §3/S1 已批准的唯一新增执行 crate，只依赖 protocol、rt 和本地 future 工具。
+`phone-use-execution` 只依赖协议、运行时和本地异步工具，不依赖设备驱动或网关。
 `DeviceBackend::snapshot` 和 `LocalFuture` 无 Send/Sync 要求，core 不 spawn、不读环境变量、不建立 socket。
-daemon 使用既有 foreign Actor 的 LocalSet；`phone-use-node` 也使用 current-thread + LocalSet；浏览器在页面线程执行同一个 `ictl-adb` 适配器。
+daemon 使用既有 foreign Actor 的 LocalSet；`phone-use-node` 也使用 current-thread + LocalSet；浏览器在页面线程执行同一个 `phone-use-android` 适配器。
 cx 只保存总截止时间与取消；binding、permit 和 trace 独立，delivery 在栈内累计并通过 WaitReport 返回。
 M2a 阶段先接入读取和 selector 排序。当时 permit 为后续输入预留接口，发送 fence 在后续阶段接入。
 
@@ -238,7 +251,7 @@ Android 文本使用唯一内核路径：focused/password/完整性与唯一字�
 
 ### iOS 唯一执行内核路径
 
-iOS daemon 与浏览器的 native/WDA 后端统一使用 `ictl-ios::execution` 和共享文本策略，覆盖 selector/tap_element、wait/消失等待、证据 settle、scroll search/collect 与 type/replace。`PHONE_USE_IOS_EXECUTION_CORE`、同名 localStorage 和会话 setter 已删除，不提供旧策略或回退开关。手势机制保留各宿主的 HID/WDA 适配，搜索触摸通过共享内核等待抬手；Unknown 不重放，控制栅栏禁写，settle 只报告证据支持的范围。iPhone 13 / iOS 26.3.1 真机基线见 [2026-12-10 记录](design/m0-baseline.md)；历史验收记录保持原样。
+iOS daemon 与浏览器的 native/WDA 后端统一使用 `phone-use-ios::execution` 和共享文本策略，覆盖 selector/tap_element、wait/消失等待、证据 settle、scroll search/collect 与 type/replace。`PHONE_USE_IOS_EXECUTION_CORE`、同名 localStorage 和会话 setter 已删除，不提供旧策略或回退开关。手势机制保留各宿主的 HID/WDA 适配，搜索触摸通过共享内核等待抬手；Unknown 不重放，控制栅栏禁写，settle 只报告证据支持的范围。iPhone 13 / iOS 26.3.1 真机基线见 [2026-12-10 记录](design/m0-baseline.md)；历史验收记录保持原样。
 
 文本路由保留传输后备：只有 WDA 在任何清空/按键前返回 Unavailable 才允许改走可用的原生控制，追加输入还可改走 HID；清空已发送、部分输入、Unknown 或读回失败均不重做。HID ASCII 按键和非 ASCII 剪贴板粘贴的结果始终为 readback unverified，HID 连接失败为 NotSent；没有可读字段时不盲目替换。粘贴提示交给用户截图确认，45 秒后按事务令牌还原未被其他复制操作改动的剪贴板，粘贴时不另发 Return。WDA 的多行/Tab 原样输入，空白变换导致无法核验时不补发控制字符，也不据此另发 submit。
 
@@ -273,6 +286,6 @@ Remote trust audit (shared by MCP, `/command` and native relay validation):
 | Gateway blocked/local tools | Remote rejects app logs, crash reports, install/uninstall, Web Inspector and local task confirmation, including native request payloads. Other local host operations (signing, unlock reset, task metadata/control, WDA forwarding) cannot enter via remote native payloads. Safe discovery/cached daemon diagnostics remain readable; human takeover remains the explicit remote MCP host workflow. |
 | Device endpoint selection guard | `RemoteScope::Device` is the default and cannot select another device. Only authenticated pool MCP supplies `RemoteScope::Pool`; tool arguments cannot grant it. |
 
-The frozen `ictl-mcp/tests/fixtures/remote-denied.json` table verifies the sole contract parser in Strict and Compatible modes and the gateway scope guard, then drives both gateway entry points without sockets. Optional-null handling is independent of argument coercion: `phone_swipe.seconds: null` keeps the 0.3-second contract default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
+The frozen `interfaces/mcp/tests/fixtures/remote-denied.json` table verifies the sole contract parser in Strict and Compatible modes and the gateway scope guard, then drives both gateway entry points without sockets. Optional-null handling is independent of argument coercion: `phone_swipe.seconds: null` keeps the 0.3-second contract default under Strict too, while required coordinates/text and batch wait seconds set to null remain errors. Unknown keys are still rejected even when null.
 
 HDC native/WASM 共享执行内核现为唯一路径：selector/wait、文本、有限手势、scroll search/collect 和 settle 不再保留旧实现或开关，无回退。完整真机基线仍未完成，维护者接受此风险；能力与历史未验证项见 [M5 验收](design/m5-validation.md)。

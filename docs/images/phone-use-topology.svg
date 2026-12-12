@@ -126,7 +126,7 @@
   <g>
     <rect class="node" x="28" y="485" width="1064" height="83" rx="8"/>
     <text class="lane" x="42" y="509">Shared source code</text>
-    <text class="note" x="42" y="532">ictl-web · One browser UI for Viewer and standalone gateway</text>
-    <text class="note" x="42" y="553" xml:space="preserve">ictl-mcp · Tool contract     ictl-protocol · Request/response types     ictl-auth · Viewer/gateway auth</text>
+    <text class="note" x="42" y="532">phone-use-console · One browser UI for Viewer and standalone gateway</text>
+    <text class="note" x="42" y="553" xml:space="preserve">phone-use-mcp · Tool contract     phone-use-protocol · Request/response types     phone-use-auth · Viewer/gateway auth</text>
   </g>
 </svg>

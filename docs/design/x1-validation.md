@@ -17,20 +17,20 @@
 
 ### 审计证据（行号为审计时位置，测试名可搜索）
 
-- N1 `crates/ictl-execution-core/src/gesture.rs:44`、`crates/ictl-ios/src/native_backend.rs:141`；`cancel_at_each_search_contact_boundary_finishes_only_with_up`、`cleanup_has_its_own_500ms_budget_after_cancel`（`m3_tests.rs:238/259`）。HID 在 `crates/ictl-device/src/hid.rs:256` 显式 release；Drop 不承诺异步收尾。
-- W1 `crates/ictl-ios/src/execution.rs:48`；`m3_cancelled_atomic_wda_scroll_awaits_up_and_never_sends_next_input`、`m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input`（`wda/tests.rs:808/830`）。
-- D1 `crates/ictl-daemon/src/core/ios.rs:531/555`；`m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe`、`m4_unknown_release_blocks_legacy_text_and_touch_too`（`core/ios/tests.rs:341/368`）。native USB/HID 完整假握手未覆盖，不能按 WDA 证据冒充。
-- A1 `crates/ictl-adb/src/gesture_execution.rs:285/327`、`crates/ictl-web/src/android/commands.rs:146/150`；`long_press_cancel_awaits_up_and_unknown_never_replays`、`an_embedding_host_that_drops_inflight_input_cannot_start_another_gesture`（`gesture_tests.rs:46/277`）；Node `android.test.mjs` 的 cancelled gesture / UP timeout 用例。
-- H1 `crates/ictl-hdc/src/execution.rs:859`；`m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback`、`m5_host_cancel_handle_is_consumed_per_operation`（`tests.rs:1165/1221`）。没有可验证独立 Up，故 Unknown 保持禁写，不能要求 fake 伪造成功释放。
-- F1 `crates/ictl-execution-core/src/control.rs:289`；`fresh_observation_reconciles_returned_unknown_without_reviving_queued_grants`、`observation_does_not_prove_contact_release_or_complete_a_pending_handoff`（`control_tests.rs:5/25`）。首个测试把 ReleaseUnknown 当普通结果未知，存在释放语义缺口。
-- S1 `crates/ictl-execution-core/src/scroll.rs:35/52`；`snap_and_rebound_transients_are_neither_new_rows_nor_end`、`rebound_to_origin_requires_repeated_probes_and_new_content_resets_end`、`end_requires_landed_content_and_two_small_probes_within_scroll_limit`（`m3_tests.rs:363/376/351`）。
-- N2 `crates/ictl-ios/src/execution.rs:237/256`；`reused_label_is_ambiguous_and_front_or_geometry_change_invalidates_fingerprint`；旧 `scroll.rs:80` overlap 会按重复文本猜归并。
-- W2 `crates/ictl-ios/src/wda/tests.rs:655` `m3_scripted_scroll_search_and_collect_preserve_legacy_results`，页面共享 N2。
-- D2 `crates/ictl-daemon/src/core/ios/tests.rs:456` `m4_native_shared_backend_uses_m3_ax_and_scroll_expectations`，共享 N2/S1。
-- A2 `crates/ictl-adb/src/gesture_execution.rs:89/108`；`shared_native_wasm_scroll_snap_rebound_identity_and_legacy`（`gesture_tests.rs:135`；`tests/fixtures/m2b-gesture.json`）。
-- H2 `crates/ictl-hdc/src/execution.rs:304/320`；`m5_scroll_waits_out_rebound_and_preserves_duplicate_rows`、`m5_scroll_preserves_ambiguous_rows_and_refuses_changed_window_context`（`tests.rs:1301/1415`）。
-- B1 `crates/ictl-web/src/interaction/safety.rs:215`、`ui/screen.rs:116/290`；`browser-control/tests/u1-interaction.test.mjs` 的 `cancel paths clear local Down, queue and cannot revive on pointerup or late reply`；`frozen_geometry_clamps_only_after_a_valid_press`。此时并非真实 DOM 生命周期矩阵 Pass。
-- B2 `docs/design/u1-validation.md` PR 2 key 修订；`browser-control/tests/u1-continuity.test.mjs:6` `reading anchors use identity then nearest surviving predecessor, never a foreign task scrollTop`，Rust scoped key 测试；Chrome DOM 仍未验证。
+- N1 `core/execution/src/gesture.rs:44`、`platforms/ios/src/native_backend.rs:141`；`cancel_at_each_search_contact_boundary_finishes_only_with_up`、`cleanup_has_its_own_500ms_budget_after_cancel`（`m3_tests.rs:238/259`）。HID 在 `platforms/ios-device/src/hid.rs:256` 显式 release；Drop 不承诺异步收尾。
+- W1 `platforms/ios/src/execution.rs:48`；`m3_cancelled_atomic_wda_scroll_awaits_up_and_never_sends_next_input`、`m3_unknown_wda_scroll_is_not_retried_and_blocks_further_input`（`wda/tests.rs:808/830`）。
+- D1 `apps/daemon/src/core/ios.rs:531/555`；`m4_cancel_waits_for_atomic_up_and_sends_no_target_or_restore_swipe`、`m4_unknown_release_blocks_legacy_text_and_touch_too`（`core/ios/tests.rs:341/368`）。native USB/HID 完整假握手未覆盖，不能按 WDA 证据冒充。
+- A1 `platforms/android/src/gesture_execution.rs:285/327`、`console/wasm/src/android/commands.rs:146/150`；`long_press_cancel_awaits_up_and_unknown_never_replays`、`an_embedding_host_that_drops_inflight_input_cannot_start_another_gesture`（`gesture_tests.rs:46/277`）；Node `android.test.mjs` 的 cancelled gesture / UP timeout 用例。
+- H1 `platforms/harmony/src/execution.rs:859`；`m5_cancel_awaits_atomic_click_and_unknown_blocks_flag_rollback`、`m5_host_cancel_handle_is_consumed_per_operation`（`tests.rs:1165/1221`）。没有可验证独立 Up，故 Unknown 保持禁写，不能要求 fake 伪造成功释放。
+- F1 `core/execution/src/control.rs:289`；`fresh_observation_reconciles_returned_unknown_without_reviving_queued_grants`、`observation_does_not_prove_contact_release_or_complete_a_pending_handoff`（`control_tests.rs:5/25`）。首个测试把 ReleaseUnknown 当普通结果未知，存在释放语义缺口。
+- S1 `core/execution/src/scroll.rs:35/52`；`snap_and_rebound_transients_are_neither_new_rows_nor_end`、`rebound_to_origin_requires_repeated_probes_and_new_content_resets_end`、`end_requires_landed_content_and_two_small_probes_within_scroll_limit`（`m3_tests.rs:363/376/351`）。
+- N2 `platforms/ios/src/execution.rs:237/256`；`reused_label_is_ambiguous_and_front_or_geometry_change_invalidates_fingerprint`；旧 `scroll.rs:80` overlap 会按重复文本猜归并。
+- W2 `platforms/ios/src/wda/tests.rs:655` `m3_scripted_scroll_search_and_collect_preserve_legacy_results`，页面共享 N2。
+- D2 `apps/daemon/src/core/ios/tests.rs:456` `m4_native_shared_backend_uses_m3_ax_and_scroll_expectations`，共享 N2/S1。
+- A2 `platforms/android/src/gesture_execution.rs:89/108`；`shared_native_wasm_scroll_snap_rebound_identity_and_legacy`（`gesture_tests.rs:135`；`tests/fixtures/m2b-gesture.json`）。
+- H2 `platforms/harmony/src/execution.rs:304/320`；`m5_scroll_waits_out_rebound_and_preserves_duplicate_rows`、`m5_scroll_preserves_ambiguous_rows_and_refuses_changed_window_context`（`tests.rs:1301/1415`）。
+- B1 `console/wasm/src/interaction/safety.rs:215`、`ui/screen.rs:116/290`；`console/tests/u1-interaction.test.mjs` 的 `cancel paths clear local Down, queue and cannot revive on pointerup or late reply`；`frozen_geometry_clamps_only_after_a_valid_press`。此时并非真实 DOM 生命周期矩阵 Pass。
+- B2 `docs/design/u1-validation.md` PR 2 key 修订；`console/tests/u1-continuity.test.mjs:6` `reading anchors use identity then nearest surviving predecessor, never a foreign task scrollTop`，Rust scoped key 测试；Chrome DOM 仍未验证。
 
 ## 补缺工作与验证
 
@@ -45,7 +45,7 @@
 
 | 范围 | 新证据及限制 |
 |---|---|
-| guard / permit / I05/I06 | `crates/ictl-execution-core/src/gesture.rs:10/14`：guard 在可能发送前登记 gesture、递增 sequence、最后点及原 scope；一次性 permit 保留旧 generation。整个动作持有后端独占借用，经明确 await 清理结束，无异步 Drop。`x1_shared_native_contact_cancellation_and_late_receipts` 验证在途写先停止、独立 Up、旧 generation 和交权不能先于 release。native browser/daemon 均调用此 shared HID policy seam；不把该 seam 当作完整 USB/RSD/HID 假握手或物理释放证据。 |
+| guard / permit / I05/I06 | `core/execution/src/gesture.rs:10/14`：guard 在可能发送前登记 gesture、递增 sequence、最后点及原 scope；一次性 permit 保留旧 generation。整个动作持有后端独占借用，经明确 await 清理结束，无异步 Drop。`x1_shared_native_contact_cancellation_and_late_receipts` 验证在途写先停止、独立 Up、旧 generation 和交权不能先于 release。native browser/daemon 均调用此 shared HID policy seam；不把该 seam 当作完整 USB/RSD/HID 假握手或物理释放证据。 |
 | 释放优先级 / Q05/Q06/Q08 | `control.rs:298/325/357`：ReleaseUnknown 不能被观察、迟到业务成功或关闭开关清除；已撤销旧授权永不复活。`x1_wire_release_fact_survives_side_effects_and_preserves_legacy_recovery` 覆盖真实 wire 元数据与 side effects。释放不越过在途写，取消后没有普通样本/恢复滚动/目标 tap；独立 500ms 预算不继承业务取消。 |
 | TrackId / V06/V07/C01 | `identity.rs:20/61/103`：同 context、最多跨 3 份连续观察/5 秒的候选；唯一 ID 或有序唯一邻居才可关联，一对多/复用 ID/匿名重复/单文本重叠/超龄/旧 revision/几何或 epoch 变化拒绝。ID 含 context，不作输入授权，不跨操作保留无限历史。不虚构已校准的 0.9 置信概率；只有高证据关联可用，余者 Ambiguous。 |
 | 平台 identity 接缝 | iOS `execution.rs:281/293`（native/WDA/daemon 共用）、Android `gesture_execution.rs:153/164`（native/WASM 共用）、HDC `execution.rs:367/378` 接入独立目标刷新与 collection 校验；iOS `scroll::new_rows_core` 独立于 legacy。`x1_shared_ios_identity_fixture`、`x1_shared_android_collection_identity_fixture`、`x1_shared_hdc_collection_identity_fixture` 和 Node `X1 Android/WASM identity` 都消费同一身份表；相同 label 的不同 ID 保留，无法确认身份时显式拒绝，不能静默吞行。 |
@@ -53,7 +53,7 @@
 
 ### 同源取消、乱序与生命周期矩阵
 
-唯一数据源：[x1.json](../../crates/ictl-execution-core/tests/fixtures/x1.json)，包含 6 个取消/迟到回执场景、7 个跨快照身份场景、10 类生命周期触发。共同 B 面期望为：未发取消零写入；在途取消先等待原写停止，再 release/确认原子 Up；不能确认则 Unknown + fence 禁写；重复取消、迟到旧结果、开关回切均不重放。WDA/HDC 没有独立 Up 时，release deadline 场景注入的是原子 Up 完成回执超时，不能伪造独立释放 API。
+唯一数据源：[x1.json](../../core/execution/tests/fixtures/x1.json)，包含 6 个取消/迟到回执场景、7 个跨快照身份场景、10 类生命周期触发。共同 B 面期望为：未发取消零写入；在途取消先等待原写停止，再 release/确认原子 Up；不能确认则 Unknown + fence 禁写；重复取消、迟到旧结果、开关回切均不重放。WDA/HDC 没有独立 Up 时，release deadline 场景注入的是原子 Up 完成回执超时，不能伪造独立释放 API。
 
 | 路线 | fixture runner / 自动边界 |
 |---|---|
@@ -72,7 +72,7 @@
 - 新代码只用于原有默认关闭的 iOS/Android/HDC 实验路径；未新增或默认开启 streaming_touch。legacy 收集算法保留，旧有限动作的普通结果 Unknown 保留原观察恢复行为；明确 release Unknown 的保护不能通过回切解除。
 - 三个开关同时 `0` / 同时 `1`，对 core/iOS/ADB/HDC/web/daemon/gateway 七个 crate 的库回归：每侧 699 项通过、1 项原有 ignored，精确过滤 28 个本轮已实际复现的 socket 权限失败（ADB 4、daemon 9、gateway 15）。最终细化 TrackId scope/歧义结果与 legacy error 后，两侧再次完整复跑，均为每侧 699 通过；原 3 个任务恢复测试和关闭开关的 supervisor 回归均未放宽断言。
 - 完整 `cargo test --locked --workspace --no-fail-fast` 已尝试；首次发现的 3 个任务恢复回归已修复并原断言复验。剩余环境失败包括本地 Unix/TCP bind、受限子进程/viewer 和安装事务 deadline；未改 ignore/断言，没有标成全量通过。沙箱外重跑请求返回 `Rejected("approval request failed")`；需要有权限环境复跑完整 workspace。
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`、workspace member Rust 格式检查（不处理 vendor）、`cargo check --locked --target wasm32-unknown-unknown -p ictl-web`、实际 WASM build/wasm-bindgen 与前端 assets 构建通过；既有 vendor/manifest 警告不做修改。
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`、workspace member Rust 格式检查（不处理 vendor）、`cargo check --locked --target wasm32-unknown-unknown -p phone-use-console`、实际 WASM build/wasm-bindgen 与前端 assets 构建通过；既有 vendor/manifest 警告不做修改。
 - Node Android/HDC/U1 与本机 viewer 全量回归 207/207；随后对最终 WASM/新增 A 面取消表再跑 X1 子集：35/35，通过且无跳过。未提交生成物。`git diff --check`、vendor diff 为空；未 commit。
 - 已请求运行 Chrome DOM 回归，启动沙箱外 Chrome/本地测试服务的请求同样返回 `approval request failed`，没有实际执行，不能记作 Pass。已有 `browser-ui.test.mjs` 的 capture、关页、几何和连续性用例保留。
 

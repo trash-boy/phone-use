@@ -7,9 +7,9 @@ Phone Use lets AI agents operate real iPhone, Android and HarmonyOS phones, all 
 | **Browser route** | A Chrome or Edge tab next to the phone, connected to the gateway | iPhone / iPad, Android, HarmonyOS NEXT | Remote AI and interactive use |
 | **Local route** (`phone-use`) | A daemon on the Linux or Mac machine the phones are plugged into | iPhone / iPad, Android, HarmonyOS NEXT | One machine, unattended, local AI clients over stdio |
 
-The rest of this page describes the local route. The browser route is documented in [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md).
+The rest of this page describes the local route. The browser route is documented in [console/README.md](https://github.com/trash-boy/phone-use/blob/main/console/README.md).
 
-Phone Use is independently maintained in the [Phone Use repository](https://github.com/trash-boy/phone-use). It grew out of [Derrors/iphone-control](https://github.com/Derrors/iphone-control) (MIT).
+For releases, installation instructions and support, visit the [Phone Use repository](https://github.com/trash-boy/phone-use).
 
 ## The local route: phone-use
 

@@ -56,6 +56,17 @@ class DeployTests(unittest.TestCase):
     def deploy(self, payload=None):
         return deploy_vps.deploy(payload or request(), self.stack, self.run, self.health)
 
+    def test_stack_prefers_phone_use_and_preserves_existing_deployments(self):
+        current = self.stack / "phone-use"
+        legacy = self.stack / "iphone-control"
+        self.assertEqual(deploy_vps.stack_path(self.stack), current)
+        legacy.mkdir()
+        (legacy / "compose.yaml").write_text(COMPOSE)
+        self.assertEqual(deploy_vps.stack_path(self.stack), legacy)
+        current.mkdir()
+        (current / "compose.yaml").write_text(COMPOSE)
+        self.assertEqual(deploy_vps.stack_path(self.stack), current)
+
     def test_success_preserves_config_and_records_exact_revision(self):
         result = self.deploy()
         self.assertEqual((self.stack / "compose.yaml").read_text(), COMPOSE.replace("old-image:keep-me", IMAGE))

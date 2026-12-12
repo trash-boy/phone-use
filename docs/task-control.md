@@ -1,6 +1,6 @@
 # 任务控制：多个调用方共用一台手机
 
-> **状态**：阶段一至阶段四核心能力均已落地（见[落地进度](#4-落地进度)）；下文记录当前线上架构、协议设计、安全边界与剩余演进项。背景决策见 [D17](decisions.md#d17任务和租约放进守护进程2026-11-12) 与 [#50](https://github.com/Derrors/iphone-control/issues/50)。
+> **状态**：阶段一至阶段四核心能力均已落地（见[落地进度](#4-落地进度)）；下文记录当前线上架构、协议设计、安全边界与剩余演进项。背景决策见 [D17](decisions.md#d17任务和租约放进守护进程2026-11-12)。
 
 ## 1. 要解决的问题
 
@@ -72,7 +72,7 @@
 
 ## 3. 演进背景（2026-11-12 重构前 vs 现在）
 
-在 `v0.2.2` 之前，AI 任务逻辑全部放在 `viewer` 进程内，通过临时 gate socket 询问是否放行，导致普通 MCP / CLI 可绕过监管、任务不落盘、无租约模型且外部平台无法接入。将任务状态机、连接租约、App 范围校验、JSONL 持久化下沉到 `ictl-daemon` 后，上述 11 项结构性差距已全部在阶段一至阶段四中解决。
+在 `v0.2.2` 之前，AI 任务逻辑全部放在 `viewer` 进程内，通过临时 gate socket 询问是否放行，导致普通 MCP / CLI 可绕过监管、任务不落盘、无租约模型且外部平台无法接入。将任务状态机、连接租约、App 范围校验、JSONL 持久化下沉到 `phone-use-daemon` 后，上述 11 项结构性差距已全部在阶段一至阶段四中解决。
 
 ## 4. 落地进度
 
@@ -184,7 +184,7 @@
 
 ### 7.5 登录认证与限速
 
-认证核心已提取到原生共享库 `ictl-auth`，viewer 的文件路径、迁移、命名令牌和实例 Cookie 兼容行为保持不变；新签发 Cookie 统一收紧为 `SameSite=Strict`。网关的角色表、独立令牌文件和登录接口见 [Phase F1](design/platform-neutral-architecture.md#phase-f--one-console-one-auth-decided-2026-12-11)。
+认证核心已提取到原生共享库 `phone-use-auth`，viewer 的文件路径、迁移、命名令牌和实例 Cookie 兼容行为保持不变；新签发 Cookie 统一收紧为 `SameSite=Strict`。网关的角色表、独立令牌文件和登录接口见 [Phase F1](design/platform-neutral-architecture.md#phase-f--one-console-one-auth-decided-2026-12-11)。
 
 - **全量强制认证（含本机）**：所有 HTTP 访问（页面、API、画面、SSE、`/mcp`）都必须认证，本机回环也不例外——因为本机运行 frp / nginx / cloudflared 时，公网访客对控制台而言同样来自 `127.0.0.1`。
 - **认证形式**：

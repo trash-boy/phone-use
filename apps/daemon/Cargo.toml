@@ -1,0 +1,51 @@
+[package]
+name = "phone-use-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "守护进程：状态机、usbmuxd 看护、重签、通知、控制接口"
+
+[features]
+default = ["ios-signing"]
+ios-signing = ["dep:phone-use-ios-sign"]
+
+[dependencies]
+libc.workspace = true
+phone-use-android = { workspace = true, features = ["native"] }
+phone-use-harmony = { workspace = true, features = ["native"] }
+phone-use-l10n.workspace = true
+phone-use-ios-inspector.workspace = true
+phone-use-ios-ax.workspace = true
+phone-use-ui.workspace = true
+phone-use-ios = { workspace = true, features = ["native-codec"] }
+phone-use-execution.workspace = true
+phone-use-perception.workspace = true
+phone-use-ios-device.workspace = true
+phone-use-ios-wda.workspace = true
+phone-use-ios-sign = { workspace = true, optional = true }
+phone-use-ios-unlock.workspace = true
+phone-use-protocol.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+image.workspace = true
+base64.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+
+phone-use-mcp = { workspace = true }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+idevice.workspace = true
+phone-use-ios-wda = { workspace = true, features = ["test-util"] }
+phone-use-mcp = { workspace = true, features = ["server"] }

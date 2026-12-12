@@ -7,7 +7,7 @@ runs:
       with:
         node-version: '22'
         cache: npm
-        cache-dependency-path: browser-control/package-lock.json
+        cache-dependency-path: console/package-lock.json
     - name: Install WASM tools
       shell: bash
       run: |
@@ -15,7 +15,7 @@ runs:
         cargo install wasm-bindgen-cli --version 0.2.130 --locked
     - name: Build console dist
       shell: bash
-      working-directory: browser-control
+      working-directory: console
       run: |
         npm ci
         npm run build

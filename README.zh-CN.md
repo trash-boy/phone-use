@@ -42,7 +42,7 @@
 - **本机 stdio。** 使用 `phone-use mcp-config` 打印的命令，形如 `/absolute/path/phone-use --socket /actual/ctl.sock mcp --local`。输出是 Claude Code 的注册命令，Codex、Cursor 等 stdio 客户端可用相同的程序路径与参数。引导也可以注册已安装的 Claude Code 和 Codex。见 [MCP 客户端配置示例](website/guide/mcp-clients.md)。
 - **Viewer HTTP。** 本机地址为 `http://127.0.0.1:8200`，访问 `/` 会跳转到 `/console/`。Viewer 宿主的 Streamable HTTP `/mcp` 使用 `phone-use viewer token` 提供的 Viewer Bearer 令牌。嵌入网关的路由位于 `/console/` 下，包括 `/console/mcp` 和 `/console/api/*`，沿用 Viewer 登录和网关会话权限。`viewer --lan` 提供局域网 HTTPS。另一台电脑上的 stdio 客户端可设置 `PHONE_USE_VIEWER_TOKEN`，用 `phone-use mcp --url https://HOST:8200 --ca cert.pem` 连到使用自签证书的 Viewer。见 [Viewer 控制台](docs/viewer-console.md)。
 - **本机服务与配置。** 可前台运行 `phone-use daemon`，或用 launchd/systemd 用户服务常驻。修改 `~/.config/phone-use/env` 后运行 `phone-use service restart`。见 [配置](website/guide/configuration.md)与[命名实例](website/guide/instances.md)。
-- **源码安装。** 在仓库根目录用 C 编译器和[固定的 Rust 工具链](rust-toolchain.toml)运行 `cargo install --path apps/phone-use --locked`（workspace 最低 Rust 1.89）。要使用控制台，先在 `browser-control` 运行 `npm ci && npm run build`，再回到根目录运行 `phone-use viewer --console-dir browser-control/dist`。见[原生构建依赖](website/deploy/source.md)和 [WASM 构建要求](docs/viewer-console.md)。
+- **源码安装。** 在仓库根目录用 C 编译器和[固定的 Rust 工具链](rust-toolchain.toml)运行 `cargo install --path apps/cli --locked`（workspace 最低 Rust 1.89）。要使用控制台，先在 `console` 运行 `npm ci && npm run build`，再回到根目录运行 `phone-use viewer --console-dir console/dist`。见[原生构建依赖](website/deploy/source.md)和 [WASM 构建要求](docs/viewer-console.md)。
 
 </details>
 
@@ -70,12 +70,12 @@ phone-use node --gateway https://phones.example.com
     -v phone-use-gateway:/app/.runtime ghcr.io/trash-boy/phone-use:RELEASE_TAG
   ```
 
-  HTTPS 代理转发页面和资源时去掉 `/iphone/` 前缀，API、MCP 和 WebSocket 仍走来源的根路径。通过 `/iphone/` 打开控制台。见[浏览器部署](browser-control/README.md#linux-部署)。
+  HTTPS 代理转发页面和资源时去掉 `/iphone/` 前缀，API、MCP 和 WebSocket 仍走来源的根路径。通过 `/iphone/` 打开控制台。见[浏览器部署](console/README.md#linux-部署)。
 
-- **本机源码构建。** 在 `browser-control` 中将 `.env.example` 复制为 `.env`，将 `CONTROL_ACCESS_TOKEN` 改为足够长的随机值。本机回环 HTTP 还需在 `.env` 中加上 `GATEWAY_COOKIE_SECURE=0`。运行 `docker compose up --build -d`，打开 `http://127.0.0.1:8787`。
+- **本机源码构建。** 在 `console` 中将 `.env.example` 复制为 `.env`，将 `CONTROL_ACCESS_TOKEN` 改为足够长的随机值。本机回环 HTTP 还需在 `.env` 中加上 `GATEWAY_COOKIE_SECURE=0`。运行 `docker compose up --build -d`，打开 `http://127.0.0.1:8787`。
 - **WebUSB 与远程访问。** Chrome/Edge 需要 HTTPS 或 localhost。远程访问时，控制台、API 和 WebSocket 使用同一 HTTPS 来源，并设置对应的 `PUBLIC_BASE_URL` 和 `ALLOWED_ORIGINS`。手机仍插在运行浏览器的电脑上。见[网关鉴权与部署](deploy/README.md#gateway-authentication)。
 - **网关 MCP。** 客户端选择 Streamable HTTP。独立网关根路径的 `/mcp` 用请求头 `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` 访问设备池。只共享一台手机时，从控制台复制 `/api/sessions/{id}/mcp` 地址和会话 Bearer 令牌。会话结束后，此授权失效。
-- **按需配置网关 AI。** 手动操作和外部 MCP 无需配置网关模型。要在独立网关的控制台内发起 AI 任务，可配置 Claude Code 或 Codex 桥接，也可接入 OpenAI 兼容接口。Viewer 的本机 Agent 任务使用宿主机上已安装并登录的客户端。见[模型配置](browser-control/README.md#环境变量)。
+- **按需配置网关 AI。** 手动操作和外部 MCP 无需配置网关模型。要在独立网关的控制台内发起 AI 任务，可配置 Claude Code 或 Codex 桥接，也可接入 OpenAI 兼容接口。Viewer 的本机 Agent 任务使用宿主机上已安装并登录的客户端。见[模型配置](console/README.md#环境变量)。
 
 </details>
 
@@ -133,7 +133,7 @@ Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phon
 <details>
 <summary>完整 MCP 工具目录（26 项）</summary>
 
-下表依据 `crates/ictl-mcp/src/schema.rs` 的工具名整理，并加入任务确认和人工接管条目；
+下表依据 `interfaces/mcp/src/schema.rs` 的工具名整理，并加入任务确认和人工接管条目；
 远程禁用项取自 `contract.rs`。三个平台共用 `phone_*` 前缀。
 远程列指**浏览器网关** MCP。本机开发者工具需 `PHONE_USE_DEV_TOOLS=1` 且连接 iOS 设备；
 `phone_confirm` 只在本机任务调用中列出。
@@ -221,7 +221,7 @@ Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phon
 
 网关协调会话、鉴权、API、MCP 工具目录和可选的模型任务。WebSocket 转发设备操作请求与结果。iOS 原生 HID/无障碍或 WDA、安卓 ADB、HarmonyOS NEXT USB HDC 都在连接手机的守护进程或浏览器内运行。
 
-两种控制台共用 `ictl-web` 界面。各宿主使用 `ictl-mcp` 工具契约和 `ictl-protocol` 请求响应类型，Viewer 和网关共用 `ictl-auth` 鉴权代码。设备适配器使用 `ictl-execution-core` 的共享执行策略。详见[进程与模块](docs/architecture.md)和 [Viewer 挂载及转发](docs/viewer-console.md)。
+两种控制台共用 `phone-use-console` 界面。各宿主使用 `phone-use-mcp` 工具契约和 `phone-use-protocol` 请求响应类型，Viewer 和网关共用 `phone-use-auth` 鉴权代码。设备适配器使用 `phone-use-execution` 的共享执行策略。详见[进程与模块](docs/architecture.md)和 [Viewer 挂载及转发](docs/viewer-console.md)。
 
 **两种任务执行方式。** 网关模型循环调用已配置的后端制定步骤，再向会话发出请求。Viewer 的本机 Agent 面板与 `phone-use task run` 启动宿主机上的 Agent 进程，由守护进程管理任务租约和控制权。
 
@@ -278,7 +278,7 @@ DDI 重试不消耗 runner 的崩溃预算；人工重试需要携带当前代�
 | 设备与任务 | [多设备](website/guide/multi-device.md) · [命名实例](website/guide/instances.md) · [任务控制](docs/task-control.md) |
 | 可选服务 | [自动解锁](website/guide/auto-unlock.md) · [通知](website/guide/notifications.md) |
 | 内部设计 | [架构](docs/architecture.md) · [浏览器协议栈](docs/v2-browser-stack.md) · [执行内核设计与迁移记录](docs/design/execution-core.md) |
-| 构建与部署 | [源码编译](website/deploy/source.md) · [浏览器开发](browser-control/README.md) · [部署](deploy/README.md) |
+| 构建与部署 | [源码编译](website/deploy/source.md) · [浏览器开发](console/README.md) · [部署](deploy/README.md) |
 | 排错与安全 | [故障排查](docs/troubleshooting.md) · [安全说明](SECURITY.md) |
 | 变更与许可 | [更新记录](CHANGELOG.zh-CN.md) · [第三方声明](THIRD_PARTY.md) · [许可细节](docs/licensing.md) |
 
@@ -292,11 +292,10 @@ DDI 重试不消耗 runner 的崩溃预算；人工重试需要携带当前代�
 
 ## 许可证与致谢
 
-Phone Use 在本仓库独立维护，采用 [MIT 许可证](LICENSE)，源自
-[Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
+Phone Use 在本仓库独立维护和发布，采用 [MIT 许可证](LICENSE)。
 项目使用了 [idevice](https://github.com/jkcoxson/idevice)、
 [Impactor](https://github.com/claration/impactor)、
 [WebDriverAgent](https://github.com/appium/WebDriverAgent)、
 [Tango ADB](https://github.com/yume-chan/ya-webadb) 和
 [scrcpy](https://github.com/Genymobile/scrcpy)。
-各组件许可证与声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+项目来源、各组件许可证与声明见 [THIRD_PARTY.md](THIRD_PARTY.md)。

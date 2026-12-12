@@ -28,22 +28,22 @@
 验证命令：
 
 ```sh
-cargo test --locked -p ictl-web --lib
-cargo test --locked -p ictl-daemon fake_adb_frame_parser_rejects_noise_without_tcp
-cargo test --locked -p ictl-gateway u1_cached_preview
-cargo test --locked -p ictl-adb --features native --no-run
+cargo test --locked -p phone-use-console --lib
+cargo test --locked -p phone-use-daemon fake_adb_frame_parser_rejects_noise_without_tcp
+cargo test --locked -p phone-use-gateway u1_cached_preview
+cargo test --locked -p phone-use-android --features native --no-run
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo clippy --locked -p ictl-web --target wasm32-unknown-unknown -- -D warnings
-cargo check --locked -p ictl-web --target wasm32-unknown-unknown
-cargo fmt -p ictl-web -p ictl-adb -p ictl-daemon -p ictl-gateway -p ictl-sign -- --check
-sh browser-control/scripts/build-wasm.sh
-node --test browser-control/tests/{u1-interaction,browser-client,android,harmony,relay,polling,task-actions,wasm-runtime,ios-health}.test.mjs
+cargo clippy --locked -p phone-use-console --target wasm32-unknown-unknown -- -D warnings
+cargo check --locked -p phone-use-console --target wasm32-unknown-unknown
+cargo fmt -p phone-use-console -p phone-use-android -p phone-use-daemon -p phone-use-gateway -p phone-use-ios-sign -- --check
+sh console/scripts/build-wasm.sh
+node --test console/tests/{u1-interaction,browser-client,android,harmony,relay,polling,task-actions,wasm-runtime,ios-health}.test.mjs
 node --test tests/viewer/*.test.mjs
 ```
 
-浏览器相关 Node/WASM 契约共 177 项，viewer VM 共 55 项；ictl-web native 21 项。上述逻辑测试不等同浏览器首绘或设备释放时延测量。vendor 既有警告保留，未修改 vendor；额外将 Android relay 的已有 timing 参数打包，满足 WASM clippy 参数数量检查。
+浏览器相关 Node/WASM 契约共 177 项，viewer VM 共 55 项；phone-use-console native 21 项。上述逻辑测试不等同浏览器首绘或设备释放时延测量。vendor 既有警告保留，未修改 vendor；额外将 Android relay 的已有 timing 参数打包，满足 WASM clippy 参数数量检查。
 
-Fake TCP 巡检还发现 ictl-adb scripted server 有同类 hex unwrap，已改为跳过无效连接、保留脚本槽位，并增加扫描后继续服务测试；ictl-sign HTTP fake 也改为读失败不 panic、非预期 HTTP 不消耗请求计数。gateway 的测试 HTTP 由 axum 解析；仅监听而不读取的停滞测试无帧解析 unwrap。TCP bind 在当前沙箱返回 `Operation not permitted`；要求沙箱外重跑被拒绝，未把这些运行结果记为 Pass。
+Fake TCP 巡检还发现 phone-use-android scripted server 有同类 hex unwrap，已改为跳过无效连接、保留脚本槽位，并增加扫描后继续服务测试；phone-use-ios-sign HTTP fake 也改为读失败不 panic、非预期 HTTP 不消耗请求计数。gateway 的测试 HTTP 由 axum 解析；仅监听而不读取的停滞测试无帧解析 unwrap。TCP bind 在当前沙箱返回 `Operation not permitted`；要求沙箱外重跑被拒绝，未把这些运行结果记为 Pass。
 
 ## 必须补测与测量口径
 
@@ -97,7 +97,7 @@ Fake TCP 巡检还发现 ictl-adb scripted server 有同类 hex unwrap，已改�
 
 | §12 条目 / 面 / 路线 | 覆盖与样本 | 结果 |
 |---|---|---|
-| V06/Q07 A，Rust 纯逻辑 | 顺序反转、新增、session/ready 改变、同 epoch 旧 revision | Pass；包含在 ictl-web 25 项单测中 |
+| V06/Q07 A，Rust 纯逻辑 | 顺序反转、新增、session/ready 改变、同 epoch 旧 revision | Pass；包含在 phone-use-console 25 项单测中 |
 | C04/C06/Q08 A，Rust 纯逻辑 | 恢复阶段与 64 种证据组合；缺 hello/能力/新帧/授权或待核对均不可 actionable | Pass；仅状态证据测试 |
 | C02/C03/Q04 A，Node 纯逻辑 | 身份/前驱/失配；schema/JSON/配额/秘密白名单/非法 offset | Pass，3 项 |
 | C06/Q06 A，Node/WASM | 30s 退避前回前台/online 立即刷新；重复唤醒不重叠；清理移除监听器和计时器 | Pass；包含在 59 项 Node/WASM 契约中 |
@@ -106,9 +106,9 @@ Fake TCP 巡检还发现 ictl-adb scripted server 有同类 hex unwrap，已改�
 | C06/§12.6 A，本地/直连/gateway/WDA | 暖恢复目标本地/直连 p95≤3s、gateway≤5s；冷 WDA、人等待单列 | 四路线 p50/p95/成功率均未验证；DOM 打点不是 SLA 达标证据 |
 | Q01–Q08 A | 保留视频失败→截图、Unknown 禁重放、fence 与旧帧拦截；本次增加主体/迟到快照隔离与恢复证据门 | 现有逻辑回归通过；离线 USB 直达 O6c、完整 durable/O8、真实释放仍按 PR 1/M6a 留待验证 |
 
-本次命令：`cargo test --locked -p ictl-web --lib`；`cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo clippy --locked -p ictl-web --target wasm32-unknown-unknown -- -D warnings`；`cargo fmt -p ictl-web -- --check`；`sh browser-control/scripts/build-wasm.sh`；`npm --prefix browser-control run build:assets`；`node --test browser-control/tests/{u1-continuity,u1-interaction,browser-client,polling,task-actions,rust-ui,wasm-runtime}.test.mjs`；`node --check browser-control/tests/browser-ui.test.mjs`。vendor 既有警告保留，未修改 vendor。
+本次命令：`cargo test --locked -p phone-use-console --lib`；`cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo clippy --locked -p phone-use-console --target wasm32-unknown-unknown -- -D warnings`；`cargo fmt -p phone-use-console -- --check`；`sh console/scripts/build-wasm.sh`；`npm --prefix console run build:assets`；`node --test console/tests/{u1-continuity,u1-interaction,browser-client,polling,task-actions,rust-ui,wasm-runtime}.test.mjs`；`node --check console/tests/browser-ui.test.mjs`。vendor 既有警告保留，未修改 vendor。
 
-维护者在可启动 Chrome 的环境运行 `npm --prefix browser-control run test:browser`，按 PR 1 的要求至少连续三次全过；补四路线恢复实测与读屏检查后再升级相应条目。当前不宣布完整 U1 或 34 项全部验收通过。
+维护者在可启动 Chrome 的环境运行 `npm --prefix console run test:browser`，按 PR 1 的要求至少连续三次全过；补四路线恢复实测与读屏检查后再升级相应条目。当前不宣布完整 U1 或 34 项全部验收通过。
 
 ## PR 2 key 身份复验修订（2026-12-09）
 
@@ -118,4 +118,4 @@ Fake TCP 巡检还发现 ictl-adb scripted server 有同类 hex unwrap，已改�
 - MCP 生产协议的 ID 是 session 内的 **u64**；修复原字符串读取将数字 ID 变成空字符串的问题。面板日志 `mcp:log:<sessionId>:seq:<id>`，fleet 卡片/步骤/日志、聚合 feed、overlay、toast 分别使用独立命名空间；日志包含 session，步骤包含 task 和所属设备。字符串/数字 ID 类型、实体类型、列表、任务、设备、会话及 ID 内的分隔符均不能互相别名。无可识别身份、缺少 scope 或快照内身份重复的行不以空/重复 key 渲染；设备列表也排除缺失/重复物理身份。
 - 第 39 项使用精确实体 key，覆盖同一原始 ID 同时用于消息与步骤、首步前插/步骤重排/追加、消息重排/追加、数字日志状态更新/重排/追加，并逐 key 保存/比对 DOM 引用和检查全局锚点唯一性。fleet 场景进一步覆盖两设备复用相同 task/step/log ID、卡片内部及 feed 重排/追加时节点保持、重连沿用卡片而重新建立 session 日志身份。阅读恢复场景同步采用新的消息 key。
 
-新增纯逻辑回归覆盖命名空间/类型/分隔符冲突、首步变化与分组恒常性、无效/重复身份及设备身份歧义；ictl-web 共 29 项通过。重跑 native/WASM Clippy、fmt、WASM build、前端打包及 59 项 Node/WASM 契约；Chrome 在当前沙箱未启动，等待维护者连续三次复验，不预报修订后的浏览器 Pass。
+新增纯逻辑回归覆盖命名空间/类型/分隔符冲突、首步变化与分组恒常性、无效/重复身份及设备身份歧义；phone-use-console 共 29 项通过。重跑 native/WASM Clippy、fmt、WASM build、前端打包及 59 项 Node/WASM 契约；Chrome 在当前沙箱未启动，等待维护者连续三次复验，不预报修订后的浏览器 Pass。

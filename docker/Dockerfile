@@ -19,7 +19,7 @@ RUN tool="wasm-bindgen-0.2.130-$(uname -m)-unknown-linux-musl" \
     && (cd /tmp && awk -v file="${tool}.tar.gz" '{print $1 "  " file}' "${tool}.tar.gz.sha256sum" | sha256sum -c -) \
     && tar -xzf "/tmp/${tool}.tar.gz" -C /tmp \
     && install -m 755 "/tmp/${tool}/wasm-bindgen" /usr/local/bin/wasm-bindgen
-COPY browser-control/scripts/build-wasm.sh browser-control/scripts/build-wasm.sh
+COPY console/scripts/build-wasm.sh console/scripts/build-wasm.sh
 # The WASM build has its own target cache (separate id and CARGO_TARGET_DIR), so
 # it never reuses artifacts written by the native rust-build stage above.
 ENV CARGO_TARGET_DIR=/src/target-wasm
@@ -27,14 +27,14 @@ ARG ICTL_BUILD_REVISION=dev
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=phone-use-wasm-target,target=/src/target-wasm,sharing=locked \
-    WASM_BUILD_PROFILE=release sh browser-control/scripts/build-wasm.sh
+    WASM_BUILD_PROFILE=release sh console/scripts/build-wasm.sh
 
 FROM ${NODE_IMAGE} AS web-build
 WORKDIR /web
-COPY browser-control/package.json browser-control/package-lock.json ./
+COPY console/package.json console/package-lock.json ./
 RUN npm ci
-COPY browser-control/ ./
-COPY --from=wasm-build /src/browser-control/pkg/ ./pkg/
+COPY console/ ./
+COPY --from=wasm-build /src/console/pkg/ ./pkg/
 RUN npm run build:assets -- --base=./
 
 # ---- 编译 ----
@@ -60,7 +60,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    cargo about generate --locked -m apps/phone-use/Cargo.toml -c docker/about.toml docker/about.hbs \
+    cargo about generate --locked -m apps/cli/Cargo.toml -c docker/about.toml docker/about.hbs \
       -o /THIRD_PARTY_LICENSES.html
 
 # ---- WebDriverAgent：Appium 官方构建的未签名真机包，重新打成 IPA ----

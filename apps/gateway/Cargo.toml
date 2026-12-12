@@ -1,0 +1,59 @@
+[package]
+name = "phone-use-gateway"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "phone-use-gateway"
+path = "src/main.rs"
+
+[features]
+default = ["ios-signing"]
+ios-signing = ["dep:phone-use-ios-sign"]
+
+[dependencies]
+phone-use-scheduler.workspace = true
+phone-use-http.workspace = true
+phone-use-tasks.workspace = true
+phone-use-storage.workspace = true
+phone-use-auth.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+base64.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+regex.workspace = true
+rustls.workspace = true
+phone-use-protocol.workspace = true
+phone-use-execution.workspace = true
+phone-use-ios-sign = { workspace = true, optional = true }
+phone-use-mcp = { workspace = true, features = ["server"] }
+phone-use-l10n.workspace = true
+rmcp.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+hyper = { version = "=1.13.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio", "service"] }
+axum = { version = "=0.8.9", features = ["ws"] }
+futures-util = "=0.3.34"
+tokio-util = "=0.7.20"
+clap.workspace = true
+percent-encoding = "=2.3.2"
+dotenvy = "=0.15.7"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+libc.workspace = true
+
+[dev-dependencies]
+phone-use-relay.workspace = true
+tempfile = "=3.27.0"
+tokio = { workspace = true, features = ["test-util"] }
+tower = { version = "=0.5.3", features = ["util"] }

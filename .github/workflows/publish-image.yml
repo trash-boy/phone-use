@@ -40,7 +40,7 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          file: browser-control/Dockerfile
+          file: console/Dockerfile
           platforms: linux/amd64
           build-args: |
             ICTL_BUILD_REVISION=${{ github.sha }}

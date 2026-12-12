@@ -34,7 +34,7 @@
     </style>
   </defs>
   <text x="28" y="38" class="h1">自动解锁安全护栏：宁可停用，绝不累计输错</text>
-  <text x="28" y="62" class="sub">默认关闭；原生控制与 WDA 共用 ictl-unlock 同一套保护逻辑，杜绝因密码错误或中途崩溃触发 iOS 抹掉数据</text>
+  <text x="28" y="62" class="sub">默认关闭；原生控制与 WDA 共用 phone-use-ios-unlock 同一套保护逻辑，杜绝因密码错误或中途崩溃触发 iOS 抹掉数据</text>
   <rect x="24" y="92" width="252" height="152" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="38" y="120" style="font-size:14px;font-weight:700;fill:#e6edf3">1. 前置安全门禁</text>
   <text x="38" y="148" style="font-size:12px;fill:#9198a1">• 检查这台设备的停用记录</text>

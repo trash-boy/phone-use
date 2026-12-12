@@ -126,7 +126,7 @@
   <g>
     <rect class="node" x="28" y="485" width="1064" height="83" rx="8"/>
     <text class="lane" x="42" y="509">共享源代码</text>
-    <text class="note" x="42" y="532">ictl-web · Viewer 与独立网关共用的网页界面</text>
-    <text class="note" x="42" y="553" xml:space="preserve">ictl-mcp · 工具契约     ictl-protocol · 请求与响应类型     ictl-auth · Viewer 与网关鉴权</text>
+    <text class="note" x="42" y="532">phone-use-console · Viewer 与独立网关共用的网页界面</text>
+    <text class="note" x="42" y="553" xml:space="preserve">phone-use-mcp · 工具契约     phone-use-protocol · 请求与响应类型     phone-use-auth · Viewer 与网关鉴权</text>
   </g>
 </svg>

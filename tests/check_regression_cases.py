@@ -4,7 +4,7 @@
 
 The list says for each problem how it is tested, often by a unit test's name. A test that is renamed or removed
 leaves the list pointing at nothing, and the case looks covered when it no longer is. Every snake_case name with
-at least three underscores in the list has to appear somewhere in the sources (crates/, apps/, tests/, packaging/):
+at least three underscores in the list has to appear somewhere in the sources (apps/, core/, platforms/, interfaces/, console/wasm/, tests/, packaging/):
 that covers Rust tests, the Python ones and identifiers the list quotes from the code. Exit code 1 names the rows
 whose test is gone. No dependencies beyond the standard library.
 """
@@ -15,7 +15,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIST = os.path.join(ROOT, "docs", "dev", "regression-cases.md")
-SOURCES = ("crates", "apps", "tests", "packaging")
+SOURCES = ("core", "platforms", "interfaces", "console/wasm", "apps", "tests", "packaging")
 KINDS = (".rs", ".py", ".mjs", ".js", ".html", ".sh", ".toml")
 NAME = re.compile(r"(?<![A-Za-z0-9_])[a-z][a-z0-9]*(?:_[a-z0-9]+){3,}(?![A-Za-z0-9_])")
 ROW = re.compile(r"^\| (\d+) \|")

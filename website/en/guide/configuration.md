@@ -73,7 +73,7 @@ Notification variables: see [Notifications](./notifications).
 | `ICTL_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
 | `ICTL_APPLE_ACCOUNT_DIR` | Browser gateway only: an account directory that is already signed in (such as v1's `<data dir>/account`) signs WDA for every access account, instead of signing in to an Apple ID on the web page |
 | `SCREEN_W` / `SCREEN_H` | Screen size in points for the HID fallback, used only while WDA is down and there is no record of this device's size: WDA has never connected, or you switched to a device without one. It applies to every device, so take care with several |
-| `ICTL_LOG` | Log filter, e.g. `info,ictl_wda::http=debug` logs every WDA request with its duration |
+| `ICTL_LOG` | Log filter, e.g. `info,phone_use_ios_wda::http=debug` logs every WDA request with its duration |
 | `ICTL_FFMPEG` | Path to ffmpeg (the control page's H.264 picture; on macOS only the fallback for VideoToolbox). By default it is looked up on `PATH`, and on macOS in Homebrew's places too |
 
 ## Directories and control socket
@@ -88,7 +88,7 @@ You normally leave these alone. If you do change them, put them in the [settings
 
 ### Native Docker settings
 
-The native Docker image sets `ICTL_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `ICTL_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md).
+The native Docker image sets `ICTL_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `ICTL_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/console/README.md).
 
 `ICTL_BIN` selected the native executable in the legacy gateway. The current gateway does not launch a local daemon, so the variable can be removed from older deployment configurations.
 
@@ -101,3 +101,16 @@ Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; ov
 HarmonyOS NEXT needs no `hdc` or DevEco installation. Enable USB debugging and tap 「允许 USB 调试」 on the first connection. The local key lives in `hdc/` under the data directory, separately from the browser key. Linux needs `70-phone-use-hdc.rules` (installed by Debian packages; the signed installer prints a manual install command; for source installs see [Getting Started](./getting-started)). While the daemon holds the HDC interface, the browser route, hdc and DevEco cannot use that phone.
 
 Signing/WDA, auto-unlock, Web Inspector, app logs, crash reports, and app install/uninstall are iPhone/iPad only.
+
+## Gateway capacity and timeouts
+
+The standalone gateway and embedded console read these positive integers at startup.
+
+| Variable | Default | Maximum | Purpose |
+|---|---:|---:|---|
+| `PHONE_USE_MAX_SESSIONS` | 32 | 1024 | Concurrent gateway sessions |
+| `PHONE_USE_QUEUE_DEPTH` | 256 | 4096 | Queued jobs per session |
+| `PHONE_USE_REPLY_CACHE` | 256 | 4096 | Cached command replies per session |
+| `PHONE_USE_COMMAND_ID_LIMIT` | 1000000 | 10000000 | Command ID history per session; reconnect at capacity |
+| `PHONE_USE_DEVICE_TIMEOUT_SECS` | 45 | 600 | Device reply timeout in seconds; does not extend the dispatch deadline |
+| `PHONE_USE_TASK_TIMEOUT_SECS` | 1800 | 86400 | Time limit per gateway model task, in seconds |

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
-import { newFeedId } from '../../browser-control/web/viewer-video.mjs';
+import { newFeedId } from '../../console/web/viewer-video.mjs';
 
 test('console feed IDs work on plain HTTP LAN without crypto.randomUUID', () => {
   const id = runInNewContext(`(${newFeedId.toString()})()`, {

@@ -1,0 +1,11 @@
+[package]
+name = "phone-use-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+http.workspace = true
+phone-use-auth.workspace = true

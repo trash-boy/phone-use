@@ -2371,377 +2371,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ictl-adb"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "futures-util",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-look",
- "ictl-protocol",
- "ictl-rt",
- "image",
- "quick-xml",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "ictl-auth"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "http",
- "ictl-l10n",
- "libc",
- "ring",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
-]
-
-[[package]]
-name = "ictl-ax"
-version = "0.6.0"
-dependencies = [
- "ictl-rt",
- "ictl-ui",
- "idevice",
- "plist",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ictl-daemon"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "ictl-adb",
- "ictl-ax",
- "ictl-device",
- "ictl-execution-core",
- "ictl-hdc",
- "ictl-ios",
- "ictl-l10n",
- "ictl-look",
- "ictl-mcp",
- "ictl-protocol",
- "ictl-sign",
- "ictl-ui",
- "ictl-unlock",
- "ictl-wda",
- "ictl-webinspector",
- "idevice",
- "image",
- "libc",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ictl-device"
-version = "0.6.0"
-dependencies = [
- "ictl-ax",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-protocol",
- "ictl-rt",
- "ictl-ui",
- "ictl-webinspector",
- "idevice",
- "plist",
- "reqwest 0.13.5",
- "serde",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ictl-execution-core"
-version = "0.6.0"
-dependencies = [
- "futures-util",
- "ictl-protocol",
- "ictl-rt",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "ictl-gateway"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "clap",
- "dotenvy",
- "futures-util",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ictl-auth",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-mcp",
- "ictl-protocol",
- "ictl-sign",
- "image",
- "libc",
- "percent-encoding",
- "regex",
- "reqwest 0.13.5",
- "rmcp",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "tempfile",
- "tokio",
- "tokio-util",
- "tower",
- "uuid",
-]
-
-[[package]]
-name = "ictl-hdc"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "futures-channel",
- "futures-util",
- "getrandom 0.2.17",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-protocol",
- "image",
- "libc",
- "nusb",
- "rsa",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "ictl-ios"
-version = "0.6.0"
-dependencies = [
- "base64 0.23.1",
- "ictl-ax",
- "ictl-device",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-look",
- "ictl-protocol",
- "ictl-rt",
- "ictl-ui",
- "ictl-wda",
- "idevice",
- "image",
- "plist",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "ictl-l10n"
-version = "0.6.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
-name = "ictl-look"
-version = "0.6.0"
-dependencies = [
- "ictl-l10n",
- "ictl-protocol",
- "ictl-rt",
- "ictl-ui",
- "serde_json",
-]
-
-[[package]]
-name = "ictl-mcp"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "http",
- "ictl-l10n",
- "ictl-protocol",
- "rmcp",
- "serde",
- "serde_json",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "ictl-protocol"
-version = "0.6.0"
-dependencies = [
- "ictl-l10n",
- "libc",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "ictl-rt"
-version = "0.6.0"
-dependencies = [
- "futures-channel",
- "tokio",
- "wasm-bindgen-futures",
- "wasmtimer",
-]
-
-[[package]]
-name = "ictl-sign"
-version = "0.6.0"
-dependencies = [
- "hex",
- "ictl-l10n",
- "ictl-protocol",
- "libc",
- "omnisette",
- "plist",
- "plume_core",
- "plume_store",
- "rsa",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
- "x509-certificate",
- "zip",
-]
-
-[[package]]
-name = "ictl-ui"
-version = "0.6.0"
-dependencies = [
- "ictl-l10n",
- "quick-xml",
- "regex",
- "serde",
- "tracing",
-]
-
-[[package]]
-name = "ictl-unlock"
-version = "0.6.0"
-dependencies = [
- "ictl-l10n",
- "ictl-ui",
- "ictl-wda",
- "libc",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "ictl-wda"
-version = "0.6.0"
-dependencies = [
- "base64 0.23.1",
- "ictl-device",
- "ictl-execution-core",
- "ictl-l10n",
- "ictl-protocol",
- "ictl-rt",
- "ictl-ui",
- "idevice",
- "plist",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
-name = "ictl-web"
-version = "0.6.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "futures-channel",
- "futures-util",
- "ictl-adb",
- "ictl-device",
- "ictl-hdc",
- "ictl-ios",
- "ictl-l10n",
- "ictl-mcp",
- "ictl-protocol",
- "ictl-rt",
- "idevice",
- "js-sys",
- "leptos",
- "plist",
- "serde",
- "serde-wasm-bindgen",
- "serde_json",
- "tokio",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "wasmtimer",
- "web-sys",
-]
-
-[[package]]
-name = "ictl-webinspector"
-version = "0.6.0"
-dependencies = [
- "ictl-execution-core",
- "idevice",
- "plist",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4043,7 +3672,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phone-use"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4059,17 +3688,17 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "ictl-auth",
- "ictl-ax",
- "ictl-daemon",
- "ictl-device",
- "ictl-gateway",
- "ictl-l10n",
- "ictl-mcp",
- "ictl-sign",
- "ictl-wda",
  "libc",
- "phone-use-node",
+ "phone-use-auth",
+ "phone-use-daemon",
+ "phone-use-gateway",
+ "phone-use-ios-ax",
+ "phone-use-ios-device",
+ "phone-use-ios-sign",
+ "phone-use-ios-wda",
+ "phone-use-l10n",
+ "phone-use-mcp",
+ "phone-use-relay",
  "plist",
  "rcgen",
  "reqwest 0.13.5",
@@ -4093,25 +3722,463 @@ dependencies = [
 ]
 
 [[package]]
+name = "phone-use-android"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-util",
+ "image",
+ "phone-use-execution",
+ "phone-use-l10n",
+ "phone-use-perception",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "quick-xml",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "phone-use-auth"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "http",
+ "libc",
+ "phone-use-l10n",
+ "ring",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+]
+
+[[package]]
+name = "phone-use-capabilities"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "phone-use-console"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-channel",
+ "futures-util",
+ "idevice",
+ "js-sys",
+ "leptos",
+ "phone-use-android",
+ "phone-use-harmony",
+ "phone-use-ios",
+ "phone-use-ios-device",
+ "phone-use-l10n",
+ "phone-use-mcp",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "plist",
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+ "web-sys",
+]
+
+[[package]]
+name = "phone-use-daemon"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "idevice",
+ "image",
+ "libc",
+ "phone-use-android",
+ "phone-use-execution",
+ "phone-use-harmony",
+ "phone-use-ios",
+ "phone-use-ios-ax",
+ "phone-use-ios-device",
+ "phone-use-ios-inspector",
+ "phone-use-ios-sign",
+ "phone-use-ios-unlock",
+ "phone-use-ios-wda",
+ "phone-use-l10n",
+ "phone-use-mcp",
+ "phone-use-perception",
+ "phone-use-protocol",
+ "phone-use-ui",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-execution"
+version = "0.7.0"
+dependencies = [
+ "futures-util",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "phone-use-gateway"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "clap",
+ "dotenvy",
+ "futures-util",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "image",
+ "libc",
+ "percent-encoding",
+ "phone-use-auth",
+ "phone-use-execution",
+ "phone-use-http",
+ "phone-use-ios-sign",
+ "phone-use-l10n",
+ "phone-use-mcp",
+ "phone-use-protocol",
+ "phone-use-relay",
+ "phone-use-scheduler",
+ "phone-use-storage",
+ "phone-use-tasks",
+ "regex",
+ "reqwest 0.13.5",
+ "rmcp",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-harmony"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "futures-channel",
+ "futures-util",
+ "getrandom 0.2.17",
+ "image",
+ "libc",
+ "nusb",
+ "phone-use-execution",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "rsa",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "phone-use-http"
+version = "0.7.0"
+dependencies = [
+ "http",
+ "phone-use-auth",
+]
+
+[[package]]
+name = "phone-use-ios"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "idevice",
+ "image",
+ "phone-use-execution",
+ "phone-use-ios-ax",
+ "phone-use-ios-device",
+ "phone-use-ios-wda",
+ "phone-use-l10n",
+ "phone-use-perception",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "phone-use-ui",
+ "plist",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "phone-use-ios-ax"
+version = "0.7.0"
+dependencies = [
+ "idevice",
+ "phone-use-runtime",
+ "phone-use-ui",
+ "plist",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "phone-use-ios-device"
+version = "0.7.0"
+dependencies = [
+ "idevice",
+ "phone-use-execution",
+ "phone-use-ios-ax",
+ "phone-use-ios-inspector",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "phone-use-ui",
+ "plist",
+ "reqwest 0.13.5",
+ "serde",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-ios-inspector"
+version = "0.7.0"
+dependencies = [
+ "idevice",
+ "phone-use-execution",
+ "plist",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-ios-sign"
+version = "0.7.0"
+dependencies = [
+ "hex",
+ "libc",
+ "omnisette",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "plist",
+ "plume_core",
+ "plume_store",
+ "rsa",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "x509-certificate",
+ "zip",
+]
+
+[[package]]
+name = "phone-use-ios-unlock"
+version = "0.7.0"
+dependencies = [
+ "libc",
+ "phone-use-ios-wda",
+ "phone-use-l10n",
+ "phone-use-ui",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-ios-wda"
+version = "0.7.0"
+dependencies = [
+ "base64 0.23.1",
+ "idevice",
+ "phone-use-execution",
+ "phone-use-ios-device",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "phone-use-ui",
+ "plist",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "phone-use-l10n"
+version = "0.7.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "phone-use-mcp"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "http",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "phone-use-node"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
- "futures-channel",
- "futures-util",
- "http",
- "ictl-adb",
- "ictl-gateway",
- "ictl-l10n",
- "ictl-protocol",
  "image",
+ "phone-use-android",
+ "phone-use-gateway",
+ "phone-use-protocol",
+ "phone-use-relay",
  "reqwest 0.13.5",
  "rustls",
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "phone-use-perception"
+version = "0.7.0"
+dependencies = [
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "phone-use-runtime",
+ "phone-use-ui",
+ "serde_json",
+]
+
+[[package]]
+name = "phone-use-protocol"
+version = "0.7.0"
+dependencies = [
+ "libc",
+ "phone-use-capabilities",
+ "phone-use-l10n",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "phone-use-relay"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "futures-channel",
+ "futures-util",
+ "phone-use-execution",
+ "phone-use-l10n",
+ "phone-use-protocol",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde_json",
+ "tokio",
  "tokio-tungstenite 0.29.0",
+]
+
+[[package]]
+name = "phone-use-runtime"
+version = "0.7.0"
+dependencies = [
+ "futures-channel",
+ "tokio",
+ "wasm-bindgen-futures",
+ "wasmtimer",
+]
+
+[[package]]
+name = "phone-use-scheduler"
+version = "0.7.0"
+dependencies = [
+ "phone-use-execution",
+ "phone-use-protocol",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "phone-use-storage"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "phone-use-tasks",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "phone-use-tasks"
+version = "0.7.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "phone-use-ui"
+version = "0.7.0"
+dependencies = [
+ "phone-use-l10n",
+ "quick-xml",
+ "regex",
+ "serde",
+ "tracing",
 ]
 
 [[package]]

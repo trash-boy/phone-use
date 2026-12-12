@@ -30,7 +30,16 @@ import urllib.parse
 import urllib.request
 
 
-STACK = Path("/opt/stacks/iphone-control")
+def stack_path(root=Path("/opt/stacks")):
+    """Keep an existing stack and its Compose project, mounts and rollback history intact."""
+    current = root / "phone-use"
+    legacy = root / "iphone-control"
+    if not (current / "compose.yaml").is_file() and (legacy / "compose.yaml").is_file():
+        return legacy
+    return current
+
+
+STACK = stack_path()
 PUBLIC_URL = "https://amazingly.top/iphone/"
 PUBLIC_URL_ENV = "PHONE_USE_PUBLIC_URL"
 IMAGE_PATTERN = r"ghcr\.io/trash-boy/phone-use@sha256:[0-9a-f]{64}"

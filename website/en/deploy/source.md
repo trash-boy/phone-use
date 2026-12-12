@@ -12,7 +12,7 @@ Build the local `phone-use` command from this repository. On a Mac, see [macOS](
 ```bash
 sudo apt install build-essential git usbmuxd     # or your distribution's package manager
 git clone https://github.com/trash-boy/phone-use && cd phone-use
-cargo install --path apps/phone-use --locked   # installs ~/.cargo/bin/phone-use
+cargo install --path apps/cli --locked   # installs ~/.cargo/bin/phone-use
 ```
 
 ## Platform preparation
@@ -61,7 +61,7 @@ Every command reads `~/.config/phone-use/env` when it starts; a variable already
 Read the upgrade notes in the [changelog](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.md) first.
 
 ```bash
-git pull && cargo install --path apps/phone-use --locked
+git pull && cargo install --path apps/cli --locked
 phone-use service restart
 ```
 

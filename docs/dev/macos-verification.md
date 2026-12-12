@@ -46,7 +46,7 @@ brew services start phone-use
 xcode-select --install            # 命令行工具：C 编译器、git（已装会提示）
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust 1.89 以上
 git clone https://github.com/trash-boy/phone-use && cd phone-use
-cargo install --path apps/phone-use --locked --features debug-cmds
+cargo install --path apps/cli --locked --features debug-cmds
 phone-use --version
 ```
 

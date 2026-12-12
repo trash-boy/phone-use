@@ -19,10 +19,10 @@
 
 - **决定**：用 idevice 的 provider 直连设备端口访问 WDA；外部工具需要时显式开 bridge，只绑 127.0.0.1。
 - **理由**：WDA 没有认证；toolkit 早期用 `ios forward` 监听了所有网卡，局域网内任何人都能控制手机。
-- **补充**：`iphone-control viewer` 用同样的保护模型（显式开启、只绑 127.0.0.1、检查 `Host`），另加操作的 `Origin` 和 JSON 内容类型检查、读接口的 `Sec-Fetch-Site` 检查，并只作用于页面跟着的那台设备。它的 AI 任务不开新端口：agent 的 MCP 服务经控制接口旁边的 Unix socket（0600，每个任务一个口令）回报 viewer（后来任务放进了守护进程，改经控制接口回报，见 D17）。
+- **补充**：`phone-use viewer` 用同样的保护模型（显式开启、只绑 127.0.0.1、检查 `Host`），另加操作的 `Origin` 和 JSON 内容类型检查、读接口的 `Sec-Fetch-Site` 检查，并只作用于页面跟着的那台设备。它的 AI 任务不开新端口：agent 的 MCP 服务经控制接口旁边的 Unix socket（0600，每个任务一个口令）回报 viewer（后来任务放进了守护进程，改经控制接口回报，见 D17）。
 - **补充（2026-11-13，已被下一条取代）**：`viewer --lan` 让控制台也对局域网开放：同一个端口，仍是 HTTP，**还没有登录**（用户决定先这样，登录以后再加，见 task-control.md 7.2）。没有登录时能做的防护都做了：显式开启、只接受回环和局域网地址（私有网段、链路本地、100.64/10）来的连接、`Host` 只认本机的名字和地址、操作的 `Origin` 必须是页面自己。代价是局域网里能连上这台机器的人都能操作手机、用本机的 Claude Code / Codex 开任务；从局域网地址打开时浏览器不提供 WebCodecs，画面退回 MJPEG。默认仍只绑 127.0.0.1。
 - **补充（2026-11-13，后来）**：上一条的两个代价都去掉了。`--lan` 时同一个端口也讲 HTTPS（按连接的第一个字节分辨，默认自签证书、显示指纹，task-control.md 7.3）；所有 HTTP 访问都要登录令牌，**本机也一样**，因为本机上的反向代理（frp、cloudflared 等）会让外来的访问看起来就是 `127.0.0.1`（7.5）。令牌有名字，可以只读（7.6）。默认仍只绑 127.0.0.1，局域网仍要显式开启。
-- **补充（2026-11-24）**：手机一侧也一样。WDA 不设 `USE_IP` 时在手机的所有网卡上监听，手机连着 Wi-Fi 时，局域网里谁都能经 8100 操作手机、经 9100 看画面（HTTP 明文、没有认证）。后台启动 WDA 原来不带环境变量，正是这样。现在启动时都带 `USE_IP=127.0.0.1`（`ictl_wda::runner::WDA_BIND_IP`，WDA 16.15.3 把它同时用在 HTTP 服务和 MJPEG 上）；旧版本启动、还在运行的后台 WDA 不再接上，重新启动一次（`state.json` 的 `loopback_wdas`）。
+- **补充（2026-11-24）**：手机一侧也一样。WDA 不设 `USE_IP` 时在手机的所有网卡上监听，手机连着 Wi-Fi 时，局域网里谁都能经 8100 操作手机、经 9100 看画面（HTTP 明文、没有认证）。后台启动 WDA 原来不带环境变量，正是这样。现在启动时都带 `USE_IP=127.0.0.1`（`phone_use_ios_wda::runner::WDA_BIND_IP`，WDA 16.15.3 把它同时用在 HTTP 服务和 MJPEG 上）；旧版本启动、还在运行的后台 WDA 不再接上，重新启动一次（`state.json` 的 `loopback_wdas`）。
 
 ## D4：WDA 仍然是 Objective-C，在 macOS CI 上编译
 
@@ -40,20 +40,20 @@
 
 ## D6：签名组件 vendor 而不是 git 依赖
 
-- **决定**：把 Impactor 的 `plume_core`、`plume_store`、`omnisette` 和打过补丁的 apple-codesign vendor 进本仓库。`plume_utils` 不 vendor：需要的 bundle 逻辑改写进 `crates/ictl-sign/src/bundle.rs`（含 `.xctest` 修复）。
+- **决定**：把 Impactor 的 `plume_core`、`plume_store`、`omnisette` 和打过补丁的 apple-codesign vendor 进本仓库。`plume_utils` 不 vendor：需要的 bundle 逻辑改写进 `platforms/ios-sign/src/bundle.rs`（含 `.xctest` 修复）。
 - **理由**：Impactor 用 `[patch.crates-io]` 把 apple-codesign 指向本地打过补丁的副本；作为 git 依赖引用时，**依赖方 workspace 的 patch 不会生效**，会拿到未打补丁的 apple-codesign。另外需要修 `.xctest` 漏签，还要去掉许可证有问题的可选依赖（见 THIRD_PARTY.md）。
 - **代价**：要定期同步上游；MPL-2.0 文件改动需单独标注。修复同时提 PR 回上游，争取将来改回普通依赖。
 
 ## D7：开发者镜像下载由我们负责
 
-- **决定**：`ictl-device` 提供 DDI 下载与缓存（来源可配置，默认与 pymobiledevice3 相同），`install_ddi` 只接收本地目录。
+- **决定**：`phone-use-ios-device` 提供 DDI 下载与缓存（来源可配置，默认与 pymobiledevice3 相同），`install_ddi` 只接收本地目录。
 - **理由**：idevice 的 `Cryptex1Assets::load` 只读本地解包目录，不负责下载；苹果文件不能随项目分发。
 - **重新评估**：idevice 若加入下载功能。
 
 ## D8：自动解锁默认关闭
 
 - **决定**：需要显式开启并配置密码文件。
-- **理由**：存储锁屏密码意味着能访问主机的人就能解锁手机；输错累计还可能触发设备抹除。保护规则见 `crates/ictl-unlock/src/lib.rs` 顶部注释。
+- **理由**：存储锁屏密码意味着能访问主机的人就能解锁手机；输错累计还可能触发设备抹除。保护规则见 `platforms/ios-unlock/src/lib.rs` 顶部注释。
 
 ## D9：所有依赖锁定精确版本
 
@@ -67,22 +67,22 @@
 - **补充（2026-11-01）**：只做向后兼容的扩展，不改已有工具的名字、参数和默认返回。为减少 agent 往返（每次往返是一轮模型推理，
   真机观察约 8～13 秒，远大于工具本身的 0.3～1.5 秒），操作类工具加可选参数 `then`（`elements` / `screenshot`：等界面稳定后
   顺带返回界面），并新增 `phone_wait_for`（等某段文字出现）和 `phone_batch`（一次执行最多 20 步，出错即停）。多设备的 `phone_list_devices`、`phone_select_device` 见 D11。
-- **补充**：另有 6 个可选的开发者工具（`IPHONE_CONTROL_DEV_TOOLS=1`，见 D13），不在这里的兼容承诺内。
+- **补充**：另有 6 个可选的开发者工具（`PHONE_USE_DEV_TOOLS=1`，见 D13），不在这里的兼容承诺内。
 
 ## D11：接多台设备时，同一时间只控制一台
 
 - **决定**：一个守护进程可以接多台 iPhone/iPad，但只控制一台（一个 WDA 会话、一把设备锁）。优先级：`IPHONE_UDID` 固定 > 运行中选定的（`select`、`phone_select_device`，持久化到 `state.json`）> 自动选（正在控制的那台一直用到它断开）。选定的那台没接时就是离线，不静默换到另一台。锁屏密码按设备存；自动解锁的停用标记在 0.3.2 及以前是全局的，之后按设备（见下面的补充）。
 - **理由**：操作或密码落到另一台手机上后果严重，所以宁可离线也不换台，密码也绝不跨设备使用。同时控制多台要多套会话，每个工具还要加设备参数，和 D10 的接口兼容冲突。停用标记全局是偏保守的选择：一台失败后先让人看一眼。
 - **代价**：选定的设备没接时可能触发离线通知；切换后 WDA 要 10～60 秒才起来；自动重签只管正在控制的那台，闲置设备的描述文件会过期，切回后才重签。
-- **补充（2026-11-29）**：自动解锁的停用标记改成按设备（`ictl-unlock/src/disable.rs`）：一台输错或中途出错只停用这一台，`unlock-reset` 只恢复一台（`--device` 指定别的设备）。原来全局停用的理由（一台失败先让人看一眼）不足以抵消代价：一台的偶发失败让别的设备也要人工解锁，多实例下更说不通（docs/dev/multi-instance-plan.md 4.3）。保守性不变：旧版本的全局标记升级后变成「来源不明」，每台都停用直到逐台恢复；全局标记文件作为影子继续写，降级回旧版本时所有设备照旧停用；任何写入、删除都按「中途断掉只会多停用」的顺序落盘。
-- **补充**：设备相关通知（离线/恢复、重签失败、需要输入自动化密码、WDA 恢复、自动解锁停用）标题现已带上设备名（无名称时回退为设备类型，离线时使用离线前记下的名称，见 `crates/ictl-daemon/src/notify.rs`），不再存在早期「通知文字不带设备名」的限制。
+- **补充（2026-11-29）**：自动解锁的停用标记改成按设备（`platforms/ios-unlock/src/disable.rs`）：一台输错或中途出错只停用这一台，`unlock-reset` 只恢复一台（`--device` 指定别的设备）。原来全局停用的理由（一台失败先让人看一眼）不足以抵消代价：一台的偶发失败让别的设备也要人工解锁，多实例下更说不通（docs/dev/multi-instance-plan.md 4.3）。保守性不变：旧版本的全局标记升级后变成「来源不明」，每台都停用直到逐台恢复；全局标记文件作为影子继续写，降级回旧版本时所有设备照旧停用；任何写入、删除都按「中途断掉只会多停用」的顺序落盘。
+- **补充**：设备相关通知（离线/恢复、重签失败、需要输入自动化密码、WDA 恢复、自动解锁停用）标题现已带上设备名（无名称时回退为设备类型，离线时使用离线前记下的名称，见 `apps/daemon/src/notify.rs`），不再存在早期「通知文字不带设备名」的限制。
 - **重新评估**：出现同时驱动多台的需求时。
 - **补充（2026-11-29）**：同时驱动多台的需求来了，做法是每台设备一个守护进程（[D19](#d19一台主机同时控制多台设备每台设备一个守护进程多实例2026-11-29)），一个守护进程只控制一台仍然成立。有命名实例时默认实例不再自动选，必须固定一台。
 
 ## D12：界面文字可选英文，默认仍是中文
 
-- **决定**：`IPHONE_CONTROL_LANG=en|zh` 选择人和 agent 看到的文字的语言（工具说明、工具结果、命令行输出、日志、通知）；不设或认不出时是简体中文。每条文字在代码里原地写成中英一对（`ictl-l10n` 的 `tr!` / `trf!`），不另建翻译目录。从手机界面读到的文字（例如「滚动条」）不翻译。
-- **结果的语言由客户端决定**：MCP 和命令行在每个请求里带上自己的语言（`lang` 键），守护进程按它回答；不带 `lang` 的请求（旧版本客户端）照旧得到中文，因为它们按中文的固定开头认结果。守护进程自己的设置管它主动写的文字（事件日志、日志行、通知），处理请求时写的也一样（`ictl-l10n` 的 `log_tr!` / `log_trf!`），所以日志和通知始终是同一种语言。上次重签的结果存成时间和成败，显示时再按看的人的语言拼句子。MCP 和守护进程启动时都读设置文件 `~/.config/iphone-control/env`，自然一致（注册 MCP 时用 `-e` 设的值优先）。
+- **决定**：`PHONE_USE_LANG=en|zh` 选择人和 agent 看到的文字的语言（工具说明、工具结果、命令行输出、日志、通知）；不设或认不出时是简体中文。每条文字在代码里原地写成中英一对（`phone-use-l10n` 的 `tr!` / `trf!`），不另建翻译目录。从手机界面读到的文字（例如「滚动条」）不翻译。
+- **结果的语言由客户端决定**：MCP 和命令行在每个请求里带上自己的语言（`lang` 键），守护进程按它回答；不带 `lang` 的请求（旧版本客户端）照旧得到中文，因为它们按中文的固定开头认结果。守护进程自己的设置管它主动写的文字（事件日志、日志行、通知），处理请求时写的也一样（`phone-use-l10n` 的 `log_tr!` / `log_trf!`），所以日志和通知始终是同一种语言。上次重签的结果存成时间和成败，显示时再按看的人的语言拼句子。MCP 和守护进程启动时都读设置文件 `~/.config/phone-use/env`，自然一致（注册 MCP 时用 `-e` 设的值优先）。
 - **客户端要据以行动的结果用字段表示**：文字结果带 `outcome`（`tapped_nothing`：按名字没点到；`alert_reported`：结果里已经报过系统弹窗），客户端只看字段，不再从文字里认（0.1.5 起所有守护进程都带 `outcome`，0.3.0 起已移除兼容 0.1.4 及以前版本的中文前缀回退）。旧版本客户端不认识这个字段，会忽略它。
 - **理由**：D10 承诺已有工具的默认返回不变，所以英文只能是可选项，不设就和以前完全一样。两种语言并排写在原处，改文字时另一种就在旁边，审查时也能逐条对照。
 - **代价**：每条新文字都要写两种语言；取语言是一次原子读，开销可以忽略。
@@ -90,31 +90,33 @@
 
 ## D13：开发者工具显式开启，开关不是权限边界
 
-- **决定**：日志、崩溃报告、安装、卸载和 Web Inspector 的 6 个工具由 `IPHONE_CONTROL_DEV_TOOLS` 控制，默认关闭。开关只在 MCP 层决定提不提供，守护进程始终接受这些请求。日志只要默认、Error、Fault 级别，不开 Debug、Info。Web Inspector 保留一条连接复用，只有连接层的错误才重开。卸载只接受 Bundle ID 或完整显示名（不分大小写），不像启动、结束 App 那样模糊匹配，并拒绝卸载 WDA。
+- **决定**：日志、崩溃报告、安装、卸载和 Web Inspector 的 6 个工具由 `PHONE_USE_DEV_TOOLS` 控制，默认关闭。开关只在 MCP 层决定提不提供，守护进程始终接受这些请求。日志只要默认、Error、Fault 级别，不开 Debug、Info。Web Inspector 保留一条连接复用，只有连接层的错误才重开。卸载只接受 Bundle ID 或完整显示名（不分大小写），不像启动、结束 App 那样模糊匹配，并拒绝卸载 WDA。
 - **理由**：
   - 默认关闭：不改变默认的工具列表（D10），用不到的 agent 不必多读工具说明。能连上控制接口（权限 0600）的人本来就能操控手机，在守护进程再加一道开关隔离不了什么。
-  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（`crates/ictl-device/src/oslog.rs`）。
-  - Web Inspector：刚关闭后新开一条连接约 8 秒，几轮连接、断开后手机不再向新连接报告 Safari，要重启 Safari；保留的连接上列表和执行只要几毫秒（iPhone 15 Pro Max，iOS 27.0.1，`crates/ictl-daemon/src/web.rs`）。
+  - 日志：idevice 默认的 `StreamFlags` 带 Debug，手机上每个进程都开始产生 Debug 消息。真机上约 650 行/秒，不开时约 80 行/秒；开着时手势变慢、失败（`platforms/ios-device/src/oslog.rs`）。
+  - Web Inspector：刚关闭后新开一条连接约 8 秒，几轮连接、断开后手机不再向新连接报告 Safari，要重启 Safari；保留的连接上列表和执行只要几毫秒（iPhone 15 Pro Max，iOS 27.0.1，`apps/daemon/src/web.rs`）。
   - 卸载连同数据一起删掉，猜错名字的代价比启动错 App 大得多。
 - **代价**：开关挡不住能连上控制接口的本机进程，真正的边界是 socket 权限；开关要对 MCP 进程生效：写在设置文件里，或注册 MCP 时用 `-e` 设（首次运行引导和 `mcp-config` 会带上）；看不到 Debug、Info 级别的日志；保留的连接要 5 分钟没有请求才关。
 - **重新评估**：出现需要在守护进程上按调用方限权的场景时；iOS 能在手机端按进程过滤日志时。
 
 ## D14：去掉 Docker，只做原生安装（2026-11-10）
 
-- **背景**：以前 Linux 上推荐用 Docker（`compose.yaml`、ghcr 上的镜像），macOS 和从源码运行是另一套步骤。控制台（`iphone-control viewer`）加了 AI 任务以后，任务要交给本机的 Claude Code 或 Codex 执行。
-- **决定**：从下一个版本起不再发布 Docker 镜像，删掉 `compose.yaml`、`docker/Dockerfile`、`.dockerignore` 和 `deploy/iphone-control.service`。安装只有原生方式：一行命令的 `install.sh`（macOS Apple Silicon、Linux x86_64/aarch64）、Homebrew（`derrors/tap`）、Debian/Ubuntu 的 `.deb`，以及从源码编译（Intel Mac、开发）。守护进程以普通用户运行，装成用户服务（macOS 是 launchd，Linux 是 systemd 用户服务），由 `install.sh`、`iphone-control service install`、`brew services` 或 .deb 的 unit 管理。usbmuxd 用系统的（D5）。装好后运行 `iphone-control`，首次运行引导一步步完成设置，写 `~/.config/iphone-control/env`。
+> 历史决策，现已恢复 Docker 支持。当前的原生安装、网关镜像与容器运行方式见 [快速开始](../README.zh-CN.md#快速开始)。
+
+- **背景**：以前 Linux 上推荐用 Docker（`compose.yaml`、ghcr 上的镜像），macOS 和从源码运行是另一套步骤。控制台（`phone-use viewer`）加了 AI 任务以后，任务要交给本机的 Claude Code 或 Codex 执行。
+- **决定**：从下一个版本起不再发布 Docker 镜像，移除当时的容器构建文件与服务模板。安装只有原生方式：一行命令的 `install.sh`（macOS Apple Silicon、Linux x86_64/aarch64）、Homebrew、Debian/Ubuntu 的 `.deb`，以及从源码编译（Intel Mac、开发）。守护进程以普通用户运行，装成用户服务（macOS 是 launchd，Linux 是 systemd 用户服务），由 `install.sh`、`phone-use service install`、`brew services` 或 .deb 的 unit 管理。usbmuxd 用系统的（D5）。装好后运行 `phone-use`，首次运行引导一步步完成设置，写 `~/.config/phone-use/env`。
 - **理由**：
   - 容器里的守护进程够不到宿主机上的 Claude Code / Codex（它们的登录、配置都在用户的家目录里），控制台的 AI 任务用不了。
   - 原生安装更简单：不用 root、不用 Docker、不用 USB 直通，macOS 和 Linux 是同一套步骤；Mac 上本来就不能用 Docker（Docker Desktop 不支持 USB 直通）。
   - 少一套要维护的东西：自管 usbmuxd、容器没有 udev 的热插拔兜底、镜像构建和 SBOM、`docker exec` 形式的注册命令都不要了。
-- **代价**：Docker 用户要迁移（数据目录拷到 `~/.local/share/iphone-control`，`.env` 改成 `~/.config/iphone-control/env`，手机可能要重新信任，见更新日志的升级注意事项）；Linux 上要自己装 usbmuxd；不能再用容器把它和宿主机隔离开，守护进程的权限就是登录用户的权限；Intel Mac 没有预编译版本，要从源码编译。
-- **补充（2026-11-24）**：Intel Mac 有了预编译包（`macos-x86_64`，#181），install.sh、Homebrew、`iphone-control update` 都支持。在 Apple Silicon 的 runner 上交叉编译，不用越来越少的 Intel runner；Rosetta 下跑一遍 `--version`。最低系统和 Apple Silicon 一样是 macOS 11，写在 `.cargo/config.toml`：Rust 对 x86_64 的默认是 10.12，这时链接 CoreMedia 会带进一个经 `@rpath` 找的 Swift 库，程序起不来。代价：没有 Intel Mac 做真机验证，只在 Rosetta 下跑过全部单测；VideoToolbox 在 Intel 上用的是另一套硬件编码器，画质参数没测过。
+- **代价**：Docker 用户要迁移（数据目录拷到 `~/.local/share/phone-use`，`.env` 改成 `~/.config/phone-use/env`，手机可能要重新信任，见更新日志的升级注意事项）；Linux 上要自己装 usbmuxd；不能再用容器把它和宿主机隔离开，守护进程的权限就是登录用户的权限；Intel Mac 没有预编译版本，要从源码编译。
+- **补充（2026-11-24）**：Intel Mac 有了预编译包（`macos-x86_64`，#181），install.sh、Homebrew、`phone-use update` 都支持。在 Apple Silicon 的 runner 上交叉编译，不用越来越少的 Intel runner；Rosetta 下跑一遍 `--version`。最低系统和 Apple Silicon 一样是 macOS 11，写在 `.cargo/config.toml`：Rust 对 x86_64 的默认是 10.12，这时链接 CoreMedia 会带进一个经 `@rpath` 找的 Swift 库，程序起不来。代价：没有 Intel Mac 做真机验证，只在 Rosetta 下跑过全部单测；VideoToolbox 在 Intel 上用的是另一套硬件编码器，画质参数没测过。
 - **重新评估**：有人需要在无人值守的服务器上隔离运行、又不用控制台的 AI 任务时。
 
 ## D15：控制台画面用 H.264，调用外部 ffmpeg，显卡编码优先（2026-11-11）
 
-- **背景**：控制台（`iphone-control viewer`）的画面是 WDA 的 MJPEG 流，每秒 4～10 MB（画面静止时 WDA 也每秒重发约 25 张）。经 SSH 隧道在外网看时卡，而且系统和隧道的缓冲会把积压藏起来，画面越来越滞后。
-- **决定**：装了 ffmpeg 时画面改用 H.264，页面用 WebCodecs 解码；没有 ffmpeg、没有能用的编码器、浏览器不支持时退回 MJPEG。编码交给外部的 ffmpeg 进程，按机器挑编码器，显卡优先：NVENC、VAAPI、QSV、V4L2 M2M、VideoToolbox，最后是 x264。默认画质 qp 20，可以用 `IPHONE_CONTROL_VIEWER_QP` 调。页面回报收到多少，链路跟不上时少编几帧。
+- **背景**：控制台（`phone-use viewer`）的画面是 WDA 的 MJPEG 流，每秒 4～10 MB（画面静止时 WDA 也每秒重发约 25 张）。经 SSH 隧道在外网看时卡，而且系统和隧道的缓冲会把积压藏起来，画面越来越滞后。
+- **决定**：装了 ffmpeg 时画面改用 H.264，页面用 WebCodecs 解码；没有 ffmpeg、没有能用的编码器、浏览器不支持时退回 MJPEG。编码交给外部的 ffmpeg 进程，按机器挑编码器，显卡优先：NVENC、VAAPI、QSV、V4L2 M2M、VideoToolbox，最后是 x264。默认画质 qp 20，可以用 `PHONE_USE_VIEWER_QP` 调。页面回报收到多少，链路跟不上时少编几帧。
 - **理由**：
   - 实测（AMD 780M，VAAPI，在设置里来回滚动）：MJPEG 约 4.5 MB/s，H.264 约 250～430 KB/s，静止时为零，逐帧 SSIM 中位 0.999；收到新画面的时间和 MJPEG 差 −2～+37 毫秒；CPU 约 2%（JPEG 也交给显卡解码），软件 x264 约 36% 单核。
   - 调用 ffmpeg 程序而不链接它：各发行版的 ffmpeg 已经带了各家显卡的编码器，不用自己适配；x264 是 GPL，不链接就不影响本项目的 MIT 许可证；不装也照常能用。
@@ -130,7 +132,7 @@
 ## D16：iOS 27 及以上，控制台画面直接用手机自己编的视频（2026-11-12）
 
 - **背景**：控制台的画面原来都来自 WDA 截图（MJPEG）。复杂页面上 WDA 每秒只出 7～16 帧，而且截图本身让 WDA 的 CPU 超过一个核：控制台开着时，iOS 按「一分钟平均超过 80%」每隔几分钟就把 WDA 杀掉（`cpu_resource_fatal`），WDA 重启期间操作失败。降帧率、改缩放和画质都没有明显改善。
-- **决定**：iOS 27 及以上，页面优先用 CoreDevice 屏幕媒体流：手机硬件编码的 HEVC，守护进程解 RTP、组帧，经 viewer 原样转给页面，用 WebCodecs 解码。浏览器解不了 HEVC、设备低于 iOS 27、设了 `IPHONE_CONTROL_VIEWER_CODEC=mjpeg` 或指定某个编码器时，照旧用 D15 的 H.264 或 MJPEG。
+- **决定**：iOS 27 及以上，页面优先用 CoreDevice 屏幕媒体流：手机硬件编码的 HEVC，守护进程解 RTP、组帧，经 viewer 原样转给页面，用 WebCodecs 解码。浏览器解不了 HEVC、设备低于 iOS 27、设了 `PHONE_USE_VIEWER_CODEC=mjpeg` 或指定某个编码器时，照旧用 D15 的 H.264 或 MJPEG。
 - **理由**（iPhone 18 Pro Max，iOS 27.2.1，Mac 上的 Chrome）：
   - 滚动时页面每秒画出约 52 帧，原生分辨率 1320×2868；WDA 画面同样的操作是 9～16 帧、990×2151。
   - 主机不解 JPEG、不编码；WDA 的 CPU 从 110～120% 降到约 3%，不再被杀。
@@ -147,8 +149,8 @@
 
 ## D17：任务和租约放进守护进程（2026-11-12）
 
-- **背景**：控制台的 AI 任务（暂停、接管、确认、步骤记录）原来放在 viewer 进程里：viewer 启动 Agent，Agent 的 MCP 每次调用前经一个 Unix socket 来问 viewer。守护进程不知道有任务这回事。结果是：普通 MCP、命令行在任务进行中照样能操作手机；不开控制台就没有任务；外部 Agent 平台没有接入点（[#50](https://github.com/Derrors/iphone-control/issues/50)）。目标架构和差距见 [task-control.md](task-control.md)。
-- **决定**：任务、租约和确认放进守护进程，在准入检查（`admit` 之前）时强制执行：有任务在进行时，只有带任务口令的请求能操作手机，人接管时人可以；任务不在 running 时，带口令的请求在守护进程里等着；请求固定发往任务绑定的设备。开任务的连接就是租约，连接断了任务就是 abandoned。任务按事件落盘，重启后没结束的记成 interrupted。控制台的内建 runner 和外部平台（`iphone-control task run`）用同一套请求；MCP 凭 `IPHONE_CONTROL_TASK_TOKEN` 接入任务，原来 viewer 的 gate socket 删掉。
+- **背景**：控制台的 AI 任务（暂停、接管、确认、步骤记录）原来放在 viewer 进程里：viewer 启动 Agent，Agent 的 MCP 每次调用前经一个 Unix socket 来问 viewer。守护进程不知道有任务这回事。结果是：普通 MCP、命令行在任务进行中照样能操作手机；不开控制台就没有任务；外部 Agent 平台没有接入点。目标架构和差距见 [task-control.md](task-control.md)。
+- **决定**：任务、租约和确认放进守护进程，在准入检查（`admit` 之前）时强制执行：有任务在进行时，只有带任务口令的请求能操作手机，人接管时人可以；任务不在 running 时，带口令的请求在守护进程里等着；请求固定发往任务绑定的设备。开任务的连接就是租约，连接断了任务就是 abandoned。任务按事件落盘，重启后没结束的记成 interrupted。控制台的内建 runner 和外部平台（`phone-use task run`）用同一套请求；MCP 凭 `PHONE_USE_TASK_TOKEN` 接入任务，原来 viewer 的 gate socket 删掉。
 - **理由**：
   - 监管只有放在执行点才拦得住所有调用方。守护进程本来就是唯一的排队点，准入检查也已经在这里（设备、排队时长、调用方是否已经走了），加上任务状态只是多一项检查。
   - 一套接口同时服务内建和外部：外部平台用的就是内建功能自己在用的那套，不会出现只有内建能用的捷径。
@@ -169,7 +171,7 @@
   - 留着两条启动路径，另一条没人用、没人测，开关本身价值不大；iOS 27 及以上默认走原生控制，用不到 WDA。
 - **代价、没验证的**：
   - iPad 上的卡死是不是后台启动造成的，没有和 XCTest 会话启动做过对照；iOS 17～26 的 iPhone、macOS 主机没长测过。出了只有 XCTest 会话启动才没有的问题，没有开关可退，只能发修复。
-  - 绕过 `iphone-control service stop` 停服务（`systemctl --user stop`、`brew services stop`）时 WDA 留在手机上，直到守护进程下次准备这台手机。
+  - 绕过 `phone-use service stop` 停服务（`systemctl --user stop`、`brew services stop`）时 WDA 留在手机上，直到守护进程下次准备这台手机。
   - 「UI 自动化」密码框靠手机系统日志识别；一直不输、等满 60 秒的那条路没在真机上看到过。
   - 设置文件里留着的 `ICTL_WDA_DETACHED` 不再起作用（包括 `=0`），也不报错；设了非空值时，守护进程启动日志和 `doctor` 会给出已移除的温和提示。
 - **重新评估**：iPad 或 iOS 17～26 的设备上卡死、起不来的报告多于以前用 XCTest 会话启动时，恢复那条路（代码在 `WdaRunner::start`）。
@@ -178,7 +180,7 @@
 ## D19：一台主机同时控制多台设备：每台设备一个守护进程（多实例，2026-11-29）
 
 - **背景**：要让 agent1 控制手机 A、agent2 控制手机 B，互不影响。D11 的一个守护进程只控制一台不变；方案和四轮评审在 [multi-instance-plan.md](dev/multi-instance-plan.md)。
-- **决定**：每台设备一个守护进程（「实例」），由 `instance add` 登记（`~/.config/iphone-control/instances/<名字>.env`），服务是 `iphone-control@<名字>`；原来的那一套是默认实例，行为不变。实例之间共用数据根里的账号、密码、停用记录、控制台令牌和证书；设备由租约（`devices/<UDID>.lock` 上的 `flock`）归一个实例。有命名实例时默认实例必须固定一台设备；每日会话检查由拿到 `account-check.lock` 的实例做。
+- **决定**：每台设备一个守护进程（「实例」），由 `instance add` 登记（`~/.config/phone-use/instances/<名字>.env`），服务是 `phone-use@<名字>`；原来的那一套是默认实例，行为不变。实例之间共用数据根里的账号、密码、停用记录、控制台令牌和证书；设备由租约（`devices/<UDID>.lock` 上的 `flock`）归一个实例。有命名实例时默认实例必须固定一台设备；每日会话检查由拿到 `account-check.lock` 的实例做。
 - **理由**：单进程控制多台要把会话、锁、巡检、任务路由全部按设备拆开，等于重写守护进程；一个请求带错设备就是误操作；一台的 WDA 卡死、看门狗退出会拖累别的设备。分进程时一个实例在结构上碰不到别的设备，MCP 工具和参数不用变（D10）。
 - **代价**：多了登记、租约、切换协议（准入凭据、选择门闩）、多服务升级的事务；共用目录的写入都要加锁、原子写；不支持改过的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`ICTL_DATA_DIR` 和命名实例一起用；有命名实例时不能降级到 0.3.2。
 - **重新评估**：要在一个页面看所有设备、要设备池调度，或设备多到每台一个进程负担明显时。

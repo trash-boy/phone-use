@@ -34,7 +34,7 @@
     </style>
   </defs>
   <text x="28" y="38" class="h1">Auto-Unlock Safety Guardrails: Fail-Closed by Design</text>
-  <text x="28" y="62" class="sub">Off by default; both Native and WDA share ictl-unlock guardrails so a wrong passcode or crash never retries</text>
+  <text x="28" y="62" class="sub">Off by default; both Native and WDA share phone-use-ios-unlock guardrails so a wrong passcode or crash never retries</text>
   <rect x="24" y="92" width="252" height="152" rx="12" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="38" y="120" style="font-size:14px;font-weight:700;fill:#e6edf3">1. Pre-Flight Gates</text>
   <text x="38" y="148" style="font-size:12px;fill:#9198a1">• Check this device's disabled record</text>

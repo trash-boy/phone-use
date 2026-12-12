@@ -1,0 +1,24 @@
+[package]
+name = "phone-use-ios-unlock"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "锁屏自动解锁（默认关闭）"
+
+[dependencies]
+phone-use-l10n.workspace = true
+phone-use-ui.workspace = true
+phone-use-ios-wda.workspace = true
+libc.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+phone-use-ios-wda = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+uuid.workspace = true

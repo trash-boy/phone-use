@@ -24,14 +24,14 @@
 
 代码里和 Wi-Fi 有关的事实：
 
-- **只认 USB**：`ictl_device::list_devices` 把 usbmuxd 列出的网络设备过滤掉（`crates/ictl-device/src/lib.rs`，`Connection::Usb`）。`Device` 只持有 `UsbmuxdProvider`，`is_connection` 比 UDID 和 usbmuxd 编号。
+- **只认 USB**：`phone_use_ios_device::list_devices` 把 usbmuxd 列出的网络设备过滤掉（`platforms/ios-device/src/lib.rs`，`Connection::Usb`）。`Device` 只持有 `UsbmuxdProvider`，`is_connection` 比 UDID 和 usbmuxd 编号。
 - **连接换了会自动重建**：巡检发现同一个 UDID 的 usbmuxd 编号变了，就丢掉旧会话、按新编号重建（`supervise.rs` 的 `online`）。USB 和 Wi-Fi 的编号不同，所以换线在守护进程看来就是一次重新接入，这条路已经有了。
 - **热插拔监听 + 10 秒巡检兜底**：守护进程已接入 `usbmuxd Listen` 长连接（#221，当前过滤非 USB 事件）实现 USB 毫秒级唤醒（`Daemon::wake`），并保留 10 秒定时巡检兜底；Wi-Fi 阶段只需放开已启用 Wi-Fi 设备的网络事件过滤。
 - **iOS 27 原生控制全走隧道**：读界面（remoteAXService）、点击按键（HID）、启动结束 App（AppService）、截图（screencaptureservice）、控制台画面（HEVC 媒体流）都在 CoreDeviceProxy 隧道里，隧道外只用 lockdown 的几个服务：设备信息、锁屏状态、开发者模式、方向（springboardservices）、App 列表和安装（installation_proxy）、描述文件（misagent）、崩溃报告、日志、Web Inspector。
-- **WDA 回环绑定已落地（#180）**：后台启动 WDA 已带上 `USE_IP=127.0.0.1`（`ictl_wda::runner::WDA_BIND_IP`），8100（HTTP）和 9100（MJPEG）仅监听手机回环地址，手机连 Wi-Fi 时局域网已无法访问；后续第二版经 Wi-Fi 隧道访问 WDA 时按 5.5 节评估改听隧道地址。
+- **WDA 回环绑定已落地（#180）**：后台启动 WDA 已带上 `USE_IP=127.0.0.1`（`phone_use_ios_wda::runner::WDA_BIND_IP`），8100（HTTP）和 9100（MJPEG）仅监听手机回环地址，手机连 Wi-Fi 时局域网已无法访问；后续第二版经 Wi-Fi 隧道访问 WDA 时按 5.5 节评估改听隧道地址。
 - **TLS 不校验手机**：idevice 的 lockdown TLS（`sni.rs`）对服务器证书和握手签名一律放行。USB 上无所谓；在 Wi-Fi 上，能冒充手机 IP 的人就能冒充手机，看到主机发出的内容（输入的文字、自动解锁的密码、上传的包）。见 4.1。
 - **控制台**：iOS 27 的画面经守护进程（`Request::ScreenStream`），不直连手机；低版本的 MJPEG 画面原来由 viewer 自己 `Device::find` 连手机 9100（只认 USB），2026-11 起改为向守护进程要（`Request::MjpegStream`，见 5.4），守护进程现在经 USB 连 9100。
-- **写操作不重放**已经有：WDA 请求开始写入后的失败归为 `WRITE_FAILED`/`AFTER_SENT`，不退到 HID 重做（`crates/ictl-wda/src/http.rs`、`client.rs`）。
+- **写操作不重放**已经有：WDA 请求开始写入后的失败归为 `WRITE_FAILED`/`AFTER_SENT`，不退到 HID 重做（`platforms/ios-wda/src/http.rs`、`client.rs`）。
 
 ## 3. 怎么连上手机
 
@@ -92,7 +92,7 @@ D3 的原则不变：**不让没认证的东西出现在局域网上**。Wi-Fi �
 
 ## 5. 改动
 
-### 5.1 `ictl-device`：线路
+### 5.1 `phone-use-ios-device`：线路
 
 ```rust
 pub enum Link { Usb, Wifi }
@@ -110,7 +110,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 - 隧道：Wi-Fi 上隧道的 MTU 不用手机报的值，限制到 1280（经 Wi-Fi 上传开发者镜像这类大块数据时，大 MTU 可能卡住；要真机确认，第 9 节）。
 - `connect_port` 只在 USB 上用（`wda-bridge`）；Wi-Fi 上要连手机端口一律经隧道（第二版）。
 
-### 5.2 `ictl-daemon`：选哪台、走哪条线
+### 5.2 `phone-use-daemon`：选哪台、走哪条线
 
 - **合并**：巡检先把 `list_endpoints` 的结果按 UDID 合并，每台手机一项，记下有哪几条线。网络项只留 `wifi_udids` 里的（4.3）。`machine::pick_device` 照旧按 UDID 选台；选中后用哪条线：有 USB 用 USB，否则 Wi-Fi。
 - **换线**：控制中的手机换了线，就是一次已有的「重新接入」：`online` 发现编号变了，丢掉旧隧道、HID、无障碍会话和缓存，按新线重建。排队中和执行中的操作按现在的规则失败，不重放。换线写事件日志（「改经 Wi-Fi 控制」「改经 USB 控制」），不推送通知。
@@ -135,7 +135,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 - iOS 27 的画面本来就经守护进程（`ScreenStream`），Wi-Fi 上不用改。换线时守护进程结束旧的流，页面按现有逻辑重连，新流先发关键帧。
 - 换线期间（`handoff`）页面显示「正在换到 Wi-Fi / USB」，不发触摸：HID 的 `down` 在旧连接上、`move`/`up` 到了新连接上不成立。守护进程这边也拒绝：触摸序列记下开始时的连接编号，编号变了的 `move`/`up` 一律丢掉，页面重新按下。
-- 低版本 MJPEG 画面（`/stream`、本机编码的 `/video`）已改为向守护进程要（`MjpegStream`，`crates/ictl-daemon/src/mjpeg.rs`），viewer 不再自己连手机。第二版只剩守护进程这一侧：经隧道连 9100（现在经 USB）。
+- 低版本 MJPEG 画面（`/stream`、本机编码的 `/video`）已改为向守护进程要（`MjpegStream`，`apps/daemon/src/mjpeg.rs`），viewer 不再自己连手机。第二版只剩守护进程这一侧：经隧道连 9100（现在经 USB）。
 
 ### 5.5 iOS 17～26（第二版）
 
@@ -178,7 +178,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 ### 8.2 第一版：macOS、iOS 27
 
-- `ictl-device` 的 `Link`/`Endpoint`/`watch`、`wifi_connections`；守护进程的合并、换线、等待窗口、`wifi_udids`；`wifi` 命令、协议字段、`status`/`devices`/`doctor`/控制台的显示；触摸序列绑定连接编号。
+- `phone-use-ios-device` 的 `Link`/`Endpoint`/`watch`、`wifi_connections`；守护进程的合并、换线、等待窗口、`wifi_udids`；`wifi` 命令、协议字段、`status`/`devices`/`doctor`/控制台的显示；触摸序列绑定连接编号。
 - 单测：同一台的 USB 项和网络项合并；没打开 Wi-Fi 控制的网络项被忽略；USB 断开后等待窗口内不换到另一台；插回 USB 换回；编号变化的触摸被丢掉；旧 `state.json` 照常读。
 - 真机验收（`docs/dev/regression-cases.md` 加用例）：打开秒表 App → 拔线 → 同一个 MCP 会话点「开始」→ 控制台看到计时 → 插线 → 点「停止」。记录三段耗时：拔线到看到网络项、到就绪、到控制台第一帧。另测：换线中拖动、Wi-Fi 断网时不接管旁边插着线的另一台、锁屏休眠后再操作、`wifi off`。
 

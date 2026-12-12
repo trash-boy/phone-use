@@ -1,7 +1,10 @@
 /target
 **/*.rs.bk
 # 测试进程崩溃（如栈溢出）留下的 core dump，落在各个包的根目录；几十上百 MB，还可能含内存里的数据
-/crates/*/core
+/core/*/core
+/platforms/*/core
+/interfaces/*/core
+/console/wasm/core
 /apps/*/core
 core.[0-9]*
 # 运行时数据和秘密，永远不进仓库
@@ -21,12 +24,21 @@ THIRD_PARTY_LICENSES.html
 /packaging/__pycache__/
 /tests/device/__pycache__/
 # Browser/cloud control development and per-session secrets
-browser-control/node_modules/
-browser-control/dist/
-browser-control/.runtime/
-browser-control/.env
+console/node_modules/
+console/dist/
+console/.runtime/
+console/.env
 .superpowers/
 
 # Generated browser WASM bindings
-browser-control/pkg/
-browser-control/pkg-node/
+console/pkg/
+console/pkg-node/
+
+# Local state left behind when pulling the console source move.
+/browser-control/node_modules/
+/browser-control/dist/
+/browser-control/.runtime/
+/browser-control/pkg/
+/browser-control/pkg-node/
+/browser-control/cc/__pycache__/
+/browser-control/ocr/__pycache__/

@@ -1,6 +1,6 @@
 # 多实例：一台主机上同时控制多台设备（设计说明）
 
-状态：第 4 稿（2026-11-29），iphone-control-52 复审结论「可以按 PR 实施」（不含部署、发布批准）。各 PR 的附加合入验收见 10.5，和第 7 节表格不一致时以 10.5 为准。基线 `main` @ `e993319`（0.3.2）。第 9 节四项决定由用户确定，不变。分 6 个 PR 实施（第 7 节）。第 10 节是三轮评审意见的处理和仍待定的问题。
+状态：第 4 稿（2026-11-29），复审结论「可以按 PR 实施」（不含部署、发布批准）。各 PR 的附加合入验收见 10.5，和第 7 节表格不一致时以 10.5 为准。基线 `main` @ `e993319`（0.3.2）。第 9 节四项决定由用户确定，不变。分 6 个 PR 实施（第 7 节）。第 10 节是三轮评审意见的处理和仍待定的问题。
 
 ## 1. 目标、范围和边界
 
@@ -26,17 +26,17 @@
 ## 2. 用户看到的样子
 
 ```bash
-# 默认实例照旧（现有的 iphone-control 服务，控制台 8200），先固定它控制的那台
-iphone-control select 00008130-0019295E012B803A
-iphone-control instance add ipad --device 00008020-000925043499002E --viewer-port 8203
-#   确认默认实例固定在 00008130-…，写登记，装并启动 iphone-control@ipad、iphone-control-viewer@ipad
-iphone-control instance list
-#   default  derrors的iPhone  00008130-…  已认领 就绪   控制台 :8200
+# 默认实例照旧（现有的 phone-use 服务，控制台 8200），先固定它控制的那台
+phone-use select 00008130-0019295E012B803A
+phone-use instance add ipad --device 00008020-000925043499002E --viewer-port 8203
+#   确认默认实例固定在 00008130-…，写登记，装并启动 phone-use@ipad、phone-use-viewer@ipad
+phone-use instance list
+#   default  办公 iPhone  00008130-…  已认领 就绪   控制台 :8200
 #   ipad     iPad             00008020-…  已认领 就绪   控制台 :8203
-iphone-control --instance ipad status
-iphone-control --instance ipad mcp-config
-#   claude mcp add phone-ipad -s user -- /…/iphone-control --socket /run/user/1000/iphone-control/instances/ipad/ctl.sock mcp --local
-iphone-control instance remove ipad      # 停服务并确认停下后才删登记；实例数据目录保留，--purge 才删
+phone-use --instance ipad status
+phone-use --instance ipad mcp-config
+#   claude mcp add phone-ipad -s user -- /…/phone-use --socket /run/user/1000/phone-use/instances/ipad/ctl.sock mcp --local
+phone-use instance remove ipad      # 停服务并确认停下后才删登记；实例数据目录保留，--purge 才删
 ```
 
 agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP 服务各连各的 socket，socket 写成绝对路径。
@@ -45,19 +45,19 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 
 ### 3.1 登记是唯一的事实来源
 
-**登记目录**：`~/.config/iphone-control/instances/`。每个命名实例一个 `<n>.env`，由 `instance add` 写，用户不该手改，文件头有注释说明。内容分两组：
+**登记目录**：`~/.config/phone-use/instances/`。每个命名实例一个 `<n>.env`，由 `instance add` 写，用户不该手改，文件头有注释说明。内容分两组：
 
 - **受管键**（实例身份）：
   - `ICTL_SOCKET`：`add` 时解析好的绝对路径；
   - `ICTL_DATA_DIR`：绝对路径；
   - `IPHONE_UDID`；
-  - `IPHONE_CONTROL_VIEWER_PORT`；
-  - `IPHONE_CONTROL_INSTANCE_ID`：`add` 时随机生成，用于 4.7 的 cookie，同名重建也会换。
+  - `PHONE_USE_VIEWER_PORT`；
+  - `PHONE_USE_INSTANCE_ID`：`add` 时随机生成，用于 4.7 的 cookie，同名重建也会换。
 - **用户键**：`instance add` 原样保留的其他设置，比如这台设备专用的通知配置。
 
 **实例名**：`[a-z0-9][a-z0-9-]{0,31}`，`default` 保留。launchd 标签用单独的前缀（5.1），所以 `viewer` 这类名字不会撞上现有标签。
 
-**选择实例**：全局参数 `--instance <名字>`，或环境变量 `IPHONE_CONTROL_INSTANCE`（登记到 `env.rs`）。
+**选择实例**：全局参数 `--instance <名字>`，或环境变量 `PHONE_USE_INSTANCE`（登记到 `env.rs`）。
 
 **解析**：在读设置文件之前，像 #222 的 `--task-token-file` 那样，先从原始参数和真实环境认出实例名。
 - 没有实例名，或者是 `default`：行为不变。
@@ -68,14 +68,14 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 
 这样 CLI、systemd、launchd、MCP 拿到的都是登记里写好的同一个绝对 socket，不依赖调用方有没有 `XDG_RUNTIME_DIR`。
 
-**显式 socket 优先**：命令行上显式给了 `--socket` 时，环境和设置文件里的 `IPHONE_CONTROL_INSTANCE` 不生效。命令行上同时给了 `--socket` 和 `--instance`，而且两者对不上，才报错。
+**显式 socket 优先**：命令行上显式给了 `--socket` 时，环境和设置文件里的 `PHONE_USE_INSTANCE` 不生效。命令行上同时给了 `--socket` 和 `--instance`，而且两者对不上，才报错。
 
-**MCP 路由（本地模式）**：现在 `mcp` 读到设置文件或环境里的 `IPHONE_CONTROL_URL`，就会改走 HTTP 转接（`main.rs:407–410`），根本不连 socket；而且设置文件在 clap 之前就已经读了（`main.rs:286–293`）。所以：
-- 新增 `mcp --local`。它和 #222 的 `--task-token-file` 一样，在读设置文件之前就从原始参数里认出来；读设置文件时跳过 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_CA`、`IPHONE_CONTROL_INSTANCE`，进程环境里的这几个也忽略，一律连 `--socket`。
+**MCP 路由（本地模式）**：现在 `mcp` 读到设置文件或环境里的 `PHONE_USE_URL`，就会改走 HTTP 转接（`main.rs:407–410`），根本不连 socket；而且设置文件在 clap 之前就已经读了（`main.rs:286–293`）。所以：
+- 新增 `mcp --local`。它和 #222 的 `--task-token-file` 一样，在读设置文件之前就从原始参数里认出来；读设置文件时跳过 `PHONE_USE_URL`、`PHONE_USE_CA`、`PHONE_USE_INSTANCE`，进程环境里的这几个也忽略，一律连 `--socket`。
 - 命令行上显式给了 `--url` 又给 `--local`，报错。
 - `mcp-config` 和 `mcp-config --instance <n>` 生成的命令都是 `<exe> --socket <绝对路径> mcp --local`（现在 `main.rs:484–497` 已经显式写 socket），不写 `--instance`。
-- 控制台给 AI 任务起的 MCP 服务（`agent.rs:435–447,489`）同样用 `--socket <绝对路径> mcp --local`，子进程环境里也去掉上面这几个变量和 `IPHONE_CONTROL_MCP_URL`。
-- 测试：两套实例各自生成的命令，在注入了 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_INSTANCE`（指向另一个实例）的环境和设置文件里运行，断言连的是自己的 socket。
+- 控制台给 AI 任务起的 MCP 服务（`agent.rs:435–447,489`）同样用 `--socket <绝对路径> mcp --local`，子进程环境里也去掉上面这几个变量和 `PHONE_USE_MCP_URL`。
+- 测试：两套实例各自生成的命令，在注入了 `PHONE_USE_URL`、`PHONE_USE_INSTANCE`（指向另一个实例）的环境和设置文件里运行，断言连的是自己的 socket。
 
 **`IPHONE_UDID` 兼容**：
 - 没有命名实例时，写在共用 `env` 里照旧有效。
@@ -88,11 +88,11 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 
 | | 默认实例（不变） | 实例 `<n>` |
 |---|---|---|
-| socket | `$XDG_RUNTIME_DIR/iphone-control/ctl.sock` | `add` 时解析：`$XDG_RUNTIME_DIR/iphone-control/instances/<n>/ctl.sock`，没有这个变量时是 `<数据根>/instances/<n>/ctl.sock`，写进受管键 |
+| socket | `$XDG_RUNTIME_DIR/phone-use/ctl.sock` | `add` 时解析：`$XDG_RUNTIME_DIR/phone-use/instances/<n>/ctl.sock`，没有这个变量时是 `<数据根>/instances/<n>/ctl.sock`，写进受管键 |
 | 私有运行目录（`agent.rs` 的 `tokens/`、`work/`） | 现在的位置 | socket 所在目录 |
-| 实例数据目录 | `~/.local/share/iphone-control` | `~/.local/share/iphone-control/instances/<n>` |
-| 设置文件 | `~/.config/iphone-control/env` | `env` 加上 `instances/<n>.env`（3.1） |
-| 控制台端口 | `IPHONE_CONTROL_VIEWER_PORT`，默认 8200 | 受管键 |
+| 实例数据目录 | `~/.local/share/phone-use` | `~/.local/share/phone-use/instances/<n>` |
+| 设置文件 | `~/.config/phone-use/env` | `env` 加上 `instances/<n>.env`（3.1） |
+| 控制台端口 | `PHONE_USE_VIEWER_PORT`，默认 8200 | 受管键 |
 
 **数据根**（`root`）：所有跨实例的锁和按设备的共用记录都放在这里，只有这一个位置。第 2 稿里分开的 `lock_root` 和 `shared_dir` 合并成这一个，因为 1 节已经不支持自定义数据根。
 
@@ -110,8 +110,8 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 |---|---|---|
 | `account/`（Apple ID 会话、签名证书私钥、Anisette 状态、凭据代次） | 共用 | 写入全部经账号锁（4.2） |
 | `wda/WDA-unsigned.ipa` | 分开 | `wda_pkg.rs:46–54` 下载时用固定的 `.part` 文件名 |
-| 签名暂存、`WDA-signed.ipa`、`wda_bundle` | 分开 | 暂存文件名固定（`supervise/resign.rs:247–276`）；签好的包和设备绑定（`ictl-sign/src/lib.rs:443–467`）；不跨实例复用签好的包 |
-| `ddi/` | 分开 | 冷下载共用 `.part`，失败时会清缓存（`ictl-device/src/ddi.rs:69–133`，`supervise.rs:343–351,422–433`）。用户自己设的 `ICTL_DDI_DIR` 照用户配置 |
+| 签名暂存、`WDA-signed.ipa`、`wda_bundle` | 分开 | 暂存文件名固定（`supervise/resign.rs:247–276`）；签好的包和设备绑定（`phone-use-ios-sign/src/lib.rs:443–467`）；不跨实例复用签好的包 |
+| `ddi/` | 分开 | 冷下载共用 `.part`，失败时会清缓存（`phone-use-ios-device/src/ddi.rs:69–133`，`supervise.rs:343–351,422–433`）。用户自己设的 `ICTL_DDI_DIR` 照用户配置 |
 | `secrets/passcodes/<UDID>` | 共用 | 原子写（4.3） |
 | `secrets/unlock-disabled/` | 共用 | 4.3 |
 | `hid-open/<UDID>` | 共用，按 UDID | 4.6 |
@@ -141,7 +141,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 - 任务登记：`TaskOpen` 从检查到登记完成，`SetupStep` 和 `WdaForward` 开流时的准入检查也一样。
 
 这样：
-- 切换和任务登记互相排斥。现在 `TaskOpen` 按快照单独登记（`ictl-daemon/src/lib.rs:383–392`），已经放开 `Inner` 的切换可能碰上一个刚开、却绑定旧设备的任务。
+- 切换和任务登记互相排斥。现在 `TaskOpen` 按快照单独登记（`phone-use-daemon/src/lib.rs:383–392`），已经放开 `Inner` 的切换可能碰上一个刚开、却绑定旧设备的任务。
 - 有切换在进行时，`PinCurrent` 直接失败，返回「切换进行中」。
 
 **切换**（`select` 换到另一台；默认实例在自动模式下设备断开以后，选下一台时也走同一套）：
@@ -202,8 +202,8 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 - 旧状态的来源不明，**一律标成「来源未知」**，不拿当前地址去猜，也不会因为用过一次就变成「已确认」：
   - **没有命名实例时**，作为一个明确的兼容例外，照旧按当前配置的地址使用（和现在的行为完全一样），但状态仍标「来源未知」，`doctor` 提示一句。
   - **`instance add` 之前**必须先确认或重新配置，否则拒绝添加，免得把来源不明的历史在多实例下当成已知：
-    - `iphone-control login --confirm-anisette-origin`：用户确认旧状态就是用当前地址配出来的，记为已确认；
-    - `iphone-control login --reprovision-anisette`：在账号锁下按当前地址重新配置。
+    - `phone-use login --confirm-anisette-origin`：用户确认旧状态就是用当前地址配出来的，记为已确认；
+    - `phone-use login --reprovision-anisette`：在账号锁下按当前地址重新配置。
   - 有命名实例时，来源不明的状态不发往任何地址，会话检查报「Anisette 来源未知」。
 - 某个实例配置的地址和记录的不一致时：这个实例拒绝写账号，不参选会话检查的领导，也不把这种情况算成「会话失效」，`doctor` 报配置不一致。
 - 重新配置以后，原来的领导可能不再符合资格（地址对不上了）。领导每一轮都先核对自己的资格，不符合就在这一轮结束后放掉领导锁，由符合的实例接手，不需要重启。
@@ -227,11 +227,11 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 - `secrets/unlock-disabled/<UDID>`：这台设备的停用标记。
 - `secrets/unlock-disabled/LEGACY`：来源不明的旧标记。它存在时，**所有设备**都算停用，除非这台设备有 `<UDID>.legacy-released`。
 - `secrets/unlock-disabled/<UDID>.legacy-released`：这台设备已经被明确地从 `LEGACY` 里解除。
-- `logs/UNLOCK-DISABLED`（默认实例目录，`config.rs:193–195`）：给旧版本二进制看的**影子**（旧版本只认它，`ictl-unlock/src/lib.rs:141–158`）。新版本写它时，内容是 `ictl-shadow v2 <UDID>`，记的是最后一个写入它的设备。
+- `logs/UNLOCK-DISABLED`（默认实例目录，`config.rs:193–195`）：给旧版本二进制看的**影子**（旧版本只认它，`phone-use-ios-unlock/src/lib.rs:141–158`）。新版本写它时，内容是 `ictl-shadow v2 <UDID>`，记的是最后一个写入它的设备。
 
 **规则**：只要有任何一个设备标记或 `LEGACY` 存在，影子就必须存在。
 
-所有读写都经过同一个 helper，在 `unlock.lock` 下完成。`ictl-unlock` 里的正常路径也一样：解开或确认没凑满时撤标记（`ictl-unlock/src/lib.rs:362–390`），改成调用守护进程传进来的这个 helper，不再直接 `remove_file`。
+所有读写都经过同一个 helper，在 `unlock.lock` 下完成。`phone-use-ios-unlock` 里的正常路径也一样：解开或确认没凑满时撤标记（`phone-use-ios-unlock/src/lib.rs:362–390`），改成调用守护进程传进来的这个 helper，不再直接 `remove_file`。
 
 **持久性**：只 fsync 文件，不能保证掉电后新的目录项还在。所以每次新建、rename、删除之后，都要 fsync 它所在的目录（`secrets/unlock-disabled/`、`logs/`）。
 
@@ -306,7 +306,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 - 守护进程处理它时，在真正读写设备之前，**持着选择门闩**（4.1）核对：`udid` 是不是当前租约的 UDID；有没有活跃任务或进行中的任务登记。有就拒绝，接管中也拒绝。设备步骤做完才放门闩，所以这期间开不了新任务。不能先读一次快照再去执行。
 - 设备没有持有者时，`setup` 自己拿租约，做完配对和开发者模式就**放掉**，再去调守护进程。不在持锁的同时等守护进程去拿同一把锁。
 - 登录仍然在 CLI 里做（4.2）。
-- 签名走现有的 `Request::Resign`，**不**给它加字段：`parse_request` 在反序列化 `Request` 之前就把顶层的 `expect_udid` 取走，放进了 `CallCtx`（`ictl-daemon/src/lib.rs:333–356`），同名字段会反序列化成 `None`。改成复用 `CallCtx.expect_udid`，由分发路径（`core/dispatch.rs:236–239`）传给 `resign_now(force, expect_udid)`。`resign_now` 在 `Inner` 里取设备的地方（`supervise/resign.rs:194–222`）核对，对不上就拒绝，不做任何注册或签名调用。
+- 签名走现有的 `Request::Resign`，**不**给它加字段：`parse_request` 在反序列化 `Request` 之前就把顶层的 `expect_udid` 取走，放进了 `CallCtx`（`phone-use-daemon/src/lib.rs:333–356`），同名字段会反序列化成 `None`。改成复用 `CallCtx.expect_udid`，由分发路径（`core/dispatch.rs:236–239`）传给 `resign_now(force, expect_udid)`。`resign_now` 在 `Inner` 里取设备的地方（`supervise/resign.rs:194–222`）核对，对不上就拒绝，不做任何注册或签名调用。
   - 测试走真实 socket 上的 JSON：带一个不对的 `expect_udid`，断言没有任何注册或签名调用（用假的签名后端计数）。
 - 等就绪用现有的 `Request::Daemon`，核对 UDID。
 
@@ -381,16 +381,16 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 **对远端的影响**：自签证书名字变化时会换一张证书（私钥保持不变）。远端 `--ca` 信任的是旧的 `cert.pem`，换证以后**可能**要重新复制（`docs/task-control.md:177,207`）：会不会失效取决于客户端怎么校验，不当成协议上的定论写死。PR3 里用实际的 TLS 客户端（`task --url --ca`、`mcp_http.py` 的 `MCP_CA`、curl `--cacert`）测一次换证后的行为，按结果写进用户文档。控制台启动时和 `doctor` 里，打印当前实际在服务的证书指纹；指纹变化时记一条日志。
 
 **登录 cookie**：
-- 改成对 `iphone-control viewer session v2 instance=<n> id=<IPHONE_CONTROL_INSTANCE_ID> port=<端口>` 做 HMAC（默认实例的 `n` 是 `default`，`id` 是固定值）。
+- 改成对 `phone-use viewer session v2 instance=<n> id=<PHONE_USE_INSTANCE_ID> port=<端口>` 做 HMAC（默认实例的 `n` 是 `default`，`id` 是固定值）。
 - 绑定实例 ID 以后，A 被删除、B 后来占用同一个端口时，A 的旧登录值也不会被 B 接受。
 - v1 的值只在默认实例的端口上继续认。
 
 ### 4.8 其他
 
 - 通知共用配置，每条本来就带设备名（D11）。
-- 维护锁是按请求、按操作拿的共享租约（`ictl-daemon/src/lib.rs:267–295`），升级拿独占锁，等锁有上限。
+- 维护锁是按请求、按操作拿的共享租约（`phone-use-daemon/src/lib.rs:267–295`），升级拿独占锁，等锁有上限。
 - 手机上 WDA 的端口不用按实例分开；只有主机上的 TCP 监听（控制台、`wda-bridge`）要查冲突。
-- `Device::install` 的进程内锁保护的是每台手机上同一个暂存文件（`ictl-device/src/lib.rs:514–523`），认领做对以后不用全局排队。
+- `Device::install` 的进程内锁保护的是每台手机上同一个暂存文件（`phone-use-ios-device/src/lib.rs:514–523`），认领做对以后不用全局排队。
 
 ## 5. 服务、升级和配套命令
 
@@ -398,13 +398,13 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 
 - **systemd**：
   - 默认实例的 unit 文本不变。
-  - 命名实例用模板 `iphone-control@.service` 和 `iphone-control-viewer@.service`：
+  - 命名实例用模板 `phone-use@.service` 和 `phone-use-viewer@.service`：
     - `ExecCondition=<exe> instance check %i`：退出码 1 到 254 时 systemd 会跳过这个 unit，不当成失败，也不重启。旧二进制（0.3.2）不认识这个子命令，clap 以退出码 2 结束，所以 unit 被跳过。
     - 第 2 稿用的 `RestartPreventExitStatus` 不看 `ExecStartPre`，不起作用，删掉。
     - `ExecStart=<exe> --instance %i daemon`（viewer 的相应改成 `viewer`）；两行 `EnvironmentFile`：先共用 `env`，再 `instances/%i.env`。
   - `instance check` 是纯只读的：只核对登记文件在不在、受管键齐不齐，以及当前二进制认不认识这个格式。维护期间也能跑。
 - **launchd**：
-  - 标签用 `io.github.derrors.iphone-control.instance.<n>`，viewer 是 `….instance.<n>.viewer`，不和现有的两个标签（`service.rs:23–26`）重叠。
+  - 标签用 `io.github.trash-boy.phone-use.instance.<n>`，viewer 是 `….instance.<n>.viewer`，不和现有的两个标签（`service.rs:23–26`）重叠。
   - shell 包装先跑 `instance check`，失败就 `exit 0`，launchd 不再拉起。
 - **Debian 和 Homebrew**：包里带模板 unit。`deploy/deb/postinst` 只打印提示，不管服务，这一点不变。
 
@@ -422,7 +422,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 **事务日志的阶段**：`intent` → `stopping` → `swapped` → `committed` → `viewers_restored`。每次推进都原子写日志并 fsync 目录。
 
 1. **拿 `registry.lock` 和 `updater.lock`**。先写事务日志的第一条记录（阶段 `intent`，带意向），落盘以后再写升级意向 `<root>/update-intent`。这样任何时候存在意向，都一定有日志记着它。
-   - 守护进程在任务登记那一个原子步骤里检查意向：现在 `TaskOpen` 在登记之前就放掉了共享租约（`ictl-daemon/src/lib.rs:267–295,383–392`），所以意向检查必须放在登记里面，而不是只靠维护锁。有意向时拒绝新任务，说「正在准备升级」。
+   - 守护进程在任务登记那一个原子步骤里检查意向：现在 `TaskOpen` 在登记之前就放掉了共享租约（`phone-use-daemon/src/lib.rs:267–295,383–392`），所以意向检查必须放在登记里面，而不是只靠维护锁。有意向时拒绝新任务，说「正在准备升级」。
    - 任务登记计数在**检查意向之前**加一，在任务已经登记、`TaskList` 能看到以后才减一。`Request::Daemon` 报告这个计数，升级程序等到每个实例都是 0，再去查任务。这样卡在检查和登记之间的 `TaskOpen` 一定会被查到。
 2. **冻结清单**：默认实例加上全部登记实例，各自记下：
    - unit 或 plist 装没装、启用没有、在不在运行；
@@ -439,7 +439,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 10. **提交之后启动 viewer**，恢复到原来的状态（采纳第 2 轮的建议）。要恢复哪些 viewer，第 4 步已经写进了日志，所以提交以后、第一个 viewer 起来之前被杀，恢复命令也知道还要起哪些。全部起来后日志推进到 `viewers_restored`。viewer 起不来时不回滚，报「二进制已升级，viewer X 没有恢复」，日志停在 `committed`，可以用恢复命令单独重试。分开测「端口被占」这种失败。
 11. **放锁以后另外检查设备**：各实例的设备是不是真的就绪。这一步只报告结果。
 
-**恢复**：保留现有的命令 `iphone-control update recover`（`main.rs:473`），扩展它。先拿 `registry.lock` 和 `updater.lock`，拿不到 `updater.lock` 说明升级程序还活着，直接退出。然后按日志阶段处理：
+**恢复**：保留现有的命令 `phone-use update recover`（`main.rs:473`），扩展它。先拿 `registry.lock` 和 `updater.lock`，拿不到 `updater.lock` 说明升级程序还活着，直接退出。然后按日志阶段处理：
 - **有意向、没有日志，或者日志停在 `intent`**：还没停任何服务。删掉意向，结束事务，什么都不用恢复。现在 `recover` 没有日志就直接返回（`update/transaction.rs:685–688`），意向会一直留着、挡住所有新任务，这里要补上。
 - **`stopping` 或 `swapped`（还没提交）**：允许回滚。先停新版本的守护进程，再把旧文件换回来，然后按清单恢复原来的服务集合和启用状态，最后删掉意向（`update/transaction.rs:278–285,348–369,406–428`）。
 - **`committed`**：不回滚，只按日志把还没恢复的 viewer 起来。
@@ -515,8 +515,8 @@ macOS 部分靠 CI，加上用户在另一台 Mac 上按 `docs/dev/macos-verific
 
 | PR | 内容 | 单测（含屏障和故障注入） | 真机和故障验收 |
 |---|---|---|---|
-| 1 | 4.3 全部（统一 helper、写入和清除的顺序和目录 fsync、`LEGACY`、影子标记、孤影子、迁移、按设备 reset，不提供 `--all`；`ictl-unlock` 改用 helper；密码文件原子写和 `link` 发布）；4.2 的账号锁、同步原子写（vendor 补丁）、`commit.json` 凭据代次、Anisette 的短持锁区、Anisette 来源标记 | 假锁屏键盘加掉电模型：在每个文件和目录的提交点中断后，确认是多停用而不是少停用；孤影子；reset 和停用写入交错；`.migrated` 之后降级、旧版本又写标记，再升级回来变成 `LEGACY`；旧密码发布不覆盖；登录或续登和检查交错时按代次丢弃旧结果；`accounts.json` 和 `commit.json` 之间崩溃后代次照样变；等锁到截止时间 | 不故意输错真密码。真实安装上放一个旧标记，升级后两台都停用；`unlock-reset --device` 一台以后，另一台仍停用；`run.py` 默认步骤 |
-| 2 | 3.1 和 3.2 的登记解析和冲突检查、显式 socket 优先、`mcp --local`、数据根核对（`Request::Daemon` 报告 `data_dir`、`socket`）；4.1 的租约、代次和准入、选择门闩、切换协议（长操作直接退回、提交前重查登记）、断开语义、`ClaimedElsewhere`、`NeedsSelection`、旁读；4.6 的残留交接、接管记录（`owner_id`、`generation`）、清理意图、空实例接管、旧记录迁移和回填；4.2 的会话检查领导。不提供 `instance` 命令 | 默认实例的路径逐字不变；名字、冲突、空值覆盖；注入 `IPHONE_CONTROL_URL`、`IPHONE_CONTROL_INSTANCE` 以后 `mcp --local` 仍连自己的 socket；租约和大小写；同一台复选不重拿锁；遇到重签时立即退回，短操作超时后保持原样；`abort` 之后有 `await`；持久化失败回到旧设备；切换和 `TaskOpen` 互斥；已经进入的切换在提交点被 pending 挡回；新记录优先于旧记录；清理意图在记录变了以后被丢弃；领导的唯一性、接手、资格变化时放锁、按代次和轮次去重通知、维护期间不算执行 | 只在**隔离环境**里测：停掉真实服务，用单独的 `HOME` 和 `XDG_*` 手动起两个实例。测试项：两路并发跑 `run.py` 和 `scenarios.py`；大小写不同的 UDID 争同一台；拔插、并发切换；安装或网页检查进行中切换；HID 开着时 `kill -9`，等着的实例接手后清掉残留；空实例对已有 WDA 的设备接管或进入 `NeedsSigning`；原生控制的领导退出后由别的实例接手；A 的任务口令在 B 被拒；两边同时开任务；A 被接管不影响 B；#243：一台的旁读不拖慢另一台的第一个动作 |
+| 1 | 4.3 全部（统一 helper、写入和清除的顺序和目录 fsync、`LEGACY`、影子标记、孤影子、迁移、按设备 reset，不提供 `--all`；`phone-use-ios-unlock` 改用 helper；密码文件原子写和 `link` 发布）；4.2 的账号锁、同步原子写（vendor 补丁）、`commit.json` 凭据代次、Anisette 的短持锁区、Anisette 来源标记 | 假锁屏键盘加掉电模型：在每个文件和目录的提交点中断后，确认是多停用而不是少停用；孤影子；reset 和停用写入交错；`.migrated` 之后降级、旧版本又写标记，再升级回来变成 `LEGACY`；旧密码发布不覆盖；登录或续登和检查交错时按代次丢弃旧结果；`accounts.json` 和 `commit.json` 之间崩溃后代次照样变；等锁到截止时间 | 不故意输错真密码。真实安装上放一个旧标记，升级后两台都停用；`unlock-reset --device` 一台以后，另一台仍停用；`run.py` 默认步骤 |
+| 2 | 3.1 和 3.2 的登记解析和冲突检查、显式 socket 优先、`mcp --local`、数据根核对（`Request::Daemon` 报告 `data_dir`、`socket`）；4.1 的租约、代次和准入、选择门闩、切换协议（长操作直接退回、提交前重查登记）、断开语义、`ClaimedElsewhere`、`NeedsSelection`、旁读；4.6 的残留交接、接管记录（`owner_id`、`generation`）、清理意图、空实例接管、旧记录迁移和回填；4.2 的会话检查领导。不提供 `instance` 命令 | 默认实例的路径逐字不变；名字、冲突、空值覆盖；注入 `PHONE_USE_URL`、`PHONE_USE_INSTANCE` 以后 `mcp --local` 仍连自己的 socket；租约和大小写；同一台复选不重拿锁；遇到重签时立即退回，短操作超时后保持原样；`abort` 之后有 `await`；持久化失败回到旧设备；切换和 `TaskOpen` 互斥；已经进入的切换在提交点被 pending 挡回；新记录优先于旧记录；清理意图在记录变了以后被丢弃；领导的唯一性、接手、资格变化时放锁、按代次和轮次去重通知、维护期间不算执行 | 只在**隔离环境**里测：停掉真实服务，用单独的 `HOME` 和 `XDG_*` 手动起两个实例。测试项：两路并发跑 `run.py` 和 `scenarios.py`；大小写不同的 UDID 争同一台；拔插、并发切换；安装或网页检查进行中切换；HID 开着时 `kill -9`，等着的实例接手后清掉残留；空实例对已有 WDA 的设备接管或进入 `NeedsSigning`；原生控制的领导退出后由别的实例接手；A 的任务口令在 B 被拒；两边同时开任务；A 被接管不影响 B；#243：一台的旁读不拖慢另一台的第一个动作 |
 | 3 | 4.5 全部（`SetupStep` 在门闩下准入、`Resign` 复用 `CallCtx.expect_udid`、`WdaForward` 和任务互斥、`debug`、按 `owner_id` 清理、命名实例下的 `service` 和引导、`agent.rs` 改用 `mcp --local`）；4.7（0600 的证书包、热加载、cookie v2 绑定实例 ID、换证后用实际客户端测 `--ca`） | `SetupStep` 的 UDID 不对或有任务时拒绝；在真实 socket 上发带错误 `expect_udid` 的 `Resign` JSON，没有任何注册或签名调用；转发和 `TaskOpen` 的串行；只清本实例的记录；证书包和旧三文件并发写；热加载失败保留旧证书；删掉实例再复用端口以后旧 cookie 失效 | 在隔离环境里：bridge 开着时切换设备；任务进行中开不了 bridge；`setup` 在设备被持有时经持有者配对；两个控制台同时冷启动，用同一个 CA 访问；改了名字以后另一个控制台不重启也换了证书 |
 | 4 | 4.4 登记（pending、CAS 令牌、在线和离线的成功条件、回滚、`--resume`、确认停下后才 remove 和 purge）；5.1 的服务定义和 `ExecCondition`；`instance list/check`；`mcp-config`；`status --all`、`doctor`；5.3 的发布门禁（PR5 合并前 `update` 遇到命名实例就拒绝） | unit 和 plist 文本；并发 `add` 和 `remove`；CAS 失败；pending 中断后恢复；viewer 起不来时回滚；`instance check` 只读；门禁 | 真实 systemd 上验证 `ExecCondition` 和 0.3.2 二进制被跳过；`instance add ipad` 后两个实例开机自启；默认实例没在运行时 `add` 拒绝；`--force` 离线登记；`remove` 停不下时保留登记；8200 和 8203 用同一个令牌各自登录 |
 | 5 | 5.3 全部（`updater.lock`、日志阶段、意向和任务登记计数、冻结清单、锁序、只验进程、提交后再起 viewer、扩展的 `update recover`、APT 和 Homebrew 也拿独占锁并有 `package` 阶段、外部降级的说明）；去掉 PR4 的门禁 | 假 systemctl 和 launchctl：停着或禁用的保持原样；只有非发起实例有任务时拒绝；`TaskOpen` 卡在预检边界；在写意向后、停机前、换二进制后、验证中、提交后第一个 viewer 起来前、回滚中、包管理器中途各杀一次升级程序，恢复后一致，恢复可以重复执行；升级程序还活着时 `update recover` 不动手 | 两个实例运行时升级；一个实例原来停着，升级后仍停着；从 0.3.2 首次升级；在两个支持多实例的版本之间回滚；viewer 端口被占时只报告、不回滚 |
@@ -537,7 +537,7 @@ PR2 和 PR3 合并以后、PR4 合并之前，代码里没有 `instance` 命令�
 
 ## 9. 已确定的问题（用户，2026-11-28）
 
-1. **路径和服务名**：用 `instances/<n>/` 和 `iphone-control@<n>`（3.2、5.1）。launchd 标签是另外定的前缀。
+1. **路径和服务名**：用 `instances/<n>/` 和 `phone-use@<n>`（3.2、5.1）。launchd 标签是另外定的前缀。
 2. **控制台令牌**：所有实例共用一套，证书也共用（3.3、4.7）。
 3. **默认实例**：有命名实例时也必须固定一台设备，不再自动选（4.1）。
 4. **每日 Apple ID 会话检查**：由拿到 `account-check.lock` 的实例做，持锁的实例退出后别的实例接手（4.2）。
@@ -600,6 +600,6 @@ PR2 和 PR3 合并以后、PR4 合并之前，代码里没有 `instance` 命令�
 | 2、4 | 已运行的默认守护进程、CLI、unit 必须找到**同一份登记目录**，不只核对数据根：在固定的维护根里放登记锚点，或者 v1 在命名模式下拒绝不同的配置目录。无命名实例时继续兼容 `XDG_CONFIG_HOME`。验收：CLI 和守护进程用不同的 `XDG_CONFIG_HOME`，必须拒绝或仍用同一份登记；5.1 unit 里写死的 `%h/.config` 要和这条规则一致 | `envfile.rs:18–23` |
 | 2、3 | 锁序固定为选择门闩先于 `Inner` | 4.1 |
 | 2、3 | 退出预算到了，还在跑的阻塞闭包不能让设备租约的 FD 先释放：工作持有租约的引用，或者等进程真正退出、由内核放锁 | 4.1 |
-| 2、3 | WDA 接管和清理的比较要区分「记录的代次」和「设备上进程的实际创建身份」：`pid + bundle` 不足以证明还是原来那个 loopback 进程（PID 复用、设备重启后）。没有可信证明就不接管，走正常重建。迁移时只有和旧 `loopback_wdas` 精确匹配的记录才算带着旧版证明 | `core/persist.rs:142–146`、`ictl-device/src/lib.rs:862–871` |
-| 5 | `committed` 阶段的恢复要清掉残留的 `update-intent`，并解除 `maintenance.pending` 的全局阻断，然后才恢复 viewer。断言：在「落盘 `committed` 后、删意向前」和「删意向后、起 viewer 前」被杀，`update recover` 之后 MCP 能开新任务，viewer 保留可重试 | `crates/ictl-daemon/src/maintenance.rs:65–79,108–117` |
+| 2、3 | WDA 接管和清理的比较要区分「记录的代次」和「设备上进程的实际创建身份」：`pid + bundle` 不足以证明还是原来那个 loopback 进程（PID 复用、设备重启后）。没有可信证明就不接管，走正常重建。迁移时只有和旧 `loopback_wdas` 精确匹配的记录才算带着旧版证明 | `core/persist.rs:142–146`、`phone-use-ios-device/src/lib.rs:862–871` |
+| 5 | `committed` 阶段的恢复要清掉残留的 `update-intent`，并解除 `maintenance.pending` 的全局阻断，然后才恢复 viewer。断言：在「落盘 `committed` 后、删意向前」和「删意向后、起 viewer 前」被杀，`update recover` 之后 MCP 能开新任务，viewer 保留可重试 | `apps/daemon/src/maintenance.rs:65–79,108–117` |
 | 5 | `package` 阶段的恢复要先确认包管理器进程已经退出、不再持有包锁：杀掉升级程序不等于杀掉它起的子进程，不能一看到目标版本就启动服务；状态不明时保持「待恢复」 | `update/channel.rs:161` |

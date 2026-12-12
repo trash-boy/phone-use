@@ -21,7 +21,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: browser-control/package-lock.json
+          cache-dependency-path: console/package-lock.json
       - name: Install matching WASM bindings tool
         shell: bash
         run: |
@@ -31,26 +31,26 @@ jobs:
           (cd /tmp && awk -v file="${tool}.tar.gz" '{print $1 "  " file}' "${tool}.tar.gz.sha256sum" | sha256sum -c -)
           tar -xzf "/tmp/${tool}.tar.gz" -C /tmp
           sudo install -m 755 "/tmp/${tool}/wasm-bindgen" /usr/local/bin/wasm-bindgen
-      # Native ictl-web/ictl-gateway tests and fmt run once, in ci.yml's rust job.
-      - run: cargo clippy --locked -p ictl-web --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo build --locked -p ictl-gateway --bin iphone-control-gateway
+      # Native phone-use-console/phone-use-gateway tests and fmt run once, in ci.yml's rust job.
+      - run: cargo clippy --locked -p phone-use-console --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo build --locked -p phone-use-gateway --bin phone-use-gateway
       - run: npm ci
-        working-directory: browser-control
+        working-directory: console
       - run: npx playwright install --with-deps chromium
-        working-directory: browser-control
+        working-directory: console
       - name: Runtime, gateway and Chrome UI regression
         run: npm test
-        working-directory: browser-control
+        working-directory: console
         env:
-          RUST_GATEWAY_BIN: ${{ github.workspace }}/target/debug/iphone-control-gateway
+          RUST_GATEWAY_BIN: ${{ github.workspace }}/target/debug/phone-use-gateway
       - name: Optimized production build
         run: npm run build -- --base=/iphone/
-        working-directory: browser-control
+        working-directory: console
       - name: Build native viewer with embedded console
         run: |
           npm run build
-          PHONE_USE_CONSOLE_EMBED="$GITHUB_WORKSPACE/browser-control/dist" cargo build --locked -p phone-use --manifest-path ../Cargo.toml
-        working-directory: browser-control
+          PHONE_USE_CONSOLE_EMBED="$GITHUB_WORKSPACE/console/dist" cargo build --locked -p phone-use --manifest-path ../Cargo.toml
+        working-directory: console
       - name: Viewer login and console browser smoke
         run: node --test tests/viewer/*.test.mjs
         env:

@@ -1,12 +1,12 @@
 # M5 HDC 迁移验收（2026-12-09）
 
-分支 `feat/m5-hdc`，基于 M2b，未 commit。HDC 可表达的有限点击/慢滑、selector/wait、settle、滚动查找/收集、文本门控均接入 `ictl-execution-core`；缺失能力在机制边界拒绝。默认开关保持关闭，不宣布完整 v2 或真机验收通过。
+分支 `feat/m5-hdc`，基于 M2b，未 commit。HDC 可表达的有限点击/慢滑、selector/wait、settle、滚动查找/收集、文本门控均接入 `phone-use-execution`；缺失能力在机制边界拒绝。默认开关保持关闭，不宣布完整 v2 或真机验收通过。
 
 ## 开关与宿主
 
-native 启动前设 `PHONE_USE_HDC_EXECUTION_CORE=1`；浏览器连接前设 `localStorage.setItem("PHONE_USE_HDC_EXECUTION_CORE", "1")`；WASM 构造器可传 `executionCore: true`。注册为 `ictl_protocol::env::Kind::Experiment`。关闭时保留原 executor 的机制、参数和文案，包括旧 longClick/文本路径；新 metadata 不改变旧布局投影。原有 fixture 固定关闭，新 fixture 显式开启，不并发改进程环境。
+native 启动前设 `PHONE_USE_HDC_EXECUTION_CORE=1`；浏览器连接前设 `localStorage.setItem("PHONE_USE_HDC_EXECUTION_CORE", "1")`；WASM 构造器可传 `executionCore: true`。注册为 `phone_use_protocol::env::Kind::Experiment`。关闭时保留原 executor 的机制、参数和文案，包括旧 longClick/文本路径；新 metadata 不改变旧布局投影。原有 fixture 固定关闭，新 fixture 显式开启，不并发改进程环境。
 
-`crates/ictl-hdc/src/execution.rs` 的 DeviceBackend 映射 Layout、Host 单调时间/sleep、Abort 与 CancelHandle；不要求 Send/Sync、不 spawn 输入。开启时同 session mutex 串行化；daemon HarmonyExecutor/直接 HdcDevice 接入 Actor 已有的 `prepare_cancellation`，调用方退出后 signal 并 await 原输入 future，期间保留 admission pass。scope、发现、解锁和租约逻辑保持原样。
+`platforms/harmony/src/execution.rs` 的 DeviceBackend 映射 Layout、Host 单调时间/sleep、Abort 与 CancelHandle；不要求 Send/Sync、不 spawn 输入。开启时同 session mutex 串行化；daemon HarmonyExecutor/直接 HdcDevice 接入 Actor 已有的 `prepare_cancellation`，调用方退出后 signal 并 await 原输入 future，期间保留 admission pass。scope、发现、解锁和租约逻辑保持原样。
 
 默认业务预算 8s；直接 swipe 为 8s 加请求时长；共享滚动 traversal 为 60s 总预算；wait 使用请求预算。每个读取受 remaining 限制；有限输入回执最长 min(remaining,15s)。没有重置总预算、无限循环或后台输入重放。
 
@@ -18,7 +18,7 @@ native 启动前设 `PHONE_USE_HDC_EXECUTION_CORE=1`；浏览器连接前设 `lo
 |---|---|---|
 | CLI 手势参数 | [`uitest/input/ui_input.cpp`](https://github.com/openharmony/testfwk_arkxtest/blob/master/uitest/input/ui_input.cpp)，`PrintInputMessage`、`CheckSwipeVelocityPps`；`uitest uiInput swipe x1 y1 x2 y2 velocity`，合法速度 200–40000 px/s，越界会自行退默认值；`longClick x y [displayId]` 无时长参数。 | 发送前检查速度，绝不钳制或让 CLI 退默认值。long_press 默认 1 秒及 1.5±0.25 秒走固定 longClick，兼容 drag 使用同一接受范围；结果文字/结构化 outcome 标记固定系统 hold。只有范围外的自定义时长前置拒绝，错误给出省略 seconds 或使用 hold=1 等替代。没有将 JS options API 当作当前 shell 能力。 |
 | 慢滑名义时长 | [`uitest/core/ui_action.cpp`](https://github.com/openharmony/testfwk_arkxtest/blob/master/uitest/core/ui_action.cpp)，`DecomposeComputeSwipe` 使用整数距离/速度形成时间偏移，并包含正常 UP；`DecomposeLongClick` 使用 options 固定 hold。 | 共享 AtomicGesture::Stroke 以 native 整数端点计算速度，检查 MAX_GESTURE_SECONDS=10s，名义时长量化误差最多 5ms；不能表达则发送前拒绝。该容差不承诺 OS 调度或端到端耗时误差。 |
-| dump 焦点/值/密码 | [`uitest/server/element_node_iterator_impl.cpp`](https://github.com/openharmony/testfwk_arkxtest/blob/master/uitest/server/element_node_iterator_impl.cpp)，`WrapperNodeAttrToVec` 导出 TEXT、ORIGINALTEXT、FOCUSED、HOST_WINDOW_ID、BUNDLENAME 等，未见密码/secure 属性导出。现有命令在 `crates/ictl-hdc/src/executor.rs::LAYOUT_CMD`：`uitest dumpLayout -p $f`；本地解析在 `parse.rs::Layout::walk`。 | 焦点及文本可读不等于可安全核验。没有受支持的显式非密码标记、值完整性契约和可靠字段核验依据；不把掩码、originalText 或合成 password=false 当作非密码证明。保持 value=None，submit=true 在文字与 Enter 前拒绝；replace 同样拒绝。普通唯一焦点 append/submit=false 仍可输入一次，field_verified=false。 |
+| dump 焦点/值/密码 | [`uitest/server/element_node_iterator_impl.cpp`](https://github.com/openharmony/testfwk_arkxtest/blob/master/uitest/server/element_node_iterator_impl.cpp)，`WrapperNodeAttrToVec` 导出 TEXT、ORIGINALTEXT、FOCUSED、HOST_WINDOW_ID、BUNDLENAME 等，未见密码/secure 属性导出。现有命令在 `platforms/harmony/src/executor.rs::LAYOUT_CMD`：`uitest dumpLayout -p $f`；本地解析在 `parse.rs::Layout::walk`。 | 焦点及文本可读不等于可安全核验。没有受支持的显式非密码标记、值完整性契约和可靠字段核验依据；不把掩码、originalText 或合成 password=false 当作非密码证明。保持 value=None，submit=true 在文字与 Enter 前拒绝；replace 同样拒绝。普通唯一焦点 append/submit=false 仍可输入一次，field_verified=false。 |
 
 未在手机上执行调研命令，没有试验 `uiAction`/原生元素引用，没有安装测试应用或新增 RPC。原生 API 留作后续。
 
@@ -50,10 +50,10 @@ native 启动前设 `PHONE_USE_HDC_EXECUTION_CORE=1`；浏览器连接前设 `lo
 
 fake shell 覆盖：native 端点/速度换算、10s 上限、过低速度、long_press/hold 的零输入拒绝；后屏精确优先、回弹再定位、两次小探测判底、包含匹配有界回滚、同名行序列去重；取消等待原子回执且不补发、Unknown 封写、窗口 context 变化、重复歧义行拒绝；真实字段名风格的 focused/text/window dump、缺/true/false 合成 password 均不绕过 submit 门控。原有转屏两次拒绝、结构 wait、空树/覆盖 Unknown 和零慢树 settle 用例继续运行。
 
-- `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked --no-fail-fast -p ictl-hdc -p ictl-daemon -p ictl-execution-core`：HDC 两侧各 57 项、core 两侧各 34 项通过；daemon 两侧各 264 项通过、8 项受当前沙箱 socket 限制。无过滤/忽略，doc tests 全通过（0 项）。
+- `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked --no-fail-fast -p phone-use-harmony -p phone-use-daemon -p phone-use-execution`：HDC 两侧各 57 项、core 两侧各 34 项通过；daemon 两侧各 264 项通过、8 项受当前沙箱 socket 限制。无过滤/忽略，doc tests 全通过（0 项）。
 - 本轮沙箱外完整复验请求仍返回 `Rejected("approval request failed")`。用户提供 Claude 沙箱外的上一版 workspace、开关开启的 HDC/daemon/core、Node 321/321、viewer/Python 和 clippy 全通过证据；这解释旧版 8 个 socket 失败，不能冒充本轮新增代码的外部复验结果。
 - 8 项受限项：`platform::tests::{discovery_selection_and_dispatch_use_the_local_server, stalled_discovery_is_bounded_and_missing_server_is_quiet}`，`supervise::upkeep_tests::resign_error_follows_caller_language_without_polluting_daemon_log`，`tests::{a_resign_for_another_device_is_refused_before_signing, an_opened_task_holds_the_phone_until_its_lease_goes, no_task_opens_while_an_update_is_prepared, pin_current_keeps_its_device_over_the_socket}`，`watch::tests::unix_mock::usbmuxd_watcher_wakes_daemon_reconnects_after_drop_and_aborts_cleanly`。
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo check --locked --target wasm32-unknown-unknown -p ictl-web`；修改 crate 的 `cargo fmt --check`；`git diff --check` 均通过，vendor 无修改。
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`；`cargo check --locked --target wasm32-unknown-unknown -p phone-use-console`；修改 crate 的 `cargo fmt --check`；`git diff --check` 均通过，vendor 无修改。
 
 ## §12 B 面登记及剩余项
 
@@ -72,13 +72,13 @@ fake shell 覆盖：native 端点/速度换算、10s 上限、过低速度、lon
 
 本轮用户提供上一轮沙箱外复验全过证据。继续修复开启开关后普通长按整体不可用的回退，未 commit。
 
-- `ictl-protocol/src/tools.rs::DEFAULT_LONG_PRESS_SECONDS=1.0` 统一保留工具解析器和 `ictl-mcp/src/schema.rs` 的既有默认。当前 MCP `contract::convert_tool_call` 按 schema 补默认值，旧 protocol rollback parser 也补默认；最终 `Request::LongPress.seconds` 是必需 f64，丢失“省略/显式 1 秒”的区别。MCP 测试明确验证二者产生相同 Request；没有改 DTO 或各平台默认值。
+- `phone-use-protocol/src/tools.rs::DEFAULT_LONG_PRESS_SECONDS=1.0` 统一保留工具解析器和 `phone-use-mcp/src/schema.rs` 的既有默认。当前 MCP `contract::convert_tool_call` 按 schema 补默认值，旧 protocol rollback parser 也补默认；最终 `Request::LongPress.seconds` 是必需 f64，丢失“省略/显式 1 秒”的区别。MCP 测试明确验证二者产生相同 Request；没有改 DTO 或各平台默认值。
 - HDC 接受 1 秒作为默认兼容别名，或名义系统 hold 1.5 秒的 ±250ms（含边界）。接受范围是降级策略，不是设备时长精度保证。通过共享 atomic gesture 执行有限 `longClick`，沿用实际发送前检查、回执等待、cleanup/Unknown 隔离；不以普通 tap 冒充长按。
 - 检查旧 `executor.rs::op_swipe/swipe_native`：hold>0 只映射到 `uitest uiInput drag`，并未表达具体 hold。新路径恢复 hold=1 或 1.25–1.75 的固定 drag，移动速度/时长仍执行已有表示性检查；范围外时长拒绝并提示改用 hold=1/1.25–1.75，或省略 hold 做普通 swipe。不是所有历史任意 hold 都可精确恢复。按实际名义固定 hold 加移动再次校验 10 秒上限，防止默认兼容别名使总时间越界。
 - 成功长按/拖动返回本地化说明“使用系统固定长按时长”，结构化 `Outcome.system_fixed_hold=true`；不回报精确 hold 秒数。字段默认 false 且跳过序列化，旧路径及其他平台结果不增加该字段。MCP 的直接结果与 then 回读完成后的 structured_content 均保留同名标记，新增测试覆盖。能力声明区分 long_press/drag 动作可用与精确 variable hold 不可用。
 - fake shell 测试先观察旧实现默认长按 UnsupportedParameter 失败，再修复；覆盖默认解析、显式默认、容差上下界、中英文结果、longClick/drag 原始命令、明显不同的时长零 I/O 拒绝、实际总时长上限、开关两侧兼容、取消后等待已确认原子回执且不补发。
-- 本轮 `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked -p ictl-hdc --features native -- --test-threads=1` 各 59 项通过，无过滤/忽略；MCP 默认值和 fixed hold 结果投影测试通过。首次并发构建/测试时 3 项包含截图初始化的 HDC 用例触发原 8 秒预算（包括既有 host_cancel 用例）；未改生产预算，串行完整复验覆盖全部用例。
-- workspace clippy `-D warnings`、WASM ictl-web check、修改 crate 的 fmt/check 与 diff/check 通过，vendor 无改动。额外 MCP 全量 30 通过、1 项 socket 测试 `input_delivery_is_independent_of_field_and_screen_readback` 被沙箱阻断，沙箱外请求返回 approval request failed，不算全量通过。
+- 本轮 `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked -p phone-use-harmony --features native -- --test-threads=1` 各 59 项通过，无过滤/忽略；MCP 默认值和 fixed hold 结果投影测试通过。首次并发构建/测试时 3 项包含截图初始化的 HDC 用例触发原 8 秒预算（包括既有 host_cancel 用例）；未改生产预算，串行完整复验覆盖全部用例。
+- workspace clippy `-D warnings`、WASM phone-use-console check、修改 crate 的 fmt/check 与 diff/check 通过，vendor 无改动。额外 MCP 全量 30 通过、1 项 socket 测试 `input_delivery_is_independent_of_field_and_screen_readback` 被沙箱阻断，沙箱外请求返回 approval request failed，不算全量通过。
 
 ## Review：坐标手势 I/O、本地化与结构整理
 
@@ -89,4 +89,4 @@ fake shell 覆盖：native 端点/速度换算、10s 上限、过低速度、lon
 - 先新增同源 fake shell 对照测试，实际观察旧实现因读取不可用布局返回 UnsupportedCapability；修复后在开关两侧逐项断言 longClick/swipe/drag 的 dumpLayout=0、aa dump=0，且原始输入命令序列相同。fixture 故意返回不可读布局，验证布局故障不阻塞这些坐标手势。
 - `execution.rs` 所有面向用户/AI 的结果、参数拒绝理由、能力 reason 均通过 tr!/trf! 提供中英文；机器 capability ID、UI 命令和内部身份指纹不翻译。新增语言测试覆盖 tap、tap_sequence、慢滑、无匹配元素和无证据 settle；既有固定长按双语测试继续运行。
 - 将长按/滑动拆为 `long_press`/`swipe`，坐标准备归 `coordinate_view`，分发归 `dispatch`；外层 execute 仅构造预算并汇总投递事实。拆出固定 hold 的消息表达式，rustfmt 能完整处理大 match 与参数列表。
-- `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked -p ictl-hdc --features native -- --test-threads=1`：各 61 项完整通过，零过滤/忽略；doc tests 通过（0 项）。workspace clippy `-D warnings`、WASM ictl-web check、修改 crate fmt/check、git diff/check 通过；vendor 未改。
+- `PHONE_USE_HDC_EXECUTION_CORE=0/1 cargo test --locked -p phone-use-harmony --features native -- --test-threads=1`：各 61 项完整通过，零过滤/忽略；doc tests 通过（0 项）。workspace clippy `-D warnings`、WASM phone-use-console check、修改 crate fmt/check、git diff/check 通过；vendor 未改。

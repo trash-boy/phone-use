@@ -2,7 +2,7 @@
 # Package the official unsigned device runner for both Docker images.
 set -eu
 
-# Keep these pins in sync with crates/ictl-daemon/src/wda_pkg.rs.
+# Keep these pins in sync with apps/daemon/src/wda_pkg.rs.
 WDA_VERSION=v16.15.3
 WDA_SHA256=2176793538d902f6b1e61291e9997f68d306541f222ea715d256a7c6ce9d4fc5
 

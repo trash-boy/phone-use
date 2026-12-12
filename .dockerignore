@@ -13,13 +13,16 @@ website
 # Docker builds use the toolchain of their pinned rust image (same version).
 rust-toolchain.toml
 
-browser-control/pkg/
-browser-control/pkg-node/
+console/pkg/
+console/pkg-node/
 
 # Native image now builds the console from source; never copy host build/runtime output.
-browser-control/node_modules/
-browser-control/dist/
-browser-control/.runtime/
-browser-control/.venv/
-browser-control/.env
-browser-control/.env.*
+console/node_modules/
+console/dist/
+console/.runtime/
+console/.venv/
+console/.env
+console/.env.*
+
+# Old checkouts may still have untracked local credentials and build caches here.
+browser-control/

@@ -135,6 +135,24 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue((self.config / "env.example").exists())
         self.assertIn("update policy manual", self.log.read_text())
 
+    def test_launchd_install_and_upgrade_resolve_the_same_label_as_the_cli(self):
+        cli = (ROOT / "apps/cli/src/service.rs").read_text()
+        self.assertIn(f'const LABEL: &str = "{installer.LABEL}";', cli)
+        with patch.object(installer.sys, "platform", "darwin"), patch.object(Path, "home", return_value=self.root):
+            kind, current = installer.service_files(self.config)
+            self.assertEqual(kind, "launchd")
+            self.assertEqual(current.stem, "io.github.trash-boy.phone-use")
+            current.parent.mkdir(parents=True, exist_ok=True)
+            legacy = current.with_name(installer.LEGACY_LABEL + ".plist")
+            legacy.write_text(installer.service_text(self.binary, kind, self.config, installer.LEGACY_LABEL))
+            self.assertEqual(installer.service_files(self.config)[1], legacy)
+            self.assertTrue(installer.owns_service(legacy, self.binary, kind))
+            current.write_bytes(legacy.read_bytes())
+            self.assertFalse(installer.owns_service(current, self.binary, kind))
+            current.write_text(installer.service_text(self.binary, kind, self.config))
+            self.assertEqual(installer.service_files(self.config)[1], current)
+            self.assertTrue(installer.owns_service(current, self.binary, kind))
+
     def test_service_arguments_are_literal(self):
         binary = self.root / 'custom $(name) " & % path' / "phone-use"
         launch = plistlib.loads(installer.service_text(binary, "launchd", self.config).encode())

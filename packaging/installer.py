@@ -25,7 +25,8 @@ import urllib.request
 HDC_UDEV_RULE = ""
 PUBLISHER = ""
 PUBLIC_KEYS = ""
-LABEL = "io.github.derrors.phone-use"
+LABEL = "io.github.trash-boy.phone-use"
+LEGACY_LABEL = "io.github.derrors.phone-use"
 MIB = 1024 * 1024
 VERSION = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 
@@ -162,11 +163,21 @@ def release_target(system, machine, arm64_capable):
 
 def service_files(config):
     if sys.platform == "darwin":
-        return "launchd", Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+        agents = Path.home() / "Library/LaunchAgents"
+        current = agents / (LABEL + ".plist")
+        previous = agents / (LEGACY_LABEL + ".plist")
+        # Mirror the CLI. Do not create a second agent when upgrading an older installation.
+        if not current.exists() and previous.exists():
+            return "launchd", previous
+        return "launchd", current
     return "systemd", config.parent / "systemd/user/phone-use.service"
 
 
-def service_text(binary, kind, config):
+def launchd_label(path):
+    return LEGACY_LABEL if path.name == LEGACY_LABEL + ".plist" else LABEL
+
+
+def service_text(binary, kind, config, label=LABEL):
     env = {"XDG_CONFIG_HOME": str(config.parent)}
     for name in ("XDG_DATA_HOME", "XDG_RUNTIME_DIR"):
         value = os.environ.get(name)
@@ -177,7 +188,7 @@ def service_text(binary, kind, config):
     if kind == "launchd":
         log = str(Path.home() / "Library/Logs/phone-use/daemon.log")
         return plistlib.dumps(dict(
-            Label=LABEL, ProgramArguments=[str(binary), "daemon"], EnvironmentVariables=env,
+            Label=label, ProgramArguments=[str(binary), "daemon"], EnvironmentVariables=env,
             RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), ThrottleInterval=10, ExitTimeOut=30,
             StandardOutPath=log, StandardErrorPath=log,
         )).decode()
@@ -192,7 +203,7 @@ def service_text(binary, kind, config):
     environment = "\n".join("Environment=" + quote(name + "=" + val) for name, val in env.items())
     return f"""# Installed by install.sh
 [Unit]
-Description=phone-use daemon (iPhone over USB, MCP)
+Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB, MCP)
 After=network-online.target
 [Service]
 ExecStart="{binary}" daemon
@@ -218,7 +229,7 @@ def owns_service(path, binary, kind):
         script = f'set -a; f="$HOME/.config/phone-use/env"; [ -f "$f" ] && . "$f"; set +a; exec "{binary}" daemon'
         # 'service install' can recreate a removed definition using the older shell form.
         shell_safe = not any(c in str(binary) for c in '\\"$`\n\r')
-        return (data.get("Label") == LABEL and "Program" not in data and
+        return (data.get("Label") == launchd_label(path) and "Program" not in data and
                 (args == [str(binary), "daemon"] or (shell_safe and args == ["/bin/sh", "-c", script])))
     lines = path.read_text().splitlines()
     commands = [line.strip() for line in lines if line.strip().startswith("ExecStart=")]
@@ -230,7 +241,7 @@ def owns_service(path, binary, kind):
 
 
 def launchd_loaded(path):
-    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{LABEL}"],
+    result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{launchd_label(path)}"],
                             env={**os.environ, "LC_ALL": "C"}, text=True, capture_output=True)
     if result.returncode:
         if "Could not find service" in result.stderr:
@@ -267,7 +278,7 @@ def service_removed(kind, path):
 def start_service(binary, config):
     kind, path = service_files(config)
     # Only finish a prior interrupted bootstrap when its complete generated file matches.
-    expected = service_text(binary, kind, config)
+    expected = service_text(binary, kind, config, launchd_label(path))
     ours = path.is_file() and not path.is_symlink() and path.stat().st_uid == os.getuid() and path.read_text() == expected
     if kind == "launchd":
         loaded = launchd_loaded(path)
@@ -406,7 +417,7 @@ def uninstall(binary, config, receipt, data):
     with disabled_update_job(binary, config):
         if owned:
             if kind == "launchd":
-                domain = f"gui/{os.getuid()}/{LABEL}"
+                domain = f"gui/{os.getuid()}/{launchd_label(path)}"
                 if loaded:
                     subprocess.run(["launchctl", "bootout", domain], check=True)
             else:

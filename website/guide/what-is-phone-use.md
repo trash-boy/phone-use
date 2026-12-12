@@ -7,9 +7,9 @@ Phone Use 让 AI agent 操作真实的 iPhone、安卓和鸿蒙手机，三个�
 | **浏览器路线** | 手机旁的 Chrome 或 Edge 标签页，连接网关 | iPhone / iPad、安卓、HarmonyOS NEXT | 远程 AI、交互式使用 |
 | **本机路线**（`phone-use`） | 手机所接的 Linux 或 Mac 上的常驻守护进程 | iPhone / iPad、安卓、HarmonyOS NEXT | 单机、无人值守，本机 AI 客户端经 stdio 接入 |
 
-本页以下内容介绍本机路线。浏览器路线见 [browser-control/README.md](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md)。
+本页以下内容介绍本机路线。浏览器路线见 [console/README.md](https://github.com/trash-boy/phone-use/blob/main/console/README.md)。
 
-Phone Use 由 [Phone Use 仓库](https://github.com/trash-boy/phone-use)独立维护，源自 [Derrors/iphone-control](https://github.com/Derrors/iphone-control)（MIT）。
+安装、升级和问题反馈都在 [Phone Use 仓库](https://github.com/trash-boy/phone-use)维护。
 
 ## 本机路线：phone-use
 

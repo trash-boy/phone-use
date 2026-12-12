@@ -1,0 +1,57 @@
+[package]
+name = "phone-use-console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+phone-use-android.workspace = true
+phone-use-protocol.workspace = true
+phone-use-l10n.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+# usbmux streams implement tokio's AsyncRead/AsyncWrite (idevice's ReadWrite); io-util/sync only, so wasm32 builds.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "sync"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+phone-use-mcp = { workspace = true, default-features = false }
+phone-use-harmony.workspace = true
+phone-use-ios.workspace = true
+phone-use-ios-device.workspace = true
+phone-use-runtime.workspace = true
+anyhow.workspace = true
+leptos = { version = "=0.8.23", features = ["csr"] }
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+serde-wasm-bindgen = "=0.6.5"
+futures-channel = "=0.3.34"
+futures-util = "=0.3.34"
+web-sys = { version = "=0.3.107", features = ["Window", "Document", "Element", "HtmlElement", "Event", "EventTarget", "AbortController", "AbortSignal", "Performance", "console", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlImageElement", "DomRect", "PointerEvent", "SubmitEvent", "Location", "File", "FileList", "Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "KeyboardEvent", "CompositionEvent", "Storage"] }
+wasmtimer = { version = "=0.4.5", default-features = false, features = ["tokio"] }
+# The browser iOS stack (src/ios): idevice brings no transport on wasm32 (no usbmuxd/tcp features);
+# src/ios/usb.rs + usbmux.rs provide one over WebUSB. Native builds keep the workspace feature set.
+idevice = { version = "=0.1.68", default-features = false, features = [
+    "wasm",
+    "pair",
+    "core_device_proxy",
+    "tunnel_tcp_stack",
+    "rsd",
+    "xpc",
+    "core_device",
+    "display_stream",
+    "mobile_image_mounter",
+    "installation_proxy",
+    "springboardservices",
+    "amfi",
+] }
+plist.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

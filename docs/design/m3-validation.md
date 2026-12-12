@@ -4,14 +4,14 @@
 
 ## 开关与回切
 
-- native 宿主启动前设 `PHONE_USE_IOS_EXECUTION_CORE=1`。只影响 `ictl-ios` 浏览器执行器，不改 daemon 的 iOS 策略。
+- native 宿主启动前设 `PHONE_USE_IOS_EXECUTION_CORE=1`。只影响 `phone-use-ios` 浏览器执行器，不改 daemon 的 iOS 策略。
 - 浏览器连接前执行 `localStorage.setItem("PHONE_USE_IOS_EXECUTION_CORE", "1")`；重连时固定读取。存储不可访问、键缺失或值不是 `1` 都使用旧路径。
 - 静止请求队列后回切：native 移除变量并重启；浏览器 `localStorage.removeItem("PHONE_USE_IOS_EXECUTION_CORE")` 后重连。已有执行器不动态跟随 localStorage。
 - 释放未知的执行器保持禁写，即使关闭开关也不解除。必须先恢复连接并人工核对；本切片没有跨执行宿主重建的持久 contact/fence 账本，不声称自动恢复控制权。
 
 ## 机制和共享策略
 
-`ictl-execution-core` 增加 capability-gated settle、泛型 ScrollPage/ScrollBackend 遍历和显式 search contact 收尾。iOS 两种机制通过同一个 DeviceBackend 适配层提供 snapshot/独立 screenshot，分别实现 AX/HID 或 WDA I/O；仍不要求 Send/Sync，也不 spawn 设备 future。
+`phone-use-execution` 增加 capability-gated settle、泛型 ScrollPage/ScrollBackend 遍历和显式 search contact 收尾。iOS 两种机制通过同一个 DeviceBackend 适配层提供 snapshot/独立 screenshot，分别实现 AX/HID 或 WDA I/O；仍不要求 Send/Sync，也不 spawn 设备 future。
 
 wait 复用 core 的 selector/wait，400ms 退避、一个总 timeout 和主动唤醒的取消。AX 的一次读取受剩余预算约束，不重连隧道、不重启 axauditd、不进行第二次 AX fallback。失败/取消只同步丢弃 AX 连接及其 reader，不写额外 AX RPC；不关闭独立 HID/截图连接。已知屏幕几何时，AX readiness 失败不阻挡单独的截图或坐标 HID 请求。初始几何未知仍不能安全宣称坐标能力可用。
 
@@ -53,10 +53,10 @@ scripted WDA 对照两边运行 6 场景：出现、消失、初屏命中、零�
 
 ## 自动验证
 
-- `cargo test -p ictl-execution-core -p ictl-ios -p ictl-ui -p ictl-wda -p ictl-web -p ictl-adb --lib`：修正前 260 项通过（core 21、iOS 49、UI 54、WDA 81、web 18、ADB 37）；本次复验见下文。
+- `cargo test -p phone-use-execution -p phone-use-ios -p phone-use-ui -p phone-use-ios-wda -p phone-use-console -p phone-use-android --lib`：修正前 260 项通过（core 21、iOS 49、UI 54、WDA 81、web 18、ADB 37）；本次复验见下文。
 - `node --test tests/ios-health.test.mjs tests/device-identity.test.mjs tests/polling.test.mjs`：10 项通过。
-- `cargo clippy --workspace --all-targets -- -D warnings`、本次 crate 的 `cargo fmt --check`、`cargo check --locked --target wasm32-unknown-unknown -p ictl-web` 通过；vendor 不修改。
-- `ictl-device --lib`：50 项通过，3 项 `watch::tests::unix_mock::*` 因沙箱禁止 Unix socket bind 失败；沙箱外重跑提权请求被工具拒绝（`approval request failed`），未计为通过。
+- `cargo clippy --workspace --all-targets -- -D warnings`、本次 crate 的 `cargo fmt --check`、`cargo check --locked --target wasm32-unknown-unknown -p phone-use-console` 通过；vendor 不修改。
+- `phone-use-ios-device --lib`：50 项通过，3 项 `watch::tests::unix_mock::*` 因沙箱禁止 Unix socket bind 失败；沙箱外重跑提权请求被工具拒绝（`approval request failed`），未计为通过。
 - 维护者在本轮修正前已复验：clippy、WASM 构建通过，Node 263/263、viewer 48/48、Python OK。本轮不运行 `npm run wasm:build`，仍由维护者在沙箱外构建；不把上一次构建产物当作本轮端到端复验。
 
 ## §12 / §13.2 登记及未完成项
@@ -75,14 +75,14 @@ text/粘贴/readiness 全面能力协商、daemon 去重（M4）、全入口 lea
 
 ## 本轮 review 修正复验
 
-- 环境变量已在 ictl_protocol::env 注册为 Kind::Experiment，Rust 两处读取统一引用常量；architecture 文档同步登记。
+- 环境变量已在 phone_use_protocol::env 注册为 Kind::Experiment，Rust 两处读取统一引用常量；architecture 文档同步登记。
 - 复现了开关开启下原有的 swipe Debug 文本和 observe source 增加失败；两者均修复，没有删除或放宽原测试断言。
 - 新增 FakeBackend 截图稳定/变化/挂起、零读树计数测试；WDA 覆盖正常两图稳定、最后截图复用、截图失败的 stopped-list 回退、source 复用、双证据超时、本地化、截图短超时不污染健康、默认/显式预算；MCP 覆盖证据保留及 Unverified 不阻挡截图。
 - 时间预算测试使用 RuntimeClock 对应的虚拟时钟，而非只断言真实 CPU 耗时。
-- `cargo test --locked -p ictl-execution-core -p ictl-ios -p ictl-ui -p ictl-wda -p ictl-web -p ictl-adb --lib`：默认路径 266 项通过（core 23、iOS 53、UI 54、WDA 81、web 18、ADB 37）。
-- `PHONE_USE_IOS_EXECUTION_CORE=1 cargo test --locked -p ictl-ios`：53/53，通过且无过滤；doc tests 0。原来的两个失败测试保持原断言通过。
+- `cargo test --locked -p phone-use-execution -p phone-use-ios -p phone-use-ui -p phone-use-ios-wda -p phone-use-console -p phone-use-android --lib`：默认路径 266 项通过（core 23、iOS 53、UI 54、WDA 81、web 18、ADB 37）。
+- `PHONE_USE_IOS_EXECUTION_CORE=1 cargo test --locked -p phone-use-ios`：53/53，通过且无过滤；doc tests 0。原来的两个失败测试保持原断言通过。
 - protocol 单测 32 项通过（含全部 4 项 env 契约及 Settle wire 兼容），MCP 单测 29 项通过。仅分别跳过已知需要沙箱外 Unix socket 的 `clients_wait_for_a_restarting_daemon_only`、`input_delivery_is_independent_of_field_and_screen_readback`；没有标为通过或修改 ignore。
-- `cargo clippy --workspace --all-targets -- -D warnings`、修改 crate 的 `cargo fmt --check`、`cargo check --locked --target wasm32-unknown-unknown -p ictl-web` 通过；`git diff --check` 通过，vendor diff 为空；未 commit。
+- `cargo clippy --workspace --all-targets -- -D warnings`、修改 crate 的 `cargo fmt --check`、`cargo check --locked --target wasm32-unknown-unknown -p phone-use-console` 通过；`git diff --check` 通过，vendor diff 为空；未 commit。
 - 浏览器 iOS health / identity / polling Node 测试仍为 10/10。当前改动未重新生成 WASM/Node/viewer 构建产物，维护者先前的 263/263、48/48、Python OK 仅作为本轮修正前复验记录。
 
 # M3 第二个 PR：浏览器 iOS type_text（2026-12-09）
@@ -91,7 +91,7 @@ text/粘贴/readiness 全面能力协商、daemon 去重（M4）、全入口 lea
 
 ## 策略、提交与兼容差异
 
-- `ictl-execution-core::text::type_and_verify` 拥有焦点绑定、单次输入、显式清理、同字段回读与提交门控；`TextBackend` 和已有 `ScrollBackend`/`ContactBackend` 一样提供独立机制接缝，无 Send/Sync 要求、不 spawn 输入 future。iOS 继续在实际发送处使用 InputContext 检查取消；本 PR 不将它冒充完整 lease/fence 权限源。
+- `phone-use-execution::text::type_and_verify` 拥有焦点绑定、单次输入、显式清理、同字段回读与提交门控；`TextBackend` 和已有 `ScrollBackend`/`ContactBackend` 一样提供独立机制接缝，无 Send/Sync 要求、不 spawn 输入 future。iOS 继续在实际发送处使用 InputContext 检查取消；本 PR 不将它冒充完整 lease/fence 权限源。
 - 核验分类为 `Verified / Mismatch / Unavailable(reason)`。成功结果写既有 `outcome.field_verified`、`outcome.delivery`；失败写既有 `error.code/reason/delivery/stage` 和 `failure`，不拼 Rust Debug、输入值或 SDK 原错误。值只在 SensitiveValue 内存中比较；字段绑定本身也不实现 Debug。
 - 按 §5.4 / §16 默认，密码、掩码、缺值或不完整字段的 `submit=true` 在 preflight 返回 `SUBMIT_NOT_VERIFIED / NotSent`，不先输入。`submit=false` 可向已确认焦点的不可读字段输入，但 `field_verified=false`。无唯一手机字段焦点则拒绝输入。没有 `AllowUnverifiedSubmit` 或工具参数豁免。
 - 输入后不一致为 `FIELD_MISMATCH`；字段、前台或代次改变为 `CONTEXT_CHANGED`；回读失败、预算耗尽、取消和 Unknown 均不提交。输入已确认发送保留 Sent；未确认发送保留 Unknown，绝不重发文字。空文本不发文字，只有可读焦点通过核验才允许单独提交。
@@ -132,9 +132,9 @@ scripted WDA 覆盖新旧开关对照、两次 value/四次 focus/零 source、�
 
 ## 第二个 PR 最终自动验证
 
-- `PHONE_USE_IOS_EXECUTION_CORE=0 cargo test --locked -p ictl-execution-core -p ictl-ios -p ictl-web -p ictl-wda -p ictl-ax`：215 项通过（core 30、iOS 59、web 18、WDA 81、AX 27）；全部 doc tests 通过（0 项），无过滤/忽略。
-- `PHONE_USE_IOS_EXECUTION_CORE=1 cargo test --locked -p ictl-ios -p ictl-web`：iOS 59/59、web 18/18，doc tests 通过（0 项），无过滤/忽略。新测试显式切换路径，不依赖并行修改进程环境变量。
+- `PHONE_USE_IOS_EXECUTION_CORE=0 cargo test --locked -p phone-use-execution -p phone-use-ios -p phone-use-console -p phone-use-ios-wda -p phone-use-ios-ax`：215 项通过（core 30、iOS 59、web 18、WDA 81、AX 27）；全部 doc tests 通过（0 项），无过滤/忽略。
+- `PHONE_USE_IOS_EXECUTION_CORE=1 cargo test --locked -p phone-use-ios -p phone-use-console`：iOS 59/59、web 18/18，doc tests 通过（0 项），无过滤/忽略。新测试显式切换路径，不依赖并行修改进程环境变量。
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过。
-- `cargo fmt -p ictl-ax -p ictl-device -p ictl-execution-core -p ictl-ios -p ictl-wda` 及同范围 `-- --check`：通过，只格式化修改 crate，不动 vendor。
-- `cargo check --locked --target wasm32-unknown-unknown -p ictl-web`、`git diff --check`：通过；vendor diff 为空，未 commit。
+- `cargo fmt -p phone-use-ios-ax -p phone-use-ios-device -p phone-use-execution -p phone-use-ios -p phone-use-ios-wda` 及同范围 `-- --check`：通过，只格式化修改 crate，不动 vendor。
+- `cargo check --locked --target wasm32-unknown-unknown -p phone-use-console`、`git diff --check`：通过；vendor diff 为空，未 commit。
 - 本 PR 没有真机或浏览器端到端测试；上述结果不能代替 §13.2 的延迟、取消静止与可读性门槛。第一切片记录的旧 Node/viewer/Python 结果没有当作本 PR 的复验。

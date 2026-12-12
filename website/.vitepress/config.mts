@@ -74,7 +74,7 @@ export default defineConfig({
         darkModeSwitchLabel: '外观',
         footer: {
           message: '基于 MIT 协议开源 · 与 Apple Inc. 无关',
-          copyright: 'Copyright © 2026-present Phone Use contributors · based on Derrors/iphone-control (MIT)',
+          copyright: `Copyright © 2026-present Phone Use contributors · <a href="${repo}/blob/main/THIRD_PARTY.md">许可声明</a>`,
         },
       },
     },
@@ -134,7 +134,7 @@ export default defineConfig({
         editLink: { pattern: `${repo}/edit/main/website/:path`, text: 'Edit this page on GitHub' },
         footer: {
           message: 'Released under the MIT License · Not affiliated with Apple Inc.',
-          copyright: 'Copyright © 2026-present Phone Use contributors · based on Derrors/iphone-control (MIT)',
+          copyright: `Copyright © 2026-present Phone Use contributors · <a href="${repo}/blob/main/THIRD_PARTY.md">Notices</a>`,
         },
       },
     },

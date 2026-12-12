@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-BRIDGE_PATH = Path(__file__).resolve().parents[2] / "browser-control" / "cc" / "bridge.py"
+BRIDGE_PATH = Path(__file__).resolve().parents[2] / "console" / "cc" / "bridge.py"
 spec = importlib.util.spec_from_file_location("cc_bridge", BRIDGE_PATH)
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)

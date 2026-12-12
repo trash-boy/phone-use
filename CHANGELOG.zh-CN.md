@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### 升级注意事项
+
+- 独立网关更名为 `phone-use-gateway`，请更新自定义启动命令和 WDA 路径。本机 Docker 镜像及容器默认名改为 `phone-use:local` 和 `phone-use`。已有部署参见[迁移说明](https://github.com/trash-boy/phone-use/blob/v0.7.0/deploy/README.md#upgrading-the-gateway-from-060)。
+- 从源码安装时，在仓库根目录执行 `cargo install --path apps/cli --locked`。网页构建和网关 Dockerfile 已移到 `console/`。升级时保留原有 Compose 项目名、配置和持久化卷。
+- 请同步升级网关和 Node，启用设备侧独占租约和取消回执。每个网关需独占一个可写运行目录。已安装的 macOS 服务保留原注册名称。
+
+### 改进
+
+- 管理员可在重启后查看任务回执。中断的任务会停止，不自动重放输入，结果不确定的步骤会标出供核对。
+- 群控按配置的会话上限接收设备，分批启动任务，按选择顺序逐台返回结果。长会话淘汰缓存结果后仍会拦截重复命令。
+
+### 修复
+
+- 取消正在启动的任务不再导致设备一直被占用。输入操作排队后请求的截图不再复用操作前的画面。
+- 发送前拦截过期操作。未发出的操作不再要求人工核对，Node 取消操作后及时回报结果，不必等到设备超时。
+
 ## [0.6.0] - 2026-12-12
 
 - 补齐控制台英文界面并支持即时切换；保留浏览器直连 USB 时仅向管理员开放的 Apple ID 设置；后台服务在受限 PATH 下也能找到本机的两种 AI CLI。
@@ -642,7 +660,8 @@ chmod 600 ~/.config/phone-use/env
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3

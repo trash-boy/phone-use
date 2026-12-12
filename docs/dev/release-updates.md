@@ -57,7 +57,7 @@ The Apple Silicon rehearsal used two builds of this workspace, temporary release
 
 ## Console assets in native releases
 
-Build `browser-control` with `npm ci && npm run build` (including the Rust WASM target and matching
+Build `console` with `npm ci && npm run build` (including the Rust WASM target and matching
 wasm-bindgen), then set `PHONE_USE_CONSOLE_EMBED` to the absolute dist directory while compiling
 `phone-use`. The binary carries every dist file; archives, Debian packages and the native Docker image
 need no separate runtime directory. CI/release jobs use `.github/actions/build-console` and the native

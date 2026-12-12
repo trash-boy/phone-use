@@ -9,7 +9,7 @@ import { join } from 'node:path';
 
 // The browser job supplies an embedded build. Offline framing tests need neither npm nor a listener.
 test('viewer form/token login, console assets and unchanged host routes in Chromium', { skip: !process.env.RUST_VIEWER_BIN, timeout: 60000 }, async t => {
-  const { chromium } = await import('../../browser-control/node_modules/playwright/index.mjs');
+  const { chromium } = await import('../../console/node_modules/playwright/index.mjs');
   const dir = await mkdtemp(join(tmpdir(), 'f4-viewer-'));
   const data = join(dir, 'data');
   await mkdir(data);

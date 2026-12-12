@@ -6,7 +6,7 @@
 
 ## 开关、范围与兼容
 
-native 启动前设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器连接前设 `localStorage.setItem("PHONE_USE_ANDROID_EXECUTION_CORE", "1")`，直接 WASM 构造器可设 `executionCore: true`。同一个 ictl-adb 执行器／core 策略同时供 native 和 WASM 使用；不要求 Send/Sync，不 spawn 输入 future。
+native 启动前设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器连接前设 `localStorage.setItem("PHONE_USE_ANDROID_EXECUTION_CORE", "1")`，直接 WASM 构造器可设 `executionCore: true`。同一个 phone-use-android 执行器／core 策略同时供 native 和 WASM 使用；不要求 Send/Sync，不 spawn 输入 future。
 
 开关关闭的执行器保留旧输入机制及提交行为。静止队列、核对设备后移除变量／localStorage 并重新连接即可回切。已有执行器的 Unknown 禁写屏障不会被关闭开关解除；本切片没有跨执行器重建或重启的持久屏障，重连必须人工核对，不能据重连成功自动重发。
 
@@ -47,7 +47,7 @@ native 启动前设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器连接前设
 
 先加入共享文本 fixture 并运行测试，实际观察到旧路径在普通提交场景 `reads=0`、期望 `reads=2` 的失败，再实现适配。没有删除原测试断言：原有三项 legacy 输入机制测试显式固定开关关闭；新同源 fixture 在 native 和真实 Node/WASM 下各跑开关两侧，固定兼容差异。
 
-[34 个共享场景](../../crates/ictl-adb/tests/fixtures/m2b.json) 覆盖普通、密码、掩码、缺 text/password/package/ID、focused 与 focusable 区别、失焦、重复 ID、截断、旋转／分辨率改变、唯一及歧义插入、标点不匹配、replace 清空失败、已相等、空文本、控制字符，以及 submit 分类和 1R/2R/3R 断言。
+[34 个共享场景](../../platforms/android/tests/fixtures/m2b.json) 覆盖普通、密码、掩码、缺 text/password/package/ID、focused 与 focusable 区别、失焦、重复 ID、截断、旋转／分辨率改变、唯一及歧义插入、标点不匹配、replace 清空失败、已相等、空文本、控制字符，以及 submit 分类和 1R/2R/3R 断言。
 
 额外 native/core 测试覆盖 ASCII 分段与 Unicode ADBKeyBoard 实际机制、字段回读错误／挂起及 8 秒总预算、窗口漂移、取消后无后续原语、clear 后取消必须 await release、Unknown 不 fallback／重放且跨开关回切禁写、post-read 缓存复用。WASM 额外验证取消 Down 后等待 Up、Down 失败仍发 Up、Up 失败／挂起 500ms 后禁写，以及已确认 paste 后取消不误判 Unknown。日志／错误使用合成秘密串检查脱敏。
 
@@ -65,19 +65,19 @@ native 启动前设 `PHONE_USE_ANDROID_EXECUTION_CORE=1`；浏览器连接前设
 
 ## 自动验证
 
-- `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p ictl-execution-core -p ictl-adb -p ictl-web -p ictl-ios`：155 项通过（core 33、ADB 44、web 18、iOS 60），doc tests 全部通过（0 项），无过滤／忽略。
-- `PHONE_USE_ANDROID_EXECUTION_CORE=1 cargo test --locked -p ictl-adb -p ictl-web`：ADB 44/44、web 18/18，doc tests 全部通过（0 项），无过滤／忽略。共享 fixture 内又显式分别运行开关两侧，不依赖并发修改进程环境。
-- `sh browser-control/scripts/build-wasm.sh`：成功重新构建 WASM，并生成本轮 web／Node wasm-bindgen 产物；`node --test browser-control/tests/android.test.mjs`：85/85，无跳过，包括原有 46 项和新增 39 项。
+- `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p phone-use-execution -p phone-use-android -p phone-use-console -p phone-use-ios`：155 项通过（core 33、ADB 44、web 18、iOS 60），doc tests 全部通过（0 项），无过滤／忽略。
+- `PHONE_USE_ANDROID_EXECUTION_CORE=1 cargo test --locked -p phone-use-android -p phone-use-console`：ADB 44/44、web 18/18，doc tests 全部通过（0 项），无过滤／忽略。共享 fixture 内又显式分别运行开关两侧，不依赖并发修改进程环境。
+- `sh console/scripts/build-wasm.sh`：成功重新构建 WASM，并生成本轮 web／Node wasm-bindgen 产物；`node --test console/tests/android.test.mjs`：85/85，无跳过，包括原有 46 项和新增 39 项。
 - `cargo clippy --locked --workspace --all-targets -- -D warnings`：通过。
-- `cargo check --locked --target wasm32-unknown-unknown -p ictl-web`：通过。
-- 对修改的 Rust crate 执行 `cargo fmt`／`cargo fmt --check`（`ictl-adb`、`ictl-execution-core`、`ictl-web`，另检查仅注释变化的 `ictl-protocol`）；`git diff --check` 通过，vendor diff 为空，未 commit。
-- 额外尝试启用 `--features ictl-adb/native` 的完整测试：44 项通过，3 项既有 socket 测试受沙箱阻断：`server::tests::{a_failure_says_why, lists_devices_and_runs_commands, no_server_is_a_clear_error}`。三项均在本地 listener bind 返回 `Operation not permitted`。立即请求沙箱外重跑，工具返回 `Rejected(approval request failed)`，无法完成该复验；这 3 项没有算作通过，也未修改 ignore 或断言。
+- `cargo check --locked --target wasm32-unknown-unknown -p phone-use-console`：通过。
+- 对修改的 Rust crate 执行 `cargo fmt`／`cargo fmt --check`（`phone-use-android`、`phone-use-execution`、`phone-use-console`，另检查仅注释变化的 `phone-use-protocol`）；`git diff --check` 通过，vendor diff 为空，未 commit。
+- 额外尝试启用 `--features phone-use-android/native` 的完整测试：44 项通过，3 项既有 socket 测试受沙箱阻断：`server::tests::{a_failure_says_why, lists_devices_and_runs_commands, no_server_is_a_clear_error}`。三项均在本地 listener bind 返回 `Operation not permitted`。立即请求沙箱外重跑，工具返回 `Rejected(approval request failed)`，无法完成该复验；这 3 项没有算作通过，也未修改 ignore 或断言。
 
 没有 Android 真机测试；本轮实际 WASM/Node 结果不替代 §13.2 的同机原路径／新路径 p50/p95、2R/3R 时间成本、可读覆盖率或物理释放证据。
 
 ## 范围 2：Android gesture/scroll/settle（2026-12-09）
 
-分支 `feat/m2b-android-gesture`，承接已提交的范围 1；本轮不 commit。native 与 WASM 在同一个 `ictl-adb::gesture_execution` 适配器调用 core 的 atomic gesture、settle、landed、find_with_scroll 和 scroll_collect；开关与回切沿用上文，默认关闭。没有 Android 真机基线，**不宣称完整 v2 或实时触摸能力**。
+分支 `feat/m2b-android-gesture`，承接已提交的范围 1；本轮不 commit。native 与 WASM 在同一个 `phone-use-android::gesture_execution` 适配器调用 core 的 atomic gesture、settle、landed、find_with_scroll 和 scroll_collect；开关与回切沿用上文，默认关闭。没有 Android 真机基线，**不宣称完整 v2 或实时触摸能力**。
 
 ### 手势、取消与宿主所有权
 
@@ -112,7 +112,7 @@ Frame 与 Screenshot 都是像素范围，允许前台／loading 为 Unknown；�
 
 ### 测试先行与契约登记
 
-首先观察自动 settle 缺失结构化 Unverified、长按取消仍返回成功且没有 UP 的失败，再实现迁移。新增 [14 个同源 native/WASM fixture](../../crates/ictl-adb/tests/fixtures/m2b-gesture.json)：初始命中／contains、新旧瞬停点击对照、吸附、回弹、短预算、晚到内容、歧义、几何变化、重复行、精确优先、反向重新查找和总预算不越界。原有断言保留；旧的“max 之外还能额外回滚”机制测试显式固定 legacy，core 的总上限由新 fixture 验证。带新原始写入守卫的 scripted phone 补真实焦点窗口证据，几何 fixture 补完整根节点。
+首先观察自动 settle 缺失结构化 Unverified、长按取消仍返回成功且没有 UP 的失败，再实现迁移。新增 [14 个同源 native/WASM fixture](../../platforms/android/tests/fixtures/m2b-gesture.json)：初始命中／contains、新旧瞬停点击对照、吸附、回弹、短预算、晚到内容、歧义、几何变化、重复行、精确优先、反向重新查找和总预算不越界。原有断言保留；旧的“max 之外还能额外回滚”机制测试显式固定 legacy，core 的总上限由新 fixture 验证。带新原始写入守卫的 scripted phone 补真实焦点窗口证据，几何 fixture 补完整根节点。
 
 native/core 还覆盖哈希稳定／变化／挂起／重复采集序号／几何变化、零 dump 与 200/400ms 计时、取消后 Up、释放未知禁写、Unknown 不 fallback／重发、合法长时长和不可表示 hold、落定快照／自动证据复用。WASM 真实执行 fixture，另外验证旧帧无效、无廉价源零 shell、两次 settle 不重复探测、取消时等待在途命令回执及隔离的 UP、UP 失败／挂起后禁写和 transport abort。
 
@@ -129,12 +129,12 @@ native/core 还覆盖哈希稳定／变化／挂起／重复采集序号／几�
 
 最终复验结果（与范围 1 的历史数目分开登记，不重复累计）：
 
-- `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p ictl-adb -p ictl-execution-core -p ictl-ios -p ictl-web`：164 项通过（ADB 52、core 34、iOS 60、web 18）；doc tests 全部通过（0 项），无过滤／忽略。
-- `PHONE_USE_ANDROID_EXECUTION_CORE=1 cargo test --locked -p ictl-adb -p ictl-web`：ADB 52/52、web 18/18，doc tests 全部通过（0 项），无过滤／忽略。共享 fixture 还在测试内部显式分别运行新旧路径。
-- 本轮重新运行 `sh browser-control/scripts/build-wasm.sh`，同时生成 web 与 Node wasm-bindgen 产物；实际 `node --test browser-control/tests/android.test.mjs`：104/104，通过且无跳过／取消。包含此前 85 项、14 个同源滚动 fixture 和 5 项 WASM 机制测试；未以旧构建产物代替本轮复验。
+- `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p phone-use-android -p phone-use-execution -p phone-use-ios -p phone-use-console`：164 项通过（ADB 52、core 34、iOS 60、web 18）；doc tests 全部通过（0 项），无过滤／忽略。
+- `PHONE_USE_ANDROID_EXECUTION_CORE=1 cargo test --locked -p phone-use-android -p phone-use-console`：ADB 52/52、web 18/18，doc tests 全部通过（0 项），无过滤／忽略。共享 fixture 还在测试内部显式分别运行新旧路径。
+- 本轮重新运行 `sh console/scripts/build-wasm.sh`，同时生成 web 与 Node wasm-bindgen 产物；实际 `node --test console/tests/android.test.mjs`：104/104，通过且无跳过／取消。包含此前 85 项、14 个同源滚动 fixture 和 5 项 WASM 机制测试；未以旧构建产物代替本轮复验。
 - `cargo test --locked -p phone-use-node --lib --bin phone-use-node`：3/3，包括真实 Android 适配器的 cancel/stop/disconnect 收尾、CLI 保留 core 任务等待释放、legacy 保留 abort 行为；全部使用本地 future／channel，无 TCP。
-- `cargo test --locked -p ictl-daemon m2b_actor_cancel --lib`：1/1；验证 caller future 丢失后 actor 仍完成 cleanup，下一请求只能在释放之后进入。其余 daemon 测试未在本轮整体复验，不把过滤项当作通过。
-- `cargo test --locked -p ictl-mcp m2b_scroll_side --lib`、`cargo test --locked -p ictl-mcp pixel_settle_status --lib`：各 1/1；保留错误／未命中／collect 的独立滚动投递，以及 Unverified 不阻挡必要截图。
-- `cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo check --locked --target wasm32-unknown-unknown -p ictl-web`：通过。
-- `cargo fmt` 及 `cargo fmt --check` 仅覆盖修改的 workspace crate：`ictl-adb`、`ictl-execution-core`、`ictl-web`、`ictl-protocol`、`ictl-mcp`、`ictl-daemon`、`phone-use-node`。`git diff --check` 通过；vendor diff 为空；未 commit。
-- 另执行 `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p ictl-adb -p phone-use-node --features ictl-adb/native --no-fail-fast`。4 项既有 TCP 测试在 listener bind 返回 `PermissionDenied / Operation not permitted`：ADB 的 `server::tests::{a_failure_says_why, lists_devices_and_runs_commands, no_server_is_a_clear_error}` 和 node 的 `the_gateway_drives_an_android_phone_through_the_node`。立即请求沙箱外重跑，工具返回 `Rejected(approval request failed)`。这 4 项未计通过、未删除／放宽断言、未改 ignore；不能用上述无 TCP 单测代替完整 gateway→node→ADB 集成验证。
+- `cargo test --locked -p phone-use-daemon m2b_actor_cancel --lib`：1/1；验证 caller future 丢失后 actor 仍完成 cleanup，下一请求只能在释放之后进入。其余 daemon 测试未在本轮整体复验，不把过滤项当作通过。
+- `cargo test --locked -p phone-use-mcp m2b_scroll_side --lib`、`cargo test --locked -p phone-use-mcp pixel_settle_status --lib`：各 1/1；保留错误／未命中／collect 的独立滚动投递，以及 Unverified 不阻挡必要截图。
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo check --locked --target wasm32-unknown-unknown -p phone-use-console`：通过。
+- `cargo fmt` 及 `cargo fmt --check` 仅覆盖修改的 workspace crate：`phone-use-android`、`phone-use-execution`、`phone-use-console`、`phone-use-protocol`、`phone-use-mcp`、`phone-use-daemon`、`phone-use-node`。`git diff --check` 通过；vendor diff 为空；未 commit。
+- 另执行 `PHONE_USE_ANDROID_EXECUTION_CORE=0 cargo test --locked -p phone-use-android -p phone-use-node --features phone-use-android/native --no-fail-fast`。4 项既有 TCP 测试在 listener bind 返回 `PermissionDenied / Operation not permitted`：ADB 的 `server::tests::{a_failure_says_why, lists_devices_and_runs_commands, no_server_is_a_clear_error}` 和 node 的 `the_gateway_drives_an_android_phone_through_the_node`。立即请求沙箱外重跑，工具返回 `Rejected(approval request failed)`。这 4 项未计通过、未删除／放宽断言、未改 ignore；不能用上述无 TCP 单测代替完整 gateway→node→ADB 集成验证。

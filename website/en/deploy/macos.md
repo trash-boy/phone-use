@@ -3,7 +3,7 @@
 phone-use also runs directly on a Mac, using the usbmuxd that ships with macOS. No Xcode and no paid developer account. It works much like on Linux; the differences are listed under [Known differences](#known-differences).
 
 ::: info Verified
-Verified on a MacBook Pro (Apple M3 Pro) / macOS 26.6.2 with an iPhone 15 Pro Max / iOS 27.0.1: the setup wizard, every MCP tool at that time, continuous use with Finder open, one tunnel kept busy for 30 minutes, and recovery after unplugging and phone reboots. This predates 0.1.3: the multi-device tools (`phone_list_devices`, `phone_select_device`) haven't been verified on macOS. Intel Mac packages come with 0.2.14 and later; they are cross-compiled on Apple Silicon and were only tested under Rosetta, not yet on a real Intel Mac. Steps and results: [macOS verification](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md) (in Chinese).
+Verified on a MacBook Pro (Apple M3 Pro) / macOS 26.6.2 with an iPhone 15 Pro Max / iOS 27.0.1: the setup wizard, every MCP tool at that time, continuous use with Finder open, one tunnel kept busy for 30 minutes, and recovery after unplugging and phone reboots. This predates 0.1.3: the multi-device tools (`phone_list_devices`, `phone_select_device`) haven't been verified on macOS. Intel Mac packages come with 0.2.14 and later; they are cross-compiled on Apple Silicon and were only tested under Rosetta, not yet on a real Intel Mac. Steps and results: [macOS verification](https://github.com/trash-boy/phone-use/blob/main/docs/dev/macos-verification.md) (in Chinese).
 :::
 
 ## You need
@@ -24,7 +24,7 @@ You need the Xcode Command Line Tools and Rust 1.89+; about 2½ minutes on an M3
 xcode-select --install                                         # says so if already installed
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh  # then open a new terminal
 git clone https://github.com/trash-boy/phone-use && cd phone-use
-cargo install --path apps/phone-use --locked              # installs ~/.cargo/bin/phone-use
+cargo install --path apps/cli --locked              # installs ~/.cargo/bin/phone-use
 phone-use --version
 ```
 
@@ -100,7 +100,7 @@ For a source build, run the following commands.
 
 ```bash
 cd phone-use && git pull
-cargo install --path apps/phone-use --locked
+cargo install --path apps/cli --locked
 phone-use service restart
 ```
 

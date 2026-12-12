@@ -1,0 +1,43 @@
+[package]
+name = "phone-use-ios-wda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "WDA：启动 XCTest runner、HTTP 客户端"
+
+[features]
+test-util = []
+
+[dependencies]
+phone-use-execution.workspace = true
+phone-use-protocol.workspace = true
+phone-use-l10n.workspace = true
+phone-use-ios-device.workspace = true
+phone-use-ui.workspace = true
+phone-use-runtime.workspace = true
+plist.workspace = true
+# io-util/sync/macros only, so it builds for the browser (wasm32); time and spawn come from phone-use-runtime
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
+serde_json.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64.workspace = true
+
+# the XCTest runner (runner.rs, diagnostics.rs) is native only: the browser launches WDA in the background through DVT
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+idevice.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+# in the browser: no usbmuxd/TCP transports, the page brings its usbmux over WebUSB (an `IdeviceProvider`)
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+idevice = { version = "=0.1.68", default-features = false, features = ["wasm"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber.workspace = true

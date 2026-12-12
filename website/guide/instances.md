@@ -17,7 +17,7 @@ phone-use instance add ipad --device <另一台的 UDID>
 - 显示默认实例正在控制哪台、新实例拿哪台，确认后继续（`--yes` 不问）；
 - 把默认实例**固定**在它正在控制的那台：有命名实例时，默认实例不再自动选设备，`select auto` 会被拒绝；
 - 写登记文件 `~/.config/phone-use/instances/ipad.env`，从 8201 起找一个空的控制台端口（`--port` 指定）；
-- 装好并启动 `phone-use@ipad`、`phone-use-viewer@ipad` 两个服务（macOS 是 `io.github.derrors.phone-use.instance.ipad`），等它们起来；起不来就停掉并撤回登记。
+- 装好并启动 `phone-use@ipad`、`phone-use-viewer@ipad` 两个服务（macOS 是 `io.github.trash-boy.phone-use.instance.ipad`），等它们起来；起不来就停掉并撤回登记。
 
 设备现在没接也要登记时加 `--force`。中途被打断时，`instance list` 会报出来，`instance add --resume ipad` 继续，`instance remove ipad` 清掉。
 

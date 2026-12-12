@@ -5,7 +5,7 @@
 # Settings: ~/.config/phone-use/env (same format as /usr/share/doc/phone-use/env.example).
 
 [Unit]
-Description=phone-use daemon (iPhone over USB, MCP)
+Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB, MCP)
 After=network-online.target
 
 [Service]

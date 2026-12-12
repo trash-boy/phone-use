@@ -12,7 +12,7 @@
 ```bash
 sudo apt install build-essential git usbmuxd     # 其他发行版用对应的包管理器
 git clone https://github.com/trash-boy/phone-use && cd phone-use
-cargo install --path apps/phone-use --locked   # 装到 ~/.cargo/bin/phone-use
+cargo install --path apps/cli --locked   # 装到 ~/.cargo/bin/phone-use
 ```
 
 ## 平台准备
@@ -61,7 +61,7 @@ phone-use daemon
 升级前先看[更新日志](https://github.com/trash-boy/phone-use/blob/main/CHANGELOG.zh-CN.md)里的升级注意事项。
 
 ```bash
-git pull && cargo install --path apps/phone-use --locked
+git pull && cargo install --path apps/cli --locked
 phone-use service restart
 ```
 

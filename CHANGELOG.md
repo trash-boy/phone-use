@@ -6,6 +6,24 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Upgrade notes
+
+- Use `phone-use-gateway` for the standalone gateway. Update custom startup commands and WDA paths. The native Docker image and container now default to `phone-use:local` and `phone-use`. See the [migration guide](https://github.com/trash-boy/phone-use/blob/v0.7.0/deploy/README.md#upgrading-the-gateway-from-060).
+- For source installs, run `cargo install --path apps/cli --locked` from the repository root. The web build and gateway Dockerfile now live in `console/`. Preserve the existing Compose project name, settings and persistent volume when upgrading.
+- Upgrade the gateway and node together for device-local task leases and cancellation receipts. Each gateway needs its own writable runtime directory. Existing macOS services retain their registered names.
+
+### Improvements
+
+- Owners can inspect task receipts after a restart. Interrupted tasks stop without replaying input, and uncertain steps are flagged for review.
+- Fleet submissions follow the configured session limit. Tasks start in bounded groups, with per-device results in selection order. Long sessions retain duplicate protection even after cached replies expire.
+
+### Fixes
+
+- Cancelling task startup no longer leaves a device busy without a running task. A screenshot requested after a queued input no longer reuses a capture from before that input.
+- Expired inputs are rejected before dispatch. Unsent actions no longer require manual reconciliation, and node cancellation reports the outcome without waiting for the full device timeout.
+
 ## [0.6.0] - 2026-12-12
 
 - Complete the console’s English labels and live language switching; preserve owner-only Apple ID setup for browser USB and discover either local agent CLI under a service’s restricted PATH.
@@ -642,7 +660,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
 [0.3.3]: https://github.com/Derrors/iphone-control/compare/v0.3.2...v0.3.3

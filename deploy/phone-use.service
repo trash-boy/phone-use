@@ -6,7 +6,7 @@
 # usbmuxd 用系统的服务（以普通用户运行时守护进程不自己拉起）。
 
 [Unit]
-Description=phone-use daemon (iPhone over USB, MCP)
+Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB, MCP)
 After=network-online.target
 
 [Service]

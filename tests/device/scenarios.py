@@ -58,7 +58,7 @@ from run import Runner, connect
 
 results: list[bool] = []
 MISSING = "不存在的按钮xyz"
-# seconds without a touch before the daemon closes the HID session (crates/ictl-daemon/src/supervise.rs HID_IDLE)
+# seconds without a touch before the daemon closes the HID session (apps/daemon/src/supervise.rs HID_IDLE)
 HID_IDLE = 30
 AUTO_UNLOCK = dev.T("操作时会自动解锁", "actions unlock automatically")
 PINNED = dev.T("(选定)", "(selected)")

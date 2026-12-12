@@ -71,7 +71,29 @@ on the daemon's machine. The flag defaults to off. Local administration, signing
 selection/pinning, task management, daemon diagnostics, WDA forwarding, and streaming remain blocked
 even with this flag. Malformed or disallowed requests return `NotSent` / `Preflight` errors before
 opening a daemon connection. Gateway-supplied task tokens and extra metadata are discarded; only
-validated diagnostic trace IDs can accompany the parsed request and the node's own device/cancellation/language keys.
+validated diagnostic trace IDs can accompany the parsed request and the node's own device, cancellation, language,
+read-only scope and deadline metadata.
+
+Daemon bridges advertise `taskLease: true` in HELLO. Before a gateway model task starts, the gateway sends a
+frame 14 envelope with `taskLease: true` instead of a device operation. The node opens a local task bound to
+the selected device and keeps the daemon-issued token and connection local. A successful frame 15 reply is
+required. After the final task job releases its grant, `taskLease: false` releases that connection. The gateway
+holds admission until the release receipt, and closes the relay on ambiguous lease failures. Disconnect also
+releases the lease. Update both gateway and node: older clients without this capability retain session-only
+control. WebUSB and direct Android nodes do not lease a separate daemon.
+
+### Task history and long-lived sessions
+
+The gateway needs its own writable `RUNTIME_DIR`. It locks `task-history-v1.lock` for its lifetime. The owner-only
+`GET /api/tasks/history` returns `{"tasks":[...]}` with active receipts and the latest 128 finished receipts from
+`task-history-v1.json` (2 MiB maximum). It excludes prompts, screen contents, conversation, arguments and credentials.
+On restart, unfinished tasks become `stopped`; an in-progress input becomes `uncertain`. Check the device before
+starting another task. Neither reconnect nor restart replays actions, resumes approvals or restores sessions.
+
+The reply cache and the command-ID ledger have separate bounds. Evicted replies stay non-replayable until
+session close. A long-lived session spills hashed IDs into its private temporary directory; a storage error
+rejects new actions rather than forgetting duplicates. At the configured ID quota reconnect with a new session;
+do not repeat unknown actions. See `console/.env.example` for the queue, session, history and timeout settings.
 
 ### Execution and approval credentials
 
@@ -90,13 +112,13 @@ cannot satisfy it. Calls already dispatched to the browser cannot be undone.
 
 ### Executor protocol (all platforms)
 
-Same frames Android used in v1 (`crates/ictl-protocol/src/relay.rs` `Frame`):
+Same frames Android used in v1 (`core/protocol/src/relay.rs` `Frame`):
 
 | kind | direction | payload |
 |---|---|---|
-| 14 | gateway → browser | `{"deviceId", "request": <ictl_protocol::Request JSON>}` (request_id = call id) |
-| 15 | browser → gateway | `{"deviceId", "result": <ictl_protocol::Response JSON>}` |
-| 16 | gateway → browser | cancel request_id |
+| 14 | gateway → browser | `{"deviceId", "request": <phone_use_protocol::Request JSON>}` (request_id = call id) |
+| 15 | browser → gateway | `{"deviceId", "result": <phone_use_protocol::Response JSON>}` |
+| 16 | gateway → executor | cancel request_id; a node returns a final frame 15 if the request set `cancelReceipt: true` |
 | 17 | browser → gateway | device event `{"deviceId", "event": {...}}` (state, setup progress, takeover, frames for viewers) |
 | 18 | gateway → browser | service call result for a browser-initiated call (signing, TSS/DDI fetch proxy, OCR) |
 | 19 | browser → gateway | service call `{"service": "...", ...}` |
@@ -107,18 +129,23 @@ The gateway keeps one `BrowserController` per session for every platform (replac
 #### As implemented in the gateway (phase 4)
 
 Every frame has the 16-byte header (`1, kind, 0, 0, requestId u32 BE, streamId u32 BE = 0, length u32 BE`) and a JSON
-payload of at most 1 MiB (`crates/ictl-protocol/src/relay.rs`). Code: `browser.rs` (executor + events),
+payload of at most 1 MiB (`core/protocol/src/relay.rs`). Code: `browser.rs` (executor + events),
 `services.rs` (service calls), `gateway.rs` (session wiring).
 
 - **1** browser → gateway, first frame: DeviceHello `{"platform"?, "serialNumber", "vendorId", "productId", "productName"?}`.
   It must match the device the session was created for. The gateway answers **17** `{"ready": true, "deviceId"}`
   (request ID 0) meaning "hello accepted" — not "device ready".
 - **8/9** ping/pong as before.
-- **14** gateway → browser: `{"deviceId", "request": <Request>, "timeoutMs": <how long the gateway waits, 45 s>, "lang": "en"}`.
+- **14** gateway → executor: `{"deviceId", "request": <Request>, "timeoutMs": <reply timeout, default 45 s>, "lang": "en"}`.
+  For control operations `remainingMs` is the remaining dispatch budget, `expiresAtMs` the additional UTC
+  ceiling (Unix milliseconds). Executors use the earlier bound; keep host clocks synchronized. The node
+  maps the budget to its local monotonic clock before connecting to the daemon. Neither is a completion timer.
   Request IDs increase. Answer with **15** `{"deviceId", "result": <Response>}` using the same request ID;
-  the result must parse as `ictl_protocol::Response` (`kind` text/image/error) or the session is closed.
-  Results for retired IDs are dropped. **16** (payload `null`) retires a call the gateway gave up on
-  (timeout, cancel); the browser should abort it and must not answer with a different call's result.
+  the result must parse as `phone_use_protocol::Response` (`kind` text/image/error) or the session is closed.
+  **16** (payload `null`) cancels a request. With `cancelReceipt: true`, return a final result: `not_sent`
+  if removed from the queue, the actual executor result after cleanup, or `unknown` if the local connection
+  was dropped without a receipt. Unknown input during takeover requires explicit reconciliation. Late results
+  for retired IDs are dropped; never answer with a different call's result.
   `observe` must answer `{"kind":"text","text": JSON{"deviceId","imageBase64","caption","elementsText",...}}`
   as the iOS daemon did. `daemon` (status polling) is never sent: the gateway answers it from events.
 - **17** browser → gateway device event `{"deviceId", "event": {...}}`, one of
@@ -147,7 +174,7 @@ payload of at most 1 MiB (`crates/ictl-protocol/src/relay.rs`). Code: `browser.r
   - `wdaSign` `{"force"?: bool}` (iOS only; one per session at a time, outside the 4-call limit) →
     `{"bundleId": <runner bundle ID to launch>, "expiresAt": RFC 3339, "size", "sha256", "url": "/api/sessions/<id>/wda.ipa"}`.
     Registers the phone's UDID with the Apple ID's team and signs the unsigned WDA (`ICTL_WDA_UNSIGNED`, default
-    `/usr/share/iphone-control/WDA-unsigned.ipa`) with `ictl_sign`, as v1's re-signing did (certificate created or
+    `/usr/share/phone-use/WDA-unsigned.ipa`) with `phone_use_ios_sign`, as v1's re-signing did (certificate created or
     replaced when needed, bundle ID `<original>.<team>`, profile verified). The package is cached per access account and
     device and signed again when its profile expires within 24 h, when this machine's certificate is no longer in the
     team (checked at most every 6 h), or with `force` (the browser's answer to WDA refusing to launch). Signing can take
@@ -178,11 +205,11 @@ the contract tests (`tests/rust-gateway-apple.test.mjs`: any password asks for a
   accessibility, screenshot and HID services only with it; it is gone after each restart): the cryptex DDI files from
   the GitHub tree in 640 KiB ranges, 3 at a time, kept in the page's Cache Storage (`phone-use-ddi-v1`) afterwards,
   and the TSS request to `gs.apple.com` (the gateway sends `User-Agent: InetURL/1.0`; Apple answers 401 without one).
-  idevice builds the request (`cryptexd::install_ddi_with`, `Cryptex1Assets::load_with`); `browser-control/web/ios/bridge.mjs`
+  idevice builds the request (`cryptexd::install_ddi_with`, `Cryptex1Assets::load_with`); `console/web/ios/bridge.mjs`
   does this between the relay's hello and the `ready` event.
 
   iOS 17–26 (WebDriverAgent): `IosSession` opens on iOS 27+ only, so the device-level WDA steps live on
-  `IosSetup` (`crates/ictl-web/src/ios/wda_setup.rs`), from `await iosDevice.openSetup({})`. It holds the WebUSB
+  `IosSetup` (`console/wasm/src/ios/wda_setup.rs`), from `await iosDevice.openSetup({})`. It holds the WebUSB
   provider and opens a CoreDevice tunnel only when a call needs one (`closeTunnel()` before anything else opens one):
   - `ensureDdi(fetchFile(path, dir), signTss(body), onMount)` → mounted version | `"personalized"` | `null`: iOS 17–18
     take the classic personalized image from `Xcode_iOS_DDI_Personalized` (`BuildManifest.plist`, `Image.dmg`,
@@ -222,9 +249,9 @@ share one in-flight device call; a cancelled waiter does not cancel the shared c
 
 ## Phases (all land before the deploy)
 
-1. `ictl-rt`: runtime shim (time, spawn, Instant) so `ictl-ax`, `ictl-ui`, `ictl-device` build on wasm32.
+1. `phone-use-runtime`: runtime shim (time, spawn, Instant) so `phone-use-ios-ax`, `phone-use-ui`, `phone-use-ios-device` build on wasm32.
 2. Browser iOS stack: WebUSB usbmux transport in Rust, lockdown pairing, tunnel, services; iOS executor that
-   answers `ictl_protocol::Request`.
+   answers `phone_use_protocol::Request`.
 3. HarmonyOS executor in the browser (HDC moved from the gateway).
 4. Gateway: generic `BrowserController`; delete native daemon spawning, raw relay and mux.
 5. Leptos UI rewrite.

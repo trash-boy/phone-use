@@ -40,7 +40,7 @@
   <rect x="38" y="128" width="250" height="114" rx="14" fill="#151b23" stroke="#3d444d" stroke-width="1.5"/>
   <text x="54" y="157" style="font-size:15px;font-weight:700;fill:#e6edf3">phone-use mcp</text>
   <rect x="202" y="138" width="72" height="24" rx="12.0" fill="#3d444d"/>
-  <text x="238.0" y="154.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#e6edf3">ictl-mcp</text>
+  <text x="238.0" y="154.32" text-anchor="middle" style="font-size:12px;font-weight:600;fill:#e6edf3">phone-use-mcp</text>
   <text x="54" y="182" style="font-size:12px;fill:#9198a1">每会话一个，stdio JSON-RPC</text>
   <text x="54" y="201" style="font-size:12px;fill:#9198a1">18 核心工具 + 6 开发者工具</text>
   <text x="54" y="220" style="font-size:12px;fill:#9198a1">--url 模式桥接远端 /mcp</text>
@@ -84,14 +84,14 @@
   <text x="444" y="284" style="font-size:12px;fill:#9198a1">• 30s 排队放弃 + 断连取消，避免动作落到已变化的屏幕上</text>
   <rect x="428" y="318" width="214" height="152" rx="14" fill="#0d1117" stroke="#22d3ee" stroke-width="1.5"/>
   <text x="442" y="344" style="font-size:14px;font-weight:700;fill:#22d3ee">2A. 原生后端（iOS 27+）</text>
-  <text x="442" y="368" style="font-size:12px;fill:#9198a1">ictl-ax：remoteAXService</text>
-  <text x="442" y="387" style="font-size:12px;fill:#9198a1">按层走树 → ictl_ui::Source</text>
+  <text x="442" y="368" style="font-size:12px;fill:#9198a1">phone-use-ios-ax：remoteAXService</text>
+  <text x="442" y="387" style="font-size:12px;fill:#9198a1">按层走树 → phone_use_ui::Source</text>
   <text x="442" y="406" style="font-size:12px;fill:#9198a1">HID 触控/按键 + 剪贴板粘贴</text>
   <text x="442" y="425" style="font-size:12px;fill:#9198a1">AppService 启停 / 截图服务</text>
   <text x="442" y="444" style="font-size:12px;fill:#9198a1">HEVC 屏幕流转发给 viewer</text>
   <rect x="654" y="318" width="214" height="152" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="1.5"/>
   <text x="668" y="344" style="font-size:14px;font-weight:700;fill:#e6edf3">2B. WDA 后端（iOS 17–26）</text>
-  <text x="668" y="368" style="font-size:12px;fill:#9198a1">ictl-wda：后台启动/接管</text>
+  <text x="668" y="368" style="font-size:12px;fill:#9198a1">phone-use-ios-wda：后台启动/接管</text>
   <text x="668" y="387" style="font-size:12px;fill:#9198a1">USE_IP=127.0.0.1 仅听回环</text>
   <text x="668" y="406" style="font-size:12px;fill:#9198a1">WDA HTTP 8100 读写控制</text>
   <text x="668" y="425" style="font-size:12px;fill:#9198a1">9100 MJPEG 转发（不占锁）</text>
@@ -100,7 +100,7 @@
   <text x="444" y="510" style="font-size:14px;font-weight:700;fill:#e6edf3">3. 状态机巡检与可靠性保障（supervise/ · watch · watchdog）</text>
   <text x="444" y="532" style="font-size:12px;fill:#9198a1">• usbmuxd Listen 毫秒级热插拔唤醒 + 10s 定时巡检兜底</text>
   <text x="444" y="550" style="font-size:12px;fill:#9198a1">• 600s 独立 Watchdog 线程 + run-state.json 异常重启自感知防风暴告警</text>
-  <text x="444" y="568" style="font-size:12px;fill:#9198a1">• 自动解锁（ictl-unlock）· 7天自动重签 · 证书自愈 · Anisette 瞬断重试</text>
+  <text x="444" y="568" style="font-size:12px;fill:#9198a1">• 自动解锁（phone-use-ios-unlock）· 7天自动重签 · 证书自愈 · Anisette 瞬断重试</text>
   <rect x="428" y="600" width="440" height="62" rx="10" fill="#151b23" stroke="#3d444d" stroke-width="1.2"/>
   <text x="444" y="624" style="font-size:13px;font-weight:700">持久化目录 ~/.local/share/phone-use (0700)</text>
   <text x="444" y="646" style="font-size:11px;fill:#9198a1">state.json · run-state.json · tasks/ · account/ · secrets/ · ddi/ · logs/</text>

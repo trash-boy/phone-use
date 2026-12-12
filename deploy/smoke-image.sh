@@ -23,7 +23,7 @@ docker exec -i "$container" python3 - <<'PYTHON'
 from pathlib import Path
 from zipfile import ZipFile
 
-with ZipFile("/usr/share/iphone-control/WDA-unsigned.ipa") as ipa:
+with ZipFile("/usr/share/phone-use/WDA-unsigned.ipa") as ipa:
     runner = "Payload/WebDriverAgentRunner-Runner.app/"
     assert ipa.getinfo(runner + "Info.plist").file_size > 0
     assert ipa.getinfo(runner + "WebDriverAgentRunner-Runner").file_size > 0
@@ -37,9 +37,9 @@ for notice in (
     "/usr/share/licenses/apple-codesign/LICENSE",
     "/usr/share/licenses/idevice/LICENSE.txt",
     "/usr/share/licenses/jktcp/LICENSE",
-    "/usr/share/doc/iphone-control/LICENSE",
-    "/usr/share/doc/iphone-control/THIRD_PARTY.md",
-    "/usr/share/doc/iphone-control/GATEWAY_LICENSES.html",
+    "/usr/share/doc/phone-use/LICENSE",
+    "/usr/share/doc/phone-use/THIRD_PARTY.md",
+    "/usr/share/doc/phone-use/GATEWAY_LICENSES.html",
     "/app/THIRD_PARTY.md",
     "/app/dist/licenses/rust-wasm.html",
     "/app/dist/licenses/scrcpy-LICENSE.txt",
@@ -48,7 +48,7 @@ for notice in (
 ):
     assert Path(notice).stat().st_size > 0, notice
 
-assert not Path("/usr/share/doc/iphone-control/THIRD_PARTY_LICENSES.html").exists()
+assert not Path("/usr/share/doc/phone-use/THIRD_PARTY_LICENSES.html").exists()
 PYTHON
 # Docker may accept the connection before the gateway starts listening, then reset it.
 # Keep retry output in a file so a partial response cannot corrupt the JSON check.

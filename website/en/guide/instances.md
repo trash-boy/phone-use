@@ -17,7 +17,7 @@ phone-use instance add ipad --device <the other one's UDID>
 - shows which device the default instance controls and which the new one gets, and asks (`--yes` doesn't);
 - **pins** the default instance to the device it controls: beside named instances the default one no longer chooses a device by itself, and `select auto` is refused;
 - writes the registration `~/.config/phone-use/instances/ipad.env`, with the first free control page port from 8201 (`--port` gives one);
-- sets up and starts the services `phone-use@ipad` and `phone-use-viewer@ipad` (`io.github.derrors.phone-use.instance.ipad` on macOS) and waits for them; if they don't come up, it stops them and takes the registration back.
+- sets up and starts the services `phone-use@ipad` and `phone-use-viewer@ipad` (`io.github.trash-boy.phone-use.instance.ipad` on macOS) and waits for them; if they don't come up, it stops them and takes the registration back.
 
 To register a device that isn't connected now, add `--force`. If it is interrupted, `instance list` says so; `instance add --resume ipad` continues, `instance remove ipad` clears it.
 

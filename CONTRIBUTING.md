@@ -16,16 +16,18 @@ Most of the code comments, design documents and commit messages in this reposito
 You need rustup and a C compiler. [`rust-toolchain.toml`](rust-toolchain.toml) pins the toolchain CI uses (1.99.1, with clippy, rustfmt and the `wasm32-unknown-unknown` target), so rustup installs and selects it automatically. The minimum supported version is 1.89 (`rust-version`); CI checks it separately with `RUSTUP_TOOLCHAIN=1.89.0 cargo check --workspace --locked`. Everything except the device tests runs offline:
 
 ```bash
+# Check dependency directions (including target-specific dependencies)
+python3 -I tests/check_architecture.py
 # --all-features also builds the debug-cmds feature, as CI does
 cargo test --workspace --all-features --locked
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
 python3 tests/terminal.py --binary target/debug/phone-use --test-dir target/debug/deps
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-# viewer media/LAN checks (Node 22, no packages); the UI now lives in crates/ictl-web
+# viewer media/LAN checks (Node 22, no packages); the UI now lives in console/wasm
 node --test tests/viewer/*.test.mjs
 # console tests, WASM and isolated Chromium login smoke (no device touched)
-(cd browser-control && npm ci && npm test && npm run build)
-PHONE_USE_CONSOLE_EMBED="$PWD/browser-control/dist" cargo build --locked -p phone-use
+(cd console && npm ci && npm test && npm run build)
+PHONE_USE_CONSOLE_EMBED="$PWD/console/dist" cargo build --locked -p phone-use
 RUST_VIEWER_BIN="$PWD/target/debug/phone-use" node --test tests/viewer/*.test.mjs
 # vendor/ is upstream code and isn't formatted; check every workspace member (as CI does):
 cargo fmt $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].name | "-p " + .') -- --check
@@ -33,7 +35,7 @@ cargo fmt $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].nam
 cargo test --locked --manifest-path vendor/jktcp/Cargo.toml -- --skip tests::local_tcp --skip tests::handle_speed
 ```
 
-The browser console (`browser-control/`, Rust/WASM in `crates/ictl-web`) has its own checks; see [browser-control/README.md](browser-control/README.md).
+The browser console (`console/`, Rust/WASM in `console/wasm`) has its own checks; see [console/README.md](console/README.md).
 
 Or, without Rust installed:
 
@@ -44,7 +46,7 @@ docker run --rm -v "$PWD":/src -w /src rust:1.99.1-trixie sh -c \
 
 Behind a firewall add `--network host -e HTTP_PROXY -e HTTPS_PROXY` (`idevice` is a git dependency). `cargo test -p <one crate>` can fail to compile `plume_store` because of feature unification; test the whole workspace instead.
 
-The pure logic — element-tree parsing, occlusion, the auto-unlock rules (against a fake WebDriverAgent), the daemon state machine, MCP argument handling — is covered by unit tests. Real iOS 27 element trees used as fixtures are in [crates/ictl-ui/tests/fixtures](crates/ictl-ui/tests/fixtures).
+The pure logic — element-tree parsing, occlusion, the auto-unlock rules (against a fake WebDriverAgent), the daemon state machine, MCP argument handling — is covered by unit tests. Real iOS 27 element trees used as fixtures are in [core/ui/tests/fixtures](core/ui/tests/fixtures).
 
 ## Testing on a real phone
 
@@ -78,7 +80,7 @@ To compare times with `main`, let `run.py` write them down and `compare.py` judg
 python3 tests/device/compare.py main.json branch.json                 # marks steps that became SLOWER
 ```
 
-AI tasks (anything in `crates/ictl-daemon/src/tasks.rs`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
+AI tasks (anything in `apps/daemon/src/tasks.rs`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
 
 ```bash
 export ICTL_BIN="$PWD/target/release/phone-use"         # your build (the daemon too)
@@ -94,7 +96,7 @@ On macOS, the full checklist (setup, `debug` checks, coexistence with Finder, re
 Notes:
 
 - Wait until `phone-use status` says 就绪 (ready) before calling tools after a restart. Restarting the daemon several times in quick succession can make the phone ask for the passcode to enable UI automation again.
-- Never run two daemons, or the hidden `phone-use debug …` diagnostics, against the same phone at once: only one usbmuxd and one XCTest session can own it. `debug` is not compiled by default; build it with `cargo build -p phone-use --features debug-cmds` or `cargo install --path apps/phone-use --locked --features debug-cmds`.
+- Never run two daemons, or the hidden `phone-use debug …` diagnostics, against the same phone at once: only one usbmuxd and one XCTest session can own it. `debug` is not compiled by default; build it with `cargo build -p phone-use --features debug-cmds` or `cargo install --path apps/cli --locked --features debug-cmds`.
 - Don't automate anything that sends messages, pays, deletes data or changes account or privacy settings in tests.
 
 ### Adding an element-tree fixture
@@ -113,8 +115,8 @@ Notes:
 - **Vendored code** (`vendor/`) keeps its license. Record any change in [THIRD_PARTY.md](THIRD_PARTY.md); changed MPL-2.0 files stay MPL-2.0.
 - **Never commit** `data/`, `~/.config/phone-use/env` or other settings files with secrets, certificates, provisioning profiles, pairing records or anything Apple ships (Developer Disk Images, frameworks).
 - Comments explain *why*, especially device quirks; put measured numbers next to timeouts and thresholds.
-- **Errors:** the daemon returns `crate::error::Result` (`ictl_daemon::error::Error`): WDA's, the device's and unlocking's errors pass through `?` as they are, the daemon's own messages are `Error::Msg`; small pure helpers may keep `Result<_, String>`. The caller gets the text in its language, so word messages for it. The CLI uses `anyhow` (with context for people reading it), the control page's JSON carries a `message` string. New facts a client acts on go into a structured field (`Outcome`, `Data`, `retry_as_gesture`), never into wording it has to match.
-- **Environment variables** are listed in one place, `crates/ictl-protocol/src/env.rs`: add a new one there (an `PHONE_USE_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
+- **Errors:** the daemon returns `crate::error::Result` (`phone_use_daemon::error::Error`): WDA's, the device's and unlocking's errors pass through `?` as they are, the daemon's own messages are `Error::Msg`; small pure helpers may keep `Result<_, String>`. The caller gets the text in its language, so word messages for it. The CLI uses `anyhow` (with context for people reading it), the control page's JSON carries a `message` string. New facts a client acts on go into a structured field (`Outcome`, `Data`, `retry_as_gesture`), never into wording it has to match.
+- **Environment variables** are listed in one place, `core/protocol/src/env.rs`: add a new one there (an `PHONE_USE_…` name, with its kind) and read it through the constant. Its tests fail when code uses a name that isn't there, or when a setting is missing from the configuration page (both languages) or `packaging/env.example`. Don't rename existing ones: they are in people's settings files.
 
 ## Required tests
 
@@ -127,11 +129,11 @@ Every pull request must pass the tests below, and its description must show it: 
 - `cargo test`, clippy with `-D warnings` and `cargo fmt --check` ([commands above](#building-and-testing-without-a-phone)) pass on your machine. CI runs them on Linux and macOS, plus the MSRV check, gitleaks and the package checks; a pull request with a failing check isn't merged.
 - New behaviour and every bug fix come with a unit test when the logic can run without a phone (parsing, decisions, state, arguments, protocol). For a fix, the test fails without it. Name the tests in the pull request, or say why there can't be one.
 - Don't delete, `#[ignore]` or loosen an existing test to make a change pass. If a test is wrong, fix it and explain why in the pull request.
-- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`apps/phone-use/src/video/`, needs ffmpeg) and `measure_recording` (`video/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
+- Tests marked `#[ignore]` are run by hand when their area changes, and named in the pull request: `slow_page_stays_close_to_live` (`apps/cli/src/video/`, needs ffmpeg) and `measure_recording` (`video/vt.rs`, macOS only). Run one with `cargo test --workspace --all-features --locked -- --ignored --nocapture <name>`.
 
 ### 2. Real-device regression — every pull request that touches the phone
 
-Needed when the change touches code that talks to a phone or changes what it does or how long it takes: anything under `crates/` and `apps/` except pure text changes (comments, translations that don't change meaning). Not needed for changes limited to documentation, the website, CI, packaging or other tests; say so in the template. A bug fix or a feature always needs [part 4](#4-real-device-proof--every-bug-fix-and-every-feature), wherever the change is.
+Needed when the change touches code that talks to a phone or changes what it does or how long it takes: anything under `apps/`, `core/`, `platforms/`, `interfaces/` and `console/` except pure text changes (comments, translations that don't change meaning). Not needed for changes limited to documentation, the website, CI, packaging or other tests; say so in the template. A bug fix or a feature always needs [part 4](#4-real-device-proof--every-bug-fix-and-every-feature), wherever the change is.
 
 - **Default steps:** build your branch, run its daemon and `tests/device/run.py` with the default steps on a real iPhone or iPad ([Testing on a real phone](#testing-on-a-real-phone)). Every step passes and the exit code is 0. Run `tests/device/scenarios.py` too (its default scenarios; `lock` when the change concerns locking or unlocking, `url` when it concerns links, Safari or web content): every check passes.
 - **No slower, no less stable:** on the same device, run the default steps once more on `main` (or the latest release), and paste both outputs; `run.py --repeat 5 --json` on each and `tests/device/compare.py` do the comparison for you. A step that became clearly slower (more than about 20 %, or by more than 0.5 s) needs a reason. A change that could affect long-running behaviour (WDA start-up and recovery, reconnecting, unlocking, the live picture, timers) also needs a longer run: repeat the default steps for at least an hour, e.g. `for i in $(seq 12); do .venv/bin/python tests/device/run.py || break; sleep 300; done`, and report failures and how the times developed.

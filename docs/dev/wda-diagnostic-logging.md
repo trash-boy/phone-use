@@ -13,7 +13,7 @@
 推荐测试过滤器：
 
 ```text
-info,ictl_wda::http=debug,ictl_wda::runner=info,jktcp::adapter=trace,idevice=warn
+info,phone_use_ios_wda::http=debug,phone_use_ios_wda::runner=info,jktcp::adapter=trace,idevice=warn
 ```
 
 不启用整个 idevice 的 debug/trace，不记录 WebSocket URL/query、访问令牌、配对包、请求正文或正常 XCTest 原始调试消息。WebSocket 协议错误只记录固定分类，不回显对端错误文本。

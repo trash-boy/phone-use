@@ -1,0 +1,23 @@
+[package]
+name = "phone-use-runtime"
+description = "Runtime shim: timers, Instant and task spawning on native tokio and in the browser (wasm32)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "=1.54.1", features = ["rt", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasmtimer = { version = "0.4", default-features = false, features = ["tokio"] }
+wasm-bindgen-futures = "=0.4.80"
+futures-channel = "0.3"
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["rt", "macros", "time", "test-util"] }
+

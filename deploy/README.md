@@ -8,7 +8,7 @@ git switch -c release-20261112
 git push -u origin release-20261112
 ```
 
-The CI workflow calls the browser and release reusable workflows. Only after every check succeeds does it build `browser-control/Dockerfile` for Linux amd64 with `WEB_BASE=/iphone/`. It smoke-tests the resulting container before pushing `ghcr.io/trash-boy/phone-use:sha-<commit>` and deploys the immutable `@sha256:...` reference. Never use the unrelated root `docker/Dockerfile` as the web deployment image.
+The CI workflow calls the browser and release reusable workflows. Only after every check succeeds does it build `console/Dockerfile` for Linux amd64 with `WEB_BASE=/iphone/`. It smoke-tests the resulting container before pushing `ghcr.io/trash-boy/phone-use:sha-<commit>` and deploys the immutable `@sha256:...` reference. Never use the unrelated root `docker/Dockerfile` as the web deployment image.
 
 Runs are serialized under `release-vps-production` without cancelling a running deployment. GitHub concurrency retains at most one pending run; a newer push may replace an older pending run. Active runs finish. A server-side file lock also prevents two CI deploy programs from changing the stack simultaneously.
 
@@ -36,19 +36,33 @@ The deployment account must already be permitted to invoke that command through 
 
 When updating `deploy-vps.py`, also update the root-owned server copy over the administrator connection after reviewing and testing it. The release job deliberately cannot replace its own privileged entry point.
 
+## Upgrading the gateway from 0.6.0
+
+The source directory is now `console/`. From the repository root build with `docker build -f console/Dockerfile .`.
+After pulling into an existing checkout, move your local `.env` and any host-managed `.runtime` from the old
+`browser-control/` directory **only if** the new paths are empty. Do not commit either directory's local state.
+If using the bundled Compose file, check `docker compose ls` first: keep the existing Compose project name
+(`docker compose -p <existing-project> -f console/compose.yaml …`) to retain the `signing-state` volume and
+avoid starting a second stack. If using an independent stack definition, retain its existing mounts.
+
+- Update service commands, `GATEWAY_BIN`, `RUST_GATEWAY_BIN` and any Compose `command` override from `iphone-control-gateway` to `phone-use-gateway`. The new image already uses this command. Its unsigned WDA lives at `/usr/share/phone-use/WDA-unsigned.ipa`. Remove an old `ICTL_WDA_UNSIGNED` override if you use the bundled copy, or point it at your custom mount.
+- New installations use `/opt/stacks/phone-use`. If only `/opt/stacks/iphone-control/compose.yaml` exists, the deploy script continues to use that stack. Use its directory in the rollback commands below. Keeping the same Compose project and volume names preserves the runtime data and signing state.
+- The two optional bridge templates assume the host runtime directory is `/srv/containers/phone-use`. For an existing bind mount, retain the host path from your Compose file in both `--socket` and `--work-dir` when installing the templates. The container still uses `/app/.runtime`.
+- The separate local daemon Compose file defaults to `phone-use:local` and container `phone-use`. Existing `IMAGE` and `CONTAINER_NAME` settings remain effective. Keep the service key `iphone` and the existing `DATA_DIR` when upgrading.
+
 ## Deployment and rollback
 
-The server preserves `/opt/stacks/iphone-control/compose.yaml`, `.env`, environment overrides, the runtime bind mount, Nginx, resource limits and log settings. It replaces only the single control image reference, verifies the OCI revision and running image ID, and checks local/public HTML, config JSON and rejection of unauthenticated session creation. It never creates a phone session or executes phone actions during health checks.
+The server preserves `/opt/stacks/phone-use/compose.yaml`, `.env`, environment overrides, the runtime bind mount, Nginx, resource limits and log settings. It replaces only the single control image reference, verifies the OCI revision and running image ID, and checks local/public HTML, config JSON and rejection of unauthenticated session creation. It never creates a phone session or executes phone actions during health checks.
 
-Before restart, it saves the previous Compose and deployment record under `/opt/stacks/iphone-control/ci-deployments/<run-id>-<attempt>/`. Restart or health failure restores the previous Compose and restarts the previous service. Rollback failure is reported as a failure requiring administrator attention. An application restart disconnects active browser/phone sessions; signing state and runtime data remain mounted.
+Before restart, it saves the previous Compose and deployment record under `/opt/stacks/phone-use/ci-deployments/<run-id>-<attempt>/`. Restart or health failure restores the previous Compose and restarts the previous service. Rollback failure is reported as a failure requiring administrator attention. An application restart disconnects active browser/phone sessions; signing state and runtime data remain mounted.
 
-Successful deployment records the source branch, commit, exact image, previous image, timestamp and rollback path in `/opt/stacks/iphone-control/deployment.json`. Actions also prints this record without credentials. Images are not pruned automatically, so the prior image remains available for rollback.
+Successful deployment records the source branch, commit, exact image, previous image, timestamp and rollback path in `/opt/stacks/phone-use/deployment.json`. Actions also prints this record without credentials. Images are not pruned automatically, so the prior image remains available for rollback.
 
 For manual rollback, use the administrator connection and restore the `compose.before.yaml` named by the deployment record, then run:
 
 ```bash
-sudo docker compose -f /opt/stacks/iphone-control/compose.yaml config --quiet
-sudo docker compose -f /opt/stacks/iphone-control/compose.yaml up -d --no-build --pull never control
+sudo docker compose -f /opt/stacks/phone-use/compose.yaml config --quiet
+sudo docker compose -f /opt/stacks/phone-use/compose.yaml up -d --no-build --pull never control
 ```
 
 Avoid deploying concurrently through another administrator tool. CI detects Compose changes during its image pull and aborts rather than overwriting them. Manual deployment tooling should honor the same `.ci-deploy.lock` file.
@@ -67,13 +81,13 @@ Avoid deploying concurrently through another administrator tool. CI detects Comp
 Run token commands with the same `GATEWAY_TOKENS_FILE` as the service (or in the same `.env` directory):
 
 ```bash
-iphone-control-gateway token add admin
-iphone-control-gateway token add operator --operate
-iphone-control-gateway token add wall --read-only
-iphone-control-gateway token list
-iphone-control-gateway token show wall
-iphone-control-gateway token show wall --new
-iphone-control-gateway token remove wall
+phone-use-gateway token add admin
+phone-use-gateway token add operator --operate
+phone-use-gateway token add wall --read-only
+phone-use-gateway token list
+phone-use-gateway token show wall
+phone-use-gateway token show wall --new
+phone-use-gateway token remove wall
 ```
 
 `list` prints names/roles/creation times, never secrets. Only explicit `add`/`show` output reveals a token, before
@@ -100,16 +114,16 @@ The proxy must preserve the public Host and must not log Authorization, cookies,
 
 The gateway uses the host Claude Code CLI by default. Magpie/OpenAI-compatible endpoints require explicit `LLM_BACKEND=openai`. CC plans one action from the current screenshot and bounded task history. The Rust task loop still owns the phone lease, command validation, confirmation, cancellation, and execution. CC has no built-in tools or native phone socket access. Model errors never fall back to another provider.
 
-`browser-control/cc/bridge.py` runs as the host account already authenticated with CC. It exposes only a mode-0600 Unix socket, under the runtime directory already shared with the container. It does not expose a TCP port or copy the host's credentials into the image. A disconnected planning request terminates its CC child process group. Requests, responses, duration, and concurrency are bounded.
+`console/cc/bridge.py` runs as the host account already authenticated with CC. It exposes only a mode-0600 Unix socket, under the runtime directory already shared with the container. It does not expose a TCP port or copy the host's credentials into the image. A disconnected planning request terminates its CC child process group. Requests, responses, duration, and concurrency are bounded.
 
-For the existing VPS layout, the host socket is `/srv/containers/iphone-control/cc/bridge.sock`; the container sees `/app/.runtime/cc/bridge.sock`. With `LLM_BACKEND` unset, the gateway always selects CC, even if the socket is missing. Set `LLM_BACKEND=cc` to document this choice, or `LLM_BACKEND=openai` to explicitly enable the old endpoint. An unavailable bridge reports “Claude Code 暂不可用” and never falls back. `CC_MODEL` defaults to `sonnet`, and `CC_MODELS` defaults to `opus,sonnet,haiku`. A custom `CC_SOCKET` must be absolute. Restart the gateway after changing backend settings. The bridge can start after the gateway. `/api/config` reports the chosen backend and checks bridge health; authentication and model availability require a real planning request to verify.
+For the default bridge template, the host socket is `/srv/containers/phone-use/cc/bridge.sock`; the container sees `/app/.runtime/cc/bridge.sock`. With `LLM_BACKEND` unset, the gateway always selects CC, even if the socket is missing. Set `LLM_BACKEND=cc` to document this choice, or `LLM_BACKEND=openai` to explicitly enable the old endpoint. An unavailable bridge reports “Claude Code 暂不可用” and never falls back. `CC_MODEL` defaults to `sonnet`, and `CC_MODELS` defaults to `opus,sonnet,haiku`. A custom `CC_SOCKET` must be absolute. Restart the gateway after changing backend settings. The bridge can start after the gateway. `/api/config` reports the chosen backend and checks bridge health; authentication and model availability require a real planning request to verify.
 
 Start the bridge with an explicit CLI path and a dedicated working directory, for example:
 
 ```bash
-python3 -I browser-control/cc/bridge.py \
-  --socket /srv/containers/iphone-control/cc/bridge.sock \
-  --work-dir /srv/containers/iphone-control/cc/work \
+python3 -I console/cc/bridge.py \
+  --socket /srv/containers/phone-use/cc/bridge.sock \
+  --work-dir /srv/containers/phone-use/cc/work \
   --claude-bin /absolute/path/to/claude
 ```
 
@@ -121,7 +135,7 @@ System prompts larger than 32 KiB are passed to the CLI through a temporary mode
 
 ### Codex agent planner
 
-`LLM_BACKEND=codex` plans with the host Codex agent instead of a model endpoint. The same `bridge.py` runs with `--codex-bin`. By default (`--codex-mode app-server`) it keeps one long-lived `codex app-server` over stdio JSON-RPC (about 1.9 s per step); `--codex-mode exec` instead runs a `codex exec` turn per step. Either way Codex runs in a read-only sandbox (`approval_policy="never"`) with its tool-providing features disabled, `--codex-model`/`--reasoning-effort` (default low) select the planning model, and the bridge keeps one Codex thread per gateway session, resuming it for later steps and tasks of the same phone connection. The agent's own conversation memory therefore spans the connection; a lost thread falls back to a new one with the full rules. Screenshots are written to a per-request directory under the work directory and removed afterwards. Codex uses its own `~/.codex/config.toml` model and provider; `CODEX_MODELS` (default `default`, meaning the CLI's configured model) and `CODEX_MODEL` select `-m`. The host socket is `/srv/containers/iphone-control/codex/bridge.sock` (container: `/app/.runtime/codex/bridge.sock`, override with `CODEX_SOCKET`). `deploy/phone-use-codex-bridge.service` is the matching systemd template. Unlike CC, the Codex backend is never selected automatically: set `LLM_BACKEND=codex` and restart the gateway.
+`LLM_BACKEND=codex` plans with the host Codex agent instead of a model endpoint. The same `bridge.py` runs with `--codex-bin`. By default (`--codex-mode app-server`) it keeps one long-lived `codex app-server` over stdio JSON-RPC (about 1.9 s per step); `--codex-mode exec` instead runs a `codex exec` turn per step. Either way Codex runs in a read-only sandbox (`approval_policy="never"`) with its tool-providing features disabled, `--codex-model`/`--reasoning-effort` (default low) select the planning model, and the bridge keeps one Codex thread per gateway session, resuming it for later steps and tasks of the same phone connection. The agent's own conversation memory therefore spans the connection; a lost thread falls back to a new one with the full rules. Screenshots are written to a per-request directory under the work directory and removed afterwards. Codex uses its own `~/.codex/config.toml` model and provider; `CODEX_MODELS` (default `default`, meaning the CLI's configured model) and `CODEX_MODEL` select `-m`. The host socket is `/srv/containers/phone-use/codex/bridge.sock` (container: `/app/.runtime/codex/bridge.sock`, override with `CODEX_SOCKET`). `deploy/phone-use-codex-bridge.service` is the matching systemd template. Unlike CC, the Codex backend is never selected automatically: set `LLM_BACKEND=codex` and restart the gateway.
 
 A session's thread is rotated (a fresh thread with the full rules and content) after 30 turns, so accumulated screenshots do not grow its context without bound. With the app-server, a timed-out or disconnected turn is interrupted and the bridge waits up to 3 s for it to end before the thread is used again; if it does not end, the session starts a fresh thread. Only events carrying the current turn's id are taken as its reply. Threads that no session uses any more (closed, evicted beyond 64 sessions, rotated, abandoned, or sessionless) are unsubscribed and archived on the app-server, best effort. The app-server is stopped after 30 minutes without requests and restarted after it has started 200 threads, only while no request uses it; the next request starts a new one, and sessions then begin fresh threads.
 

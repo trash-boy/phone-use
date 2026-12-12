@@ -33,7 +33,7 @@ WDA 自己只是沙盒里的普通 App，没有任何特权。**真正有权限�
 
 ## 3. 现在的启动方式
 
-`ictl-wda` 用 idevice 的 `XCUITestService`（`crates/ictl-wda/src/runner.rs`）启动 WDA：
+`phone-use-ios-wda` 用 idevice 的 `XCUITestService`（`platforms/ios-wda/src/runner.rs`）启动 WDA：
 
 1. 经 RSD 连 `com.apple.dt.testmanagerd.remote`，开两条 DTX 连接（ctrl、main），再连 `com.apple.instruments.dtservicehub`。
 2. 发 `XCTestConfiguration`，用 DVT processcontrol 启动 runner，环境变量里带上配置路径和会话 ID，启动选项是 `ActivateSuspended`。
@@ -57,7 +57,7 @@ WDA 自己只是沙盒里的普通 App，没有任何特权。**真正有权限�
 | `open_url` | `/url` | 网页可以用 Web Inspector；跳到其他 App 的链接没有办法 | 部分替代 |
 | 控制台画面 | WDA 9100 端口的 MJPEG | 轮询截图，或 HID 会话的显示媒体流；镜像里还有 `com.apple.coredevice.dtremotedisplayd`，没看过 | 没验证 |
 
-去掉 WDA 能省掉的：Apple ID 登录、免费描述文件和 7 天重签、证书被吊销和信任开发者这类问题、「UI 自动化」开关、WDA 崩溃恢复，以及 `ictl-sign`、`plume_core`、omnisette 这些依赖。开发者模式和开发者镜像还是要有。
+去掉 WDA 能省掉的：Apple ID 登录、免费描述文件和 7 天重签、证书被吊销和信任开发者这类问题、「UI 自动化」开关、WDA 崩溃恢复，以及 `phone-use-ios-sign`、`plume_core`、omnisette 这些依赖。开发者模式和开发者镜像还是要有。
 
 ## 5. 不经 WDA 读元素树：remoteAXService（2026-11-06）
 
@@ -152,9 +152,9 @@ iPad 上那次失败和启动方式无关：手机端 amfid 报 `AppleMobileFile
 
 开关在 `~/.config/iphone-control/env` 里设，重启服务后生效。代码：
 
-- `ictl-device`：`Tunnel::launch_in_background`（processcontrol，选项 `StartSuspendedKey: false`、`ActivateSuspended: true`、`KillExisting: true`，不带环境变量和参数）、`Tunnel::processes`（appservice `list_processes`）。结束它用 `Tunnel::signal`（AppService 发 SIGKILL）；原来的 `Tunnel::kill`（processcontrol `killPid:`）结束不了 WDA，已删掉。
-- `ictl-wda`：`WdaRunner::attach` 只等 `/status` ready。这样得到的 runner 没有任务，`alive()` 总是 true，`detached()` 是 true；丢掉它不会结束手机上的 WDA。
-- `ictl-daemon`：`spawn_start` 挂好开发者镜像后，在同一条隧道上调 `prepare_detached`：
+- `phone-use-ios-device`：`Tunnel::launch_in_background`（processcontrol，选项 `StartSuspendedKey: false`、`ActivateSuspended: true`、`KillExisting: true`，不带环境变量和参数）、`Tunnel::processes`（appservice `list_processes`）。结束它用 `Tunnel::signal`（AppService 发 SIGKILL）；原来的 `Tunnel::kill`（processcontrol `killPid:`）结束不了 WDA，已删掉。
+- `phone-use-ios-wda`：`WdaRunner::attach` 只等 `/status` ready。这样得到的 runner 没有任务，`alive()` 总是 true，`detached()` 是 true；丢掉它不会结束手机上的 WDA。
+- `phone-use-daemon`：`spawn_start` 挂好开发者镜像后，在同一条隧道上调 `prepare_detached`：
   - 开关开着：`state.json` 里这台设备的记录（`detached_wdas`，按 UDID 记进程号；旧版本只认最近一条 `detached_wda`，照旧也写）对应的进程还在、可执行文件是 WebDriverAgentRunner，就**直接接上**（`/status` 等 15 秒）；否则在后台启动一个（会先结束已在运行的 WDA，包括 XCTest 会话启动的），等最多 120 秒。就绪后记下进程号；接上的那个不应答就忘掉它，下一次重新启动。
   - 开关关着：记录里的那个还在就先结束它，再照原来的方式启动。不然它一直占着 8100，新 runner 的 HTTP 服务起不来。
 - 健康检查不变：每 10 秒 `/status`，连续 3 次不应答就丢掉，重新启动。

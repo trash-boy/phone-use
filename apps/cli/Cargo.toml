@@ -1,0 +1,94 @@
+[package]
+name = "phone-use"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "phone-use 命令行入口"
+
+[dependencies]
+phone-use-auth.workspace = true
+phone-use-gateway = { path = "../../apps/gateway", default-features = false, optional = true }
+axum = { version = "=0.8.9", optional = true }
+tower = { version = "=0.5.3", features = ["util"], optional = true }
+phone-use-relay.workspace = true
+phone-use-l10n.workspace = true
+phone-use-daemon.workspace = true
+phone-use-ios-device.workspace = true
+phone-use-ios-ax.workspace = true
+phone-use-mcp = { workspace = true, features = ["server"] }
+phone-use-ios-sign = { workspace = true, optional = true }
+phone-use-ios-wda = { workspace = true, optional = true }
+clap = { workspace = true, features = ["string"] }
+clap_complete.workspace = true
+console.workspace = true
+termion.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body.workspace = true
+tokio-util.workspace = true
+bytes.workspace = true
+rcgen.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+plist.workspace = true
+semver = "=1.0.28"
+tempfile = "=3.27.0"
+chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
+flate2 = "=1.1.11"
+ring = "=0.17.14"
+tar = { version = "=0.4.46", default-features = false }
+uuid.workspace = true
+libc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+default = ["ios-signing", "console"]
+console = ["dep:phone-use-gateway", "dep:axum", "dep:tower"]
+ios-signing = ["dep:phone-use-ios-sign", "phone-use-daemon/ios-signing", "phone-use-gateway?/ios-signing"]
+# `phone-use debug …` 真机诊断子命令（直接调设备层和 WDA，不经守护进程），开发时用，默认不编进去：
+#   cargo build --features debug-cmds
+debug-cmds = ["dep:phone-use-ios-wda"]
+
+# `cargo deb -p phone-use` (release workflow): the Debian/Ubuntu package
+[package.metadata.deb]
+name = "phone-use"
+maintainer = "Phone Use maintainers <trash-boy@users.noreply.github.com>"
+copyright = "Derrors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Phone Use connects AI agents to iPhone, iPad, Android and HarmonyOS NEXT devices over USB. \
+The local daemon manages device connections and provides access through MCP and a browser console. \
+Runs as a systemd user service; see /usr/share/doc/phone-use."""
+section = "utils"
+priority = "optional"
+depends = "$auto, usbmuxd"
+# the control page's picture as H.264 (about 1/15 of MJPEG's traffic); without it the page uses MJPEG
+recommends = "ffmpeg"
+maintainer-scripts = "../../deploy/deb"
+assets = [
+  ["target/release/phone-use", "usr/bin/", "755"],
+  ["../../packaging/70-phone-use-hdc.rules", "usr/lib/udev/rules.d/", "644"],
+  ["../../deploy/deb/phone-use.service", "usr/lib/systemd/user/", "644"],
+  ["../../packaging/env.example", "usr/share/doc/phone-use/env.example", "644"],
+  ["../../THIRD_PARTY_LICENSES.html", "usr/share/doc/phone-use/", "644"],
+  ["../../README.md", "usr/share/doc/phone-use/", "644"],
+  ["../../README.zh-CN.md", "usr/share/doc/phone-use/", "644"],
+  ["../../THIRD_PARTY.md", "usr/share/doc/phone-use/", "644"],
+]
+
+[dev-dependencies]
+futures-util = { version = "=0.3.34", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["handshake"] }

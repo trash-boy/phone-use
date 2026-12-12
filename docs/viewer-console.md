@@ -14,16 +14,16 @@ relative-base bundle. Standalone gateway images continue to ship their own dist 
 For source/development builds, build the assets:
 
 ```sh
-cd browser-control
+cd console
 npm ci && npm run build
 cd ..
-phone-use viewer --console-dir browser-control/dist
+phone-use viewer --console-dir console/dist
 # Or embed them when compiling (use an absolute path):
-PHONE_USE_CONSOLE_EMBED="$PWD/browser-control/dist" cargo build --release -p phone-use
+PHONE_USE_CONSOLE_EMBED="$PWD/console/dist" cargo build --release -p phone-use
 ```
 
 The WASM build needs the `wasm32-unknown-unknown` Rust target and matching `wasm-bindgen`
-(see `browser-control/scripts/build-wasm.sh`). `--console-dir PATH` overrides
+(see `console/scripts/build-wasm.sh`). `--console-dir PATH` overrides
 `PHONE_USE_CONSOLE_DIR`; either explicitly overrides embedded assets for development.
 Otherwise the viewer prefers embedded assets, then looks for `console/` next to the executable,
 then `/usr/share/phone-use/console`. Copy the whole `dist/`, including `assets/` and `licenses/`.
@@ -36,7 +36,7 @@ under `/console/`. Served HTML includes a mount-aware `<base>` so standalone SPA
 `/console/` also resolve relative assets correctly. Rebuild old assets that used an absolute `/` or `/iphone/` base. The existing CI
 `WEB_BASE=/iphone/` / Vite `--base=/iphone/` builds remain valid for their standalone deployment;
 use the default relative base or `WEB_BASE=/console/` for viewer assets. The viewer injects an
-embedded-console marker into its HTML. `ictl-web::mount` and the shared JS `web/mount.mjs` resolve
+embedded-console marker into its HTML. `phone-use-console::mount` and the shared JS `web/mount.mjs` resolve
 all fleet, workbench, session, media, MCP and relay URLs through the same mount policy. Embedded
 requests use `/console/api/*`, `/console/mcp` and `/console/device/ws` (or `/console/ios/device/ws`);
 no empty Bearer header overrides the viewer cookie. Static `WEB_BASE=/iphone/` is deliberately
@@ -46,7 +46,7 @@ existing token login. The embedded gateway API, MCP and relay routes all live un
 generated relay and attachment URLs include that prefix and the actual viewer HTTP/HTTPS transport.
 Proxy headers cannot override the transport. `/api/*` and `/mcp` remain the host viewer APIs.
 
-The gateway receives the very same `Arc<ictl_auth::Auth>` as the viewer, including cookie scope,
+The gateway receives the very same `Arc<phone_use_auth::Auth>` as the viewer, including cookie scope,
 token-file hot reload and rate limiting. Roles map directly: owner → owner, operate → operate,
 view → view. The viewer's historical token named `owner` has role **operate**, as before; naming a
 token does not elevate its role. Existing gateway session capabilities and role ceilings still apply:
@@ -82,7 +82,7 @@ an already admitted action. The E2 allowlist is unchanged and developer tools re
 embedded local device. Viewer shutdown closes sessions and cancels the follower. No relay listener,
 HTTP registration, WebSocket or network token is used for this local attachment.
 
-For other hosts, `ictl_gateway::Embedded::start(EmbeddedConfig)` takes explicit gateway/model settings,
+For other hosts, `phone_use_gateway::Embedded::start(EmbeddedConfig)` takes explicit gateway/model settings,
 shared auth and an external base path. `router()` returns an axum router relative to `/`; the host strips
 its mount prefix. `attach(identity)` returns byte channels and a session ID; run a relay backend against
 them, retaining the attachment handle until it ends. `detach().await` releases the device namespace and
@@ -121,7 +121,7 @@ HttpOnly cookie credentials cannot be exported to an external MCP client: obtain
 copying remains available for its creator.
 
 F3a adds daemon live video for embedded `localAttached` sessions. The shared client in
-`browser-control/web/viewer-video.mjs` is bundled by Vite; its framing parser, WebCodecs decoder (H.264 description / Annex-B HEVC), cumulative
+`console/web/viewer-video.mjs` is bundled by Vite; its framing parser, WebCodecs decoder (H.264 description / Annex-B HEVC), cumulative
 100 ms byte ACKs (at most two in flight), padding crop and rotation have one implementation.
 The browser-owned iOS HEVC decoder has no viewer framing/ACK protocol, so adapting that path
 would duplicate more code. No new server routes are needed.
@@ -225,9 +225,9 @@ was already ported in F3c-1; no remaining inventory row is deferred to F3c.
 ## Viewer feature inventory (through F3c-3)
 
 Historical F3c-3 audit, retained as the F4 parity record. The old UI files below were removed in F4.
-Audited all `apps/phone-use/web/js/*.js`, `index.html` and the handlers in
-`apps/phone-use/src/viewer/{routes,api,actions,stream,events,server,console,head,lan,tls,mcp}.rs`.
-UI paths below are relative to `apps/phone-use/web/`; viewer routes are origin-root.
+Audited all `apps/cli/web/js/*.js`, `index.html` and the handlers in
+`apps/cli/src/viewer/{routes,api,actions,stream,events,server,console,head,lan,tls,mcp}.rs`.
+UI paths below are relative to `apps/cli/web/`; viewer routes are origin-root.
 “Exists” identifies current console behavior, not an assertion of identical presentation.
 
 | Feature | Old UI file / viewer route (handler) | Console status |

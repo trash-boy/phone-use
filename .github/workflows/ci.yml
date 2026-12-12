@@ -58,6 +58,8 @@ jobs:
           targets: wasm32-unknown-unknown
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: Check Phone Use dependency boundaries
+        run: python3 -I tests/check_architecture.py
       # Every workspace member (vendor/ is excluded from the workspace and stays
       # in upstream format). Derived from metadata so new crates are covered.
       - name: fmt
@@ -72,14 +74,16 @@ jobs:
       # --all-features：默认不编的 debug-cmds（调试子命令）也要能编译
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo check --locked -p phone-use --no-default-features
-      - run: cargo check --locked -p ictl-gateway --no-default-features
-      - run: cargo clippy --locked -p phone-use -p ictl-daemon -p ictl-gateway --no-default-features --all-targets -- -D warnings
+      - run: cargo check --locked -p phone-use-gateway --no-default-features
+      - run: cargo clippy --locked -p phone-use -p phone-use-daemon -p phone-use-gateway --no-default-features --all-targets -- -D warnings
       - name: Signing-free dependency guard
         shell: bash
         run: |
-          ! cargo tree --locked -p phone-use --no-default-features -e normal | grep -E "plume|omnisette|apple-codesign|ictl-sign"
-      - run: cargo test --locked -p ictl-daemon --no-default-features
-      # Runs ictl-gateway and ictl-web native tests too; browser.yml does not repeat them.
+          ! cargo tree --locked -p phone-use --no-default-features -e normal | grep -E "plume|omnisette|apple-codesign|phone-use-ios-sign"
+      # The relay must not borrow a Cargo feature from the gateway or Android implementation.
+      - run: cargo test --locked -p phone-use-relay
+      - run: cargo test --locked -p phone-use-daemon --no-default-features
+      # Runs phone-use-gateway and phone-use-console native tests too; browser.yml does not repeat them.
       - run: cargo test --workspace --all-features --locked
       # The vendored jktcp carries local fixes and regression tests (THIRD_PARTY.md).
       # local_tcp/handle_speed need root to create a TUN device.
@@ -143,16 +147,16 @@ jobs:
       - uses: ./.github/actions/build-console
       - run: cargo build --release --locked -p phone-use
         env:
-          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/console/dist
       - name: Verify embedded release assets
         run: cargo test --release --locked -p phone-use viewer::console_assets
         env:
-          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/browser-control/dist
+          PHONE_USE_CONSOLE_EMBED: ${{ github.workspace }}/console/dist
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb,cargo-about@0.9.3
       # 第三方许可证清单（deb 里要带）：依赖里出现白名单（packaging/licenses/about.toml）以外的许可证时失败
-      - run: cargo about generate --locked -m apps/phone-use/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
+      - run: cargo about generate --locked -m apps/cli/Cargo.toml -c packaging/licenses/about.toml packaging/licenses/about.hbs -o THIRD_PARTY_LICENSES.html
       - name: Debian package installs
         run: |
           cargo deb -p phone-use --no-build --output dist/phone-use.deb

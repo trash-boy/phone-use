@@ -4,7 +4,7 @@
 
 ## 权限源与发送边界
 
-`ictl-execution-core::control::ControlFence` 保存控制 phase、单调 generation、Actor/Human 持有者、在途执行和旧 contact 状态。`ControlLease` 仅能由宿主创建，不能从客户端 JSON 反序列化；`InputPermit::fenced/recheck` 连接 §5.1 接缝。MCP、命令和任务队列保存原始授权，禁止出队时用新代次重新领取权限。
+`phone-use-execution::control::ControlFence` 保存控制 phase、单调 generation、Actor/Human 持有者、在途执行和旧 contact 状态。`ControlLease` 仅能由宿主创建，不能从客户端 JSON 反序列化；`InputPermit::fenced/recheck` 连接 §5.1 接缝。MCP、命令和任务队列保存原始授权，禁止出队时用新代次重新领取权限。
 
 网关 `Control` 的任务 owner/排队计数只负责任务准入，接管、代次、关闭和重观察以其中唯一的 fence 为准。`McpActivity` 保留事件和按 takeover ID 订阅的 waiter；原 `closed/needs_reobserve/control_generation` 改为 fence 投影。daemon 的任务 `recheck` 布尔字段删除，改读同一 fence；原 Task 状态仍负责暂停、确认和结束。
 
@@ -41,7 +41,7 @@ daemon 复用人工 TaskControl 通道：`id=current, action=reconcile, step=<�
 |---|---|
 | workspace clippy，`--all-targets -- -D warnings` | 通过；vendor 自身已有依赖警告不作为 workspace lint；未修改 vendor |
 | workspace 成员 `cargo fmt` | 通过；按成员逐包选择，避免格式化 vendor |
-| `cargo check --locked -p ictl-web --target wasm32-unknown-unknown` | 通过 |
+| `cargo check --locked -p phone-use-console --target wasm32-unknown-unknown` | 通过 |
 | WASM build + Node 平台回归 | 见下方最终结果；使用本轮重新生成的 pkg-node，不提交生成物 |
 | execution-core / iOS / HDC / WDA / node 库测试 | 通过；真机行为不由 fake 测试替代 |
 | gateway / daemon / ADB 非环境阻塞测试 | 通过；下方明确列出过滤边界，不计为全量通过 |
@@ -55,13 +55,13 @@ daemon 复用人工 TaskControl 通道：`id=current, action=reconcile, step=<�
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-cargo check --locked -p ictl-web --target wasm32-unknown-unknown
-cargo test -p ictl-execution-core -p ictl-ios -p ictl-hdc -p ictl-wda -p phone-use-node --lib --no-fail-fast
-cargo test -p ictl-webinspector --lib
-cargo test -p ictl-adb --lib -- --skip server::tests
-sh browser-control/scripts/build-wasm.sh
-node --test browser-control/tests/android.test.mjs browser-control/tests/harmony.test.mjs browser-control/tests/ios-health.test.mjs browser-control/tests/wasm-runtime.test.mjs
-node --test browser-control/tests/browser-client.test.mjs browser-control/tests/wasm-runtime.test.mjs
+cargo check --locked -p phone-use-console --target wasm32-unknown-unknown
+cargo test -p phone-use-execution -p phone-use-ios -p phone-use-harmony -p phone-use-ios-wda -p phone-use-node --lib --no-fail-fast
+cargo test -p phone-use-ios-inspector --lib
+cargo test -p phone-use-android --lib -- --skip server::tests
+sh console/scripts/build-wasm.sh
+node --test console/tests/android.test.mjs console/tests/harmony.test.mjs console/tests/ios-health.test.mjs console/tests/wasm-runtime.test.mjs
+node --test console/tests/browser-client.test.mjs console/tests/wasm-runtime.test.mjs
 cargo test --workspace --no-fail-fast
 ```
 
@@ -88,7 +88,7 @@ gateway 的 15 个精确 `--skip` 名称来自完整运行的失败记录，仅�
 
 ## 任务恢复租约回归修复（2026-12-09，后续轮次）
 
-用户提供沙箱外复验结果：上一轮 clippy、fmt、`cargo test --workspace` 全过，viewer 48/48；browser-control Node 存在 12 项真实回归。本节记录本轮增量，前面沙箱阻塞结果保留为历史，不代表用户提供的沙箱外测试仍失败。本轮继续不 commit、不做范围 2。
+用户提供沙箱外复验结果：上一轮 clippy、fmt、`cargo test --workspace` 全过，viewer 48/48；console Node 存在 12 项真实回归。本节记录本轮增量，前面沙箱阻塞结果保留为历史，不代表用户提供的沙箱外测试仍失败。本轮继续不 commit、不做范围 2。
 
 根因有两层：`TaskLease::valid` 用普通输入的 `ControlLease::check` 判断任务持有者，导致同代次 NeedsReconciliation 下连只读核对都报 stale；此外，观察失败经 `execute_inner` 转换为 ApiError 后，未完成的输入 reservation 被 Drop 错记为 Unknown，两个既有语言版本的“没有键盘、什么都未输入”旧响应也被当作未知投递。并不是 WDA 恢复需要推进控制 generation。
 
@@ -101,7 +101,7 @@ gateway 的 15 个精确 `--skip` 名称来自完整运行的失败记录，仅�
 
 ### 无 socket 的 Node 对应测试
 
-`crates/ictl-gateway/src/task_recovery_tests.rs` 使用真实 `SessionDevice → Session job queue → BrowserController → TaskLoop`，仅用 mpsc 代替 WebSocket、内存 planner 代替模型 HTTP，没有监听 TCP/Unix socket。control 层另有两项身份/写权限测试。Node 编号取用户报告，测试标题作为稳定对应依据。
+`apps/gateway/src/task_recovery_tests.rs` 使用真实 `SessionDevice → Session job queue → BrowserController → TaskLoop`，仅用 mpsc 代替 WebSocket、内存 planner 代替模型 HTTP，没有监听 TCP/Unix socket。control 层另有两项身份/写权限测试。Node 编号取用户报告，测试标题作为稳定对应依据。
 
 | Node 场景 | Rust 测试（`tasks::tests::recovery_lease::`） | 核对内容 |
 |---|---|---|
@@ -122,7 +122,7 @@ gateway 的 15 个精确 `--skip` 名称来自完整运行的失败记录，仅�
 
 前轮曾将连续 Unknown 和 #263 stop 后输入视为契约冲突。2026-12-09 用户给出裁定：恢复流程的有效 fresh observation 与重新规划即结果核对；#243 的三次 uncertain/三次模型请求预期保留。#263 改为 stop 后未观察输入 409，再截图后新输入成功。以下增量实现和验证取代前轮的保留屏障解释。
 
-本轮验证：`cargo test -p ictl-gateway --lib recovery_lease` 12 项通过；gateway 其它无环境阻塞库测试一并运行，146 通过、1 项原有 ignored、15 项已知 socket 测试过滤。execution-core 43 项通过；workspace clippy `--all-targets -- -D warnings`、修改包 fmt 和 WASM check 通过。Node socket 集成留给用户沙箱外复验，未在本轮运行。
+本轮验证：`cargo test -p phone-use-gateway --lib recovery_lease` 12 项通过；gateway 其它无环境阻塞库测试一并运行，146 通过、1 项原有 ignored、15 项已知 socket 测试过滤。execution-core 43 项通过；workspace clippy `--all-targets -- -D warnings`、修改包 fmt 和 WASM check 通过。Node socket 集成留给用户沙箱外复验，未在本轮运行。
 
 
 ## 最后三项 Node 回归裁定与增量验收（2026-12-09）
@@ -152,19 +152,19 @@ Android provider 现在只处理 `GET /v1/models`、`POST /v1/chat/completions`�
 
 检查 tests 下所有自建 HTTP 服务后，给 task/model/fleet provider、模型目录认证断言及重定向计数接收端统一加入 `fixtureApiHandler` 路由过滤；共享 modelReplyHandler 原已有过滤，补充外部探测注释和测试。未发现独立 WDA HTTP 监听 fixture；browser UI 使用 Vite 的 HTTP 服务，fixture 中间件已有路径分流，非匹配路径不执行测试断言或计数。
 
-无 socket 验证：`node --test browser-control/tests/gateway-fixture.test.mjs` 3/3 通过，覆盖 persona-ports 风格 GET /、HEAD /、未知 POST、错误 API method 返回 404且不进入解析/认证断言/计数，合法 API 按原序列处理；修改的 JS 文件全部通过语法检查。未运行 socket 集成、不 commit；本次仅修改测试 fixture 与此根因记录。
+无 socket 验证：`node --test console/tests/gateway-fixture.test.mjs` 3/3 通过，覆盖 persona-ports 风格 GET /、HEAD /、未知 POST、错误 API method 返回 404且不进入解析/认证断言/计数，合法 API 按原序列处理；修改的 JS 文件全部通过语法检查。未运行 socket 集成、不 commit；本次仅修改测试 fixture 与此根因记录。
 
 本轮验证：gateway 151 通过、1 原有 ignored、15 个既知 socket 用例精确过滤；execution-core 45/45；daemon 267 通过（8 个既知 socket 用例过滤）；ADB 独立默认特性 52/52；HDC 53/53、iOS 60/60、WDA 82/82、webinspector 9/9、node Rust 1/1。workspace clippy `--all-targets -- -D warnings`、workspace members 的 fmt check（排除 vendor）、WASM locked check、两个修改的 Node 文件语法检查通过。完整 workspace 与 Node 322 项 socket 集成本轮未运行，保留用户沙箱外复验；没有把过滤后的结果称为全量通过。
 
 ## #197 初次 Android observe 的真实回归（原 #196，外部探测过滤后）
 
-根因定位到 `ictl-web/src/android/commands.rs` 的 `BrowserHost::render_jpeg`。gateway 对任务观察使用 TaskRead，发送 `inputBlocked=true`；AndroidRelay 正确将该值传给 AbortSignal，AndroidCommands 正确建立不可写 InputScope。Android executor 已成功取得视频帧，但 JPEG 编码调用的通用 `check()` 又执行 `input_boundary()`，因此纯读取返回 `Execution context changed`。gateway 将非 text 观察响应转为 `Observation unavailable`，发生在第一次模型请求和任何输入之前。任务 lease、控制代次与 shell 读取准入不是这次拒绝点。
+根因定位到 `phone-use-console/src/android/commands.rs` 的 `BrowserHost::render_jpeg`。gateway 对任务观察使用 TaskRead，发送 `inputBlocked=true`；AndroidRelay 正确将该值传给 AbortSignal，AndroidCommands 正确建立不可写 InputScope。Android executor 已成功取得视频帧，但 JPEG 编码调用的通用 `check()` 又执行 `input_boundary()`，因此纯读取返回 `Execution context changed`。gateway 将非 text 观察响应转为 `Observation unavailable`，发生在第一次模型请求和任何输入之前。任务 lease、控制代次与 shell 读取准入不是这次拒绝点。
 
 修复将检查明确拆为 `check_cancelled` 和 `check_input`：JPEG 编码、像素稳定性证据、视频失败后的只读回退仅核验取消；gesture、clipboard、key Down 等输入继续同时核验取消与 fence。没有解除只读写屏障、迁移控制代次、重放动作或修改 #197 的原期望。
 
 无 socket 证据：新增 `android.test.mjs` 的 `M6a task observation crosses the relay with a read-only grant on both Android policy paths` 使用真实 AndroidRelay、AndroidCommands 和重新生成的 WASM，只把 WebSocket 换成内存 Socket。修复前稳定返回 `kind=error, message=Execution context changed, timing=video=1x0`，修复后在 executionCore=false/true、limit=0/80 下均返回同设备新图片，随后只读 tap 仍拒绝且零 input shell。另有 `M6a read-only screenshot rendering still respects cancellation after capture` 验证取帧后取消不进入 JPEG 编码。
 
-Rust 等价测试 `ictl-adb::tests::task_read_only_observation_does_not_require_or_grant_input_on_either_policy_path` 在 InputScope::read_only 下验证两个策略的观察/元素返回，随后原始输入仍被拒绝。它同时确认共享 Android executor 的读取路径本身不要求输入授权；真实 WASM BrowserHost 的误拦截由上述 Node 测试直接覆盖。
+Rust 等价测试 `phone-use-android::tests::task_read_only_observation_does_not_require_or_grant_input_on_either_policy_path` 在 InputScope::read_only 下验证两个策略的观察/元素返回，随后原始输入仍被拒绝。它同时确认共享 Android executor 的读取路径本身不要求输入授权；真实 WASM BrowserHost 的误拦截由上述 Node 测试直接覆盖。
 
 本轮检查：重新构建 WASM；`node --test tests/android.test.mjs` 107/107，ADB 默认特性 Rust 库测试 53/53；workspace clippy `--all-targets -- -D warnings`、workspace fmt check（不包含 vendor）、locked WASM check 通过。#197 的 socket 集成仍留给沙箱外复验；未 commit，未实施 WDA supervisor。
 
@@ -174,7 +174,7 @@ Rust 等价测试 `ictl-adb::tests::task_read_only_observation_does_not_require_
 
 ### 宿主策略与 worker 所有权
 
-`ictl-execution-core::wda_supervisor` 是两端共用的纯策略：Missing → Launching → Ready；故障 → Recovering → Launching，达到上限 → Failed；人工条件 → NeedsHuman；关闭 → Stopped。健康探测成功才进入 Ready，单纯启动确认不算。native iOS 不启动 WDA，daemon 将其投影为 NotRequired。
+`phone-use-execution::wda_supervisor` 是两端共用的纯策略：Missing → Launching → Ready；故障 → Recovering → Launching，达到上限 → Failed；人工条件 → NeedsHuman；关闭 → Stopped。健康探测成功才进入 Ready，单纯启动确认不算。native iOS 不启动 WDA，daemon 将其投影为 NotRequired。
 
 设计 §8.3 给出 1/2/4 秒、退避最大 30 秒，§16 未给次数；本次保守取 **最多 3 次自动重启**。初次准备另计，自动重启等待为 1、2、4 秒；成功 Ready 后保留已用次数，避免反复崩溃无限拉起。Failed 不因时间、status、prepare 或 gateway task recovery 自动复位；只有人工 Retry 或新设备连接生命周期重置。单次启动及其探测合计最多 120 秒。daemon 保留原有健康误判抑制窗口，第一份坏样本即停止报告 Ready，确认持续失联/stall 后才替换进程；检测窗口、退避、启动、人工等待分别计时，不宣称 3/5 秒暖恢复 SLA。
 
@@ -224,7 +224,7 @@ daemon 保留原 `starting` worker、DVT/进程身份与 adoption 机制，所�
 |---|---|
 | `cargo clippy --workspace --all-targets -- -D warnings` | 通过；仅 vendor 依赖自身既有警告，未修改 vendor |
 | workspace member `cargo fmt` 及 `--check` | 通过；由 `cargo metadata --no-deps` 枚举成员逐包选择，未格式化 vendor |
-| `cargo check --locked -p ictl-web --target wasm32-unknown-unknown` | 通过；重新 build/wasm-bindgen 生成 pkg/pkg-node 后运行 Node，不提交生成物 |
+| `cargo check --locked -p phone-use-console --target wasm32-unknown-unknown` | 通过；重新 build/wasm-bindgen 生成 pkg/pkg-node 后运行 Node，不提交生成物 |
 | core / iOS / WDA / HDC / Web Inspector / Rust node | 48 / 66 / 84 / 53 / 9 / 1 项通过；最终 session 重放修复后 iOS/WDA 全量重跑 |
 | ADB 独立默认特性库测试 | 53 通过；`server::tests` 的 workspace native socket 路线由沙箱外复验 |
 | gateway | 154 通过、1 原有 ignored、15 个既有 socket 测试精确过滤；原 task recovery 和新增 supervisor 集成均通过 |
@@ -238,13 +238,13 @@ daemon 保留原 `starting` worker、DVT/进程身份与 adoption 机制，所�
 
 ```sh
 cargo clippy --workspace --all-targets -- -D warnings
-cargo check --locked -p ictl-web --target wasm32-unknown-unknown
-cargo test -p ictl-execution-core -p ictl-ios -p ictl-wda -p ictl-hdc -p phone-use-node -p ictl-webinspector --lib
-cargo test -p ictl-adb --lib -- --skip server::tests
-cargo test -p ictl-protocol -p ictl-mcp -p ictl-ui -p ictl-look --lib --tests -- --skip tests::input_delivery_is_independent_of_field_and_screen_readback --skip tests::clients_wait_for_a_restarting_daemon_only
+cargo check --locked -p phone-use-console --target wasm32-unknown-unknown
+cargo test -p phone-use-execution -p phone-use-ios -p phone-use-ios-wda -p phone-use-harmony -p phone-use-node -p phone-use-ios-inspector --lib
+cargo test -p phone-use-android --lib -- --skip server::tests
+cargo test -p phone-use-protocol -p phone-use-mcp -p phone-use-ui -p phone-use-perception --lib --tests -- --skip tests::input_delivery_is_independent_of_field_and_screen_readback --skip tests::clients_wait_for_a_restarting_daemon_only
 cargo test -p phone-use --bin phone-use viewer::tests::page_actions_map_to_daemon_requests
-sh browser-control/scripts/build-wasm.sh
-node --test browser-control/tests/android.test.mjs browser-control/tests/harmony.test.mjs browser-control/tests/ios-health.test.mjs browser-control/tests/wasm-runtime.test.mjs browser-control/tests/browser-client.test.mjs browser-control/tests/gateway-fixture.test.mjs browser-control/tests/device-identity.test.mjs browser-control/tests/polling.test.mjs browser-control/tests/task-actions.test.mjs browser-control/tests/release-config.test.mjs
+sh console/scripts/build-wasm.sh
+node --test console/tests/android.test.mjs console/tests/harmony.test.mjs console/tests/ios-health.test.mjs console/tests/wasm-runtime.test.mjs console/tests/browser-client.test.mjs console/tests/gateway-fixture.test.mjs console/tests/device-identity.test.mjs console/tests/polling.test.mjs console/tests/task-actions.test.mjs console/tests/release-config.test.mjs
 node --test tests/viewer/*.test.mjs
 ```
 

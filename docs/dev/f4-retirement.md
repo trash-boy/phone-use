@@ -6,7 +6,7 @@ a clean `/`, and then reaches the console. `/console/` remains the mount. No com
 
 ## Removal audit
 
-Removed all 14 tracked files in `apps/phone-use/web/`:
+Removed all 14 tracked files in `apps/cli/web/`:
 
 - `index.html`, `viewer.css`.
 - `js/alert.js`, `js/demo.js`, `js/device.js`, `js/i18n.js`, `js/info.js`, `js/layout.js`,
@@ -23,7 +23,7 @@ remaining runtime/test/build consumers of the retired page, `@include`, `viewerP
 `page_in`, page gzip/CSP fields or the old `IctlViewerVideo` global. Historical inventory and
 design records explicitly identify their old file references as historical.
 
-`browser-control/web/viewer-video.mjs` remains. It now exports ESM directly; the old inline-page
+`console/web/viewer-video.mjs` remains. It now exports ESM directly; the old inline-page
 IIFE/global, response/byte telemetry hooks and old retry-policy result metadata were removed.
 Framing, WebCodecs, rotation/crop, byte ACKs and the console fallback sequence are retained.
 
@@ -50,7 +50,7 @@ rejection. The existing viewer authentication gate runs before embedded static s
 - `docker/Dockerfile`: builds WASM and Vite using the gateway image's existing pattern, then
   embeds dist into phone-use. `.dockerignore` excludes host frontend build/runtime directories.
 - `release.yml`, `publish-image.yml` and the Docker portion of `github-release.yml` already
-  use `browser-control/Dockerfile`, which builds WASM/Vite and copies dist into the gateway
+  use `console/Dockerfile`, which builds WASM/Vite and copies dist into the gateway
   image. They and that Dockerfile are unchanged; no gateway behavior changes.
 
 ## Test and documentation migration
@@ -67,7 +67,7 @@ clean URLs. `/logout` had no host handler before F4 (404); its response/cookie b
 preserved and asserted. Socket-free Rust tests cover the real embedded bundle and static-file
 rules. Existing Rust auth/LAN/TLS/media tests remain; the slow-reader test now serves a console
 asset. Retired assembly/gzip/default-page-language tests were removed; login CSP tests remain.
-Console interaction coverage stays in `browser-control/tests/browser-ui.test.mjs` and local
+Console interaction coverage stays in `console/tests/browser-ui.test.mjs` and local
 agent event tests. The regression inventory points to those current tests.
 
 README (both languages), CONTRIBUTING, DESIGN, architecture/build/deployment notes, configuration
@@ -78,10 +78,10 @@ behavior. See [viewer-console.md](../viewer-console.md).
 
 ## Review round 1
 
-Claude's run outside the sandbox passed workspace/WASM Clippy, browser-control **477/477**,
-viewer Node **13/13**, deployment tests and the gateway build. No browser-control code or tests
+Claude's run outside the sandbox passed workspace/WASM Clippy, console **477/477**,
+viewer Node **13/13**, deployment tests and the gateway build. No console code or tests
 were changed in this review round. The earlier local socket/process failures and fixture timeouts
-are sandbox-run observations, not evidence of a browser-control failure outside that environment.
+are sandbox-run observations, not evidence of a console failure outside that environment.
 
 The two remaining native viewer tests now expect the authenticated root redirect, check its
 exact token-free Location and no-referrer policy, and retain the rate-limit-place assertion.
@@ -104,7 +104,7 @@ piped-login and update-viewer integration targets also hit sandbox restrictions 
 update-viewer test passed). Both revised HTTP tests fail at socket creation here, before
 reaching their assertions. The package's cached-script integration test passed within that
 run. An unrestricted retry was rejected with `approval request failed`. No production auth,
-gateway behavior, browser-control files or workflows were changed in this review round.
+gateway behavior, console files or workflows were changed in this review round.
 
 ## Initial verification (sandbox)
 
@@ -112,8 +112,8 @@ gateway behavior, browser-control files or workflows were changed in this review
 | --- | --- |
 | Workspace-member `cargo fmt --check` | Passed; members selected through Cargo metadata as in CI. `cargo fmt --all` also touches pre-existing unformatted vendor code, which was left unchanged. |
 | Workspace/all-target/all-feature Clippy, `-D warnings` | Passed (upstream dependency warnings remain). |
-| wasm32 ictl-web Clippy, `-D warnings` | Passed. |
-| phone-use/ictl-daemon/ictl-gateway no-default-features all-target Clippy | Passed. |
+| wasm32 phone-use-console Clippy, `-D warnings` | Passed. |
+| phone-use/phone-use-daemon/phone-use-gateway no-default-features all-target Clippy | Passed. |
 | `npm run build` and final `npm run build:assets` | Passed; production WASM and mounted relative bundle built. |
 | `node --test tests/viewer/*.test.mjs` | 13 passed; Chromium/native-binary test skipped without RUST_VIEWER_BIN. |
 | Source-build console Rust tests | 4 passed. |
@@ -124,7 +124,7 @@ gateway behavior, browser-control files or workflows were changed in this review
 | Regression inventory checker | 313 cases, 483 names, zero missing. |
 | actionlint (edited and related workflows), JS syntax, git diff --check | Passed. |
 | Full workspace cargo test | Attempted; 13 targets failed, primarily forbidden mock Unix/TCP sockets/process operations and update-fixture timeouts. The new env-registry failure was fixed and its tests rerun successfully. Full suite is not green locally. |
-| browser-control npm test | Attempted: 279 passed, 164 failed; Chromium launch and mock socket restrictions prevent the browser/gateway checks here. Shared media tests pass separately after final edits. |
+| console npm test | Attempted: 279 passed, 164 failed; Chromium launch and mock socket restrictions prevent the browser/gateway checks here. Shared media tests pass separately after final edits. |
 | Deployment Python tests | Attempted: 70 tests, 44 errors from forbidden mock Unix sockets. |
 | Docker image execution and real devices | Not run; Docker is unavailable here and no device actions were requested. |
 

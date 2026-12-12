@@ -3,7 +3,7 @@
 phone-use 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 Xcode，也不需要付费开发者账号。和 Linux 上基本一样，区别见文末的[已知差异](#已知差异)。
 
 ::: info 验证情况
-已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`phone_list_devices`、`phone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/Derrors/iphone-control/blob/main/docs/dev/macos-verification.md)。
+已在 MacBook Pro（Apple M3 Pro）/ macOS 26.6.2 + iPhone 15 Pro Max / iOS 27.0.1 上验证：安装向导、当时的全部 MCP 工具、开着 Finder 连续操作、同一条隧道连续 30 分钟、拔插和手机重启后自动恢复。这次验证早于 0.1.3，多设备工具（`phone_list_devices`、`phone_select_device`）没有在 macOS 上验证过。Intel Mac 的包从 0.2.14 起提供，是在 Apple Silicon 上交叉编译的，只在 Rosetta 下跑过测试，还没在真正的 Intel Mac 上用过。验证步骤和结果见 [macOS 真机验证](https://github.com/trash-boy/phone-use/blob/main/docs/dev/macos-verification.md)。
 :::
 
 ## 需要
@@ -24,7 +24,7 @@ phone-use 也能直接跑在 Mac 上：用 macOS 自带的 usbmuxd，不需要 X
 xcode-select --install                                         # 已经装过会提示
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh  # 装好后按提示重开终端
 git clone https://github.com/trash-boy/phone-use && cd phone-use
-cargo install --path apps/phone-use --locked              # 装到 ~/.cargo/bin/phone-use
+cargo install --path apps/cli --locked              # 装到 ~/.cargo/bin/phone-use
 phone-use --version
 ```
 
@@ -100,7 +100,7 @@ sudo launchctl kickstart -k system/com.apple.usbmuxd
 
 ```bash
 cd phone-use && git pull
-cargo install --path apps/phone-use --locked
+cargo install --path apps/cli --locked
 phone-use service restart
 ```
 
