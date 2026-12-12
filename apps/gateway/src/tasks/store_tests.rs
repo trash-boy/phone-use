@@ -198,3 +198,138 @@ async fn a_failed_checkpoint_stops_dispatch_and_preserves_the_committed_record()
     assert_eq!(store.history().await, before);
     assert_eq!(fs::read(&path).unwrap(), bytes);
 }
+
+#[tokio::test]
+async fn a_failed_terminal_write_is_visible_then_recovered_without_replaying() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let store = TaskStore::open(dir.path()).await.unwrap();
+    let tasks = manager(&store, "task").await;
+    let path = dir.path().join(FILE);
+    let before = fs::read(&path).unwrap();
+    let blocked = path.with_extension("tmp");
+    fs::create_dir(&blocked).unwrap();
+    let stopped = tasks.stop("task").await.unwrap();
+    assert!(!tasks.active().await);
+    let history = store.history().await;
+    for view in [&stopped, &history["tasks"][0]] {
+        assert_eq!(view["state"], "stopped");
+        assert_eq!(view["persisted"], false);
+        assert_eq!(view["recoveryPending"], true);
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::remove_dir(blocked).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while tasks.snapshot().await["recoveryPending"] == true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(store.history().await["tasks"][0]["persisted"], false);
+    let file: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert_eq!(file[0]["state"], "stopped");
+    assert_eq!(file[0]["interrupted"], false);
+    assert!(file[0].get("recoveryPending").is_none());
+}
+
+#[tokio::test]
+async fn fleet_timeouts_overlap_and_never_expose_cached_approvals() {
+    use std::time::Duration;
+    let (gw, first, _, _dir) = crate::gateway::boundary_tests::fixture().await;
+    let mut state = TaskState::new("job".into(), "inspect", None, vec![], false);
+    state.state = TaskPhase::AwaitingConfirmation;
+    state.confirmation = Some(ConfirmationView {
+        action_id: "step".into(),
+        tool: json!("phone_tap"),
+        args: json!({}),
+        reason: json!("inspect"),
+    });
+    first.tasks.install(&first.id, state, CancellationToken::new(), None, &[]).await.unwrap();
+    let cached = gw.fleet().await;
+    assert_eq!(cached["devices"][0]["task"]["confirmation"]["actionId"], "step");
+    let mut sessions = vec![first];
+    for n in 0..5 {
+        sessions.push(gw.create_test_android_session(&format!("android:slow-{n}")).await.0);
+    }
+    let mut held = vec![];
+    for session in &sessions {
+        held.push(session.tasks.task.lock().await);
+    }
+    tokio::time::pause();
+    let cards = tokio::time::timeout(Duration::from_millis(100), gw.fleet()).await.unwrap();
+    tokio::time::resume();
+    drop(held);
+    let devices = cards["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), sessions.len());
+    for card in devices {
+        assert_eq!(card["stale"], true);
+        assert_eq!(card["ready"], false);
+        assert!(card["task"]["confirmation"].is_null());
+        if card["id"] == sessions[0].id {
+            assert_eq!(card["task"]["id"], "job");
+        } else {
+            assert!(card["task"].is_null());
+        }
+    }
+    gw.close().await;
+}
+
+#[tokio::test]
+async fn stop_all_cancels_an_active_run_hidden_behind_a_stale_idle_card() {
+    use crate::gateway::boundary_tests::{call, fixture};
+    use std::time::Duration;
+    let (gw, _, _, _dir) = fixture().await;
+    let (session, _, _peer) = gw.create_test_android_session("android:pending").await;
+    let _ = gw.fleet().await;
+    session.tasks.start(session.clone(), "go home", gw.model.clone(), vec![], false).await.unwrap();
+    let guard = session.tasks.task.lock().await;
+    let fleet = gw.fleet().await;
+    let card = fleet["devices"].as_array().unwrap().iter().find(|d| d["id"] == session.id).unwrap();
+    assert_eq!(card["stale"], true);
+    assert!(card["task"].is_null());
+    assert_eq!(fleet["registeredTasks"], 1);
+    let (status, body) = tokio::time::timeout(
+        Duration::from_secs(1),
+        call(&gw, http::Method::POST, "/api/fleet/stop-all", "fixture", Some(json!({}))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 202);
+    assert_eq!(body["stopRequested"], 1);
+    assert!(guard.as_ref().unwrap().cancel.is_cancelled());
+    drop(guard);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while session.tasks.active().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(session.tasks.snapshot().await["state"], "stopped");
+    gw.close().await;
+}
+
+#[tokio::test]
+async fn a_stalled_task_only_marks_its_own_fleet_card_stale() {
+    use std::time::Duration;
+    let (gw, s, _, _dir) = crate::gateway::boundary_tests::fixture().await;
+    let (other, _, _peer) = gw.create_test_android_session("android:other").await;
+    let baseline = gw.fleet().await;
+    let held = s.tasks.task.lock().await;
+    assert!(other.summary().await.ready);
+    let cards = tokio::time::timeout(Duration::from_millis(120), gw.fleet()).await;
+    drop(held);
+    let unblocked = tokio::time::timeout(Duration::from_millis(120), gw.fleet()).await.unwrap();
+    assert_eq!(unblocked["devices"].as_array().unwrap().len(), 2);
+    gw.close().await;
+    let cards = cards.expect("one blocked task prevented the fleet endpoint from returning the other ready device");
+    let devices = cards["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    for (i, card) in devices.iter().enumerate() {
+        assert_eq!(card["id"], baseline["devices"][i]["id"]);
+        assert_eq!(card["stale"], card["id"] == s.id);
+        assert_eq!(card["ready"], card["id"] == other.id);
+        assert_eq!(unblocked["devices"][i]["stale"], false);
+    }
+}

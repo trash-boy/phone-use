@@ -673,6 +673,13 @@ test("task composer supports selecting, pasting, dropping and removing reference
     document.querySelector('#task-instruction').dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer: data }));
   });
   await page.getByRole('img', { name: 'dropped.png', exact: true }).waitFor();
+  // A server-side expiry must not leave an irremovable thumbnail in the draft.
+  await page.evaluate(() => { fixture.expiredImage = true; });
+  await page.getByRole('button', { name: '移除图片' }).last().click();
+  await page.waitForFunction(() => document.querySelectorAll('.image-thumbnails img').length === 2);
+  await page.evaluate(() => { fixture.expiredImage = false; });
+  await page.getByLabel('添加任务图片').setInputFiles({ name: 'remove.png', mimeType: 'image/png', buffer: png });
+  await page.getByRole('img', { name: 'remove.png', exact:true }).waitFor();
   await page.getByRole('button', { name: '移除图片' }).last().click();
   await page.waitForFunction(() => document.querySelectorAll('.image-thumbnails img').length === 2);
   await page.locator('#task-instruction').fill('Use the supplied pictures');
@@ -1165,6 +1172,29 @@ test('U1 continuity: reading anchor survives prepends, height changes and refres
   await page.waitForFunction(a => document.querySelector('.chat-messages')?.dataset.readingRestored === 'true' && Math.abs(document.querySelector(`[data-item-key="${a.id}"]`).getBoundingClientRect().top-document.querySelector('.chat-messages').getBoundingClientRect().top-a.offset)<=2, anchor);
   assert.equal(await page.locator('[data-recovery-stage]').count(), 0);
   assert.equal(await page.locator('.sheet-handle').evaluate(n => getComputedStyle(n).animationDuration), '0s');
+});
+
+test('fleet isolates a stale card and clears the receipt warning when storage recovers', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  let delayed = true;
+  await page.route('**/api/fleet', route => route.fulfill({ json: { devices: [
+    { id: 'slow', deviceId: 'a', platform: 'ios', stale: delayed, ready: !delayed, productName: 'A' },
+    { id: 'ok', deviceId: 'b', platform: 'android', ready: true, productName: 'B',
+      task: { id: 'job', state: 'stopped', instruction: 'inspect', steps: [], persisted: !delayed, recoveryPending: delayed } },
+  ] } }));
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token', JSON.stringify({token:'fixture-controller', expiresAt:Date.now()+86400000})));
+  await page.goto(base + '/console');
+  const slow = page.locator('[data-session-id="slow"]');
+  const ok = page.locator('[data-session-id="ok"]');
+  await slow.getByText(/状态暂不可用|Status temporarily unavailable/).waitFor();
+  const warning = ok.getByRole('alert').filter({ hasText: /回执尚未保存|receipt has not been saved/ });
+  await warning.waitFor();
+  assert.equal(await slow.getByRole('checkbox').isDisabled(), true);
+  assert.equal(await ok.getByRole('checkbox').isEnabled(), true);
+  delayed = false;
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(await slow.getByRole('checkbox').isEnabled(), true);
 });
 
 test('U1 continuity: fleet reorder and a new session preserve card identity and selection survives reconnect', async t => {
@@ -2257,4 +2287,380 @@ test('starter suggestions translate their labels and insert the displayed langua
       assert.equal(await composer.inputValue(), label);
     }
   }
+});
+
+test('fleet selected count follows actual recipients when a device becomes stale', async t => {
+  const page = await browser.newPage(); t.after(()=>page.close());
+  let slow=false, sent=[];
+  await page.route('**/api/fleet', route=>route.fulfill({json:{devices:[
+    {id:'a',deviceId:'one',platform:'ios',ready:true,productName:'A'},
+    {id:'b',deviceId:'two',platform:'android',ready:!slow,stale:slow,productName:'B'}]}}));
+  await page.route('**/api/fleet/tasks',route=>{sent=route.request().postDataJSON().sessions;return route.fulfill({json:{results:sent.map(session=>({session,ok:true}))}})});
+  await page.addInitScript(()=>localStorage.setItem('phone-use.access-token',JSON.stringify({token:'fixture-controller',expiresAt:Date.now()+86400000})));
+  await page.goto(base+'/console');
+  await page.locator('.fleet-card').nth(1).waitFor();
+  await page.locator('.fleet-command-row input').first().check();
+  await page.locator('#fleet-instruction').fill('inspect');
+  slow=true;
+  await page.locator('[data-session-id="b"] .fleet-meta').filter({hasText:/状态暂不可用|Status temporarily unavailable/}).waitFor({timeout:9000});
+  const button=page.locator('.fleet-command-row button[type=submit]');
+  const label=await button.innerText();
+  assert.equal(await button.isEnabled(), true);
+  await button.click();
+  await page.locator('.fleet-ok').waitFor({timeout:5000});
+  const message=await page.locator('.fleet-ok').innerText();
+  assert.deepEqual(sent,['a']);
+  assert.equal(Number(label.match(/\d+/)[0]),sent.length,`shown=${label}, recipients=${sent.join(',')}, final=${message}`);
+});
+
+
+test('fleet stop all reaches the server even when the batch has not returned a task ID', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  let epoch = 'before', release;
+  const requests = [];
+  await page.route('**/api/fleet', route => route.fulfill({json: {
+    taskEpoch: epoch, devices: [{id:'a', deviceId:'one', platform:'ios', ready:true}]
+  }}));
+  await page.route('**/api/fleet/tasks', async route => {
+    requests.push(route.request().postDataJSON());
+    if (requests.length === 1) await new Promise(resolve => { release = resolve; });
+    await route.fulfill({json:{results:[{session:'a',ok:true}]}});
+  });
+  await page.route('**/api/fleet/stop-all', route => {
+    assert.equal(route.request().method(), 'POST');
+    assert.deepEqual(route.request().postDataJSON(), {});
+    epoch = 'after';
+    return route.fulfill({status:202,json:{taskEpoch:epoch,stopRequested:1}});
+  });
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token',JSON.stringify({token:'fixture-controller',expiresAt:Date.now()+86400000})));
+  await page.goto(base + '/console');
+  await page.locator('.fleet-card input[type=checkbox]').check();
+  const submit = page.locator('.fleet-command-row button[type=submit]');
+  const input = page.locator('#fleet-instruction');
+  await input.fill('first');
+  const first = page.waitForRequest(r => r.url().endsWith('/api/fleet/tasks'));
+  await submit.click();
+  await first;
+  await page.getByRole('button',{name:/全部停止|Stop all/}).click();
+  await page.locator('.fleet-ok').filter({hasText:/已请求停止|Stop requested/}).waitFor();
+  const late = page.waitForResponse(r => r.url().endsWith('/api/fleet/tasks'));
+  release();
+  await late;
+  await input.fill('next');
+  await submit.click();
+  await page.locator('.fleet-ok').filter({hasText:/已下达给|Sent to/}).waitFor();
+  assert.deepEqual(requests.map(body => body.taskEpoch), ['before','after']);
+});
+
+for (const sentImage of [false, true]) {
+  test(`a late message acknowledgement preserves the next draft image (initial attachment: ${sentImage})`, async t => {
+    const page = await pageFor(t);
+    await connect(page);
+    const buffer = Buffer.from(await page.evaluate(() => {
+      fixture.holdMessage = true;
+      const c = document.createElement('canvas');
+      c.width = c.height = 4;
+      return c.toDataURL('image/png').split(',')[1];
+    }), 'base64');
+    const add = async name => {
+      await page.getByLabel('添加任务图片').setInputFiles({name, mimeType: 'image/png', buffer});
+      await page.locator(`.image-thumbnails img[alt="${name}"]`).waitFor();
+    };
+    const editor = page.locator('#task-instruction');
+    const send = page.locator('.send-button');
+    if (sentImage) await add('first.png');
+    await editor.fill('first draft');
+    await send.click();
+    await page.waitForFunction(() => typeof fixture.releaseMessage === 'function');
+    assert.equal(await send.isDisabled(), true);
+    await editor.fill('second draft');
+    // Re-entering identical text is still a new edit.
+    const expected = sentImage ? 'first draft' : 'second draft';
+    if (sentImage) await editor.fill(expected);
+    await add('next.png');
+    await page.evaluate(() => fixture.releaseMessage());
+    await page.waitForFunction(() => !document.querySelector('.send-button').disabled);
+    const sent = await page.evaluate(() => fixture.calls.find(c => c.url?.endsWith('/messages')).body.attachments ?? []);
+    assert.equal(sent.length, sentImage ? 1 : 0);
+    assert.equal(await editor.inputValue(), expected);
+    assert.deepEqual(await page.locator('.image-thumbnails img').evaluateAll(nodes => nodes.map(n => n.alt)), ['next.png']);
+  });
+}
+
+async function fleetDraft(t, submit, ids = ['one']) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const devices = ids.map(id => ({id, deviceId: id, platform: 'android', ready: true}));
+  await page.route('**/api/fleet', route => route.fulfill({json: {devices}}));
+  await page.route('**/api/fleet/tasks', submit);
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token', JSON.stringify({token:'fixture-controller',expiresAt:Date.now()+86400000})));
+  await page.goto(base + '/console');
+  await page.locator('.fleet-card').nth(ids.length - 1).waitFor();
+  await page.locator('.fleet-command-row input').first().check();
+  const editor = page.locator('#fleet-instruction');
+  await editor.fill('unsent draft');
+  const started = page.waitForRequest(r => r.url().endsWith('/api/fleet/tasks'));
+  await page.locator('.fleet-command-row button[type=submit]').click();
+  await started;
+  return {editor, alert: page.locator('.fleet-command [role=alert]')};
+}
+
+test('a rejected fleet submission preserves the unsent instruction', async t => {
+  const {editor, alert} = await fleetDraft(t, route => route.fulfill({status:409,json:{error:'Fleet changed after stop all; refresh before submitting'}}));
+  await alert.filter({hasText:/Fleet changed after stop all/}).waitFor();
+  assert.equal(await editor.inputValue(), 'unsent draft');
+});
+
+for (const draft of ['new text', '']) {
+  test(`a delayed fleet rejection cannot replace a newer draft (${JSON.stringify(draft)})`, async t => {
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    const {editor, alert} = await fleetDraft(t, async route => {
+      await held;
+      await route.fulfill({status:409, json:{error:'Rejected'}});
+    });
+    await editor.fill('new text');
+    if (!draft) await editor.fill('');
+    release();
+    await alert.filter({hasText:'Rejected'}).waitFor();
+    assert.equal(await editor.inputValue(), draft);
+  });
+}
+
+for (const started of [0, 1]) {
+  test(`fleet per-device refusals restore the draft only if no task started (started: ${started})`, async t => {
+    const {editor, alert} = await fleetDraft(t, route => {
+      const ids = route.request().postDataJSON().sessions;
+      assert.deepEqual(ids, ['one', 'two']);
+      const results = ids.map((session, i) => i < started ? {session, ok: true} : {session, ok: false, status: 409, error: 'Device busy'});
+      return route.fulfill({json: {results}});
+    }, ['one', 'two']);
+    await alert.filter({hasText:'Device busy'}).waitFor();
+    assert.equal(await editor.inputValue(), started ? '' : 'unsent draft');
+  });
+}
+
+test('unknown fleet delivery warns instead of restoring or resending the command', async t => {
+  let attempts = 0;
+  const {editor, alert} = await fleetDraft(t, route => { attempts++; return route.abort('failed'); });
+  await alert.filter({hasText:/群控结果未知|Fleet submission outcome unknown/}).waitFor();
+  assert.equal(await editor.inputValue(), '');
+  assert.equal(attempts, 1);
+});
+
+test('followup fleet marks invalidated frame',async t=>{
+  const page=await browser.newPage();t.after(()=>page.close());page.setDefaultTimeout(8000);
+  await page.route('**/api/fleet',r=>r.fulfill({json:{devices:[{id:'a',deviceId:'one',ready:true,platform:'ios',frameRevision:1,frameAgeMs:1,frameFresh:false}]}}));
+  await page.route('**/frame.jpg',r=>r.fulfill({contentType:'image/png',body:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')}));
+  await page.addInitScript(()=>localStorage.setItem('phone-use.access-token',JSON.stringify({token:'fixture',expiresAt:Date.now()+86400000})));
+  await page.goto(base+'/console');
+  await page.waitForFunction(()=>document.querySelector('.fleet-frame img')?.naturalWidth>0);
+  assert.equal(await page.locator('.fleet-frame .frame-stale').isVisible(),true);
+});
+
+for (const revisions of [true, false]) {
+test(`followup older full preview cannot replace newer frame (revisions: ${revisions})`,async t=>{
+  const page=await pageFor(t);page.setDefaultTimeout(7000);await connect(page);
+  await page.evaluate(revisions=>{fixture.holdNextPreview=true;if(revisions)fixture.image.frameRevision=10;fixture.state.mcpActivity={revision:1,events:[],takeover:null};},revisions);
+  await page.waitForFunction(()=>fixture.heldPreview);
+  await page.evaluate(revisions=>{
+    const canvas=document.createElement('canvas');canvas.width=200;canvas.height=100;
+    fixture.image.imageBase64=canvas.toDataURL('image/jpeg').split(',')[1];
+    if(revisions)fixture.image.frameRevision=11;
+    fixture.freezeImage=true;
+  },revisions);
+  await page.getByRole('button',{name:'刷新屏幕',exact:true}).click();
+  const width=()=>document.querySelector('.phone-screen')?.naturalWidth;
+  await page.waitForFunction(()=>document.querySelector('.phone-screen')?.naturalWidth===200);
+  await page.evaluate(()=>fixture.releasePreview());
+  await page.waitForTimeout(300);
+  assert.equal(await page.evaluate(width),200,'older portrait image replaces landscape frame 11');
+});
+}
+async function fleetWall(t, { legacy = false } = {}) {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const devices = [
+    { id: 'a', busy: true, task: { id: 'first', state: 'thinking' } },
+    { id: 'b', busy: false, task: null },
+    { id: 'c', taskRegistered: true, task: null },
+    { id: 'd', busy: true, taskRegistered: true, task: {
+      id: 'pending', state: 'awaiting_confirmation', confirmation: { actionId: 'one', tool: 'phone_tap', reason: 'Inspect' },
+    } },
+    { id: 'e', busy: true },
+    { id: 'f', mcpActivity: { control: { phase: 'HumanOwned' } } },
+  ].map(device => ({ deviceId: device.id, ready: true, platform: 'ios', ...device }));
+  const snapshot = legacy ? { devices } : { taskEpoch: 'original', registeredTasks: 1, devices };
+  await page.route('**/api/fleet', route => route.fulfill({ json: snapshot }));
+  await page.addInitScript(() => localStorage.setItem('phone-use.access-token', JSON.stringify({
+    token: 'fixture', expiresAt: Date.now() + 86400000,
+  })));
+  await page.goto(base + '/console');
+  await page.locator('.fleet-card').nth(devices.length - 1).waitFor();
+  return page;
+}
+
+test('fleet selection excludes active, reserved, busy and human-controlled devices but keeps task controls', async t => {
+  const page = await fleetWall(t);
+  await page.route('**/api/fleet/tasks', route => route.fulfill({ status: 409, json: { error: 'test' } }));
+  const pending = page.locator('[data-session-id="d"]');
+  await pending.locator('.fleet-confirm').waitFor();
+  assert.equal(await pending.locator('.fleet-confirm button').first().isEnabled(), true);
+  assert.equal(await pending.getByRole('button', { name: '停止', exact: true }).isEnabled(), true);
+  for (const id of ['a', 'c', 'd', 'e', 'f']) {
+    assert.equal(await page.locator(`[data-session-id="${id}"] .fleet-name input`).isDisabled(), true);
+  }
+  await page.locator('.fleet-command-row input').first().check();
+  await page.locator('#fleet-instruction').fill('test');
+  const sent = page.waitForRequest(r => r.url().endsWith('/api/fleet/tasks'));
+  await page.locator('.fleet-command-row button[type=submit]').click();
+  assert.deepEqual((await sent).postDataJSON().sessions, ['b']);
+});
+
+test('legacy fleet stop targets only known tasks and warns about unconfirmed results', async t => {
+  const page = await fleetWall(t, { legacy: true });
+  const stops = [];
+  await page.route('**/api/**/stop*', route => {
+    const path = new URL(route.request().url()).pathname;
+    stops.push(path);
+    assert.equal(route.request().method(), 'POST');
+    assert.deepEqual(route.request().postDataJSON(), {});
+    const id = path.includes('/first/') ? 'first' : 'wrong-task';
+    return route.fulfill({ json: { id, state: 'stopped' } });
+  });
+  await page.getByRole('button', { name: /全部停止|Stop all/ }).click();
+  const alert = page.locator('.fleet-command [role=alert]');
+  await alert.waitFor();
+  assert.match(await alert.innerText(), /只能停止已知任务.*已确认停止 1 个，1 个未确认|only known tasks.*1 confirmed stopped, 1 unconfirmed/);
+  assert.deepEqual(stops.sort(), ['/api/sessions/a/tasks/first/stop', '/api/sessions/d/tasks/pending/stop']);
+  assert.equal(await page.locator('.fleet-ok').count(), 0);
+});
+
+for (const invalid of [true, false]) {
+  test(`fleet stop ${invalid ? 'malformed reply' : 'failure'} remains visible after late submission success`, async t => {
+    const page = await fleetWall(t);
+    let release;
+    const held = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/fleet/tasks', async route => {
+      await held;
+      await route.fulfill({ json: { results: [{ session: 'b', ok: true }] } });
+    });
+    const stops = [];
+    await page.route('**/api/**/stop*', route => {
+      stops.push(new URL(route.request().url()).pathname);
+      return route.fulfill(invalid
+        ? { status: 200, contentType: 'text/html', body: '<html>Missing route</html>' }
+        : { status: 503, json: { error: 'Stop unavailable' } });
+    });
+    await page.locator('[data-session-id="b"] .fleet-name input').check();
+    await page.locator('#fleet-instruction').fill('test');
+    const sent = page.waitForRequest(r => r.url().endsWith('/api/fleet/tasks'));
+    await page.locator('.fleet-command-row button[type=submit]').click();
+    await sent;
+    await page.getByRole('button', { name: /全部停止|Stop all/ }).click();
+    const notice = page.locator('.fleet-command p[role]');
+    await notice.waitFor();
+    assert.equal(await notice.getAttribute('role'), 'alert', await notice.innerText());
+    const warning = await notice.innerText();
+    assert.match(warning, invalid ? /未收到有效的停止回执|No valid stop receipt/ : /Stop unavailable/);
+    release();
+    await page.locator('.fleet-ok').filter({ hasText: /已下达给|Sent to/ }).waitFor();
+    assert.equal(await page.locator('.fleet-command [role=alert]').innerText(), warning);
+    assert.deepEqual(stops, ['/api/fleet/stop-all']);
+  });
+}
+
+async function submitManualText(page, text) {
+  const draft = page.locator('#phone-text');
+  await draft.fill(text);
+  await page.getByRole('button', { name: '输入', exact: true }).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.body?.tool === 'phone_type_text'));
+  return draft;
+}
+
+for (const [name, outcome, blocked, expected] of [
+  ['restores a draft when explicitly not sent', { delivery: 'not_sent' }, false, 'unsent draft'],
+  ['preserves text for review and blocks input when delivery is unknown', { delivery: 'unknown' }, true, 'unsent draft'],
+  ['blocks on an unknown side effect without offering sent text again', { delivery: 'sent', side_effect_delivery: 'unknown' }, true, ''],
+]) {
+  test(`manual text ${name}`, async t => {
+    const page = await pageFor(t);
+    await connect(page);
+    await page.evaluate(outcome => {
+      fixture.commandReply = { kind: 'text', text: 'executor response', outcome };
+    }, outcome);
+    const draft = await submitManualText(page, 'unsent draft');
+    const frame = page.locator('.phone-frame[data-dispatch-state="idle"]');
+    await frame.waitFor();
+    assert.equal(await frame.getAttribute('data-input-state'), blocked ? 'blocked' : 'ready');
+    assert.equal(await draft.inputValue(), expected);
+    assert.equal(await draft.isDisabled(), blocked);
+    assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length), 1);
+  });
+}
+
+test('a previous session tap cannot settle the next tap with the same operation ID', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.evaluate(() => { fixture.deferredCommands = []; });
+  const tap = async count => {
+    const point = await screenPoint(page);
+    await page.mouse.click(point.x, point.y);
+    await page.waitForFunction(n => fixture.deferredCommands.length === n, count);
+    return page.locator('.input-mark').getAttribute('data-operation');
+  };
+  const first = await tap(1);
+  await disconnect(page);
+  await connect(page);
+  assert.equal(await tap(2), first);
+  await page.evaluate(async () => {
+    fixture.deferredCommands[0]({ kind: 'text', text: 'first session ok', outcome: { delivery: 'sent' } });
+    await new Promise(requestAnimationFrame);
+  });
+  assert.equal(await page.locator('.input-mark').getAttribute('data-state'), 'queued');
+  await page.evaluate(() => fixture.deferredCommands[1]({
+    kind: 'error', message: 'unknown', failure: { stage: 'reply', delivery: 'unknown' },
+  }));
+  await page.locator('.phone-frame[data-dispatch-state="idle"]').waitFor();
+  assert.equal(await page.locator('.phone-frame').getAttribute('data-input-state'), 'blocked');
+  assert.equal(await page.locator('.input-mark').getAttribute('data-state'), 'unknown');
+});
+
+test('a failed preview after confirmed manual text reports the refresh error and keeps the draft empty', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.evaluate(() => {
+    fixture.commandReply = { kind: 'text', text: 'sent', outcome: { delivery: 'sent' } };
+    fixture.failPreview = true;
+  });
+  const draft = await submitManualText(page, 'already sent');
+  await page.locator('.phone-frame[data-dispatch-state="idle"]').waitFor();
+  assert.equal(await draft.inputValue(), '');
+  await page.locator('.toast.error').filter({ hasText: /刷新屏幕失败|Screen refresh failed/ }).waitFor();
+  assert.equal(await page.evaluate(() => fixture.calls.filter(c => c.body?.tool === 'phone_type_text').length), 1);
+});
+
+test('a late manual text rejection cannot restore the previous session draft', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.evaluate(() => { fixture.deferredCommands = []; });
+  await submitManualText(page, 'old session draft');
+  await disconnect(page);
+  await connect(page);
+  await page.evaluate(() => fixture.deferredCommands[0]({ kind: 'text', outcome: { delivery: 'not_sent' } }));
+  await page.locator('.phone-frame[data-dispatch-state="idle"]').waitFor();
+  assert.equal(await page.locator('#phone-text').inputValue(), '');
+});
+
+test('a read-only wait with no input delivery still shows its result without blocking', async t => {
+  const page = await attachedPanelPage(t, 'owner');
+  await openTab(page, '设备');
+  await page.evaluate(() => {
+    fixture.commandReply = { kind: 'text', text: 'Wait completed', outcome: { delivery: 'not_sent' } };
+  });
+  await page.locator('#local-element-name').fill('Save');
+  await page.getByRole('button', { name: '等待 5 秒', exact: true }).click();
+  await page.locator('.toast').filter({ hasText: 'Wait completed' }).waitFor();
+  assert.equal(await page.locator('#phone-text').isEnabled(), true);
 });

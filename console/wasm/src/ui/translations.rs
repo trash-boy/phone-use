@@ -108,6 +108,9 @@ pub(super) fn english(s: &str) -> &str {
         "任务失败" => "Task failed",
         "任务已停止" => "Task stopped",
         "任务已完成" => "Task completed",
+        "任务已结束，但回执尚未保存。请检查网关存储。" => {
+            "The task ended, but its receipt has not been saved. Check gateway storage."
+        }
         "任务最近一次观察" => "Latest task observation",
         "任务模型" => "Task model",
         "任务步骤和外部 MCP 调用会显示在这里。" => "Task steps and external MCP calls appear here.",
@@ -131,6 +134,11 @@ pub(super) fn english(s: &str) -> &str {
         "全局入口（推荐）" => "Global endpoint (recommended)",
         "全选可用设备（已选 {}）" => "Select all available devices ({} selected)",
         "全部停止" => "Stop all",
+        "正在停止…" => "Stopping…",
+        " · {} 台暂不可用" => " · {} unavailable",
+        "已请求停止 {} 个任务，已发送的操作无法撤回" => {
+            "Stop requested for {} tasks. Actions already sent cannot be undone."
+        }
         "公开稳定版" => "Stable release",
         "关闭" => "Quit",
         "关闭应用" => "Quit app",
@@ -304,6 +312,7 @@ pub(super) fn english(s: &str) -> &str {
         "操作" => "Action",
         "操作中" => "Acting",
         "操作未发送" => "Action not sent",
+        "刷新屏幕失败（{}）" => "Screen refresh failed ({})",
         "操作结果未知，先核对并刷新画面后再输入" => {
             "Result unknown; review and refresh the screen before typing"
         }
@@ -342,6 +351,7 @@ pub(super) fn english(s: &str) -> &str {
         "未命中" => "Missed",
         "未安装" => "Not installed",
         "未就绪" => "Not ready",
+        "状态暂不可用" => "Status temporarily unavailable",
         "未知" => "Unknown",
         "未连接设备" => "No device connected",
         "本地画面卸载" => "Local screen unmounted",
@@ -469,6 +479,13 @@ pub(super) fn english(s: &str) -> &str {
         "缩放" => "Zoom",
         "缺少有效的控制 generation，请刷新状态。" => "No valid control generation. Refresh the status.",
         "网络错误：{}" => "Network error: {}",
+        "未收到有效的停止回执，请核对设备状态。" => "No valid stop receipt. Check the devices.",
+        "旧版网关只能停止已知任务。已确认停止 {} 个，{} 个未确认。请核对未列出或仍在下达的任务。" => {
+            "This older gateway can stop only known tasks. {} confirmed stopped, {} unconfirmed. Check for unlisted tasks and pending submissions."
+        }
+        "群控结果未知，请先核对设备状态。不会自动重试。" => {
+            "Fleet submission outcome unknown. Check the devices first. No automatic retry."
+        }
         "聊天记录" => "Chat history",
         "自动确认敏感操作" => "Automatically confirm sensitive actions",
         "自动解锁已配置" => "Auto-unlock configured",

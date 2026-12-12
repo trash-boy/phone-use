@@ -1,5 +1,5 @@
 use crate::{
-    commands::command_request,
+    commands::parse_command,
     error::{ApiError, Result, recoverable_observation_error, recoverable_wda_error},
     gateway::Session,
     identity::Platform,
@@ -59,8 +59,9 @@ const STEP_LOG_ENTRIES: usize = 20;
 /// Longest phone_wait_for a task may request; long waits for text that never
 /// appears were the slowest steps in on-device testing.
 const MAX_TASK_WAIT_SECONDS: f64 = 10.0;
-/// Goal updates accepted while one task runs.
+/// Keep one additional slot for the answer to a question asked at the limit.
 const MAX_INSTRUCTION_UPDATES: usize = 20;
+const MAX_USER_MESSAGES: usize = MAX_INSTRUCTION_UPDATES + 1;
 /// Earlier goals repeated to the model after the user changes the goal.
 const EARLIER_GOALS: usize = 3;
 /// Coordinates come from the observation the model saw; only a plan's first action may use them.
@@ -101,6 +102,10 @@ impl Drop for TaskStage<'_> {
     }
 }
 
+mod dispatch;
+use dispatch::Interrupt;
+pub(crate) use dispatch::{ReadReply, StepDispatch, TaskSubmitGate};
+
 struct Task {
     session_id: String,
     started: Instant,
@@ -108,14 +113,60 @@ struct Task {
     cancel: CancellationToken,
     confirmation: Option<oneshot::Sender<()>>,
     lease: Option<crate::control::TaskLease>,
-    /// Armed only while a goal update may safely abandon the current phase:
-    /// model planning, a confirmation wait or a read-only phone_wait_for.
-    interrupt: Option<CancellationToken>,
+    /// A goal update revokes planning and pending input, but never abandons a sent write.
+    interrupt: Option<Interrupt>,
+    // Survives steering (which consumes the interrupt) until the receipt is committed.
+    in_flight: Option<StepDispatch>,
+    // A done result and a new user message compete under the same lock.
+    completing: bool,
     pending_images: Vec<crate::attachments::ReferenceImage>,
     image_urls: Vec<String>,
     image_bytes: usize,
 }
+/// Identifies the meaning of a chat submission, not a particular polling frame.
+/// Keep the previous task ID even for a new conversation turn: an intervening
+/// start and finish must not make an old submission valid again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MessageTarget {
+    task_id: Option<String>,
+    revision: usize,
+    intent: &'static str,
+}
+
+impl MessageTarget {
+    fn from_task(task: Option<&Task>) -> Self {
+        let intent = match task.map(|task| task.state.state) {
+            None => "start",
+            Some(phase) if phase.terminal() => "start",
+            Some(TaskPhase::AwaitingReply) => "reply",
+            Some(_) => "steer",
+        };
+        Self {
+            task_id: task.map(|task| task.state.id.clone()),
+            revision: task.map_or(0, |task| task.state.user_messages.len()),
+            intent,
+        }
+    }
+    pub(crate) fn starts_task(&self) -> bool {
+        self.intent == "start"
+    }
+    pub(crate) fn wire(&self, session: &str, epoch: uuid::Uuid) -> Value {
+        json!({"sessionId": session, "taskEpoch": epoch.to_string(), "taskId": self.task_id,
+               "revision": self.revision, "intent": self.intent})
+    }
+    pub(crate) fn stale() -> ApiError {
+        ApiError::new(
+            409,
+            phone_use_l10n::tr!(
+                "任务或问题已变化，请刷新后核对消息",
+                "Task or question changed; refresh and review your message"
+            ),
+        )
+    }
+}
+
 pub struct TaskManager {
+    pub(crate) submit_gate: TaskSubmitGate,
     store: Option<(TaskStore, String)>,
     task: Mutex<Option<Task>>,
     /// Summaries of this session's finished tasks, oldest first, so a new task
@@ -168,6 +219,7 @@ impl Default for TaskManager {
 impl TaskManager {
     pub fn new() -> Self {
         Self {
+            submit_gate: TaskSubmitGate::default(),
             store: None,
             task: Mutex::new(None),
             previous: Mutex::new(Vec::new()),
@@ -186,8 +238,25 @@ impl TaskManager {
         }
         Ok(())
     }
+    fn task_snapshot(&self, state: &TaskState) -> Value {
+        let mut snapshot = state.to_value();
+        if state.state.terminal()
+            && let Some((store, _)) = &self.store
+        {
+            store.annotate_persistence(&mut snapshot);
+        }
+        snapshot
+    }
     pub async fn snapshot(&self) -> Value {
-        self.task.lock().await.as_ref().map(|t| t.state.to_value()).unwrap_or(Value::Null)
+        self.task.lock().await.as_ref().map(|t| self.task_snapshot(&t.state)).unwrap_or(Value::Null)
+    }
+    pub(crate) async fn message_target(&self) -> MessageTarget {
+        MessageTarget::from_task(self.task.lock().await.as_ref())
+    }
+    pub(crate) async fn snapshot_with_target(&self) -> (Value, MessageTarget) {
+        let guard = self.task.lock().await;
+        let state = guard.as_ref().map(|t| self.task_snapshot(&t.state)).unwrap_or(Value::Null);
+        (state, MessageTarget::from_task(guard.as_ref()))
     }
     pub async fn conversation(&self) -> Value {
         json!(*self.conversation.lock().await)
@@ -228,6 +297,8 @@ impl TaskManager {
             confirmation: None,
             lease,
             interrupt: None,
+            in_flight: None,
+            completing: false,
             pending_images: Vec::new(),
             image_urls: images.iter().map(|image| image.url.clone()).collect(),
             image_bytes: images.iter().map(reference_bytes).sum(),
@@ -246,33 +317,42 @@ impl TaskManager {
         images: Vec<crate::attachments::ReferenceImage>,
         auto_confirm: bool,
     ) -> Result<Value> {
+        self.start_registered(session.task_ticket()?, instruction, model, images, auto_confirm).await
+    }
+    pub(crate) async fn start_registered(
+        &self,
+        ticket: crate::gateway::TaskTicket,
+        instruction: &str,
+        model: Model,
+        images: Vec<crate::attachments::ReferenceImage>,
+        auto_confirm: bool,
+    ) -> Result<Value> {
+        let session = ticket.session.clone();
+        let cancel = ticket.cancel.clone();
         let instruction = valid_instruction(instruction)?;
-        // a task still waiting for control (see `claim_task`) is active too: a second message must not start another
-        if self.active().await || session.control.task_owned() {
-            return Err(ApiError::new(409, "Session already has an active task"));
-        }
-        if session.cancel.is_cancelled() {
-            return Err(ApiError::new(410, "Session closed"));
-        }
-        let lease = session.claim_task().await?;
         let id = uuid::Uuid::new_v4().to_string();
-        let cancel = session.cancel.child_token();
-        let state = TaskState::new(
-            id.clone(),
-            instruction,
-            model.name.clone(),
-            images.iter().map(|i| i.name.clone()).collect(),
-            auto_confirm,
-        );
-        let previous = self.previous.lock().await.clone();
-        let snapshot = match self.install(&session.id, state, cancel.clone(), Some(lease.clone()), &images).await {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                lease.cancel();
-                return Err(error);
-            }
+        let (lease, previous, snapshot) = tokio::select! {
+            biased;
+            _ = session.cancel.cancelled() => return Err(ApiError::new(410, "Session closed")),
+            _ = cancel.cancelled() => return Err(ApiError::new(409, "Task cancelled before start")),
+            result = async {
+                if self.active().await || session.control.task_owned() {
+                    return Err(ApiError::new(409, "Session already has an active task"));
+                }
+                session.ready().await?;
+                let lease = session.claim_task().await?;
+                let state = TaskState::new(
+                    id.clone(), instruction, model.name.clone(),
+                    images.iter().map(|i| i.name.clone()).collect(), auto_confirm,
+                );
+                let previous = self.previous.lock().await.clone();
+                let snapshot = self.install(&session.id, state, cancel.clone(), Some(lease.clone()), &images)
+                    .await.inspect_err(|_| lease.cancel())?;
+                Ok((lease, previous, snapshot))
+            } => result?,
         };
         tokio::spawn(async move {
+            let _running = ticket;
             let device = SessionDevice { session: session.clone(), lease };
             let task = TaskLoop::new(&session.tasks, &session.id, &id, device, model, images, previous, cancel.clone());
             tokio::select! {biased;
@@ -294,18 +374,19 @@ impl TaskManager {
         };
         // Revoke before waiting for UI/history locks. If an HTTP stop goes away
         // while waiting, the worker's cancellation branch still owns finalization.
-        task.cancel.cancel();
+        self.submit_gate.cancel(&task.cancel);
         if let Some(lease) = task.lease.take() {
             lease.cancel();
         }
         let mut conversation = self.conversation.lock().await;
         let mut previous = self.previous.lock().await;
         let mut uncertain = false;
+        let in_flight = task.in_flight.take();
         for step in task.state.steps.iter_mut() {
             if step.state == StepState::Executing {
-                step.state = StepState::Uncertain;
+                step.state = in_flight.as_ref().map_or(StepState::Uncertain, StepDispatch::on_stop);
                 step.finished_at = Some(now());
-                uncertain = true;
+                uncertain |= step.state == StepState::Uncertain;
             }
             if matches!(step.state, StepState::Pending | StepState::AwaitingConfirmation) {
                 step.state = StepState::Cancelled;
@@ -351,9 +432,16 @@ impl TaskManager {
         drop(previous);
         task.confirmation = None;
         task.interrupt = None;
-        // Revoke control first, even if storage is unavailable. On a failed write
-        // the previous durable receipt remains conservative on the next restart.
-        let _ = self.checkpoint(&task.state).await;
+        // Only conversation metadata survives. The planner will no longer
+        // drain references accepted between its last turn and termination.
+        task.pending_images.clear();
+        task.image_urls.clear();
+        task.image_bytes = 0;
+        // Revocation is final. Storage keeps a pending terminal projection for
+        // both the stop response and owner history until a flush succeeds.
+        if let Err(error) = self.checkpoint(&task.state).await {
+            eprintln!("event=task_receipt_pending task_id={} status={}", task.state.id, error.status);
+        }
     }
     pub async fn disconnect(&self) {
         let id = self.task.lock().await.as_ref().map(|t| t.state.id.clone());
@@ -374,7 +462,7 @@ impl TaskManager {
             let guard = self.task.lock().await;
             let task =
                 guard.as_ref().filter(|t| t.state.id == id).ok_or_else(|| ApiError::new(404, "Task not found"))?;
-            task.cancel.cancel();
+            self.submit_gate.cancel(&task.cancel);
         }
         self.finish(id, TaskPhase::Stopped, Some("Task stopped. Already sent actions cannot be undone.".into()), None)
             .await;
@@ -419,27 +507,63 @@ impl TaskManager {
         instruction: &str,
         images: Vec<crate::attachments::ReferenceImage>,
     ) -> Result<Value> {
+        self.apply_message(id, None, instruction, images).await
+    }
+    pub(crate) async fn steer_to(&self, id: &str, target: &MessageTarget, instruction: &str) -> Result<Value> {
+        if target.task_id.as_deref() != Some(id) {
+            return Err(ApiError::new(404, "Task not found"));
+        }
+        self.apply_message(id, Some(target), instruction, vec![]).await
+    }
+    pub(crate) async fn message_to(
+        &self,
+        target: &MessageTarget,
+        instruction: &str,
+        images: Vec<crate::attachments::ReferenceImage>,
+    ) -> Result<Value> {
+        let id = target.task_id.as_deref().ok_or_else(MessageTarget::stale)?;
+        self.apply_message(id, Some(target), instruction, images).await
+    }
+    async fn apply_message(
+        &self,
+        id: &str,
+        expected: Option<&MessageTarget>,
+        instruction: &str,
+        images: Vec<crate::attachments::ReferenceImage>,
+    ) -> Result<Value> {
         let instruction = valid_instruction(instruction)?;
         let mut guard = self.task.lock().await;
+        if expected.is_some_and(|target| *target != MessageTarget::from_task(guard.as_ref())) {
+            return Err(MessageTarget::stale());
+        }
         let task = guard.as_mut().filter(|t| t.state.id == id).ok_or_else(|| ApiError::new(404, "Task not found"))?;
-        if task.state.state.terminal() || task.cancel.is_cancelled() {
+        if task.state.state.terminal() || task.completing || task.cancel.is_cancelled() {
             return Err(ApiError::new(409, "Task is not running"));
         }
-        if task.state.user_messages.len() >= MAX_INSTRUCTION_UPDATES {
+        let replying = task.state.state == TaskPhase::AwaitingReply;
+        let limit = if replying { MAX_USER_MESSAGES } else { MAX_INSTRUCTION_UPDATES };
+        if task.state.user_messages.len() >= limit {
             return Err(ApiError::new(429, "本次任务的目标更新次数已达上限，请停止后重新开始。"));
         }
-        let new_images: Vec<_> = images.iter().filter(|image| !task.image_urls.contains(&image.url)).collect();
-        let added_bytes: usize = new_images.iter().map(|image| reference_bytes(image)).sum();
+        // Keep each reference in the chat, but queue its bytes only once, even
+        // if the planner has not yet consumed the previous message.
+        let metadata = image_metadata(&images);
+        let new_images: Vec<_> = images.into_iter().filter(|image| !task.image_urls.contains(&image.url)).collect();
+        let added_bytes: usize = new_images.iter().map(reference_bytes).sum();
         if task.image_urls.len() + new_images.len() > 6 || task.image_bytes + added_bytes > 20 * 1024 * 1024 {
             return Err(ApiError::new(413, "每个任务最多使用 6 张图片，总计不能超过 20 MiB"));
         }
+        // Acquire both locks before changing the attachment budget or the goal.
+        let mut conversation = self.conversation.lock().await;
+        if task.cancel.is_cancelled() {
+            return Err(MessageTarget::stale());
+        }
         task.image_urls.extend(new_images.iter().map(|image| image.url.clone()));
         task.image_bytes += added_bytes;
-        let replying = task.state.state == TaskPhase::AwaitingReply;
         let mut message = chat_message("user", if replying { "reply" } else { "steer" }, instruction, id);
-        message["attachments"] = image_metadata(&images);
-        append_message(&mut *self.conversation.lock().await, message);
-        task.pending_images.extend(images);
+        message["attachments"] = metadata;
+        append_message(&mut conversation, message);
+        task.pending_images.extend(new_images);
         task.state.user_messages.push(json!({"role":"user","text":instruction}));
         if replying {
             task.state.question = None;
@@ -449,6 +573,9 @@ impl TaskManager {
             }
             return Ok(task.state.to_value());
         }
+        // Invalidate a pending confirmation in the same critical section as the
+        // goal change, even if the worker has not started waiting on it yet.
+        task.state.confirmation = None;
         let previous = std::mem::replace(&mut task.state.instruction, instruction.to_owned());
         let after_step = task.state.total_steps;
         task.state.instruction_updates.push(InstructionUpdate {
@@ -473,7 +600,16 @@ impl TaskManager {
             if task.state.user_messages.len() != seen_updates {
                 return Ok(());
             }
-            task.interrupt = Some(interrupt.clone());
+            if seen_updates >= MAX_USER_MESSAGES {
+                return Err(ApiError::new(
+                    429,
+                    phone_use_l10n::tr!(
+                        "任务已达消息上限，无法继续提问。请开始新任务。",
+                        "Task message limit reached. Start a new task to continue."
+                    ),
+                ));
+            }
+            task.interrupt = Some(Interrupt::Immediate(interrupt.clone()));
             task.state.state = TaskPhase::AwaitingReply;
             task.state.question = Some(question.to_owned());
             self.checkpoint(&task.state).await?;
@@ -500,7 +636,7 @@ impl TaskManager {
         let armed = interrupt.clone();
         self.update(id, move |t| {
             if t.state.user_messages.len() == seen_updates {
-                t.interrupt = Some(armed);
+                t.interrupt = Some(Interrupt::Immediate(armed));
             } else {
                 armed.cancel();
             }
@@ -523,8 +659,20 @@ impl TaskManager {
         let progress = |s: &TaskState| (s.state, s.total_steps, s.steps.back().map(|step| step.state));
         let before = progress(&task.state);
         let result = operation(task);
-        if before != progress(&task.state) {
-            self.checkpoint(&task.state).await?;
+        if before != progress(&task.state)
+            && let Err(error) = self.checkpoint(&task.state).await
+        {
+            // No executor has run yet if the transition into Executing failed.
+            if before.2 != Some(StepState::Executing)
+                && let Some(step) = task.state.current_step()
+                && step.state == StepState::Executing
+            {
+                step.state = StepState::Failed;
+                step.finished_at = Some(now());
+                task.in_flight = None;
+                task.interrupt = None;
+            }
+            return Err(error);
         }
         sync_steps(&mut *self.conversation.lock().await, &task.state);
         Ok(result)
@@ -762,7 +910,7 @@ pub(crate) trait TaskDevice {
     async fn observe(&self, elements: bool, cancel: CancellationToken) -> Result<Observation>;
     /// Whether the native daemon reports WDA ready (recovery polling).
     async fn ready(&self, cancel: CancellationToken) -> Result<bool>;
-    async fn execute(&self, command: Value, cancel: CancellationToken) -> Result<Value>;
+    async fn execute(&self, command: Value, dispatch: StepDispatch) -> Result<Value>;
 }
 /// The planning side of a task.
 pub(crate) trait TaskPlanner {
@@ -804,8 +952,8 @@ impl TaskDevice for SessionDevice {
             .and_then(|response| serde_json::from_str::<Value>(response["text"].as_str()?).ok())
             .is_some_and(|state| state["state"]["state"] == "ready"))
     }
-    async fn execute(&self, command: Value, cancel: CancellationToken) -> Result<Value> {
-        let result = self.session.run_task_command(command, cancel, &self.lease).await;
+    async fn execute(&self, command: Value, dispatch: StepDispatch) -> Result<Value> {
+        let result = self.session.run_task_command(command, dispatch, &self.lease).await;
         // The same holder can encounter the host's recovery fence before sending its next plan.
         // Preserve NotSent and enter the existing observe/re-plan loop; only the host restarts WDA.
         if result.as_ref().is_err_and(|error| error.status == 409)
@@ -993,7 +1141,23 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             let (action, observation_id, timings, planned) = match self.next_action().await? {
                 Next::Action { action, observation_id, timings, planned } => (action, observation_id, timings, planned),
                 Next::Again => continue,
-                Next::Done(message) => return Ok(message),
+                Next::Done(message) => {
+                    // The model may have yielded after its last revision check.
+                    // Seal only the revision it saw, before returning to finish().
+                    if self
+                        .update(|task| {
+                            if task.state.user_messages.len() != self.seen_updates {
+                                return false;
+                            }
+                            task.completing = true;
+                            true
+                        })
+                        .await?
+                    {
+                        return Ok(message);
+                    }
+                    continue;
+                }
             };
             self.dispatch(action, &observation_id, timings, planned).await?;
         }
@@ -1331,6 +1495,8 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
 
     async fn set_step(&self, state: StepState, timings: Option<Value>, result: Option<Value>) -> Result<()> {
         self.update(move |t| {
+            t.interrupt = None;
+            t.in_flight = None;
             if let Some(timings) = &timings {
                 t.state.timings = timings.clone();
             }
@@ -1348,6 +1514,25 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         .await
     }
 
+    /// The old goal was superseded before input. Preserve a cancelled step, not a
+    /// device failure, and never continue the tail of the old plan.
+    async fn superseded(&mut self, action: &Value, reason: &str) -> Result<()> {
+        self.update(|t| {
+            t.interrupt = None;
+            t.in_flight = None;
+            t.confirmation = None;
+            t.state.confirmation = None;
+            t.state.state = TaskPhase::Thinking;
+            if let Some(step) = t.state.current_step() {
+                step.state = StepState::Cancelled;
+                step.finished_at = Some(now());
+            }
+        })
+        .await?;
+        self.history.push(not_dispatched_history(action, reason), None);
+        self.discard_plan().await
+    }
+
     /// Gates and dispatches one action, then classifies its result.
     async fn dispatch(
         &mut self,
@@ -1361,7 +1546,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         {
             action["args"]["timeout"] = json!(MAX_TASK_WAIT_SECONDS);
         }
-        let request = match command_request(action["tool"].as_str().unwrap_or(""), &action["args"]) {
+        let (typed, request) = match parse_command(action["tool"].as_str().unwrap_or(""), &action["args"]) {
             Ok(request) => request,
             Err(error) if error.status == 400 && self.counters.reject() => {
                 return self.reject(&action, &error, &error.message.clone()).await;
@@ -1400,15 +1585,26 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             args: action["args"].clone(),
             reason: action["reason"].clone(),
         });
-        self.update(|task| {
-            task.state.push_step(step);
-            if let Some(confirmation) = confirmation {
-                task.state.state = TaskPhase::AwaitingConfirmation;
-                task.state.confirmation = Some(confirmation);
-                task.confirmation = Some(sender);
-            }
-        })
-        .await?;
+        // user_messages is append-only and bounded. Its length is the revision
+        // observed by the planner, including queued actions from a multi-step plan.
+        let revision = self.seen_updates;
+        let current = self
+            .update(|task| {
+                if task.state.user_messages.len() != revision {
+                    return false;
+                }
+                task.state.push_step(step);
+                if let Some(confirmation) = confirmation {
+                    task.state.state = TaskPhase::AwaitingConfirmation;
+                    task.state.confirmation = Some(confirmation);
+                    task.confirmation = Some(sender);
+                }
+                true
+            })
+            .await?;
+        if !current {
+            return self.discard_plan().await;
+        }
         if needs_confirmation {
             let interrupt = self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?;
             let confirmed = tokio::select! {
@@ -1422,67 +1618,64 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             };
             self.tasks.disarm_interrupt(self.id).await;
             if !confirmed {
-                // The goal changed before the user confirmed: this action was never sent.
-                self.update(|t| {
-                    t.confirmation = None;
-                    t.state.confirmation = None;
-                    t.state.state = TaskPhase::Thinking;
-                    if let Some(step) = t.state.current_step() {
-                        step.state = StepState::Cancelled;
-                        step.finished_at = Some(now());
-                    }
-                })
-                .await?;
-                self.history.push(not_dispatched_history(&action, GOAL_CHANGED_BEFORE_CONFIRMATION), None);
-                return self.discard_plan().await;
+                return self.superseded(&action, GOAL_CHANGED_BEFORE_CONFIRMATION).await;
             }
         }
-        self.update(|t| {
-            t.state.state = TaskPhase::Executing;
-            if let Some(step) = t.state.current_step() {
-                step.state = StepState::Executing;
-            }
-        })
-        .await?;
+        let dispatch = self.tasks.submit_gate.step(&self.cancel);
+        let interruptible = action["tool"] == "phone_wait_for";
+        // The approval and checkpoint can both yield. Recheck under the task lock
+        // and arm the interrupt before releasing that lock to a new instruction.
+        let current = self
+            .update(|t| {
+                if t.state.user_messages.len() != revision {
+                    return false;
+                }
+                t.in_flight = Some(dispatch.clone());
+                t.interrupt = Some(if interruptible {
+                    Interrupt::Immediate(dispatch.cancel.clone())
+                } else {
+                    Interrupt::BeforeSend(dispatch.clone())
+                });
+                t.state.state = TaskPhase::Executing;
+                if let Some(step) = t.state.current_step() {
+                    step.state = StepState::Executing;
+                }
+                true
+            })
+            .await?;
+        if !current {
+            return self.superseded(&action, GOAL_CHANGED_BEFORE_SEND).await;
+        }
         let command = json!({
             "requestId": format!("task:{}:{step_id}", self.id), "deviceId": self.device.device_id(),
             "tool": action["tool"], "args": action["args"]
         });
         let executing = Instant::now();
         let action_stage = TaskStage::start(self.session_id, self.id, observation_id, "action");
-        // A wait only reads the screen, so a goal update may abandon it safely.
-        let interruptible = action["tool"] == "phone_wait_for";
-        let action_cancel = if interruptible {
-            self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?
-        } else {
-            self.cancel.clone()
-        };
-        let action_result = self.device.execute(command, action_cancel.clone()).await;
+        let action_result = self.device.execute(command, dispatch.clone()).await;
         self.steered = false;
-        if interruptible {
-            self.tasks.disarm_interrupt(self.id).await;
-        }
-        action_stage.finish(if action_result.as_ref().is_ok_and(|result| result["kind"] != "error") {
-            "ok"
-        } else {
-            "error"
-        });
         timings["actionMs"] = json!(executing.elapsed().as_millis() as u64);
-        if interruptible && action_cancel.is_cancelled() && !self.cancel.is_cancelled() {
-            self.history.push(not_dispatched_history(&action, WAIT_INTERRUPTED), None);
-            self.set_step(StepState::Cancelled, Some(timings), None).await?;
-            return self.discard_plan().await;
+        if dispatch.cancel.is_cancelled() && !self.cancel.is_cancelled() {
+            let reason = if interruptible { WAIT_INTERRUPTED } else { GOAL_CHANGED_BEFORE_SEND };
+            return self.superseded(&action, reason).await;
         }
         let ios = self.device.platform() == Platform::Ios;
         let mut rejected = false;
         let result = match action_result {
             Ok(result) => result,
-            Err(error) if error.status == 400 && self.counters.reject() => {
+            Err(error)
+                if error.status == 400
+                    && error.execution.as_ref().is_none_or(|e| {
+                        e.delivery == phone_use_protocol::Delivery::NotSent
+                            && e.side_effect_delivery != Some(phone_use_protocol::Delivery::Unknown)
+                    })
+                    && self.counters.reject() =>
+            {
                 rejected = true;
                 log_rejection(self.session_id, self.id, &action, &error.message);
                 json!({"kind":"error","message":rejected_message(&error)})
             }
-            Err(error) if ios && recoverable_wda_error(&error.message) => {
+            Err(error) if error.execution.is_some() || (ios && recoverable_wda_error(&error.message)) => {
                 let mut result = json!({"kind":"error","message":error.message});
                 if let Some(execution) = error.execution {
                     result["failure"] = json!({"delivery":execution.delivery,"stage":execution.stage});
@@ -1490,30 +1683,18 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 }
                 result
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                action_stage.finish("error");
+                return Err(error);
+            }
         };
-        let missed = if result.get("outcome").is_some() {
-            result["outcome"]["tapped_nothing"] == true
-        } else {
-            ["没找到", "只匹配到", "被挡住", "Not found", "Only matched", "Covered"]
-                .iter()
-                .any(|p| result["text"].as_str().unwrap_or("").starts_with(p))
-        };
+        let dispatch::StepReceipt { state, explicit_unknown, not_sent, recoverable } =
+            dispatch::StepReceipt::classify(&typed, &result, ios, rejected);
+        let missed = state == StepState::Missed;
         let failed = result["kind"] == "error";
-        let recoverable = failed && ios && recoverable_wda_error(result["message"].as_str().unwrap_or(""));
-        let missed = action["tool"] == "phone_tap_element" && missed;
-        let not_sent = result["failure"]["delivery"] == "not_sent";
-        let state = if recoverable && !not_sent {
-            StepState::Uncertain
-        } else if rejected {
-            StepState::Rejected
-        } else if failed {
-            StepState::Failed
-        } else if missed {
-            StepState::Missed
-        } else {
-            StepState::Succeeded
-        };
+        dispatch.answered(state);
+        action_stage.finish(if state == StepState::Succeeded { "ok" } else { state.as_str() });
+        self.set_step(state, Some(timings), Some(json!({"kind":result["kind"]}))).await?;
         self.step_log.push(step_summary(self.step_log.len() + 1, &action, state.as_str()));
         self.history.push(
             json!({"tool":action["tool"],"args":action["args"],"reason":action["reason"],"state":state,"result":inference_result(&result)}),
@@ -1541,16 +1722,26 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 "caption":"Fresh read-only tool result in recentHistory; no current image or coordinate evidence.",
                 "elementsText":if tool == "phone_list_elements" { result["text"].clone() } else { Value::Null }})));
         }
-        self.set_step(state, Some(timings), Some(json!({"kind":result["kind"]}))).await?;
         // The rest of a plan assumed this action succeeded and needed no review.
         if state != StepState::Succeeded || needs_confirmation || self.next_observation.is_some() {
             self.discard_plan().await?;
+        }
+        if state == StepState::Failed && !failed {
+            return Err(ApiError::new(409, "Device reported that the input was not sent; task halted"));
+        }
+        if explicit_unknown && !failed {
+            return Err(ApiError::unavailable("Action outcome unknown; verify the device before continuing"));
         }
         if rejected {
             // Nothing reached the device; observe again and let the model re-plan.
             return Ok(());
         }
-        if failed && !recoverable && tool == "phone_wait_for" && self.counters.wait_misses < MAX_WAIT_MISSES {
+        if failed
+            && !recoverable
+            && !explicit_unknown
+            && tool == "phone_wait_for"
+            && self.counters.wait_misses < MAX_WAIT_MISSES
+        {
             // A wait that timed out only read the screen; let the model look again.
             self.counters.wait_misses += 1;
             return Ok(());
@@ -1567,7 +1758,10 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             }
             // These exact native preflight errors guarantee that no text was sent.
             // Re-observe and re-plan once, requiring a successful tap before typing.
-            let no_input_sent = ios && request["op"] == "type_text" && crate::error::typing_preflight_not_sent(&result);
+            let no_input_sent = !explicit_unknown
+                && ios
+                && request["op"] == "type_text"
+                && crate::error::typing_preflight_not_sent(&result);
             if no_input_sent && self.counters.focus_recoveries == 0 {
                 self.counters.focus_recoveries += 1;
                 self.typing_blocked = true;
@@ -1760,6 +1954,8 @@ fn plan_view(queue: &VecDeque<Value>) -> Vec<PlanView> {
     queue.iter().map(|action| PlanView { tool: action["tool"].clone(), reason: action["reason"].clone() }).collect()
 }
 
+const GOAL_CHANGED_BEFORE_SEND: &str =
+    "The goal changed before dispatch. No input was sent. Plan for the current goal.";
 const GOAL_CHANGED_BEFORE_CONFIRMATION: &str = "Not sent to the device and not refused: the user updated the goal while this action awaited confirmation. Continue with the CURRENT GOAL in the instruction.";
 const DONE_AFTER_GOAL_UPDATE: &str = "Not finished: the user just updated the goal (CURRENT GOAL in the instruction). Earlier actions were replaced, not refused. Plan the next action for the current goal; reply done only if the current goal is already achieved, and say how.";
 /// Whether an updated goal tells the task to stop rather than to do something else.
@@ -1918,6 +2114,8 @@ mod tests {
             confirmation: None,
             lease: None,
             interrupt: None,
+            in_flight: None,
+            completing: false,
             pending_images: vec![],
             image_urls: vec![],
             image_bytes: 0,
@@ -2352,6 +2550,7 @@ mod tests {
 
     // ---- Task loop with fake device and planner ----
 
+    use crate::commands::command_request;
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -2379,8 +2578,10 @@ mod tests {
         async fn ready(&self, _cancel: CancellationToken) -> Result<bool> {
             Ok(true)
         }
-        async fn execute(&self, command: Value, _cancel: CancellationToken) -> Result<Value> {
-            self.0.executed.lock().unwrap().push(command);
+        async fn execute(&self, command: Value, dispatch: StepDispatch) -> Result<Value> {
+            if !dispatch.submit(|| self.0.executed.lock().unwrap().push(command)) {
+                return Err(ApiError::new(409, "Goal superseded"));
+            }
             Ok(self.0.results.lock().unwrap().pop_front().unwrap_or_else(|| json!({"kind":"text","text":"ok"})))
         }
     }
@@ -2453,6 +2654,250 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn morecheck_question_still_answerable_at_limit() {
+        let ask = json!({"type":"ask","question":"Which item?"});
+        let f = fixture(vec![ask.clone(), ask], vec![], None, false).await;
+        for _ in 0..MAX_INSTRUCTION_UPDATES {
+            f.tasks.steer("task", "Inspect the page").await.unwrap();
+        }
+        assert_eq!(f.tasks.steer("task", "extra update").await.unwrap_err().status, 429);
+        let run = f.task().run();
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let snap = f.tasks.snapshot().await;
+        assert_eq!(snap["state"], "awaiting_reply");
+        let target = f.tasks.message_target().await;
+        f.tasks.message_to(&target, "First item", vec![]).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), run).await.unwrap().unwrap_err();
+        assert_eq!(error.status, 429);
+        assert_ne!(f.tasks.snapshot().await["state"], "awaiting_reply");
+    }
+    #[tokio::test]
+    async fn morecheck_terminal_task_drops_pending_images() {
+        let m = manager().await;
+        let img = crate::attachments::ReferenceImage {
+            name: "one.png".into(),
+            url: "http://localhost/one".into(),
+            content: json!({"image_url":{"url":"data:image/png;base64,aGk="}}),
+        };
+        m.message("t", "Use this", vec![img]).await.unwrap();
+        let stopped = m.stop("t").await.unwrap();
+        assert_eq!(stopped["state"], "stopped");
+        assert_eq!(
+            m.task.lock().await.as_ref().unwrap().pending_images.len(),
+            0,
+            "the stopped task keeps its raw pending image"
+        );
+    }
+    #[tokio::test]
+    async fn followup_not_sent_focus() {
+        let plan = json!({"type":"plan","actions":[
+            {"tool":"phone_tap","args":{"x":1,"y":2},"reason":"Focus"},
+            {"tool":"phone_type_text","args":{"text":"hi","submit":false},"reason":"Type"}]});
+        let mut reply = json!({"kind":"text","text":"skipped","delivery":"not_sent"});
+        phone_use_protocol::DeliveryFacts::normalize(&mut reply);
+        let f = fixture(vec![plan], vec![reply], None, true).await;
+        let error = tokio::time::timeout(Duration::from_secs(2), f.task().run()).await.unwrap().unwrap_err();
+        assert_eq!(error.status, 409);
+        let state = f.tasks.snapshot().await;
+        let executed = f.device.0.executed.lock().unwrap();
+        assert_eq!(
+            executed.len(),
+            1,
+            "step 1 state={}, last tool={}",
+            state["steps"][0]["state"],
+            executed.last().unwrap()["tool"]
+        );
+        assert_ne!(state["steps"][0]["state"], "succeeded");
+    }
+    #[tokio::test]
+    async fn followup_legacy_miss() {
+        let mut reply = json!({"kind":"text","text":NOT_FOUND,"delivery":"not_sent"});
+        phone_use_protocol::DeliveryFacts::normalize(&mut reply);
+        let f = fixture(vec![missed_element("A")], vec![reply], None, false).await;
+        f.task().run().await.unwrap();
+        assert_eq!(f.tasks.snapshot().await["steps"][0]["state"], "missed");
+    }
+    #[tokio::test]
+    async fn validated_reply_wins_over_stop_before_worker_wakes() {
+        use crate::{
+            browser::{BrowserController, Dispatch},
+            relay::{self, Frame},
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let c = BrowserController::new(Platform::Android, "android:receipt".into(), tx, CancellationToken::new());
+        let step = StepDispatch::new(&cancel);
+        let mut dispatch = Dispatch { step: Some(step.clone()), ..Default::default() };
+        let pending = c.request_with_fence(
+            json!({"op":"tap","x":1,"y":2}),
+            Duration::from_secs(1),
+            cancel.clone(),
+            &mut dispatch,
+        );
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let frame = rx.try_recv().unwrap();
+        assert_eq!(step.on_stop(), StepState::Uncertain);
+        c.handle_result(Frame::json(
+            relay::RESULT,
+            frame.request_id,
+            &json!({"deviceId":"android:receipt",
+            "result":{"kind":"text","text":"ok","delivery":"sent"}}),
+        ))
+        .await
+        .unwrap();
+        cancel.cancel();
+        assert_eq!(step.on_stop(), StepState::Succeeded);
+        assert_eq!(pending.await.unwrap()["delivery"], "sent");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn each_shared_read_waiter_keeps_the_receipt_before_waking() {
+        use crate::relay::{self, Frame};
+        let (g, _, _, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let (s, _, mut rx) = g.create_test_android_session("android:shared-read").await;
+        let lease = s.claim_task().await.unwrap();
+        let command =
+            |id: &str| json!({"requestId":id,"deviceId":"android:shared-read","tool":"phone_screenshot","args":{}});
+        let a = StepDispatch::new(&s.cancel);
+        let b = StepDispatch::new(&s.cancel);
+        let first = s.run_task_command(command("one"), a.clone(), &lease);
+        let second = s.run_task_command(command("two"), b.clone(), &lease);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(&mut first).is_pending());
+        assert!(futures_util::poll!(&mut second).is_pending());
+        let frame = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap();
+        assert_eq!(a.on_stop(), StepState::Cancelled);
+        assert_eq!(b.on_stop(), StepState::Cancelled);
+        s.controller.get().unwrap().handle_result(Frame::json(relay::RESULT,frame.request_id,
+            &json!({"deviceId":"android:shared-read","result":{"kind":"image","jpeg_base64":crate::gateway::boundary_tests::test_jpeg(),"caption":"test"}}))).await.unwrap();
+        assert_eq!(a.on_stop(), StepState::Succeeded);
+        assert_eq!(b.on_stop(), StepState::Succeeded);
+        assert!(first.await.is_ok());
+        assert!(second.await.is_ok());
+        assert!(rx.try_recv().is_err());
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn followup_received_before_stop() {
+        let (g, s, calls, _dir) = crate::gateway::boundary_tests::fixture().await;
+        let lease = s.claim_task().await.unwrap();
+        let cancel = CancellationToken::new();
+        let state = TaskState::new("task".into(), "Inspect", None, vec![], true);
+        s.tasks.install(&s.id, state, cancel.clone(), Some(lease.clone()), &[]).await.unwrap();
+        let dev = SessionDevice { session: s.clone(), lease };
+        let mut worker =
+            TaskLoop::new(&s.tasks, &s.id, "task", dev, FakePlanner::default(), vec![], vec![], cancel.clone());
+        let action = act("phone_tap", json!({"x":1,"y":2}), "Inspect");
+        let mut job = Box::pin(worker.dispatch(action, "obs", json!({}), false));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while calls.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                assert!(futures_util::poll!(&mut job).is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let step = s.tasks.snapshot().await["steps"][0].clone();
+        let id = format!("task:task:{}", step["id"].as_str().unwrap());
+        let receipt = s
+            .run_command(
+                json!({"requestId":id,"deviceId":"android:fixture","tool":"phone_tap","args":{"x":1,"y":2}}),
+                s.cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(receipt["kind"], "text");
+        drop(job);
+        let stopped = s.tasks.stop("task").await.unwrap();
+        g.close().await;
+        assert_eq!(
+            stopped["steps"][0]["state"], "succeeded",
+            "confirmed result {} / delivery {}",
+            receipt["text"], receipt["delivery"]
+        );
+    }
+    #[tokio::test]
+    async fn followup_reused_references_while_busy() {
+        let manager = manager().await;
+        let img = crate::attachments::ReferenceImage {
+            name: "one.png".into(),
+            url: "http://localhost/one".into(),
+            content: json!({"image_url":{"url":"data:image/png;base64,aGk="}}),
+        };
+        for _ in 0..MAX_INSTRUCTION_UPDATES {
+            manager.message("t", "See this", vec![img.clone()]).await.unwrap();
+        }
+        let guard = manager.task.lock().await;
+        let task = guard.as_ref().unwrap();
+        assert_eq!(task.pending_images.len(), 1);
+        assert_eq!(task.image_bytes, 2);
+        let held: usize = task.pending_images.iter().map(reference_bytes).sum();
+        assert!(
+            held <= task.image_bytes,
+            "budget={}, pending bytes={}, copies={}",
+            task.image_bytes,
+            held,
+            task.pending_images.len()
+        );
+    }
+    #[tokio::test]
+    async fn message_after_done_is_rejected_before_terminal_checkpoint() {
+        let f = fixture(vec![json!({"type":"done","message":"finished"})], vec![], None, false).await;
+        let target = f.tasks.message_target().await;
+        assert_eq!(f.task().run().await.unwrap(), "finished");
+        let error = f.tasks.message_to(&target, "new goal", vec![]).await.unwrap_err();
+        assert_eq!(error.status, 409);
+        assert_eq!(f.tasks.snapshot().await["instruction"], "Play the game");
+    }
+
+    #[tokio::test]
+    async fn followup_terminal_race() {
+        let f = fixture(
+            vec![json!({"type":"done","message":"old goal done"}), json!({"type":"done","message":"new goal done"})],
+            vec![],
+            None,
+            false,
+        )
+        .await;
+        let run = async {
+            let result = f.task().run().await.unwrap();
+            f.tasks.finish("task", TaskPhase::Completed, Some(result), None).await;
+        };
+        tokio::pin!(run);
+        let target = f.tasks.message_target().await;
+        let mut guard = f.tasks.task.lock().await;
+        // Queue the user update behind the timings write, after the model has
+        // returned and checked its revision, but before completion commits.
+        for _ in 0..6 {
+            assert!(futures_util::poll!(&mut run).is_pending());
+            let behind = f.tasks.task.lock();
+            tokio::pin!(behind);
+            assert!(futures_util::poll!(&mut behind).is_pending());
+            drop(guard);
+            assert!(futures_util::poll!(&mut run).is_pending());
+            guard = behind.await;
+        }
+        assert_eq!(f.planner.0.histories.lock().unwrap().len(), 1);
+        let update = f.tasks.message_to(&target, "Switch to new goal", vec![]);
+        tokio::pin!(update);
+        assert!(futures_util::poll!(&mut update).is_pending());
+        drop(guard);
+        let (_, accepted) = tokio::join!(run, update);
+        let result = f.tasks.snapshot().await;
+        assert!(
+            accepted.is_err() || result["message"] != "old goal done",
+            "accepted new goal, then state={}, instruction={}, message={}",
+            result["state"],
+            result["instruction"],
+            result["message"]
+        );
+    }
+    #[tokio::test]
     async fn re_plan_budgets_count_consecutive_misses_and_reset_after_a_success() {
         let not_found = || json!({"kind":"text","text":NOT_FOUND});
         let replies = vec![
@@ -2505,11 +2950,11 @@ mod tests {
             async fn ready(&self, _cancel: CancellationToken) -> Result<bool> {
                 Ok(true)
             }
-            async fn execute(&self, command: Value, cancel: CancellationToken) -> Result<Value> {
+            async fn execute(&self, command: Value, dispatch: StepDispatch) -> Result<Value> {
                 if command["args"]["button"] == "back" {
                     return Err(ApiError::new(400, "Back is supported on Android only"));
                 }
-                self.0.execute(command, cancel).await
+                self.0.execute(command, dispatch).await
             }
         }
         let f = fixture(replies, vec![], None, false).await;

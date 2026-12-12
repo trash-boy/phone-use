@@ -857,6 +857,36 @@ function embeddedPage(t, pathname = "/console/") {
   });
 }
 
+test("screenImage pins a lean preview with If-Match and rejects changed or unbound bytes", async t => {
+  embeddedPage(t, '/console/session/local-id');
+  const tag = '"frame-5-fresh"';
+  let replyTag = tag, status = 200;
+  const client = new mod.BrowserClient({ fetchImpl: async (url, options) => {
+    if (url.endsWith('/preview?image=0')) return Response.json({ deviceId: UID, frameETag: tag, frameRevision: 5 });
+    if (url.endsWith('/screen.jpg')) {
+      assert.equal(options.headers['If-Match'], tag);
+      const headers = { 'Content-Type': 'image/jpeg' };
+      if (replyTag) headers.ETag = replyTag;
+      return new Response(new Uint8Array([255, 216, 255]), { status, headers });
+    }
+    return Response.json({ id: 'local-id', deviceId: UID, localAttached: true, ready: true, platform: 'ios' });
+  }});
+  await client.openSession('local-id');
+  const meta = await client.screen(true);
+  assert.equal(meta.frameETag, tag);
+  const objectUrl = await client.screenImage(meta.frameETag);
+  assert.match(objectUrl, /^blob:/);
+  URL.revokeObjectURL(objectUrl);
+  status = 412;
+  await assert.rejects(client.screenImage(tag), e => e.status === 412 && !e.unsupported);
+  status = 200;
+  replyTag = '"frame-6-fresh"';
+  await assert.rejects(client.screenImage(tag), e => e.status === 412 && !e.unsupported);
+  replyTag = null; // An older gateway ignored If-Match: use atomic JSON instead.
+  await assert.rejects(client.screenImage(tag), e => e.status === 412 && e.unsupported);
+  await client.disconnect();
+});
+
 test("embedded local session uses cookies for every operation and disconnect never deletes its relay", async t => {
   embeddedPage(t, "/console/session/local-id");
   const calls = [];
@@ -874,7 +904,10 @@ test("embedded local session uses cookies for every operation and disconnect nev
   const objectUrl = await client.screenImage(); URL.revokeObjectURL(objectUrl);
   await client.command("phone_tap", { x: 1, y: 2 });
   await client.startTask("look at screen");
+  const messageContext = {sessionId: session.id, taskEpoch: "epoch", taskId: "job", revision: 2, intent: "steer"};
+  client.update({session:{...session, messageContext}});
   await client.sendMessage("continue");
+  assert.deepEqual(JSON.parse(calls.at(-1)[1].body).messageContext, messageContext);
   await client.uploadAttachment("image.png", "image/png", "aGVsbG8=");
   await client.deleteAttachment("image-id");
   await client.stopTask("task-id");
@@ -980,3 +1013,23 @@ test('F3c-2 a local attachment survives the detach/register gap and stale fleet 
   await stale;
   assert.equal(client.snapshot().session.id,'local-new');
 });
+
+for (const messages of [undefined, [], [{ text: 'one' }, { text: 'two' }]]) {
+test(`followup stop updates next send intent (messages: ${messages?.length ?? 'omitted'})`,async t=>{
+  let sent;
+  const {client}=fixture({fetchImpl:async (url,options={})=>{
+    let value={id:'session',deviceId:UID,token:'fixture',relayUrl:'ws://cloud/ios/device/ws',state:'connected',ready:true};
+    if(url.endsWith('/stop'))value={id:'task',state:'stopped',userMessages:messages};
+    if(url.endsWith('/messages'))sent=JSON.parse(options.body);
+    return {ok:true,status:200,json:async()=>value};
+  }});
+  t.after(()=>client.disconnect());
+  await client.connect({apiBase:'http://cloud',accessToken:'token'});
+  client.update({session:{...client.snapshot().session,id:'session',task:{id:'task',state:'thinking'},messageContext:{sessionId:'session',taskEpoch:'epoch',taskId:'task',revision:1,intent:'steer'}}});
+  await client.stopTask('task');
+  assert.equal(client.snapshot().session.task.state,'stopped');
+  await client.sendMessage('new goal');
+  assert.equal(sent.messageContext.intent,'start');
+  assert.deepEqual(sent.messageContext, {sessionId:'session', taskEpoch:'epoch', taskId:'task', revision:messages?.length ?? 1, intent:'start'});
+});
+}

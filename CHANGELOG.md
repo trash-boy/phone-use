@@ -6,6 +6,30 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- Changing a task goal discards unsent actions and obsolete confirmations. Actions already sent still receive their real outcome.
+- A delayed MCP screenshot can no longer replace a newer device preview after an input.
+- Task history distinguishes uncertain input from a confirmed failure on every platform. The console warns when a terminal receipt could not be saved and clears the warning after recovery.
+- A slow device no longer blocks the entire fleet view. Its card is marked stale until it recovers.
+- An MCP client using automatic selection can no longer silently send input to a replacement device. Select the new session explicitly after reconnecting. Changing a device name alone no longer disconnects a node.
+- Stop all now cancels gateway tasks still waiting to start, even when the fleet view is stale. The send button counts only eligible devices.
+- Screen previews pair each image with its own capture metadata, including during rotation. Explicitly uncertain input or side effects can no longer appear as successful, and older read-only timeouts can be replanned.
+- Receipts waiting for their first successful save survive the normal history retention limit.
+- Delayed chat messages can no longer change the next task or start another one after a task finishes. After a human handback, each MCP conversation must obtain its own fresh observation; refreshing the console does not count.
+- A stalled relay write no longer prevents a stop request. Expired reference images release upload slots and storage.
+- Earlier message receipts no longer clear new draft images. Fleet submissions that are explicitly rejected restore the unsent draft unless it has since been edited.
+- A queued cancellation now takes effect even when the previous relay reply is blocked. Tasks preserve confirmed results on stop, recognize legacy element misses and halt dependent input when the executor reports that a required action was never sent.
+- Task completion checks the latest goal. Delayed instruction updates cannot overwrite newer messages, and stopping a task resets the next message to a new start. Reusing an image no longer queues extra copies.
+- MCP observations follow each device independently. After a declined or abandoned handoff, a fresh screen read can restore manual control and allow new tasks.
+- Late previews can no longer replace newer frames in the same session. Fleet cards mark invalidated frames stale, exclude occupied devices from submissions and report an unconfirmed stop when its receipt is invalid.
+- Handback now invalidates delayed manual input. After reconnecting, late tap receipts cannot change the new session. Manual text drafts follow actual delivery even if refreshing the screen fails.
+- External MCP takeovers respect model task ownership. Corrupt screenshots and blank element replies no longer restore input. A cancelled handback read allows fresh manual observation to restore control.
+- The gateway records validated device replies immediately, including shared reads. HarmonyOS scrolls and read timeouts from older daemons now report delivery consistently.
+- Tasks reserve a final answer at the message limit and release pending images on exit. Restarted gateways show newly interrupted tasks first.
+- The fleet skips occupied devices, keeps stop warnings visible and can stop known tasks individually on older gateways. Status queries no longer mark frames stale.
+- A manual request or an MCP call that predates an intervening model task can no longer send stale input after that task ends. Refused commands leave earlier cached receipts intact and report when input was never dispatched.
+
 ## [0.7.0] - 2026-12-12
 
 ### Upgrade notes

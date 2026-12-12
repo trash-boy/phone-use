@@ -14,10 +14,16 @@ const POLL_MS: u64 = 2_000;
 /// Activity feed length.
 const FEED: usize = 60;
 
+use crate::fleet::{can_start_task, task_running};
 use crate::mount::{api_url, embedded as embedded_console};
 
 /// `fetch` with the controller token; JSON in and out. Errors carry the gateway's message.
 async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, UiText> {
+    request(token, method, path, body).await.map_err(|(_, message)| message)
+}
+
+/// Preserve the HTTP status for draft recovery; no response means delivery is unknown.
+async fn request(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, (u16, UiText)> {
     let headers = object();
     if !token.is_empty() {
         set(&headers, "Authorization", &format!("Bearer {token}").into());
@@ -27,9 +33,9 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         set(&headers, "Content-Type", &"application/json".into());
         set(&init, "body", &body.to_string().into());
     }
-    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(UiText::from)?)
+    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(|e| (0, UiText::from(e)))?)
         .await
-        .map_err(|e| UiText::Format("网络错误：{}", vec![message(&e).into()]))?;
+        .map_err(|e| (0, UiText::Format("网络错误：{}", vec![message(&e).into()])))?;
     let status = number(&response, "status") as u16;
     let value = match invoke(&response, "json", &[]).await {
         Ok(v) => value_from_js(v),
@@ -39,12 +45,13 @@ async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Resu
         Ok(value)
     } else if status == 401 || status == 403 {
         clear_access_token();
-        Err("访问令牌无效".into())
+        Err((status, "访问令牌无效".into()))
     } else {
-        Err(value["error"]
+        let error = value["error"]
             .as_str()
             .map(|s| UiText::Raw(s.to_owned()))
-            .unwrap_or_else(|| UiText::Format("服务器返回 {}", vec![status.to_string().into()])))
+            .unwrap_or_else(|| UiText::Format("服务器返回 {}", vec![status.to_string().into()]));
+        Err((status, error))
     }
 }
 
@@ -91,10 +98,6 @@ fn task_label(state: &str) -> &'static str {
     }
 }
 
-fn task_running(task: &Value) -> bool {
-    task.is_object() && !matches!(task["state"].as_str().unwrap_or(""), "completed" | "failed" | "stopped")
-}
-
 /// "HH:MM:SS" of an RFC 3339 time, in local time.
 fn clock(at: &str) -> String {
     let date = js_sys::Date::new(&at.into());
@@ -117,7 +120,13 @@ struct Fleet {
     /// stable device key → (object URL, capture session, revision)
     frames: RwSignal<HashMap<String, (String, String, u64)>>,
     notice: RwSignal<Option<(bool, UiText)>>,
+    stop_warning: RwSignal<UiText>,
     sending: RwSignal<bool>,
+    stopping: RwSignal<bool>,
+    registered: RwSignal<usize>,
+    epoch: StoredValue<Option<String>>,
+    refresh_seq: StoredValue<u64>,
+    send_seq: StoredValue<u64>,
     updated_at: RwSignal<f64>,
     clock: RwSignal<f64>,
 }
@@ -143,11 +152,16 @@ impl Fleet {
             return;
         }
         let requested_at = now();
-        match api(&token, "GET", "/api/fleet", None).await {
+        self.refresh_seq.update_value(|seq| *seq += 1);
+        let seq = self.refresh_seq.get_value();
+        let response = api(&token, "GET", "/api/fleet", None).await;
+        if self.token.get_untracked() != token || self.refresh_seq.get_value() != seq {
+            return;
+        }
+        match response {
             Ok(fleet) => {
-                if self.token.get_untracked() != token {
-                    return;
-                }
+                self.epoch.set_value(fleet.get("taskEpoch").map(|_| string(&fleet, "taskEpoch")));
+                self.registered.set(fleet["registeredTasks"].as_u64().unwrap_or(0) as usize);
                 let devices = self.devices.with_untracked(|old| {
                     crate::fleet::ordered_devices(old, fleet["devices"].as_array().cloned().unwrap_or_default())
                 });
@@ -210,9 +224,6 @@ impl Fleet {
                 }
             }
             Err(e) => {
-                if self.token.get_untracked() != token {
-                    return;
-                }
                 if e == UiText::Key("访问令牌无效") {
                     self.token.set(String::new());
                 }
@@ -221,12 +232,17 @@ impl Fleet {
         }
     }
 
-    fn send(self, instruction: String, auto_confirm: bool) -> bool {
-        let sessions =
-            self.devices.with_untracked(|ds| crate::fleet::selected_sessions(ds, &self.selected.get_untracked()));
+    fn send(
+        self,
+        sessions: Vec<String>,
+        instruction: String,
+        auto_confirm: bool,
+        rejected: impl FnOnce(String) + 'static,
+    ) -> bool {
         if instruction.trim().is_empty()
             || sessions.is_empty()
             || self.sending.get_untracked()
+            || self.stopping.get_untracked()
             || !self.error.with_untracked(UiText::is_empty)
         {
             return false;
@@ -234,17 +250,29 @@ impl Fleet {
         self.sending.set(true);
         self.notice.set(None);
         let token = self.token.get_untracked();
+        let epoch = self.epoch.get_value();
+        let seq = self.send_seq.get_value();
         spawn_local(async move {
-            let body =
+            let mut body =
                 serde_json::json!({"sessions": sessions, "instruction": instruction, "autoConfirm": auto_confirm});
-            let result = api(&token, "POST", "/api/fleet/tasks", Some(body)).await;
-            if self.token.get_untracked() != token {
+            if let Some(epoch) = epoch {
+                body["taskEpoch"] = epoch.into();
+            }
+            let result = request(&token, "POST", "/api/fleet/tasks", Some(body)).await;
+            if self.token.get_untracked() != token || seq != self.send_seq.get_value() {
                 return;
             }
-            match result {
-                Ok(out) => {
-                    let results = out["results"].as_array().cloned().unwrap_or_default();
+            // Restoring a partially executed or ambiguous batch would offer to repeat it.
+            // Only restore when the gateway explicitly refused the entire submission.
+            match result.as_ref().map(|out| out["results"].as_array()) {
+                Ok(Some(results))
+                    if results.len() == sessions.len()
+                        && results.iter().zip(&sessions).all(|(r, id)| r["session"] == *id && r["ok"].is_boolean()) =>
+                {
                     let started = results.iter().filter(|r| r["ok"] == true).count();
+                    if started == 0 {
+                        rejected(instruction);
+                    }
                     let failed: Vec<_> = results
                         .iter()
                         .filter(|r| r["ok"] != true)
@@ -276,12 +304,95 @@ impl Fleet {
                     };
                     self.notice.set(Some((has_failures, text)));
                 }
-                Err(e) => self.notice.set(Some((true, e))),
+                Err((400 | 401 | 403 | 404 | 409 | 413 | 422 | 429, error)) => {
+                    rejected(instruction);
+                    self.notice.set(Some((true, error.clone())));
+                }
+                _ => self.notice.set(Some((true, UiText::Key("群控结果未知，请先核对设备状态。不会自动重试。")))),
             }
             self.sending.set(false);
             self.refresh().await;
         });
         true
+    }
+
+    /// Older gateways can only stop the tasks identified in this snapshot.
+    async fn stop_known_tasks(self, token: &str) -> UiText {
+        let targets = self.devices.with_untracked(|devices| {
+            devices
+                .iter()
+                .filter(|d| task_running(&d["task"]))
+                .filter_map(|d| {
+                    let session = d["id"].as_str().filter(|id| !id.is_empty())?;
+                    let task = d["task"]["id"].as_str().filter(|id| !id.is_empty())?;
+                    Some((session.to_owned(), task.to_owned()))
+                })
+                .collect::<Vec<_>>()
+        });
+        let results = futures_util::future::join_all(targets.into_iter().map(|(session, task)| async move {
+            let path = format!(
+                "/api/sessions/{}/tasks/{}/stop",
+                js_sys::encode_uri_component(&session),
+                js_sys::encode_uri_component(&task)
+            );
+            api(token, "POST", &path, Some(value!({})))
+                .await
+                .is_ok_and(|out| out["id"] == task && out["state"] == "stopped")
+        }))
+        .await;
+        let stopped = results.iter().filter(|ok| **ok).count();
+        UiText::Format(
+            "旧版网关只能停止已知任务。已确认停止 {} 个，{} 个未确认。请核对未列出或仍在下达的任务。",
+            vec![stopped.to_string().into(), (results.len() - stopped).to_string().into()],
+        )
+    }
+
+    fn stop_all(self) {
+        if self.stopping.get_untracked() {
+            return;
+        }
+        self.stopping.set(true);
+        self.notice.set(None);
+        self.stop_warning.set(UiText::Empty);
+        let token = self.token.get_untracked();
+        let epoch = self.epoch.get_value();
+        spawn_local(async move {
+            let Some(epoch) = epoch else {
+                let warning = self.stop_known_tasks(&token).await;
+                if self.token.get_untracked() == token {
+                    self.stop_warning.set(warning);
+                    self.stopping.set(false);
+                    self.refresh().await;
+                }
+                return;
+            };
+            let result = api(&token, "POST", "/api/fleet/stop-all", Some(serde_json::json!({}))).await;
+            if self.token.get_untracked() != token {
+                return;
+            }
+            // A proxy or an older gateway may return a 2xx page with no cancellation receipt.
+            match result.and_then(|out| {
+                crate::fleet::stop_receipt(&out, &epoch).ok_or(UiText::Key("未收到有效的停止回执，请核对设备状态。"))
+            }) {
+                Ok((next_epoch, requested)) => {
+                    // A late batch response must not replace the stop notice or
+                    // clear the sending flag of a subsequent submission.
+                    self.send_seq.update_value(|seq| *seq += 1);
+                    self.sending.set(false);
+                    self.epoch.set_value(Some(next_epoch));
+                    self.notice.set(Some((
+                        false,
+                        UiText::Format(
+                            "已请求停止 {} 个任务，已发送的操作无法撤回",
+                            vec![requested.to_string().into()],
+                        ),
+                    )));
+                }
+                Err(error) => self.stop_warning.set(error),
+            }
+            self.stopping.set(false);
+            self.refresh().await;
+        });
     }
 
     fn task_action(self, session: String, path: String, body: Value) {
@@ -315,7 +426,13 @@ pub fn FleetApp() -> impl IntoView {
         selected: RwSignal::new(HashSet::new()),
         frames: RwSignal::new(HashMap::new()),
         notice: RwSignal::new(None),
+        stop_warning: RwSignal::new(UiText::Empty),
         sending: RwSignal::new(false),
+        stopping: RwSignal::new(false),
+        registered: RwSignal::new(0),
+        epoch: StoredValue::new(None),
+        refresh_seq: StoredValue::new(0),
+        send_seq: StoredValue::new(0),
         updated_at: RwSignal::new(0.0),
         clock: RwSignal::new(now()),
     };
@@ -331,8 +448,13 @@ pub fn FleetApp() -> impl IntoView {
             frames.clear();
         });
         f.notice.set(None);
+        f.stop_warning.set(UiText::Empty);
         f.error.set(UiText::Empty);
         f.sending.set(false);
+        f.stopping.set(false);
+        f.registered.set(0);
+        f.epoch.set_value(None);
+        f.send_seq.update_value(|seq| *seq += 1);
     });
     spawn_local(async move {
         loop {
@@ -406,32 +528,33 @@ fn FleetLogin(f: Fleet) -> impl IntoView {
 #[component]
 fn FleetConsole(f: Fleet) -> impl IntoView {
     let instruction = RwSignal::new(String::new());
+    let edits = StoredValue::new(0_u64);
     let auto_confirm = RwSignal::new(false);
     let count = Memo::new(move |_| f.devices.with(Vec::len));
-    let ready_ids = Memo::new(move |_| {
+    let eligible_ids = Memo::new(move |_| {
         f.devices
-            .with(|list| list.iter().filter(|d| d["ready"] == true).map(crate::fleet::device_key).collect::<Vec<_>>())
+            .with(|list| list.iter().filter(|d| can_start_task(d)).map(crate::fleet::device_key).collect::<Vec<_>>())
+    });
+    // Share the same recipients between label, keyboard shortcut and actual POST.
+    let recipients = Memo::new(move |_| {
+        f.devices.with(|devices| f.selected.with(|selected| crate::fleet::selected_sessions(devices, selected)))
     });
     let running = Memo::new(move |_| f.devices.with(|list| list.iter().filter(|d| task_running(&d["task"])).count()));
     let all_selected = move || {
-        let ready = ready_ids.get();
+        let ready = eligible_ids.get();
         !ready.is_empty() && f.selected.with(|s| ready.iter().all(|id| s.contains(id)))
     };
     let send = move || {
         let text = instruction.get_untracked();
-        if f.send(text, auto_confirm.get_untracked()) {
+        let revision = edits.get_value();
+        let restore = move |rejected| {
+            // A newer draft, even one deliberately edited back to empty, wins.
+            if edits.get_value() == revision {
+                instruction.set(rejected);
+            }
+        };
+        if f.send(recipients.get_untracked(), text, auto_confirm.get_untracked(), restore) {
             instruction.set(String::new());
-        }
-    };
-    let stop_all = move || {
-        let targets: Vec<(String, String)> = f.devices.with_untracked(|list| {
-            list.iter()
-                .filter(|d| task_running(&d["task"]))
-                .filter_map(|d| Some((d["id"].as_str()?.to_owned(), d["task"]["id"].as_str()?.to_owned())))
-                .collect()
-        });
-        for (session, task) in targets {
-            f.task_action(session, format!("tasks/{task}/stop"), serde_json::json!({}));
         }
     };
     view! {
@@ -468,7 +591,10 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     <textarea id="fleet-instruction" rows="2"
                         placeholder=move || tr("一句话描述任务，下达给选中的手机，例如：打开设置，查看系统版本")
                         prop:value=move || instruction.get()
-                        on:input=move |e| instruction.set(event_target_value(&e))
+                        on:input=move |e| {
+                            edits.update_value(|revision| *revision += 1);
+                            instruction.set(event_target_value(&e));
+                        }
                         on:keydown=move |e: web_sys::KeyboardEvent| {
                             if e.key() == "Enter" && !e.is_composing() && (e.meta_key() || e.ctrl_key()) {
                                 e.prevent_default();
@@ -481,10 +607,12 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             <input type="checkbox" prop:checked=all_selected on:change=move |e| {
                                 let on = event_target_checked(&e);
                                 f.selected.update(|s| {
-                                    if on { s.extend(ready_ids.get_untracked()); } else { s.clear(); }
+                                    if on { s.extend(eligible_ids.get_untracked()); } else { s.clear(); }
                                 });
                             } />
                             {move || trf("全选可用设备（已选 {}）", &[(f.selected.with(HashSet::len)).to_string()])}
+                            {move || { let unavailable = f.selected.with(HashSet::len).saturating_sub(recipients.with(Vec::len));
+                                (unavailable > 0).then(|| trf(" · {} 台暂不可用", &[unavailable.to_string()])) }}
                         </label>
                         <label class="check" title=move || tr("敏感操作（付款、删除、发送）不再逐个等待确认")>
                             <input type="checkbox" prop:checked=move || auto_confirm.get()
@@ -492,21 +620,24 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             {move || tr("自动确认敏感操作")}
                         </label>
                         <span class="spacer" />
-                        <button type="button" class="button danger small" disabled=move || running.get() == 0
-                            on:click=move |_| stop_all()>
-                            <Icon name="stop" />{move || tr("全部停止")}
+                        <button type="button" class="button danger small" disabled=move || f.stopping.get() || (running.get() == 0 && f.registered.get() == 0 && !f.sending.get())
+                            on:click=move |_| f.stop_all()>
+                            <Icon name="stop" />{move || if f.stopping.get() { tr("正在停止…") } else { tr("全部停止") }}
                         </button>
                         <button type="submit" class="button primary"
-                            disabled=move || f.sending.get() || !f.error.with(UiText::is_empty) || instruction.get().trim().is_empty()
-                                || f.selected.with(HashSet::is_empty)>
+                            disabled=move || f.sending.get() || f.stopping.get() || !f.error.with(UiText::is_empty) || instruction.get().trim().is_empty()
+                                || recipients.with(Vec::is_empty)>
                             <Icon name="send" />
                             {move || if f.sending.get() { tr("正在下达…").to_string() }
-                                else { trf("下达给 {} 台", &[(f.selected.with(HashSet::len)).to_string()]) }}
+                                else { trf("下达给 {} 台", &[recipients.with(Vec::len).to_string()]) }}
                         </button>
                     </div>
                 </form>
+                <Show when=move || !f.stop_warning.with(UiText::is_empty)>
+                    <p class="inline-error" role="alert">{move || f.stop_warning.with(UiText::render)}</p>
+                </Show>
                 {move || f.notice.get().map(|(error, text)| view! {
-                    <p class=if error { "inline-error" } else { "fleet-ok" } role="status">{move || text.render()}</p>
+                    <p class=if error { "inline-error" } else { "fleet-ok" } role=if error { "alert" } else { "status" }>{move || text.render()}</p>
                 })}
             </section>
             <main class="fleet-body" id="workspace">
@@ -536,7 +667,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
         })
     });
     let id = move || device.with(|d| string(d, "id"));
-    let ready = move || f.error.with(UiText::is_empty) && device.with(|d| d["ready"] == true);
+    let ready = move || f.error.with(UiText::is_empty) && device.with(crate::fleet::available);
     let task = Memo::new(move |_| device.with(|d| d["task"].clone()));
     let steps = Memo::new(move |_| {
         device.with(|d| {
@@ -582,7 +713,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
         <article class="fleet-card" data-device-key=move || key.get_value() data-session-id=id class:selected=selected class:offline=move || !ready()>
             <div class="fleet-frame">
                 <Show when=move || !ready() || device.with(|d| {
-                    d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
+                    d["frameFresh"] == false || d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
                         || f.frames.with(|frames| frames.get(&key.get_value()).filter(|(_,session,_)| d["id"] == *session).map(|(_,_,revision)|*revision)) != d["frameRevision"].as_u64()
                 })>
                     <span class="frame-stale" role="status">{move || tr("过期 · 缓存画面")}</span>
@@ -592,12 +723,12 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                 <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">{move || tr("请求人工接管")}</span></Show>
             </div>
             <div class="fleet-info">
-                <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() prop:checked=selected on:change=move |e| {
+                <label class="check fleet-name"><input type="checkbox" disabled=move || !ready() || (!selected() && !device.with(can_start_task)) prop:checked=selected on:change=move |e| {
                     f.selected.update(|s| { if event_target_checked(&e) {s.insert(key.get_value());} else {s.remove(&key.get_value());} });
                 } /><strong>{move || f.device_name(&id())}</strong></label><Show when=move || device.with(|d| d["localAttached"] == true)>
                     <a class="button ghost small" href=move || crate::mount::page_url(&format!("/session/{}", id()))>{move || tr("打开设备")}</a>
                 </Show>
-                <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if ready(){tr("就绪")}else{tr("未就绪")}))}</p>
+                <p class="muted fleet-meta">{move || device.with(|d| format!("{} · {}", platform_label(d["platform"].as_str().unwrap_or("")),if d["stale"]==true{tr("状态暂不可用")}else if ready(){tr("就绪")}else{tr("未就绪")}))}</p>
                 <div class="fleet-task" hidden=move || !task.with(Value::is_object)>
                     <p class="fleet-instruction"><span class=move || task.with(|t| format!("fleet-state {}", if task_running(t) { "busy" } else if t["state"]=="failed" { "error" } else { "done" }))>{move || task.with(|t| task_label(t["state"].as_str().unwrap_or("")))}</span>{move || task.with(|t| string(t,"instruction"))}</p>
                     <ol class="fleet-steps" data-reading-key=move || format!("{}/steps/{}",key.get_value(),task.with(|t|string(t,"id"))) data-reading-direction="newest">
@@ -608,6 +739,9 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
                         } />
                     </ol>
                     <p class="fleet-outcome">{move || task.with(|t|t["message"].as_str().or(t["error"].as_str()).or(t["question"].as_str()).unwrap_or("").to_owned())}</p>
+                    <Show when=move || task.with(|t| t["persisted"] == false)>
+                        <p class="inline-error" role="alert">{move || tr("任务已结束，但回执尚未保存。请检查网关存储。")}</p>
+                    </Show>
                     <div class="fleet-confirm" role="status" aria-live="polite" hidden=move || !task.with(|t|t["confirmation"].is_object())>
                         <p>{move || task.with(|t|trf("确认执行 {}？{}", &[(tool_name(&t["confirmation"]["tool"])).to_string(), (string(&t["confirmation"],"reason")).to_string()]))}</p>
                         <div class="button-row"><button class="button primary small" disabled=move || !ready() on:click=move |_|confirm(true)>{move || tr("允许")}</button><button class="button secondary small" disabled=move || !ready() on:click=move |_|confirm(false)>{move || tr("拒绝")}</button></div>

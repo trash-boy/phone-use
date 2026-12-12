@@ -2,8 +2,8 @@
 //!
 //! Two authenticated endpoints share the same `GatewayMcp` handler:
 //! - `/mcp` (`Target::Pool`): authenticated with `CONTROL_ACCESS_TOKEN`. Routes to the
-//!   single connected device automatically, or lets the MCP client switch between
-//!   multiple connected iOS/Android sessions via `phone_list_devices`,
+//!   sole device automatically until its session changes. The MCP client switches
+//!   between device sessions via `phone_list_devices`,
 //!   `phone_select_device`, or the `X-Phone-Session` request header.
 //! - `/api/sessions/{id}/mcp` (`Target::Pinned`): authenticated with the per-session
 //!   Bearer token. Strictly scoped to one browser-connected device and revoked as soon
@@ -65,15 +65,37 @@ pub const TAKEOVER_TOOL: &str = "phone_request_human_takeover";
 
 pub type HttpMcpService = StreamableHttpService<GatewayMcp, LocalSessionManager>;
 
+/// Per MCP conversation. Unlike an explicit selection, an automatic binding
+/// never disambiguates multiple devices. It only prevents a silent handoff:
+/// even the same phone reconnecting has a new session and a new screen context.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum PoolSelection {
+    #[default]
+    Unbound,
+    Automatic(String),
+    Explicit(String),
+}
+
+impl PoolSelection {
+    fn bind_only(&mut self, id: &str) -> bool {
+        if matches!(self, Self::Unbound) {
+            *self = Self::Automatic(id.to_owned());
+        }
+        matches!(self, Self::Automatic(bound) if bound == id)
+    }
+}
+
 #[derive(Clone)]
 enum Target {
-    Pool { gateway: Weak<Gateway>, selected: Arc<Mutex<Option<String>>> },
+    Pool { gateway: Weak<Gateway>, selected: Arc<Mutex<PoolSelection>> },
     Pinned(Weak<Session>),
 }
 
 #[derive(Clone)]
 pub struct GatewayMcp {
     target: Target,
+    // Shared by clones of this MCP handler only, never by other conversations.
+    observer: crate::mcp_activity::McpObserver,
 }
 
 /// Build the pool-scoped Streamable-HTTP MCP service for `/mcp`.
@@ -82,7 +104,10 @@ pub fn pool_service(gateway: Weak<Gateway>, cancel: CancellationToken) -> Arc<Ht
         StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new()).with_cancellation_token(cancel);
     Arc::new(StreamableHttpService::new(
         move || {
-            Ok(GatewayMcp { target: Target::Pool { gateway: gateway.clone(), selected: Arc::new(Mutex::new(None)) } })
+            Ok(GatewayMcp {
+                observer: Default::default(),
+                target: Target::Pool { gateway: gateway.clone(), selected: Default::default() },
+            })
         },
         Arc::default(),
         config,
@@ -94,7 +119,7 @@ pub fn session_service(session: Weak<Session>, cancel: CancellationToken) -> Arc
     let config =
         StreamableHttpServerConfig::default().with_allowed_hosts(Vec::<String>::new()).with_cancellation_token(cancel);
     Arc::new(StreamableHttpService::new(
-        move || Ok(GatewayMcp { target: Target::Pinned(session.clone()) }),
+        move || Ok(GatewayMcp { observer: Default::default(), target: Target::Pinned(session.clone()) }),
         Arc::default(),
         config,
     ))
@@ -114,6 +139,13 @@ pub async fn serve_http(service: &HttpMcpService, request: axum::http::Request<B
     resp_parts.headers.insert(http::header::CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
     resp_parts.headers.insert(http::header::REFERRER_POLICY, http::HeaderValue::from_static("no-referrer"));
     Ok(AxumResponse::from_parts(resp_parts, Body::new(resp_body)))
+}
+
+fn selection_error(message: String) -> CallToolResult {
+    to_result(
+        Response::error(message)
+            .with_failure(phone_use_protocol::Delivery::NotSent, phone_use_protocol::FailureStage::Preflight),
+    )
 }
 
 fn header_session(context: &RequestContext<RoleServer>) -> Option<String> {
@@ -257,7 +289,7 @@ impl CallTrace {
 
 tokio::task_local! {
     pub(crate) static CALL_TRACE: Arc<CallTrace>;
-    pub(crate) static CALL_CONTROL: Option<phone_use_execution::control::ControlLease>;
+    pub(crate) static CALL_CONTROL: Option<crate::control::InputIntent>;
 }
 
 /// The session's MCP tool calls: how many so far (numbers them in the log), how many are running now, and when the
@@ -412,6 +444,7 @@ impl ServerHandler for GatewayMcp {
             Target::Pool { .. } => {
                 "\n\nRemote Gateway Mode: connected phones (iOS, Android or HarmonyOS NEXT) are bridged from a browser session. \
                  Use phone_list_devices to inspect connected sessions and phone_select_device (by deviceId, session ID, or 'auto') to switch. \
+                 Automatic selection never follows a replacement session. After reconnecting, select the device again and take a fresh screenshot before acting. \
                  When a step requires human intervention (SMS/CAPTCHA codes, Face ID, login, payment), call phone_request_human_takeover. \
                  The phone_* tools drive every platform; on a HarmonyOS NEXT phone (deviceId harmony:…): coordinates are in the latest screenshot's pixels; \
                  phone_list_apps gives bundle names only; a locked phone can't be unlocked remotely (ask the user, or phone_request_human_takeover); \
@@ -496,7 +529,7 @@ impl GatewayMcp {
         if name == TAKEOVER_TOOL {
             let session = match self.resolve_session(context).await {
                 Ok(s) => s,
-                Err(msg) => return to_result(Response::error(msg)),
+                Err(msg) => return selection_error(msg),
             };
             return self.handle_human_takeover(&session, &args, cancel).await;
         }
@@ -518,15 +551,15 @@ impl GatewayMcp {
 
         let session = match self.resolve_session(context).await {
             Ok(s) => s,
-            Err(msg) => return to_result(Response::error(msg)),
+            Err(msg) => return selection_error(msg),
         };
 
+        let control = session.control.input_intent(true);
         let started = Instant::now();
         let mut log = ToolCallLog::begin(&session, name, &args);
         let event_id =
             session.mcp_activity.begin(name, summarize_tool(name, &args), extract_overlay(name, &args)).await;
 
-        let control = session.control_lease();
         let mut result = CALL_CONTROL
             .scope(
                 control,
@@ -537,7 +570,7 @@ impl GatewayMcp {
                         match to_request(name, &args) {
                             Err(e) => to_result(Response::error(e)),
                             Ok(req) => {
-                                let backend = GatewayBackend { session: &session, cancel };
+                                let backend = GatewayBackend { observer: &self.observer, session: &session, cancel };
                                 execute_request(&backend, &req, then, &backend.context()).await
                             }
                         }
@@ -582,16 +615,21 @@ impl GatewayMcp {
 
         let started = Instant::now();
         let event_id = session.mcp_activity.begin(TAKEOVER_TOOL, summarize_tool(TAKEOVER_TOOL, args), None).await;
-        let (takeover_id, rx) = match session.mcp_activity.request_takeover(reason.to_owned()).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                session
-                    .mcp_activity
-                    .finish(event_id, false, started.elapsed().as_millis() as u64, Some(&e.message))
-                    .await;
-                return to_result(Response::error(e.message));
-            }
-        };
+        // Keep this request's guard armed through the optional post-approval read.
+        // Dropping the call must allow local recovery even if the conversation lives on.
+        let interrupted = CancellationToken::new();
+        let guard = interrupted.clone().drop_guard();
+        let (takeover_id, rx) =
+            match session.mcp_activity.request_mcp_takeover(reason.to_owned(), &self.observer, interrupted).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    session
+                        .mcp_activity
+                        .finish(event_id, false, started.elapsed().as_millis() as u64, Some(&e.message))
+                        .await;
+                    return to_result(Response::error(e.message));
+                }
+            };
 
         let outcome = tokio::select! {
             biased;
@@ -633,7 +671,11 @@ impl GatewayMcp {
                     CallToolResult::success(vec![ContentBlock::text(text)])
                 } else {
                     let opts = ThenOpts { then: then_mode, settle_ms: 0, settle_auto: true };
-                    self.finish(session, text, false, opts, false, false, cancel).await
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => to_result(Response::error("MCP handback observation cancelled")),
+                        result = self.finish(session, text, false, opts, false, false, cancel.clone()) => result,
+                    }
                 }
             }
         };
@@ -641,6 +683,9 @@ impl GatewayMcp {
         let ok = result.is_error != Some(true);
         let err_text = (!ok).then(|| first_text(&result)).flatten();
         session.mcp_activity.finish(event_id, ok, started.elapsed().as_millis() as u64, err_text.as_deref()).await;
+        if !cancel.is_cancelled() {
+            guard.disarm();
+        }
         result
     }
 
@@ -666,15 +711,19 @@ impl GatewayMcp {
                         "No devices connected. Open the web console in Chrome and connect an iPhone or Android device.",
                     )]);
                 }
-                let pinned = header_session(context);
-                let current_id = if let Some(h) = pinned {
+                let current_id = if let Some(h) = header_session(context) {
                     Some(h)
-                } else if let Some(s) = selected.lock().await.clone() {
-                    Some(s)
-                } else if devices.len() == 1 {
-                    Some(devices[0].id.clone())
                 } else {
-                    None
+                    let mut selection = selected.lock().await;
+                    if let PoolSelection::Explicit(id) = &*selection {
+                        devices.iter().any(|s| s.id == *id).then(|| id.clone())
+                    } else if let [only] = devices.as_slice() {
+                        // Never advertise a replacement as selected, or silently
+                        // change a binding merely by listing the available devices.
+                        selection.bind_only(&only.id).then(|| only.id.clone())
+                    } else {
+                        None
+                    }
                 };
                 let lines: Vec<String> = devices
                     .iter()
@@ -711,9 +760,13 @@ impl GatewayMcp {
         }
         let query = args.get("device").and_then(Value::as_str).unwrap_or("").trim();
         if query.is_empty() || query.eq_ignore_ascii_case("auto") {
-            *selected.lock().await = None;
+            let mut selection = selected.lock().await;
+            *selection = match g.active_sessions().await.as_slice() {
+                [only] => PoolSelection::Automatic(only.id.clone()),
+                _ => PoolSelection::Unbound,
+            };
             return CallToolResult::success(vec![ContentBlock::text(
-                "Switched back to automatic device selection (uses the single connected device).",
+                "Switched back to automatic device selection (uses the single connected device). Observe the screen before acting.",
             )]);
         }
         let devices = g.list_sessions().await;
@@ -752,7 +805,7 @@ impl GatewayMcp {
                 }
             }
         };
-        *selected.lock().await = Some(chosen.id.clone());
+        *selected.lock().await = PoolSelection::Explicit(chosen.id.clone());
         CallToolResult::success(vec![ContentBlock::text(format!(
             "Selected {} [{}] (session={})",
             chosen.device_id,
@@ -776,8 +829,11 @@ impl GatewayMcp {
                         .filter(|s| !s.cancel.is_cancelled())
                         .ok_or_else(|| format!("Session '{header_id}' (from X-Phone-Session) is not connected"));
                 }
-                if let Some(selected_id) = selected.lock().await.clone() {
-                    return g.get_session(&selected_id).await.filter(|s| !s.cancel.is_cancelled()).ok_or_else(|| {
+                // Serialize first use and explicit resets, but release the lock
+                // before doing any device I/O or waiting on session summaries.
+                let mut selection = selected.lock().await;
+                if let PoolSelection::Explicit(selected_id) = &*selection {
+                    return g.get_session(selected_id).await.filter(|s| !s.cancel.is_cancelled()).ok_or_else(|| {
                         format!(
                             "Selected session '{selected_id}' is no longer connected. \
                              Call phone_list_devices and phone_select_device (or 'auto') to pick an active device."
@@ -790,8 +846,14 @@ impl GatewayMcp {
                         "No device connected. Open the web console in Chrome and connect an iPhone or Android device."
                             .into(),
                     ),
-                    [only] => Ok(only.clone()),
+                    [only] if selection.bind_only(&only.id) => Ok(only.clone()),
+                    [_] => Err(
+                        "The automatically selected session disconnected. No action sent. Call phone_list_devices, \
+                         then phone_select_device with the new session ID or 'auto', and observe the new screen."
+                            .into(),
+                    ),
                     many => {
+                        drop(selection);
                         let mut lines = Vec::with_capacity(many.len());
                         for s in many {
                             let info = s.summary().await;
@@ -818,7 +880,7 @@ impl GatewayMcp {
             Ok(s) => s,
             Err(e) => return to_result(Response::error(e)),
         };
-        let backend = GatewayBackend { session, cancel };
+        let backend = GatewayBackend { observer: &self.observer, session, cancel };
         execute_batch(&backend, steps, then, BatchOptions::GATEWAY, &backend.context()).await
     }
 
@@ -833,7 +895,7 @@ impl GatewayMcp {
         settle: bool,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        let backend = GatewayBackend { session, cancel };
+        let backend = GatewayBackend { observer: &self.observer, session, cancel };
         let cx = backend.context();
         phone_use_mcp::finish_action(text, failed, opts, alert_check, settle, None, None, |req| {
             backend.execute(req, &cx)
@@ -850,7 +912,7 @@ impl GatewayMcp {
         opts: ThenOpts,
         cancel: CancellationToken,
     ) -> CallToolResult {
-        let backend = GatewayBackend { session, cancel };
+        let backend = GatewayBackend { observer: &self.observer, session, cancel };
         let cx = backend.context();
         phone_use_mcp::finish_response(req, resp, opts, cx.alert_checks, cx.udid, |read| backend.execute(read, &cx))
             .await
@@ -934,7 +996,7 @@ mod tests {
                         json!({"kind": "text", "text": format!("tapped ({},{}) on {device_id}", req["x"], req["y"])})
                     }
                     "screenshot" => {
-                        let b64 = base64::engine::general_purpose::STANDARD.encode(b"\xff\xd8\xff\xe0testjpeg");
+                        let b64 = crate::gateway::boundary_tests::test_jpeg();
                         json!({"kind": "image", "jpeg_base64": b64, "caption": format!("390x844 on {device_id}")})
                     }
                     "open_url" => {
@@ -962,7 +1024,7 @@ mod tests {
         let (session, _, rx) = gateway.create_test_android_session("android:contract").await;
         let seen = Arc::new(Mutex::new(Vec::new()));
         spawn_fake_android(session.clone(), rx, seen.clone());
-        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let mcp = GatewayMcp { observer: Default::default(), target: Target::Pinned(Arc::downgrade(&session)) };
         let req = Request::TypeText { text: "draft".into(), submit: false };
         for delivery in [phone_use_protocol::Delivery::Sent, phone_use_protocol::Delivery::Unknown] {
             let resp = Response::error("field readback failed")
@@ -1154,7 +1216,7 @@ mod tests {
     async fn remote_barrier_keeps_not_sent_for_buttons_and_scroll_collection() {
         let (gateway, _dir) = test_gateway().await;
         let (session, _, _rx) = gateway.create_test_android_session("android:barrier-result").await;
-        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let mcp = GatewayMcp { observer: Default::default(), target: Target::Pinned(Arc::downgrade(&session)) };
         let scan = phone_use_mcp::to_request("phone_scroll_collect", &Map::new()).unwrap();
         for req in [Request::PressButton { button: "home".into() }, scan] {
             let response = Response::error("Human takeover pending")
@@ -1181,7 +1243,7 @@ mod tests {
         let (session, _, rx) = gateway.create_test_android_session("android:readbacks").await;
         let seen = Arc::new(Mutex::new(Vec::new()));
         spawn_fake_android(session.clone(), rx, seen.clone());
-        let mcp = GatewayMcp { target: Target::Pinned(Arc::downgrade(&session)) };
+        let mcp = GatewayMcp { observer: Default::default(), target: Target::Pinned(Arc::downgrade(&session)) };
         let req = Request::TypeText { text: "draft".into(), submit: false };
         for then in [Then::Screenshot(None), Then::Elements(String::new())] {
             let resp = Response::text_with(
@@ -1550,6 +1612,24 @@ mod tests {
         .await;
         assert_eq!(busy["result"]["isError"], true);
         assert!(busy["result"]["content"][0]["text"].as_str().unwrap().contains("Task owns session control"), "{busy}");
+        let (_, handoff) = tokio::time::timeout(
+            Duration::from_secs(2),
+            mcp_post(
+                &g,
+                &path,
+                &token,
+                &sid,
+                &[],
+                json!({"jsonrpc":"2.0","id":9,"method":"tools/call",
+                    "params":{"name":TAKEOVER_TOOL,"arguments":{"reason":"Inspect"}}}),
+            ),
+        )
+        .await
+        .expect("takeover must reject a task owner without waiting for human approval");
+        assert_eq!(handoff["result"]["isError"], true);
+        assert!(handoff["result"]["content"][0]["text"].as_str().unwrap().contains("Task owns session control"));
+        assert!(session.mcp_activity.snapshot().await["takeover"].is_null());
+        assert!(lease.valid(&session.control));
         drop(lease);
 
         // Closing the session immediately revokes the pinned MCP endpoint.
@@ -1633,6 +1713,112 @@ mod tests {
             assert_eq!(status, 200);
             assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("android:role-a"));
         }
+        g.close().await;
+    }
+
+    async fn pool_call(g: &Arc<Gateway>, sid: &str, id: u32, tool: &str, args: Value) -> Value {
+        let (status, reply) = mcp_post(
+            g,
+            "/mcp",
+            ADMIN_TOKEN,
+            sid,
+            &[],
+            json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        reply["result"].clone()
+    }
+
+    #[tokio::test]
+    async fn followup_observe_two_phones() {
+        let (g, _dir) = test_gateway().await;
+        let sid = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        let mut devices = vec![];
+        for (n, name) in ["android:one", "android:two"].iter().enumerate() {
+            let (s, _, rx) = g.create_test_android_session(name).await;
+            spawn_fake_android(s.clone(), rx, Default::default());
+            let (id, _wait) = s.mcp_activity.request_takeover("inspect".into()).await.unwrap();
+            s.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+            let (_,r)=mcp_post(&g,"/mcp",ADMIN_TOKEN,&sid,&[("X-Phone-Session",s.id.as_str())],json!({"jsonrpc":"2.0","id":n+2,"method":"tools/call","params":{"name":"phone_screenshot","arguments":{}}})).await;
+            assert_ne!(r["result"]["isError"], true);
+            assert!(!s.mcp_activity.needs_reobserve().await);
+            devices.push(s);
+        }
+        let (_,r)=mcp_post(&g,"/mcp",ADMIN_TOKEN,&sid,&[("X-Phone-Session",devices[0].id.as_str())],json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"phone_tap","arguments":{"x":1,"y":2}}})).await;
+        g.close().await;
+        assert_ne!(r["result"]["isError"], true, "{}", r["result"]["content"][0]["text"]);
+    }
+    #[tokio::test]
+    async fn each_mcp_conversation_must_observe_after_handback() {
+        let (g, _dir) = test_gateway().await;
+        let (s, _, rx) = g.create_test_android_session("android:shared").await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(s.clone(), rx, seen.clone());
+        let a = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        let b = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        let tap = json!({"x":1,"y":2});
+        let (handoff, _rx) = s.mcp_activity.request_takeover("inspect".into()).await.unwrap();
+        s.mcp_activity.resolve_takeover(&handoff, true, "").await.unwrap();
+        assert_ne!(pool_call(&g, &a, 2, "phone_screenshot", json!({})).await["isError"], true);
+        assert_eq!(pool_call(&g, &b, 2, "phone_tap", tap.clone()).await["isError"], true);
+        assert_eq!(seen.lock().await.len(), 1);
+        assert_ne!(pool_call(&g, &a, 3, "phone_tap", tap.clone()).await["isError"], true);
+        assert_ne!(pool_call(&g, &b, 3, "phone_list_elements", json!({})).await["isError"], true);
+        assert_ne!(pool_call(&g, &b, 4, "phone_tap", tap.clone()).await["isError"], true);
+        let (next, _rx) = s.mcp_activity.request_takeover("again".into()).await.unwrap();
+        s.mcp_activity.resolve_takeover(&next, true, "").await.unwrap();
+        assert_eq!(pool_call(&g, &a, 4, "phone_tap", tap).await["isError"], true);
+        g.close().await;
+    }
+
+    #[tokio::test]
+    async fn auto_selection_never_follows_a_replacement_after_observation() {
+        let (g, _dir) = test_gateway().await;
+        let sid = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        let (a, _, rx) = g.create_test_android_session("android:phone-a").await;
+        let seen_a = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(a.clone(), rx, seen_a.clone());
+        let shot = pool_call(&g, &sid, 2, "phone_screenshot", json!({})).await;
+        assert_ne!(shot["isError"], true);
+        assert_eq!(seen_a.lock().await[0]["op"], "screenshot");
+        a.close().await;
+
+        let (b, _, rx) = g.create_test_android_session("android:phone-b").await;
+        let seen_b = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(b.clone(), rx, seen_b.clone());
+        let tap = json!({"x":11,"y":20});
+        let result = pool_call(&g, &sid, 3, "phone_tap", tap.clone()).await;
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["delivery"], "not_sent");
+        assert_eq!(result["structuredContent"]["stage"], "preflight");
+        assert_eq!(result["structuredContent"]["deviceRequests"], 0);
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("phone_select_device"));
+        let list = pool_call(&g, &sid, 4, "phone_list_devices", json!({})).await;
+        assert_eq!(list["structuredContent"]["devices"][0]["id"], b.id);
+        assert!(list["structuredContent"]["selectedSessionId"].is_null());
+        assert_eq!(pool_call(&g, &sid, 5, "phone_tap", tap.clone()).await["isError"], true);
+        assert!(seen_b.lock().await.is_empty());
+
+        // A fresh MCP client is independent. An explicit reset can rebind the original one.
+        let fresh = init_mcp(&g, "/mcp", ADMIN_TOKEN).await;
+        assert_ne!(pool_call(&g, &fresh, 2, "phone_status", json!({})).await["isError"], true);
+        assert_ne!(pool_call(&g, &sid, 6, "phone_select_device", json!({"device":"auto"})).await["isError"], true);
+        assert_ne!(pool_call(&g, &sid, 7, "phone_screenshot", json!({})).await["isError"], true);
+        assert_ne!(pool_call(&g, &sid, 8, "phone_tap", tap.clone()).await["isError"], true);
+        assert_eq!(seen_b.lock().await.last().unwrap()["op"], "tap");
+
+        // Same serial but a different relay epoch is not the same screen context.
+        b.close().await;
+        let (c, _, rx) = g.create_test_android_session("android:phone-b").await;
+        let seen_c = Arc::new(Mutex::new(Vec::new()));
+        spawn_fake_android(c.clone(), rx, seen_c.clone());
+        assert_eq!(pool_call(&g, &sid, 9, "phone_tap", tap).await["isError"], true);
+        assert!(seen_c.lock().await.is_empty());
+        let selected = pool_call(&g, &sid, 10, "phone_select_device", json!({"device":c.id})).await;
+        assert_ne!(selected["isError"], true);
+        assert_ne!(pool_call(&g, &sid, 11, "phone_screenshot", json!({})).await["isError"], true);
+        assert_eq!(seen_c.lock().await[0]["op"], "screenshot");
         g.close().await;
     }
 
@@ -1722,8 +1908,48 @@ mod tests {
         )
         .await;
         assert!(st1["result"]["content"][0]["text"].as_str().unwrap().contains("android:phone-a"), "{st1}");
+        let current = pool_call(&g, &sid, 8, "phone_status", json!({})).await;
+        assert!(current["content"][0]["text"].as_str().unwrap().contains("android:phone-b"));
 
         g.close().await;
+    }
+
+    #[tokio::test]
+    async fn interrupted_takeover_read_allows_manual_recovery_but_requires_new_mcp_evidence() {
+        for (then, abort) in [("screenshot", false), ("elements", true)] {
+            let (g, _dir) = test_gateway().await;
+            let (s, _, mut rx) = g.create_test_android_session("android:handoff").await;
+            let handler = GatewayMcp { observer: Default::default(), target: Target::Pinned(Arc::downgrade(&s)) };
+            let cancel = CancellationToken::new();
+            let args = json!({"reason":"Inspect", "then":then});
+            let mut call = Box::pin(handler.handle_human_takeover(&s, args.as_object().unwrap(), cancel.clone()));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            let activity = &s.mcp_activity;
+            let snapshot = activity.snapshot().await;
+            let id = snapshot["takeover"]["id"].as_str().unwrap();
+            activity.resolve_takeover(id, true, "").await.unwrap();
+            let frame = tokio::select! {
+                result = &mut call => panic!("takeover returned before its read: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("missing {then} read"),
+                frame = rx.recv() => frame.unwrap(),
+            };
+            assert_eq!(frame.kind, relay::REQUEST);
+            let payload: Value = serde_json::from_slice(&frame.payload).unwrap();
+            assert_eq!(payload["request"]["op"], if abort { "list_elements" } else { "screenshot" });
+            activity.observed_elsewhere(s.control.fence().observation()).await;
+            assert!(activity.needs_reobserve().await, "the MCP call is still active");
+            if abort {
+                drop(call);
+            } else {
+                cancel.cancel();
+                assert_eq!(call.await.is_error, Some(true));
+            }
+            assert!(activity.needs_reobserve().await, "cancellation alone cannot unblock input");
+            activity.observed_elsewhere(s.control.fence().observation()).await;
+            assert!(!activity.needs_reobserve().await, "a fresh local read must recover control");
+            assert!(activity.handback(&handler.observer).await.1, "the MCP caller still needs its own read");
+            g.close().await;
+        }
     }
 
     #[tokio::test]
@@ -1886,7 +2112,7 @@ mod p0a_batch_tests {
     #[tokio::test]
     async fn p0a_batch_reports_aggregate_delivery_including_wait_only() {
         let (g, s, _, _dir) = crate::gateway::boundary_tests::fixture().await;
-        let handler = GatewayMcp { target: Target::Pinned(Arc::downgrade(&s)) };
+        let handler = GatewayMcp { observer: Default::default(), target: Target::Pinned(Arc::downgrade(&s)) };
         for (steps, expected) in
             [(json!([{"tool":"wait","seconds":0}]), "not_sent"), (json!([{"tool":"phone_tap","x":1,"y":2}]), "sent")]
         {
@@ -1911,7 +2137,10 @@ mod p0a_selection_tests {
     #[tokio::test]
     async fn p0a_pool_selection_reports_sent_and_rejection_is_preflight_not_sent() {
         let (g, s, sent, _dir) = crate::gateway::boundary_tests::fixture().await;
-        let handler = GatewayMcp { target: Target::Pool { gateway: Arc::downgrade(&g), selected: Default::default() } };
+        let handler = GatewayMcp {
+            observer: Default::default(),
+            target: Target::Pool { gateway: Arc::downgrade(&g), selected: Default::default() },
+        };
         for device in [s.device.serial_number.as_str(), "auto"] {
             let args = json!({"device":device});
             let result = handler.handle_select_device(args.as_object().unwrap()).await;
@@ -1933,12 +2162,15 @@ mod p2_selection_tests {
     #[tokio::test]
     async fn p2_fallback_select_rejects_non_string_without_clearing_selection() {
         let (g, s, _sent, _dir) = crate::gateway::boundary_tests::fixture().await;
-        let selected = Arc::new(tokio::sync::Mutex::new(Some(s.id.clone())));
-        let handler = GatewayMcp { target: Target::Pool { gateway: Arc::downgrade(&g), selected: selected.clone() } };
+        let selected = Arc::new(tokio::sync::Mutex::new(PoolSelection::Explicit(s.id.clone())));
+        let handler = GatewayMcp {
+            observer: Default::default(),
+            target: Target::Pool { gateway: Arc::downgrade(&g), selected: selected.clone() },
+        };
         for value in [json!(123), json!(true), json!(null), json!({"SECRET":"SECRET"})] {
             let result = handler.handle_select_device(json!({"device":value}).as_object().unwrap()).await;
             assert_eq!(result.is_error, Some(true));
-            assert_eq!(*selected.lock().await, Some(s.id.clone()));
+            assert_eq!(*selected.lock().await, PoolSelection::Explicit(s.id.clone()));
         }
         g.close().await;
     }

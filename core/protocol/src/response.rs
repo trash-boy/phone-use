@@ -348,27 +348,18 @@ impl Response {
         if matches!(req, Request::SelectDevice { .. }) {
             return Delivery::NotSent;
         }
+        if let Some(delivery) = crate::DeliveryFacts::from_response(self).primary {
+            return delivery;
+        }
         match self {
-            Self::Text { data: Some(Data::ScrollCollection { scrolls, .. }), .. } => {
-                if *scrolls == 0 {
-                    Delivery::NotSent
-                } else {
-                    Delivery::Sent
-                }
-            }
-            Self::Text { outcome: Some(Outcome { delivery: Some(delivery), .. }), .. } => *delivery,
             Self::Text { outcome: Some(o), .. } if matches!(req, Request::TapElement { .. }) && o.tapped_nothing => {
                 Delivery::NotSent
             }
             Self::Text { .. } if matches!(req, Request::TypeText { text, submit: false } if text.is_empty()) => {
                 Delivery::NotSent
             }
-            Self::Text { outcome, .. } if matches!(req, Request::ReplaceText { .. }) => {
-                outcome.and_then(|o| o.delivery).unwrap_or(Delivery::Unknown)
-            }
+            Self::Text { .. } if matches!(req, Request::ReplaceText { .. }) => Delivery::Unknown,
             Self::Text { .. } if req.reports_delivery() => Delivery::Sent,
-            Self::Error { failure: Some(f), .. } => f.delivery,
-            Self::Error { error: Some(e), .. } => e.delivery,
             _ if !req.is_device_action() => Delivery::NotSent,
             _ => Delivery::Unknown,
         }

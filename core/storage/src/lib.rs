@@ -4,11 +4,13 @@ use anyhow::{Context, Result, ensure};
 use phone_use_tasks::Receipt;
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
+    time::Duration,
 };
 use tokio::sync::Mutex;
 
@@ -17,13 +19,38 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE: &str = "task-history-v1.json";
 
 #[derive(Clone)]
-pub struct TaskStore(Arc<Mutex<History>>);
+pub struct TaskStore {
+    history: Arc<Mutex<History>>,
+    // Synchronous read for the session UI, never held over file I/O.
+    pending: Pending,
+}
+
+type Pending = Arc<std::sync::Mutex<PendingWrites>>;
+
+#[derive(Clone, Default)]
+struct PendingWrites {
+    // Terminal saves are registered before the detached writer competes for
+    // the history lock. A flush already in progress cannot acknowledge them.
+    queued: HashMap<String, Receipt>,
+    // These receipts have been incorporated into History::rows, but not yet
+    // confirmed by a successful file replacement AND directory sync.
+    dirty: HashSet<String>,
+}
+
+impl PendingWrites {
+    fn contains(&self, id: &str) -> bool {
+        self.queued.contains_key(id) || self.dirty.contains(id)
+    }
+}
+
 struct History {
     path: PathBuf,
     // Exclusive for the gateway lifetime. Never interpret a live writer as a crash.
     _lock: File,
     // Newest change first. Only terminal receipts can be evicted.
     rows: Vec<Receipt>,
+    pending: Pending,
+    retrying: bool,
 }
 
 impl History {
@@ -47,7 +74,7 @@ impl History {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut history = Self { path, _lock: lock, rows: Vec::new() };
+        let mut history = Self { path, _lock: lock, rows: Vec::new(), pending: Pending::default(), retrying: false };
         // An interrupted atomic replacement never supersedes the committed file.
         match fs::remove_file(history.path.with_extension("tmp")) {
             Ok(()) => {}
@@ -55,8 +82,12 @@ impl History {
             Err(e) => return Err(e.into()),
         }
         if rows.iter().any(|r| !r.state.terminal()) {
+            // Interrupted tasks finish at recovery time. Keep them ahead of
+            // older completions, preserving the original order within each group.
+            rows.sort_by_key(|row| row.state.terminal());
             for row in rows.iter_mut().filter(|r| !r.state.terminal()) {
                 row.interrupt();
+                history.pending.lock().unwrap().dirty.insert(row.id.clone());
             }
             history.commit(rows)?;
         } else {
@@ -65,15 +96,29 @@ impl History {
         Ok(history)
     }
 
-    fn commit(&mut self, mut rows: Vec<Receipt>) -> Result<()> {
-        let mut finished = 0;
-        rows.retain(|r| {
-            if !r.state.terminal() {
-                return true;
-            }
-            finished += 1;
-            finished <= FINISHED
-        });
+    fn commit(&mut self, rows: Vec<Receipt>) -> Result<()> {
+        self.commit_with(rows, |dir| File::open(dir)?.sync_all())
+    }
+
+    fn commit_with(
+        &mut self,
+        mut rows: Vec<Receipt>,
+        sync_dir: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<()> {
+        // Retention is not a delivery policy. The recovery snapshot may contain
+        // extra terminal receipts once, until their first durable write. The
+        // next checkpoint returns to the normal 128-record window.
+        {
+            let pending = self.pending.lock().unwrap();
+            let mut finished = 0;
+            rows.retain(|r| {
+                if !r.state.terminal() {
+                    return true;
+                }
+                finished += 1;
+                finished <= FINISHED || pending.contains(&r.id)
+            });
+        }
         let data = serde_json::to_vec(&rows)?;
         ensure!(data.len() <= MAX_BYTES, "Task history at capacity");
         let tmp = self.path.with_extension("tmp");
@@ -82,9 +127,93 @@ impl History {
             let _ = fs::remove_file(tmp);
             return Err(e.into());
         }
+        // rename has already made the new file visible. Even if syncing its
+        // directory fails, startup cancellation must find the new receipt and
+        // later checkpoints must not revert it. A failed sync still fails save.
         self.rows = rows;
-        File::open(self.path.parent().unwrap())?.sync_all()?;
+        if let Err(error) = sync_dir(self.path.parent().unwrap()) {
+            if let Some(latest) = self.rows.first() {
+                self.pending.lock().unwrap().dirty.insert(latest.id.clone());
+            }
+            return Err(error.into());
+        }
+        let mut pending = self.pending.lock().unwrap();
+        for row in &self.rows {
+            pending.dirty.remove(&row.id);
+        }
         Ok(())
+    }
+
+    fn record(&mut self, mut row: Receipt, owner: Weak<Mutex<Self>>) -> Result<()> {
+        let mut rows = self.rows.clone();
+        let existing = rows.iter().position(|r| r.id == row.id);
+        let terminal = row.state.terminal();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if terminal {
+                // If cancellation cleanup races a registered finish, commit the
+                // owner's original receipt, never a synthetic replacement.
+                if let Some(first) = pending.queued.remove(&row.id) {
+                    row = first;
+                }
+                if !existing.is_some_and(|i| rows[i].state.terminal()) {
+                    pending.dirty.insert(row.id.clone());
+                }
+            } else {
+                ensure!(!pending.queued.contains_key(&row.id), "Task already finishing");
+            }
+        }
+        if let Some(index) = existing {
+            // A late write (including a cancelled startup) must not revive or
+            // overwrite a finished task. IDs are unique across sessions.
+            if rows[index].state.terminal() {
+                ensure!(row.state == rows[index].state, "Task already finished");
+                return self.commit(rows);
+            }
+            row.last_uncertain_step = row.last_uncertain_step.or(rows.remove(index).last_uncertain_step);
+        }
+        rows.insert(0, row);
+        if !terminal {
+            // No pending input may be dispatched if its checkpoint fails.
+            return self.commit(rows);
+        }
+        // A stop is irreversible even when storage is full. Keep it in the
+        // live projection so the next successful write includes it as well.
+        self.rows = rows;
+        let result = self.commit(self.rows.clone());
+        if result.is_err() && !self.retrying {
+            self.retrying = true;
+            tokio::spawn(Self::retry(owner));
+        }
+        result
+    }
+
+    /// One bounded flush loop for all sessions. Always write the latest rows
+    /// under the store lock, never a captured snapshot from a failed write.
+    async fn retry(owner: Weak<Mutex<Self>>) {
+        const DELAYS_MS: [u64; 3] = [250, 1000, 4000];
+        for (attempt, delay) in DELAYS_MS.into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let Some(store) = owner.upgrade() else { return };
+            let mut history = store.lock_owned().await;
+            let flush = tokio::task::spawn_blocking(move || {
+                let clean = history.pending.lock().unwrap().dirty.is_empty();
+                let saved = clean || {
+                    let rows = history.rows.clone();
+                    history.commit(rows).is_ok()
+                };
+                if saved || attempt + 1 == DELAYS_MS.len() {
+                    history.retrying = false;
+                    if !saved {
+                        eprintln!("event=task_receipt_retry_exhausted");
+                    }
+                }
+                saved
+            });
+            if !matches!(flush.await, Ok(false)) {
+                return;
+            }
+        }
     }
 }
 
@@ -92,33 +221,78 @@ impl TaskStore {
     pub async fn open(runtime: &Path) -> Result<Self> {
         let dir = runtime.to_owned();
         let history = tokio::task::spawn_blocking(move || History::open(&dir)).await??;
-        Ok(Self(Arc::new(Mutex::new(history))))
+        Ok(Self { pending: history.pending.clone(), history: Arc::new(Mutex::new(history)) })
+    }
+
+    /// Volatile status goes on API responses only, never in the disk schema.
+    pub fn annotate_persistence(&self, task: &mut Value) {
+        if let Some(id) = task["id"].as_str()
+            && self.pending.lock().unwrap().contains(id)
+        {
+            Self::mark_pending(task);
+        }
+    }
+
+    fn mark_pending(task: &mut Value) {
+        task["persisted"] = json!(false);
+        task["recoveryPending"] = json!(true);
     }
 
     pub async fn history(&self) -> Value {
-        json!({"tasks": self.0.lock().await.rows})
+        let history = self.history.lock().await;
+        // A cancelled caller can leave its detached writer waiting behind this
+        // reader. Project queued stops over active rows, but never replace an
+        // already published terminal result with a late, conflicting write.
+        let PendingWrites { mut queued, dirty } = self.pending.lock().unwrap().clone();
+        let mut rows = Vec::new();
+        let mut finished = 0;
+        for row in &history.rows {
+            let stop = queued.remove(&row.id);
+            let pending = stop.is_some() || dirty.contains(&row.id);
+            let mut value = if row.state.terminal() {
+                finished += 1;
+                if finished > FINISHED && !pending {
+                    continue;
+                }
+                json!(row)
+            } else if let Some(mut stop) = stop {
+                stop.last_uncertain_step = stop.last_uncertain_step.or(row.last_uncertain_step);
+                json!(stop)
+            } else {
+                json!(row)
+            };
+            if pending {
+                Self::mark_pending(&mut value);
+            }
+            rows.push(value);
+        }
+        for stop in queued.values() {
+            let mut value = json!(stop);
+            Self::mark_pending(&mut value);
+            rows.push(value);
+        }
+        json!({"tasks":rows})
     }
 
     /// Arm this *before* the first checkpoint: its blocking write can outlive a
     /// cancelled request. The watcher only repairs receipts; it never starts work.
     pub fn watch_start(&self, id: &str) -> tokio::sync::oneshot::Sender<()> {
         let (publish, published) = tokio::sync::oneshot::channel();
-        let store = Arc::downgrade(&self.0);
+        let owner = Arc::downgrade(&self.history);
         let id = id.to_owned();
         tokio::spawn(async move {
             if published.await.is_ok() {
                 return;
             }
             // If the gateway itself ended, History::open performs the same repair.
-            let Some(store) = store.upgrade() else { return };
+            let Some(store) = owner.upgrade() else { return };
             let mut history = store.lock_owned().await;
             let result = tokio::task::spawn_blocking(move || {
-                let mut rows = history.rows.clone();
-                let Some(row) = rows.iter_mut().find(|r| r.id == id && !r.state.terminal()) else {
+                let Some(mut row) = history.rows.iter().find(|r| r.id == id && !r.state.terminal()).cloned() else {
                     return Ok(());
                 };
                 row.interrupt();
-                history.commit(rows)
+                history.record(row, owner)
             })
             .await;
             if !matches!(result, Ok(Ok(()))) {
@@ -130,27 +304,26 @@ impl TaskStore {
 
     pub async fn save(&self, row: Receipt) -> Result<()> {
         if row.state.terminal() {
-            // A stop request can disconnect while waiting for another session's
-            // file write. Persist the terminal receipt even if that waiter goes away.
+            // No await between registering the pending terminal and handing it
+            // to the detached writer. A disconnected caller must not make the
+            // stop look durable while a different session is syncing its file.
+            {
+                let mut pending = self.pending.lock().unwrap();
+                ensure!(!pending.queued.contains_key(&row.id), "Task already finishing");
+                pending.queued.insert(row.id.clone(), row.clone());
+            }
             let store = self.clone();
             return tokio::spawn(async move { store.save_receipt(row).await }).await?;
         }
         self.save_receipt(row).await
     }
 
-    async fn save_receipt(&self, mut row: Receipt) -> Result<()> {
+    async fn save_receipt(&self, row: Receipt) -> Result<()> {
         // Keep the guard in the blocking job: dropping a cancelled caller must not
         // let a late write overtake its terminal receipt.
-        let mut history = self.0.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            let mut rows = history.rows.clone();
-            if let Some(index) = rows.iter().position(|r| r.id == row.id) {
-                row.last_uncertain_step = row.last_uncertain_step.or(rows.remove(index).last_uncertain_step);
-            }
-            rows.insert(0, row);
-            history.commit(rows)
-        })
-        .await?
+        let owner = Arc::downgrade(&self.history);
+        let mut history = self.history.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || history.record(row, owner)).await?
     }
 }
 

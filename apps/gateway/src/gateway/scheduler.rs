@@ -1,5 +1,20 @@
 //! Session admission, command deduplication, serial execution, and delivery receipts.
 use super::*;
+use phone_use_execution::control::ControlPhase;
+
+pub(super) enum CommandOrigin<'a> {
+    Manual { human_authorized: bool, original: Option<crate::control::InputIntent> },
+    Task(&'a crate::control::TaskLease, crate::tasks::StepDispatch),
+}
+
+fn unavailable_control() -> ApiError {
+    ApiError::new(409, "Control unavailable; take a fresh observation before input; reconcile if executor stop or contact release is unknown")
+        .preflight(phone_use_protocol::ErrorCode::OperationNeedsReconciliation)
+}
+
+fn queue_full() -> ApiError {
+    ApiError::new(429, "Command queue full").preflight(phone_use_protocol::ErrorCode::ControlBusy)
+}
 
 impl Session {
     pub(super) async fn wait_result(
@@ -32,12 +47,14 @@ impl Session {
         let mut shared = self.shared_reads.lock().await;
         let Some(key) = key else {
             let result = job.result.clone();
-            self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
+            self.jobs.try_send(job).map_err(|_| queue_full())?;
             shared.clear();
             return Ok((result, None));
         };
         if job.admission.as_ref().is_some_and(|a| !a.valid(&self.control)) {
-            return Err(ApiError::new(409, "Read admission revoked"));
+            return Err(
+                ApiError::new(409, "Read admission revoked").preflight(phone_use_protocol::ErrorCode::LeaseRevoked)
+            );
         }
         let waiter_admission = job.admission.take();
         if let Some(existing) = shared.get(&key)
@@ -51,15 +68,25 @@ impl Session {
                 );
             }
             links.push(job.trace.context.clone());
+            if let JobRequest::Command(_, CommandSource::Task(step)) = &job.request {
+                step.follow_read(&existing.receipt);
+            }
             return Ok((existing.result.clone(), waiter_admission));
         }
         // A shared read outlives any one waiter's cancellation; each waiter still stops waiting on its own.
         job.cancel = self.cancel.clone();
+        let receipt = crate::tasks::ReadReply::default();
+        if let JobRequest::Command(_, source) = &mut job.request {
+            if let CommandSource::Task(step) = source {
+                step.follow_read(&receipt);
+            }
+            *source = CommandSource::Shared(receipt.clone());
+        }
         let result = job.result.clone();
         let links = job.links.clone();
         links.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(job.trace.context.clone());
-        self.jobs.try_send(job).map_err(|_| ApiError::new(429, "Command queue full"))?;
-        shared.insert(key, SharedRead { result: result.clone(), links });
+        self.jobs.try_send(job).map_err(|_| queue_full())?;
+        shared.insert(key, SharedRead { result: result.clone(), links, receipt });
         Ok((result, waiter_admission))
     }
     pub async fn run_command(&self, input: Value, cancel: CancellationToken) -> Result<Value> {
@@ -79,23 +106,24 @@ impl Session {
         entered: Instant,
         deadline: phone_use_protocol::ActionDeadline,
     ) -> Result<Value> {
-        self.run_command_admitted(input, cancel, entered, deadline, None, false).await
+        self.run_command_admitted(input, cancel, entered, deadline, self.manual_origin(false)).await
     }
     pub(crate) async fn run_task_command(
         &self,
         input: Value,
-        cancel: CancellationToken,
+        step: crate::tasks::StepDispatch,
         lease: &crate::control::TaskLease,
     ) -> Result<Value> {
         let entered = Instant::now();
         let deadline = phone_use_protocol::ActionDeadline::admit()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        self.run_command_admitted(input, cancel, entered, deadline, Some(lease), false).await
+        self.run_command_admitted(input, step.cancel.clone(), entered, deadline, CommandOrigin::Task(lease, step)).await
     }
     #[cfg(test)]
     pub(crate) fn approval_token_for_test(&self) -> &str {
         &self.approval_token
     }
+    #[cfg(test)]
     pub(crate) fn control_lease(&self) -> Option<phone_use_execution::control::ControlLease> {
         self.control.fence().lease(phone_use_execution::control::Owner::Actor).ok()
     }
@@ -128,14 +156,20 @@ impl Session {
             Ok(lease)
         }
     }
+    /// Bind potential writes before reading the body. This takes no manual
+    /// permit, so a slow upload cannot keep the device occupied. A read may
+    /// still proceed without a write grant, including during recovery.
+    pub(super) fn manual_origin(&self, human_authorized: bool) -> CommandOrigin<'static> {
+        let original = self.control.input_intent(!human_authorized);
+        CommandOrigin::Manual { human_authorized, original }
+    }
     pub(super) async fn run_command_admitted(
         &self,
         input: Value,
         cancel: CancellationToken,
         entered: Instant,
         deadline: phone_use_protocol::ActionDeadline,
-        task: Option<&crate::control::TaskLease>,
-        human_authorized: bool,
+        origin: CommandOrigin<'_>,
     ) -> Result<Value> {
         if device_uid(self.device.platform, input["deviceId"].as_str().unwrap_or("")).ok().as_deref()
             != Some(self.device.serial_number.as_str())
@@ -148,15 +182,14 @@ impl Session {
                 !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
             })
             .ok_or_else(|| ApiError::new(400, "Invalid requestId"))?;
-        let request = command_request(input["tool"].as_str().unwrap_or(""), input.get("args").unwrap_or(&json!({})))?;
+        let (typed, request) =
+            parse_command(input["tool"].as_str().unwrap_or(""), input.get("args").unwrap_or(&json!({})))?;
         if self.device.platform == Platform::Ios && request["op"] == "press_button" && request["button"] == "back" {
             return Err(ApiError::new(400, "Back is supported on Android only"));
         }
-        let typed: phone_use_protocol::Request =
-            serde_json::from_value(request.clone()).map_err(|_| ApiError::new(400, "Invalid command"))?;
         if mcp_changes_device(&typed)
-            && !human_authorized
-            && self.control.fence().snapshot().phase == phone_use_execution::control::ControlPhase::HumanOwned
+            && !matches!(origin, CommandOrigin::Manual { human_authorized: true, .. })
+            && self.control.fence().snapshot().phase == ControlPhase::HumanOwned
         {
             return Err(ApiError::new(
                 403,
@@ -174,28 +207,42 @@ impl Session {
             (entry.result.subscribe(), entry.trace.clone(), None)
         } else {
             let key = commands.used.prepare(request_id, &self.socket_dir, self.limits.command_ids).await?;
-            if commands.cached.len() >= self.limits.replies {
-                let expired = commands
-                    .order
-                    .iter()
-                    .find(|key| commands.cached.get(*key).is_some_and(|v| v.result.borrow().is_some()))
-                    .cloned()
-                    .ok_or_else(|| ApiError::new(429, "Command queue full"))?;
-                commands.cached.remove(&expired);
-                commands.order.retain(|k| k != &expired);
-            }
-            let admission = if let Some(task) = task {
-                Some(self.control.task_job(task)?)
-            } else if typed.requires_control() {
-                Some(self.control.manual_for(!human_authorized)?)
+            // Reserve a candidate while holding the command lock, but only
+            // evict it when this command has actually been accepted.
+            let eviction = if commands.cached.len() >= self.limits.replies {
+                Some(
+                    commands
+                        .order
+                        .iter()
+                        .position(|id| commands.cached.get(id).is_some_and(|entry| entry.result.borrow().is_some()))
+                        .ok_or_else(queue_full)?,
+                )
             } else {
                 None
+            };
+            let (admission, source) = match origin {
+                CommandOrigin::Task(lease, step) => (Some(self.control.task_job(lease)?), CommandSource::Task(step)),
+                CommandOrigin::Manual { human_authorized, original } => {
+                    let permit =
+                        typed.requires_control().then(|| self.control.manual_for(!human_authorized)).transpose()?;
+                    // Check after admission so neither body I/O nor time spent
+                    // waiting on the command ledger can renew a stale grant.
+                    if mcp_changes_device(&typed)
+                        && !original
+                            .as_ref()
+                            .zip(permit.as_ref())
+                            .is_some_and(|(intent, admission)| intent.valid_for(admission))
+                    {
+                        return Err(unavailable_control());
+                    }
+                    (permit, CommandSource::Manual)
+                }
             };
             let (sender, waiter_admission) = self
                 .enqueue(Job {
                     links: Default::default(),
                     trace: trace.clone(),
-                    request: JobRequest::Command(request, false),
+                    request: JobRequest::Command(request, source),
                     result: watch::channel(None).0,
                     cancel: cancel.clone(),
                     queued_at: entered,
@@ -204,6 +251,10 @@ impl Session {
                 })
                 .await?;
             let receiver = sender.subscribe();
+            if let Some(index) = eviction {
+                let expired = commands.order.remove(index).expect("locked command cache position");
+                commands.cached.remove(&expired);
+            }
             commands.used.record(key);
             commands.order.push_back(request_id.to_owned());
             commands
@@ -283,7 +334,14 @@ impl Session {
                 {
                     let facts =
                         phone_use_protocol::ExecutionResponse::new(response, &request, job.trace.context.clone());
-                    value["delivery"] = json!(facts.delivery);
+                    // Distinguish an explicit unknown receipt from the conservative
+                    // fallback synthesized for legacy replies without delivery facts.
+                    value.as_object_mut().unwrap().remove("deliveryInferred");
+                    let reported = phone_use_protocol::DeliveryFacts::reported(value);
+                    if facts.delivery == phone_use_protocol::Delivery::Unknown && reported.primary.is_none() {
+                        value["deliveryInferred"] = json!(true);
+                    }
+                    value["delivery"] = json!(reported.primary.unwrap_or(facts.delivery));
                     if value.get("error").is_none()
                         && let Some(error) = facts.error
                     {
@@ -388,13 +446,8 @@ impl Session {
             None => None,
         };
         if changes && flight.is_none() {
-            if matches!(request, JobRequest::Command(_, false)) {
-                return Err(ApiError::new(409, "Control unavailable; take a fresh observation before input; reconcile if executor stop or contact release is unknown").with_execution(phone_use_protocol::ExecutionError::new(
-                    phone_use_protocol::ErrorCode::OperationNeedsReconciliation,
-                    phone_use_protocol::Delivery::NotSent,
-                    phone_use_protocol::FailureStage::Preflight,
-                    crate::mcp::CallTrace::capture().context.clone(),
-                )));
+            if matches!(request, JobRequest::Command(_, CommandSource::Manual | CommandSource::Task(_))) {
+                return Err(unavailable_control());
             }
             return Ok(Output::value(
                 serde_json::to_value(
@@ -407,6 +460,9 @@ impl Session {
                 .unwrap(),
             ));
         }
+        // MCP observations are credited by the receiving caller, never by the
+        // worker: a cancelled or dropped waiter may never consume its result.
+        let mcp = matches!(&request, JobRequest::Command(_, CommandSource::Mcp));
         let cached_preview = matches!(&request, JobRequest::Preview) && self.control.task_owned();
         let observation = self.control.fence().observation();
         let mut dispatch = crate::browser::Dispatch { deadline, lease, ..Default::default() };
@@ -461,33 +517,14 @@ impl Session {
             }
             // Lost/malformed receipts after dispatch deliberately drop the flight as Unknown.
         }
-        let fresh = typed.as_ref().is_none_or(|req| {
-            matches!(
-                req,
-                phone_use_protocol::Request::Screenshot { .. }
-                    | phone_use_protocol::Request::Observe { .. }
-                    | phone_use_protocol::Request::ListElements { max_age_ms: 0, .. }
-            )
-        });
-        let success = result.as_ref().is_ok_and(|out| match typed.as_ref() {
-            Some(phone_use_protocol::Request::Screenshot { .. }) => {
-                out.value["kind"] == "image" && out.value["jpeg_base64"].as_str().is_some_and(|image| !image.is_empty())
-            }
-            Some(phone_use_protocol::Request::Observe { .. }) => out.value["text"]
-                .as_str()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .is_some_and(|value| {
-                    value["deviceId"] == self.device.serial_number
-                        && value["imageBase64"].as_str().is_some_and(|image| !image.is_empty())
-                }),
-            Some(_) => out.value["kind"] == "text",
-            None => {
-                out.value["deviceId"] == self.device.serial_number
-                    && out.value["imageBase64"].as_str().is_some_and(|image| !image.is_empty())
-            }
-        });
-        if !changes && fresh && success && !cached_preview {
-            observation.observed();
+        if !mcp
+            && !changes
+            && !cached_preview
+            && self.mcp_activity.needs_reobserve().await
+            && let Ok(out) = &result
+            && self.valid_observation(typed.as_ref(), &out.value).await
+        {
+            self.mcp_activity.observed_elsewhere(observation).await;
         }
         result
     }
@@ -518,17 +555,30 @@ impl Session {
         };
         self.check_deadline(deadline, entered, "gateway_ready")?;
         let controller = controller?;
-        let changes = matches!(&request, JobRequest::Command(value, _) if
-            serde_json::from_value::<phone_use_protocol::Request>(value.clone()).is_ok_and(|req| mcp_changes_device(&req)));
+        let command = match &request {
+            JobRequest::Command(value, _) => serde_json::from_value::<phone_use_protocol::Request>(value.clone()).ok(),
+            _ => None,
+        };
+        let changes = command.as_ref().is_some_and(mcp_changes_device);
         if !changes && self.control.fence().snapshot().phase != phone_use_execution::control::ControlPhase::ActorOwned {
             dispatch.lease = None;
         }
         dispatch.input_blocked = dispatch.lease.is_none();
+        match &request {
+            JobRequest::Command(_, CommandSource::Task(step)) if changes => dispatch.step = Some(step.clone()),
+            JobRequest::Command(_, CommandSource::Task(step)) => {
+                let read = crate::tasks::ReadReply::default();
+                step.follow_read(&read);
+                dispatch.read = Some(read);
+            }
+            JobRequest::Command(_, CommandSource::Shared(read)) => dispatch.read = Some(read.clone()),
+            _ => {}
+        }
         let native = move |r| controller.request_with_fence(r, self.limits.device_timeout, cancel, dispatch);
-        if let JobRequest::Command(request, mcp) = request {
+        if let JobRequest::Command(request, source) = request {
+            let mcp = matches!(source, CommandSource::Mcp);
             if mcp
-                && serde_json::from_value::<phone_use_protocol::Request>(request.clone())
-                    .is_ok_and(|r| mcp_changes_device(&r))
+                && changes
                 && let Some(message) = self.mcp_activity.action_blocked().await
             {
                 return Ok(Output::value(
@@ -539,12 +589,24 @@ impl Session {
                     .unwrap(),
                 ));
             }
-            if let Some(frame) = self.latest_screen.lock().await.as_mut() {
+            // A pure status read cannot change the displayed pixels. Preserve
+            // invalidation for inputs and reads which may implicitly unlock.
+            if command.as_ref().is_none_or(phone_use_protocol::Request::requires_control)
+                && let Some(frame) = self.latest_screen.lock().await.as_mut()
+            {
                 frame.fresh = false;
             }
-            let mut result = native(request.clone()).await.map_err(native_error)?;
-            if self.device.platform == Platform::Ios && request["op"] == "type_text" {
-                crate::error::normalize_legacy_typing_failure(&mut result);
+            let result = native(request.clone()).await.map_err(native_error)?;
+            // Publish full-screen captures inside the serial worker, before notifying
+            // the MCP waiter. A late caller must never resurrect a pre-input frame.
+            if mcp && request["op"] == "screenshot" && request["region"].is_null() && result["kind"] == "image" {
+                let preview = json!({
+                    "imageBase64": result["jpeg_base64"], "caption": result["caption"],
+                    "coordinateMapping": coordinate_mapping(&result), "elementsText": "",
+                    "deviceId": self.device.serial_number, "capturedAt": chrono::Utc::now().to_rfc3339(),
+                });
+                let jpeg = crate::model::decode_image(&preview);
+                self.cache_screen(preview, jpeg).await;
             }
             return Ok(Output::value(result));
         }
@@ -584,7 +646,12 @@ impl Session {
         let mut preview = result.clone();
         preview["elementsText"] = json!("");
         preview.as_object_mut().unwrap().remove("elementsError");
-        self.cache_screen(preview, jpeg.clone()).await;
+        let revision = self.cache_screen(preview, jpeg.clone()).await;
+        if !observe {
+            // Stamp the exact capture, not whichever frame is current when the waiter wakes.
+            result["frameRevision"] = json!(revision);
+            result["frameETag"] = json!(CapturedScreen::etag(revision, true));
+        }
         Ok(Output { value: result, jpeg })
     }
 }

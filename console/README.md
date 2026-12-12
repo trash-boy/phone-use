@@ -165,13 +165,15 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 任务模型下拉框来自同一 `LLM_BASE_URL` 的 `/models`，API key 仅由服务器发送。列表成功缓存 60 秒，失败缓存 15 秒，失败时提示并保留默认模型或上次列表。可点「刷新列表」重新读取服务器当前列表。所有返回的合法模型 ID 均可选择，账号权限、结构化输出支持和模型可用性取决于服务商。任务创建可携带 `model`，服务器校验它属于模型列表或默认模型；省略则使用 `LLM_MODEL`。每个任务固定自己的模型，运行期间下拉框禁用，执行记录展示本次模型。切换不会修改其他设备或任务的默认模型。
 
+群控下达按钮只统计当前可用的已选设备。“全部停止”向网关请求取消正在运行和等待启动的模型任务，包括卡片未及时刷新的设备。已发送的操作无法撤回，请核对手机上的实际结果。该按钮不会结束独立 MCP 客户端和其他本机任务。
+
 ## 外部 AI / Remote MCP 接入
 
 网关直接提供 Streamable-HTTP MCP 端点，供 Claude Code、Codex、Cursor、飞书机器人或自动化脚本远程驱动当前通过浏览器接入的 iPhone / Android 真机（复用网关的控制准入锁、队列与网页画面同步；不包含读服务器本地文件的开发者工具，并限制 `phone_open_url` 仅允许 `http/https/tel/sms/mailto`）：
 
-1. **全局设备池入口 `/mcp`**（一次配置，手机重连免改）
+1. **全局设备池入口 `/mcp`**（重连无需改地址，但需重新选择设备）
    - 鉴权：`Authorization: Bearer <CONTROL_ACCESS_TOKEN>`
-   - 单台手机在线时自动路由；多台在线时使用 `phone_list_devices` 查看并调用 `phone_select_device`（按 `deviceId` / session ID / `auto`）切换，或在请求头传 `X-Phone-Session: <session_id>` 指定设备。
+   - 首次仅有一台手机在线时自动绑定该会话。手机断开或重连后不会静默改选；请重新选择并观察画面。多台在线时使用 `phone_list_devices` 查看并调用 `phone_select_device`（按 `deviceId` / session ID / `auto`）切换，或在请求头传 `X-Phone-Session: <session_id>` 指定设备。
    ```bash
    claude mcp add --transport http phone https://phone.example.com/mcp \
      --header "Authorization: Bearer <CONTROL_ACCESS_TOKEN>"

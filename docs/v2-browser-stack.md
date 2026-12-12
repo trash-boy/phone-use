@@ -82,6 +82,38 @@ holds admission until the release receipt, and closes the relay on ambiguous lea
 releases the lease. Update both gateway and node: older clients without this capability retain session-only
 control. WebUSB and direct Android nodes do not lease a separate daemon.
 
+### Device and frame continuity
+
+Automatic selection on `/mcp` binds the sole session to that MCP conversation. A replacement session is not
+a continuation, even for the same serial number: call `phone_list_devices`, explicitly choose the session or
+`auto`, and observe the device before acting. A request header selecting one session remains request-scoped.
+The daemon bridge compares the device identifier rather than display metadata when deciding to reconnect.
+
+`GET /api/sessions/{id}/preview?image=0` supplies `frameRevision` and `frameETag`. Use that tag as `If-Match`
+for `screen.jpg` on the same session and verify the response `ETag`. A changed or evicted frame returns 412;
+the console discards the pair and fetches one full JSON preview. It uses the same fallback with an older
+server that cannot bind pixels to metadata. Bare `screen.jpg` remains available for standalone image reads.
+The console also checks `frameRevision` within the current session before replacing a displayed image.
+A response from an older capture cannot restore its pixels or coordinate mapping.
+
+### Binding a chat submission
+
+The session snapshot includes `messageContext` with `sessionId`, `taskEpoch`, `taskId`, `revision` and
+`intent` (`start`, `steer` or `reply`). Send that object unchanged with `POST /api/sessions/{id}/messages`.
+The console captures it when the user clicks Send, before any queue wait. Revision counts accepted user
+messages, not model steps. A start retains the previous task ID, or null if the session has never run a task.
+HTTP 409 means the user should review the current state before submitting again. Do not retry automatically.
+An older client without this field is bound at request admission before reading its body; only clients
+sending the context can also detect changes that happened before the request reached the gateway.
+The legacy `POST /api/sessions/{id}/tasks/{task}/instruction` route also binds the task revision before
+reading the request body. When a model finishes, an accepted update wins over the old answer. Updates
+after completion has been committed receive HTTP 409. After 20 follow-up messages, a task can accept one
+final answer to a model question. Further questions end the task with a limit error before asking the user.
+
+An attachment expires after 30 minutes. The gateway sweeps idle sessions every minute and reclaims expired
+slots before each upload. Each task queues image bytes once per reference URL, releases pending bytes on
+exit and leaves the original media URL expiry unchanged.
+
 ### Task history and long-lived sessions
 
 The gateway needs its own writable `RUNTIME_DIR`. It locks `task-history-v1.lock` for its lifetime. The owner-only
@@ -90,6 +122,29 @@ The gateway needs its own writable `RUNTIME_DIR`. It locks `task-history-v1.lock
 On restart, unfinished tasks become `stopped`; an in-progress input becomes `uncertain`. Check the device before
 starting another task. Neither reconnect nor restart replays actions, resumes approvals or restores sessions.
 
+An explicit unknown delivery is `uncertain` regardless of platform. A failed terminal write does not undo a
+stop: the task snapshot and owner history expose `persisted: false` and `recoveryPending: true` while the
+receipt is held in memory. The gateway retries the latest projection with bounded backoff. A later successful
+checkpoint also flushes pending receipts. If the process exits before persistence succeeds, only the last
+successful disk checkpoint is recoverable. Never retry the phone action to repair a storage error.
+
+`GET /api/fleet` bounds each card read independently. A slow card returns `stale: true`, `ready: false` and
+`busy: true` with no live approval controls. Any cached information is scoped to its original session.
+
+Each card includes `frameFresh` and `taskRegistered`. A frame can become stale immediately after input,
+even at the same revision and age. A registered start occupies its device before the task appears on the
+card. Approval and stop controls remain available for active tasks.
+
+Fleet snapshots also include `registeredTasks` and `taskEpoch`. Submit the epoch with `POST /api/fleet/tasks`
+so even a delayed submission from before a stop is rejected. Omission remains supported for older clients.
+`POST /api/fleet/stop-all` with `{}` requires an operator or owner and advances the epoch. The gateway signals
+all registered model runs, including queued starts and runs not visible on a card. HTTP 202 returns
+`stopRequested` and the new `taskEpoch`: this acknowledges cancellation requests, not physical completion or
+rollback. It does not stop external MCP clients or unrelated local daemon tasks. Individual task stops remain
+scoped to their own task. When a legacy snapshot omits `taskEpoch`, the console sends individual stops
+only for known active task IDs. Check in-progress submissions separately. A malformed response from a
+current gateway leaves a warning visible and never triggers a fallback submission.
+
 The reply cache and the command-ID ledger have separate bounds. Evicted replies stay non-replayable until
 session close. A long-lived session spills hashed IDs into its private temporary directory; a storage error
 rejects new actions rather than forgetting duplicates. At the configured ID quota reconnect with a new session;
@@ -97,18 +152,29 @@ do not repeat unknown actions. See `console/.env.example` for the queue, session
 
 ### Execution and approval credentials
 
-`POST /api/sessions` requires the trusted controller token and returns two session-scoped secrets to the browser:
-`token` for relay, MCP and ordinary session requests, and `approvalToken` only for takeover resume and task confirm.
-The browser retains both internally; its MCP connection command contains only `token`. Session snapshots,
-activity logs and fleet cards do not include the approval secret. The fleet uses the controller token for approval.
-An external agent holding only the session MCP token gets HTTP 403 on both approval routes. The global `/mcp`
-endpoint still uses the trusted controller token; it is an administrative credential, so use the per-session MCP
-connection when delegating device execution without approval authority.
+`POST /api/sessions` requires owner access and returns two session-scoped secrets to the browser.
+The browser uses `token` for the relay, MCP and ordinary session requests. It uses `approvalToken` for
+manual commands and human approvals, including takeover resume and task confirmation. Keep both private.
+The MCP connection command contains only `token`. Session snapshots, activity logs and fleet cards omit
+the approval secret. An external agent holding only the session MCP token cannot approve a step or act
+as the human during a takeover. Use the per-session MCP endpoint to delegate control of one device.
+
+An external takeover cannot interrupt a gateway task holding, waiting for or releasing a device lease.
+Manual HTTP input binds to the current control grant and task sequence before reading the body.
+An MCP call captures the same information after selecting the device and checks it before each input.
+A handback or a newly acquired model task lease invalidates the earlier input, even if the device has
+already returned to idle. Stale manual input receives HTTP 409 with `not_sent` before dispatch.
+A refused command does not evict an earlier reply. An expired reply still cannot be replayed.
 
 While takeover is pending, session MCP device actions are rejected as NotSent both before queuing and before
 browser dispatch. Screenshots and element reads remain available, and manual browser commands stay usable.
-Returning control requires a new AI observation before another action; an observation from an earlier handoff
-cannot satisfy it. Calls already dispatched to the browser cannot be undone.
+Returning control requires a fresh screenshot or element read in each MCP conversation before it can send
+another action. Screenshots must decode as a supported image. An empty element response without any
+structured elements cannot restore control. Console previews, manual reads, status checks and another
+MCP client's reads do not count.
+The gateway tracks each conversation separately for each device session. An observation from an earlier
+handoff cannot satisfy this requirement. If the human declines or the requester leaves, a fresh manual
+screen read can restore manual control and model task admission. Each MCP conversation still needs its own read. Calls already dispatched to the browser cannot be undone.
 
 ### Executor protocol (all platforms)
 
@@ -135,7 +201,10 @@ payload of at most 1 MiB (`core/protocol/src/relay.rs`). Code: `browser.rs` (exe
 - **1** browser → gateway, first frame: DeviceHello `{"platform"?, "serialNumber", "vendorId", "productId", "productName"?}`.
   It must match the device the session was created for. The gateway answers **17** `{"ready": true, "deviceId"}`
   (request ID 0) meaning "hello accepted" — not "device ready".
-- **8/9** ping/pong as before.
+- **8/9** ping/pong as before. The native node uses a bounded outgoing queue; its 20 s write budget
+  includes flushing. The relay continues to process cancellations while waiting for a receipt to flush.
+  Pending cancellations are handled before dispatching the next queued request. A write failure ends the
+  relay rather than replaying the frame. In-flight input cleanup is awaited independently of this budget.
 - **14** gateway → executor: `{"deviceId", "request": <Request>, "timeoutMs": <reply timeout, default 45 s>, "lang": "en"}`.
   For control operations `remainingMs` is the remaining dispatch budget, `expiresAtMs` the additional UTC
   ceiling (Unix milliseconds). Executors use the earlier bound; keep host clocks synchronized. The node

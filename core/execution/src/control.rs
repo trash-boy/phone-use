@@ -333,12 +333,13 @@ pub fn response_facts(
     req: &phone_use_protocol::Request,
     response: &phone_use_protocol::Response,
 ) -> (Delivery, ContactRelease) {
-    use phone_use_protocol::{Request, Response, TouchPhase};
+    use phone_use_protocol::{DeliveryFacts, Request, Response, TouchPhase};
+    let facts = DeliveryFacts::from_response(response);
     match response {
         Response::Error { error, .. } => {
             let mut delivery = crate::context::DeliveryTracker::default();
             delivery.record(response.delivery(req));
-            if let Some(side) = error.as_ref().and_then(|e| e.side_effect_delivery) {
+            if let Some(side) = facts.side_effect {
                 delivery.record(side);
             }
             let delivery = delivery.finish();
@@ -356,6 +357,18 @@ pub fn response_facts(
                 ContactRelease::Unreported
             };
             (delivery, release)
+        }
+        // A text reply need not acknowledge the requested input. In particular,
+        // a missed tap can still have an unconfirmed scroll side effect.
+        Response::Text { .. } if facts.uncertain() => {
+            let release =
+                if matches!(req, Request::Touch { .. }) { ContactRelease::Unknown } else { ContactRelease::Unreported };
+            (Delivery::Unknown, release)
+        }
+        Response::Text { .. }
+            if facts.primary == Some(Delivery::NotSent) && facts.side_effect != Some(Delivery::Sent) =>
+        {
+            (Delivery::NotSent, ContactRelease::NotNeeded)
         }
         _ if matches!(req, Request::Touch { phase: TouchPhase::Down | TouchPhase::Move, .. }) => {
             (Delivery::Sent, ContactRelease::Held)

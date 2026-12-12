@@ -5,6 +5,7 @@ use phone_use_mcp::{CallCx, ToolBackend};
 
 pub(super) struct GatewayBackend<'a> {
     pub session: &'a Session,
+    pub observer: &'a crate::mcp_activity::McpObserver,
     pub cancel: CancellationToken,
 }
 
@@ -16,7 +17,7 @@ impl GatewayBackend<'_> {
 
 impl ToolBackend for GatewayBackend<'_> {
     async fn execute(&self, req: Request, _cx: &CallCx<'_>) -> Response {
-        match self.session.execute_mcp_request(&req, self.cancel.clone()).await {
+        match self.session.execute_mcp_for(&req, self.cancel.clone(), self.observer).await {
             Ok(resp) => resp,
             Err(api_err) => {
                 if let Some(error) = api_err.execution {

@@ -77,14 +77,9 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
 
 /// 守护进程响应 → MCP 结果。错误走工具错误（is_error），文字原样给客户端
 pub fn to_result(r: Response) -> CallToolResult {
+    let facts = protocol::DeliveryFacts::from_response(&r);
     match r {
         Response::Text { text, data, outcome } => {
-            let scroll_delivery = match &data {
-                Some(protocol::Data::ScrollCollection { scrolls, .. }) => {
-                    Some(if *scrolls == 0 { Delivery::NotSent } else { Delivery::Sent })
-                }
-                _ => None,
-            };
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if outcome.is_some_and(|o| o.system_fixed_hold) {
                 result.structured_content.get_or_insert_with(|| json!({}))["system_fixed_hold"] = json!(true);
@@ -92,7 +87,7 @@ pub fn to_result(r: Response) -> CallToolResult {
             if let Some(side) = outcome.and_then(|o| o.side_effect_delivery) {
                 result.structured_content.get_or_insert_with(|| json!({}))["side_effect_delivery"] = json!(side);
             }
-            if let Some(delivery) = scroll_delivery.or_else(|| outcome.and_then(|o| o.delivery)) {
+            if let Some(delivery) = facts.primary {
                 result.structured_content.get_or_insert_with(|| json!({}))["delivery"] = json!(delivery);
             }
             if let Some(settle) = outcome.and_then(|o| o.settle) {
@@ -548,6 +543,42 @@ mod p0a_tests {
             assert_eq!(result.structured_content.unwrap()["delivery"], "not_sent");
         }
     }
+    #[tokio::test]
+    async fn scroll_receipt_uses_whole_operation_and_preserves_uncertainty() {
+        let request = serde_json::from_value(json!({
+            "op":"scroll_collect","down":true,"max_scrolls":2,"filter":"","until":"","limit":10
+        }))
+        .unwrap();
+        for (primary, side, expected) in [
+            ("not_sent", "sent", "sent"),
+            ("unknown", "sent", "unknown"),
+            ("not_sent", "unknown", "unknown"),
+            ("not_sent", "not_sent", "unknown"),
+        ] {
+            let response: Response = serde_json::from_value(json!({"kind":"text","text":"ok",
+                "outcome":{"delivery":primary,"side_effect_delivery":side},
+                "data":{"type":"scroll_collection","scrolls":2,"stop_reason":"end","rows":[]}
+            }))
+            .unwrap();
+            let direct = to_result(response.clone()).structured_content.unwrap();
+            assert_eq!(direct["delivery"], expected);
+            let result = finish_response(
+                &request,
+                response,
+                ThenOpts { then: Then::None, settle_ms: 0, settle_auto: false },
+                false,
+                None,
+                |_| async { unreachable!() },
+            )
+            .await;
+            assert_ne!(result.is_error, Some(true));
+            let data = result.structured_content.unwrap();
+            assert_eq!(data["delivery"], expected);
+            assert_eq!(data["side_effect_delivery"], side);
+            assert_eq!(data["scrolls"], 2);
+        }
+    }
+
     #[test]
     fn p0a_action_delivery_includes_sequences_buttons_apps_and_zero_scrolls() {
         for value in [

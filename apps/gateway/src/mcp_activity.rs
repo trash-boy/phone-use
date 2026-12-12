@@ -3,8 +3,12 @@
 use crate::error::{ApiError, Result};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Weak},
+};
 use tokio::sync::{Mutex, oneshot};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const MAX_EVENTS: usize = 50;
@@ -43,7 +47,18 @@ pub struct TakeoverResolution {
     pub note: String,
 }
 
+/// Identity shared only by clones of a single MCP conversation. A device
+/// remembers observers weakly, so closing a conversation drops its authority.
+#[derive(Clone, Default)]
+pub(crate) struct McpObserver(Arc<()>);
+
+struct TakeoverRequester {
+    observer: Weak<()>,
+    interrupted: CancellationToken,
+}
+
 struct PendingTakeover {
+    requester: Option<TakeoverRequester>,
     id: String,
     reason: String,
     requested_at: String,
@@ -56,6 +71,32 @@ struct State {
     next_id: u64,
     events: VecDeque<McpEvent>,
     takeover: Option<PendingTakeover>,
+    // Each return requires new evidence from the MCP conversation, not a
+    // background capture. The ID stays valid only for this handback.
+    handback: Option<Arc<str>>,
+    observers: Vec<Weak<()>>,
+    awaiting_agent: bool,
+    requester: Option<TakeoverRequester>,
+}
+
+impl State {
+    fn register_takeover(
+        &mut self,
+        reason: String,
+        requester: Option<TakeoverRequester>,
+    ) -> (String, oneshot::Receiver<TakeoverResolution>) {
+        let id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel();
+        self.revision += 1;
+        self.takeover = Some(PendingTakeover {
+            requester,
+            id: id.clone(),
+            reason,
+            requested_at: chrono::Utc::now().to_rfc3339(),
+            responder: Some(tx),
+        });
+        (id, rx)
+    }
 }
 
 #[derive(Default)]
@@ -72,6 +113,50 @@ fn truncate(s: &str, max_chars: usize) -> String {
 impl McpActivity {
     pub(crate) fn new(control: crate::control::Control) -> Self {
         Self(Mutex::default(), control)
+    }
+    pub(crate) async fn handback(&self, observer: &McpObserver) -> (Option<Arc<str>>, bool) {
+        let state = self.0.lock().await;
+        let needs_evidence =
+            state.handback.is_some() && !state.observers.iter().any(|seen| seen.as_ptr() == Arc::as_ptr(&observer.0));
+        (state.handback.clone(), needs_evidence)
+    }
+    pub(crate) async fn observed_by_mcp(
+        &self,
+        stamp: phone_use_execution::control::ControlObservation,
+        handback: Option<Arc<str>>,
+        observer: &McpObserver,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        let mut state = self.0.lock().await;
+        if cancel.is_cancelled() || state.handback != handback {
+            return;
+        }
+        if stamp.observed() {
+            state.awaiting_agent = false;
+        }
+        if handback.is_some()
+            && !state.awaiting_agent
+            && self.1.fence().snapshot().phase == phone_use_execution::control::ControlPhase::ActorOwned
+        {
+            let current = Arc::downgrade(&observer.0);
+            state.observers.retain(|seen| seen.strong_count() > 0 && !seen.ptr_eq(&current));
+            state.observers.push(current);
+        }
+    }
+    pub(crate) async fn observed_elsewhere(&self, stamp: phone_use_execution::control::ControlObservation) {
+        // Manual recovery and model tasks still use their existing observation
+        // rules, but cannot acknowledge a pending MCP handback for the agent.
+        let mut state = self.0.lock().await;
+        if state
+            .requester
+            .as_ref()
+            .is_some_and(|requester| requester.observer.strong_count() == 0 || requester.interrupted.is_cancelled())
+        {
+            state.awaiting_agent = false;
+        }
+        if !state.awaiting_agent {
+            stamp.observed();
+        }
     }
     pub async fn needs_reobserve(&self) -> bool {
         use phone_use_execution::control::ControlPhase;
@@ -122,25 +207,44 @@ impl McpActivity {
         }
     }
 
-    pub async fn request_takeover(&self, reason: String) -> Result<(String, oneshot::Receiver<TakeoverResolution>)> {
-        let mut s = self.0.lock().await;
+    async fn takeover_state(&self) -> Result<tokio::sync::MutexGuard<'_, State>> {
+        let s = self.0.lock().await;
         if self.1.fence().snapshot().phase == phone_use_execution::control::ControlPhase::Closed {
             return Err(ApiError::new(410, "Session closed"));
         }
         if s.takeover.is_some() {
             return Err(ApiError::new(409, "Another human takeover request is already pending for this device"));
         }
-        let id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        s.revision += 1;
+        Ok(s)
+    }
+
+    pub(crate) async fn request_mcp_takeover(
+        &self,
+        reason: String,
+        observer: &McpObserver,
+        interrupted: CancellationToken,
+    ) -> Result<(String, oneshot::Receiver<TakeoverResolution>)> {
+        let mut s = self.takeover_state().await?;
+        self.1.request_external_takeover()?;
+        let requester = TakeoverRequester { observer: Arc::downgrade(&observer.0), interrupted };
+        Ok(s.register_takeover(reason, Some(requester)))
+    }
+
+    pub async fn request_takeover(&self, reason: String) -> Result<(String, oneshot::Receiver<TakeoverResolution>)> {
+        let mut s = self.takeover_state().await?;
+        self.1.request_external_takeover()?;
+        Ok(s.register_takeover(reason, None))
+    }
+
+    /// Only the stale-grant test forces revocation while a task owns the device.
+    #[cfg(test)]
+    pub(crate) async fn force_takeover_for_test(
+        &self,
+        reason: String,
+    ) -> Result<(String, oneshot::Receiver<TakeoverResolution>)> {
+        let mut s = self.takeover_state().await?;
         self.1.fence().request_takeover().map_err(|_| ApiError::new(409, "Control is not available for takeover"))?;
-        s.takeover = Some(PendingTakeover {
-            id: id.clone(),
-            reason,
-            requested_at: chrono::Utc::now().to_rfc3339(),
-            responder: Some(tx),
-        });
-        Ok((id, rx))
+        Ok(s.register_takeover(reason, None))
     }
 
     pub async fn resolve_takeover(&self, id: &str, approved: bool, note: &str) -> Result<Value> {
@@ -159,11 +263,18 @@ impl McpActivity {
         self.1.fence().return_control().map_err(|_| {
             ApiError::new(409, "Executor not stopped or contact release unknown; reconcile before returning control")
         })?;
-        let mut pending = s.takeover.take().unwrap();
+        // Every handback invalidates previous MCP reads, even when the caller
+        // abandoned its wait. Only a live, approved handoff must also hold the
+        // device-wide recovery fence for an MCP read.
+        s.handback = Some(Arc::from(id));
+        s.observers.clear();
+        let pending = s.takeover.take().unwrap();
         s.revision += 1;
-        if let Some(tx) = pending.responder.take() {
-            let _ = tx.send(TakeoverResolution { approved, note: clean_note.to_owned() });
-        }
+        let delivered = pending
+            .responder
+            .is_some_and(|tx| tx.send(TakeoverResolution { approved, note: clean_note.to_owned() }).is_ok());
+        s.awaiting_agent = approved && delivered;
+        s.requester = pending.requester;
         Ok(json!({
             "id": pending.id,
             "approved": approved,
@@ -189,7 +300,10 @@ impl McpActivity {
 
     pub async fn cancel_takeover(&self, id: &str) {
         let mut s = self.0.lock().await;
-        if s.takeover.as_ref().is_some_and(|t| t.id == id) {
+        if s.handback.as_deref() == Some(id) {
+            // The cancellation branch may win just after oneshot delivery.
+            s.awaiting_agent = false;
+        } else if s.takeover.as_ref().is_some_and(|t| t.id == id) {
             // Only detach the MCP waiter. Human ownership survives timeout/cancellation.
             if let Some(pending) = s.takeover.as_mut() {
                 pending.responder = None;
@@ -253,6 +367,56 @@ mod waiter_regressions {
     use super::*;
     use phone_use_execution::control::{ContactRelease, ControlPhase, Owner};
     use phone_use_protocol::Delivery;
+
+    #[tokio::test]
+    async fn abandoned_handback_recovers_locally_without_granting_mcp_input() {
+        for cause in ["declined", "receiver dropped", "late cancel", "conversation ended"] {
+            let a = McpActivity::default();
+            let client = McpObserver::default();
+            let other = McpObserver::default();
+            let (id, wait) = a.request_mcp_takeover("Inspect".into(), &client, CancellationToken::new()).await.unwrap();
+            let before = a.1.fence().observation();
+            let mut receiver = Some(wait);
+            if cause == "receiver dropped" {
+                drop(receiver.take());
+            }
+            a.resolve_takeover(&id, cause != "declined", "").await.unwrap();
+            if cause == "late cancel" {
+                a.cancel_takeover(&id).await;
+            }
+            if cause == "conversation ended" {
+                drop(client);
+            }
+            a.observed_elsewhere(before).await;
+            assert!(a.needs_reobserve().await, "{cause}");
+            a.observed_elsewhere(a.1.fence().observation()).await;
+            assert!(!a.needs_reobserve().await, "{cause}");
+            let (handback, needs_evidence) = a.handback(&other).await;
+            assert!(needs_evidence, "{cause}");
+            a.observed_by_mcp(a.1.fence().observation(), handback, &other, &Default::default()).await;
+            assert!(!a.handback(&other).await.1, "{cause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupting_an_old_call_cannot_release_a_new_handback_for_the_same_client() {
+        let a = McpActivity::default();
+        let client = McpObserver::default();
+        let old = CancellationToken::new();
+        let (first, _wait) = a.request_mcp_takeover("First".into(), &client, old.clone()).await.unwrap();
+        a.resolve_takeover(&first, true, "").await.unwrap();
+        let current = CancellationToken::new();
+        let (second, _wait) = a.request_mcp_takeover("Second".into(), &client, current.clone()).await.unwrap();
+        a.resolve_takeover(&second, true, "").await.unwrap();
+        old.cancel();
+        a.cancel_takeover(&first).await;
+        a.observed_elsewhere(a.1.fence().observation()).await;
+        assert!(a.needs_reobserve().await);
+        current.cancel();
+        a.observed_elsewhere(a.1.fence().observation()).await;
+        assert!(!a.needs_reobserve().await);
+        assert!(a.handback(&client).await.1);
+    }
 
     #[tokio::test]
     async fn cancelled_mcp_waiter_preserves_human_takeover_and_approval() {

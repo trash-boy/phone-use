@@ -36,6 +36,38 @@ struct State {
     released: Arc<tokio::sync::Notify>,
 }
 
+impl State {
+    fn task_owned(&self) -> bool {
+        self.owner.is_some() || self.waiting > 0
+    }
+}
+
+/// The screen an external caller acted on may have changed during a whole
+/// task, even when both ends of the interval are ActorOwned. Capture the task
+/// sequence without occupying the device while a request body or batch waits.
+pub struct InputIntent {
+    control: Control,
+    task_sequence: u64,
+    lease: ControlLease,
+}
+
+impl InputIntent {
+    /// Called after acquiring the permit, so another task cannot start between
+    /// validation and queue admission. The lease still guards the actual send.
+    pub fn valid_for(&self, admission: &Admission) -> bool {
+        let Admission::Manual(permit) = admission else { return false };
+        if !Arc::ptr_eq(&self.control.0, &permit.0.0) {
+            return false;
+        }
+        let state = self.control.0.lock().unwrap();
+        state.next == self.task_sequence
+            && self.lease.check().is_ok()
+            && permit.2.as_ref().is_some_and(|lease| {
+                lease.owner() == self.lease.owner() && lease.generation() == self.lease.generation()
+            })
+    }
+}
+
 pub struct ManualPermit(Control, u64, Option<ControlLease>);
 #[derive(Clone)]
 pub struct TaskLease(Arc<TaskOwner>);
@@ -58,13 +90,25 @@ impl Control {
     pub fn manual(&self) -> Result<Admission> {
         self.manual_for(true)
     }
+    pub fn input_intent(&self, actor: bool) -> Option<InputIntent> {
+        let state = self.0.lock().unwrap();
+        if state.task_owned() {
+            return None;
+        }
+        let owner = if !actor && state.fence.snapshot().phase == ControlPhase::HumanOwned {
+            Owner::Human
+        } else {
+            Owner::Actor
+        };
+        Some(InputIntent { control: self.clone(), task_sequence: state.next, lease: state.fence.lease(owner).ok()? })
+    }
     pub fn manual_for(&self, actor: bool) -> Result<Admission> {
         let mut state = self.0.lock().unwrap();
         if state.fence.snapshot().phase == ControlPhase::Closed {
             return Err(AdmissionError::Closed);
         }
         let human = !actor && state.fence.snapshot().phase == ControlPhase::HumanOwned;
-        if !human && (state.owner.is_some() || state.waiting > 0) {
+        if !human && state.task_owned() {
             return Err(AdmissionError::Owned);
         }
         state.manual = state.manual.checked_add(1).ok_or(AdmissionError::AdmissionLimit)?;
@@ -104,8 +148,8 @@ impl Control {
         if state.owner.is_some() || state.manual > 0 {
             return Err(AdmissionError::Busy);
         }
-        state.next = state.next.checked_add(1).ok_or(AdmissionError::GenerationLimit)?;
         let lease = state.fence.lease(Owner::Actor).map_err(|_| AdmissionError::ObservationRequired)?;
+        state.next = state.next.checked_add(1).ok_or(AdmissionError::GenerationLimit)?;
         let id = state.next;
         state.owner = Some(id);
         Ok(TaskLease(Arc::new(TaskOwner {
@@ -129,8 +173,19 @@ impl Control {
     }
     /// A task owns control or is about to (waiting for commands to finish)
     pub fn task_owned(&self) -> bool {
+        self.0.lock().unwrap().task_owned()
+    }
+    /// Keep the task admission lock through revocation. The fence itself drains
+    /// running manual commands before granting human control.
+    pub fn request_external_takeover(&self) -> Result<()> {
         let state = self.0.lock().unwrap();
-        state.owner.is_some() || state.waiting > 0
+        if state.fence.snapshot().phase == ControlPhase::Closed {
+            return Err(AdmissionError::Closed);
+        }
+        if state.task_owned() {
+            return Err(AdmissionError::Owned);
+        }
+        state.fence.request_takeover().map_err(|_| AdmissionError::ObservationRequired)
     }
     pub fn close(&self) {
         let state = self.0.lock().unwrap();
@@ -221,6 +276,20 @@ impl Admission {
 mod tests {
     use super::*;
     #[test]
+    fn external_input_is_bound_to_one_device_and_task_sequence() {
+        let control = Control::default();
+        let before = control.input_intent(true).unwrap();
+        assert!(before.valid_for(&control.manual().unwrap()));
+        assert!(!before.valid_for(&Control::default().manual().unwrap()));
+        let lease = control.task().unwrap();
+        assert!(control.input_intent(true).is_none());
+        drop(lease);
+        let permit = control.manual().unwrap();
+        assert!(!before.valid_for(&permit));
+        assert!(control.input_intent(true).unwrap().valid_for(&permit));
+    }
+
+    #[test]
     fn pending_manual_and_task_admission_are_exclusive() {
         let control = Control::default();
         let manual = control.manual().unwrap();
@@ -242,6 +311,8 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(control.manual().is_err(), "a command arriving while a task waits can't starve it");
+        assert_eq!(control.request_external_takeover(), Err(AdmissionError::Owned));
+        assert!(running.valid(&control));
         drop(running);
         let lease = waiting.await.unwrap().unwrap();
         assert!(control.task_job(&lease).unwrap().valid(&control));
@@ -270,6 +341,55 @@ mod tests {
         assert!(control.task().is_err());
         drop(job);
         assert!(control.task().is_ok());
+    }
+    #[tokio::test]
+    async fn external_takeover_waits_for_cancelled_task_and_node_release() {
+        let control = Control::default();
+        let mut task = control.task().unwrap();
+        let (release, released) = tokio::sync::oneshot::channel();
+        task.release_after(async move { released.await.unwrap() }).unwrap();
+        task.cancel();
+        assert_eq!(control.request_external_takeover(), Err(AdmissionError::Owned));
+        drop(task);
+        assert_eq!(control.request_external_takeover(), Err(AdmissionError::Owned));
+        release.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while control.task_owned() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let manual = control.manual().unwrap();
+        control.request_external_takeover().unwrap();
+        assert!(!manual.valid(&control));
+        assert_eq!(control.manual_for(false).unwrap().lease().unwrap().owner(), Owner::Human);
+    }
+    #[test]
+    fn external_takeover_and_task_claim_cannot_both_win() {
+        for _ in 0..16 {
+            let control = Control::default();
+            let claim = control.clone();
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let ready = start.clone();
+            let task = std::thread::spawn(move || {
+                ready.wait();
+                claim.task()
+            });
+            start.wait();
+            let takeover = control.request_external_takeover();
+            match task.join().unwrap() {
+                Ok(lease) => {
+                    assert_eq!(takeover, Err(AdmissionError::Owned));
+                    assert!(lease.valid(&control));
+                }
+                Err(error) => {
+                    assert_eq!(error, AdmissionError::ObservationRequired);
+                    takeover.unwrap();
+                    assert_eq!(control.fence().snapshot().phase, ControlPhase::HumanOwned);
+                }
+            }
+        }
     }
     #[test]
     fn racing_manual_and_task_claim_admit_exactly_one_owner() {
@@ -303,6 +423,7 @@ mod tests {
         assert!(other.task_job(&task).is_err());
         let job = first.task_job(&task).unwrap();
         first.close();
+        assert_eq!(first.request_external_takeover(), Err(AdmissionError::Closed));
         assert!(!job.valid(&first));
         assert!(first.manual().is_err());
         assert!(first.task().is_err());

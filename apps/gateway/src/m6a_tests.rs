@@ -5,7 +5,7 @@ use phone_use_execution::control::ControlPhase;
 async fn m6a_http_status_bypasses_unknown_write_barrier_during_task_recovery() {
     let (g, s, _, _dir) = fixture_with_input(false, true).await;
     let task = s.claim_task().await.unwrap();
-    s.run_task_command(tap("unknown"), s.cancel.clone(), &task).await.unwrap();
+    s.run_task_command(tap("unknown"), crate::tasks::StepDispatch::new(&s.cancel), &task).await.unwrap();
     s.controller
         .get()
         .unwrap()
@@ -124,14 +124,14 @@ async fn m6a_late_manual_and_task_grants_cannot_rebind_to_a_returned_generation(
             s.manual_admission().unwrap()
         };
         let old = admission.lease().cloned();
-        let (id, _wait) = s.mcp_activity.request_takeover("Inspect".into()).await.unwrap();
+        let (id, _wait) = s.mcp_activity.force_takeover_for_test("Inspect".into()).await.unwrap();
         s.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
         let generation = s.mcp_activity.observation_generation().await;
         s.mcp_activity.observed(generation).await;
         assert!(!admission.valid(&s.control));
         let result = s
             .execute_bound(
-                JobRequest::Command(json!({"op":"tap","x":1,"y":2}), false),
+                JobRequest::Command(json!({"op":"tap","x":1,"y":2}), CommandSource::Manual),
                 s.cancel.clone(),
                 None,
                 Instant::now(),
@@ -247,7 +247,7 @@ async fn p0a_read_failure_never_reserves_input() {
     let (g, s, _, _dir) = fixture().await;
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let _ = s.execute_bound(JobRequest::Command(json!({"op":"screenshot"}), false), cancel, None, Instant::now(), s.control_lease()).await;
+    let _ = s.execute_bound(JobRequest::Command(json!({"op":"screenshot"}), CommandSource::Manual), cancel, None, Instant::now(), s.control_lease()).await;
     assert_eq!(s.control.fence().snapshot().in_flight, 0);
     assert_eq!(s.control.fence().snapshot().phase, ControlPhase::ActorOwned);
     g.close().await;
@@ -282,7 +282,7 @@ async fn p0a_shared_observation_releases_stopped_task_ownership() {
     let (g, s, sent, _dir) = fixture().await;
     let task = s.claim_task().await.unwrap();
     let read = { let s = s.clone(); let task = task.clone(); tokio::spawn(async move {
-        s.run_task_command(json!({"deviceId":"android:fixture","requestId":"slow","tool":"phone_screenshot","args":{}}), s.cancel.clone(), &task).await
+        s.run_task_command(json!({"deviceId":"android:fixture","requestId":"slow","tool":"phone_screenshot","args":{}}), crate::tasks::StepDispatch::new(&s.cancel), &task).await
     }) };
     while sent.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; }
     task.cancel();

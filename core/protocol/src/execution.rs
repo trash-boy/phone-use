@@ -199,12 +199,182 @@ mod tests {
     }
 
     #[test]
+    fn conflicting_delivery_facts_are_unknown_in_both_wire_formats() {
+        let request = crate::Request::Tap { x: 1., y: 1., count: 1 };
+        for mut value in [
+            serde_json::json!({"kind":"text","text":"ok","delivery":"unknown","outcome":{"delivery":"sent"}}),
+            serde_json::json!({"kind":"error","message":"x","delivery":"sent","failure":{"delivery":"not_sent","stage":"reply"}}),
+        ] {
+            DeliveryFacts::normalize(&mut value);
+            assert_eq!(value["delivery"], "unknown");
+            let response: crate::Response = serde_json::from_value(value).unwrap();
+            assert!(DeliveryFacts::from_response(&response).uncertain());
+            assert_eq!(response.delivery(&request), Delivery::Unknown);
+        }
+    }
+
+    #[test]
+    fn legacy_read_error_and_envelope_have_the_same_delivery() {
+        let response = crate::Response::error("Timed out");
+        let facts = ExecutionResponse::new(response, &crate::Request::Status, TraceContext::default());
+        assert_eq!(facts.delivery, Delivery::NotSent);
+        assert_eq!(facts.error.unwrap().delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn legacy_read_receipt_requires_the_exact_old_adapter_and_no_native_failure() {
+        use crate::{Request, Response};
+        use serde_json::json;
+        let trace = TraceContext {
+            trace_id: "ab".into(),
+            operation_id: "cd".into(),
+            span_id: "ef".into(),
+            ..Default::default()
+        };
+        let legacy = json!({"kind":"error","message":"timeout","operationId":"cd","trace":trace,
+            "delivery":"not_sent","error":ExecutionError::legacy_error_adapter(None, trace.clone())});
+        let decode = |request: &Request, value: &serde_json::Value| {
+            ExecutionResponse::decode_daemon(request, &value.to_string()).unwrap()
+        };
+        let read = Request::Status;
+        let action = Request::Tap { x: 1., y: 2., count: 1 };
+        assert_eq!(decode(&read, &legacy).delivery(&read), Delivery::NotSent);
+        assert_eq!(decode(&action, &legacy).delivery(&action), Delivery::Unknown);
+        let mut bare = legacy.clone();
+        bare.as_object_mut().unwrap().remove("delivery");
+        assert_eq!(decode(&read, &bare).delivery(&read), Delivery::Unknown);
+        for (pointer, replacement) in [
+            ("/delivery", json!("unknown")),
+            ("/error/code", json!("DELIVERY_UNKNOWN")),
+            ("/error/stage", json!("send")),
+            ("/error/reason", json!("contact_release_unknown")),
+            ("/error/traceId", json!("01")),
+        ] {
+            let mut wire = legacy.clone();
+            *wire.pointer_mut(pointer).unwrap() = replacement;
+            assert_eq!(decode(&read, &wire).delivery(&read), Delivery::Unknown, "{wire}");
+        }
+        let mut native = legacy.clone();
+        native["failure"] = json!({"delivery":"unknown","stage":"reply"});
+        assert_eq!(decode(&read, &native).delivery(&read), Delivery::Unknown);
+        let mut side = legacy;
+        side["error"]["sideEffectDelivery"] = json!("unknown");
+        let response = decode(&read, &side);
+        assert_eq!(response.delivery(&read), Delivery::Unknown);
+        assert_eq!(DeliveryFacts::from_response(&response).side_effect, Some(Delivery::Unknown));
+        let explicit = decode(&read, &json!({"kind":"error","message":"timeout","delivery":"unknown"}));
+        assert!(matches!(explicit, Response::Error { .. }));
+        assert_eq!(explicit.delivery(&read), Delivery::Unknown);
+    }
+
+    #[test]
     fn unknown_delivery_never_grants_retry_and_envelope_has_no_sdk_content() {
         let error = ExecutionError::legacy_error_adapter(None, TraceContext::default());
         assert_eq!(error.delivery, Delivery::Unknown);
         assert!(!error.retryable);
         assert_eq!(error.recovery, RecoveryClass::Reconcile);
         assert_eq!(serde_json::to_value(error).unwrap()["code"], "OPERATION_NEEDS_RECONCILIATION");
+    }
+}
+
+/// Explicit delivery evidence from the wire, before any request-based fallback.
+/// A target tap and the scrolling used to find it may have different outcomes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeliveryFacts {
+    pub primary: Option<Delivery>,
+    pub side_effect: Option<Delivery>,
+}
+
+impl DeliveryFacts {
+    pub fn from_response(response: &crate::Response) -> Self {
+        match response {
+            crate::Response::Text { outcome, data, .. } => {
+                let o = outcome.unwrap_or_default();
+                let mut facts = Self { primary: o.delivery, side_effect: o.side_effect_delivery };
+                if let Some(crate::Data::ScrollCollection { scrolls, .. }) = data
+                    && !o.tapped_nothing
+                {
+                    facts.collect_scrolls(*scrolls);
+                }
+                facts
+            }
+            crate::Response::Error { failure, error, .. } => Self {
+                primary: Self::resolve(
+                    failure.map(|f| f.delivery).into_iter().chain(error.as_ref().map(|e| e.delivery)),
+                ),
+                side_effect: error.as_ref().and_then(|e| e.side_effect_delivery),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    // Harmony reports the unused target tap as NotSent and the actual swipes
+    // as side effects. Only a scroll collection makes those swipes the input.
+    // Resolve this before comparing with the envelope's whole-operation fact.
+    fn collect_scrolls(&mut self, scrolls: u32) {
+        let counted = if scrolls == 0 { Delivery::NotSent } else { Delivery::Sent };
+        if self.primary == Some(Delivery::NotSent) && self.side_effect == Some(Delivery::Sent) {
+            self.primary = Some(Delivery::Sent);
+        }
+        self.primary = Self::resolve([Some(counted), self.primary, self.side_effect].into_iter().flatten());
+    }
+
+    fn resolve(fields: impl Iterator<Item = Delivery>) -> Option<Delivery> {
+        fields.reduce(|a, b| if a == b { a } else { Delivery::Unknown })
+    }
+
+    pub fn uncertain(self) -> bool {
+        self.primary == Some(Delivery::Unknown) || self.side_effect == Some(Delivery::Unknown)
+    }
+
+    /// Old executors put evidence in `failure` / `outcome`, newer ones may
+    /// include the execution envelope. Contradictory facts are never success.
+    pub fn reported(value: &serde_json::Value) -> Self {
+        let read = |fields: &[&serde_json::Value]| {
+            Self::resolve(
+                fields.iter().filter(|v| !v.is_null()).map(|v| Delivery::deserialize(*v).unwrap_or(Delivery::Unknown)),
+            )
+        };
+        let mut facts = Self {
+            primary: read(&[&value["outcome"]["delivery"]]),
+            side_effect: read(&[&value["error"]["sideEffectDelivery"], &value["outcome"]["side_effect_delivery"]]),
+        };
+        if value["kind"] == "text"
+            && value["data"]["type"] == "scroll_collection"
+            && value["outcome"]["tapped_nothing"] != true
+            && let Ok(scrolls) = u32::deserialize(&value["data"]["scrolls"])
+        {
+            facts.collect_scrolls(scrolls);
+        }
+        let envelope = read(&[&value["delivery"], &value["failure"]["delivery"], &value["error"]["delivery"]]);
+        facts.primary = Self::resolve(facts.primary.into_iter().chain(envelope));
+        facts
+    }
+
+    /// Preserve envelope-only fields through conversion to a legacy `Response`.
+    /// Call on a validated response, before adapting legacy error messages.
+    pub fn normalize(value: &mut serde_json::Value) {
+        let facts = Self::reported(value);
+        let Some(primary) = facts.primary else { return };
+        let delivery = serde_json::json!(primary);
+        value["delivery"] = delivery.clone();
+        match value["kind"].as_str() {
+            Some("text") if value["outcome"].is_null() || value["outcome"].is_object() => {
+                value["outcome"]["delivery"] = delivery;
+            }
+            Some("error") => {
+                if value["failure"].is_null() {
+                    let stage = FailureStage::deserialize(&value["error"]["stage"]).unwrap_or(FailureStage::Reply);
+                    value["failure"] = serde_json::json!({"delivery": primary, "stage": stage});
+                } else if value["failure"].is_object() {
+                    value["failure"]["delivery"] = delivery.clone();
+                }
+                if value["error"].is_object() {
+                    value["error"]["delivery"] = delivery;
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -227,14 +397,40 @@ fn unknown_delivery() -> Delivery {
     Delivery::Unknown
 }
 impl ExecutionResponse {
+    /// The daemon can return either a bare response or a flattened execution envelope.
+    /// Reconcile the envelope before deserializing into a Response, which drops its fields.
+    pub fn decode_daemon(request: &crate::Request, line: &str) -> serde_json::Result<crate::Response> {
+        let mut wire: serde_json::Value = serde_json::from_str(line)?;
+        if wire.get("delivery").is_some() {
+            // Old daemons wrapped a plain read failure with legacy_error_adapter(None),
+            // independently of the request-aware NotSent on the envelope. Match the
+            // complete generated diagnostic, never the localized response message.
+            if !request.is_device_action()
+                && wire["kind"] == "error"
+                && wire["delivery"] == "not_sent"
+                && wire.get("failure").is_none()
+                && let Ok(trace) = TraceContext::deserialize(&wire["trace"])
+                && wire["operationId"] == trace.operation_id
+                && wire["error"] == serde_json::to_value(ExecutionError::legacy_error_adapter(None, trace))?
+            {
+                wire["error"]["delivery"] = wire["delivery"].clone();
+            }
+            DeliveryFacts::normalize(&mut wire);
+        }
+        serde_json::from_value(wire)
+    }
+
     pub fn new(mut response: crate::Response, request: &crate::Request, trace: TraceContext) -> Self {
         let delivery = response.delivery(request);
         let error = if let crate::Response::Error { failure, error, .. } = &mut response {
+            // Keep the generated diagnostic in sync with the envelope. In particular,
+            // a legacy read-only timeout must not acquire an invented Unknown input.
+            let fallback = failure.unwrap_or(crate::ActionFailure { delivery, stage: FailureStage::Reply });
             Some(
                 error
                     .take()
                     .map(|e| *e)
-                    .unwrap_or_else(|| ExecutionError::legacy_error_adapter(*failure, trace.clone())),
+                    .unwrap_or_else(|| ExecutionError::legacy_error_adapter(Some(fallback), trace.clone())),
             )
         } else {
             None

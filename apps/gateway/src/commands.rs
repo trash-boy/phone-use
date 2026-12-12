@@ -5,6 +5,11 @@ use serde_json::Value;
 /// 远端模型的工具调用 → 守护进程请求（JSON）。参数检查使用 M1 契约，
 /// 按严格口径：只收 JSON 原生类型、不认识的参数报错、网址只许 http/https/tel/sms/mailto
 pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
+    Ok(parse_command(tool, args)?.1)
+}
+
+/// Keep the typed operation for receipt classification alongside its wire representation.
+pub(crate) fn parse_command(tool: &str, args: &Value) -> Result<(phone_use_protocol::Request, Value)> {
     let values = args.as_object().ok_or_else(|| ApiError::new(400, "Invalid command args"))?;
     let request = phone_use_mcp::contract::convert_tool_call(
         tool,
@@ -13,7 +18,8 @@ pub fn command_request(tool: &str, args: &Value) -> Result<Value> {
     )
     .and_then(phone_use_mcp::contract::ParsedInvocation::into_plain_request)
     .map_err(|e| ApiError::contract(&e))?;
-    serde_json::to_value(request).map_err(|_| ApiError::new(400, "Invalid command args"))
+    let wire = serde_json::to_value(&request).map_err(|_| ApiError::new(400, "Invalid command args"))?;
+    Ok((request, wire))
 }
 
 #[cfg(test)]

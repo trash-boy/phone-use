@@ -35,6 +35,12 @@ cargo fmt $(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].nam
 cargo test --locked --manifest-path vendor/jktcp/Cargo.toml -- --skip tests::local_tcp --skip tests::handle_speed
 ```
 
+On macOS, if `rust-objcopy` reports `Library not loaded: @rpath/libLLVM.dylib` and the file exists under `$(rustc --print sysroot)/lib`, point that build at the active Rust toolchain's libraries. The setting applies only to this command.
+
+```bash
+DYLD_FALLBACK_LIBRARY_PATH="$(rustc --print sysroot)/lib${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}" cargo build --locked -p phone-use
+```
+
 The browser console (`console/`, Rust/WASM in `console/wasm`) has its own checks; see [console/README.md](console/README.md).
 
 Or, without Rust installed:

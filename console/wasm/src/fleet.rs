@@ -95,13 +95,39 @@ mod continuity_tests {
     }
 }
 
+pub(crate) fn available(device: &serde_json::Value) -> bool {
+    device["ready"] == true && device["stale"] != true && device["id"].as_str().is_some_and(|id| !id.is_empty())
+}
+
+pub(crate) fn task_running(task: &serde_json::Value) -> bool {
+    task.is_object() && !matches!(task["state"].as_str().unwrap_or(""), "completed" | "failed" | "stopped")
+}
+
+/// A busy phone can still accept approvals or a stop for its current task.
+/// Only submission and recipient selection require an unoccupied session.
+pub(crate) fn can_start_task(device: &serde_json::Value) -> bool {
+    available(device)
+        && device["busy"] != true
+        && device["mcpActivity"]["control"].get("phase").is_none_or(|phase| phase == "ActorOwned")
+        && device["taskRegistered"] != true
+        && !task_running(&device["task"])
+}
+
+pub(crate) fn stop_receipt(out: &serde_json::Value, previous: &str) -> Option<(String, u64)> {
+    let epoch = out["taskEpoch"].as_str()?;
+    if epoch.trim().is_empty() || epoch == previous {
+        return None;
+    }
+    Some((epoch.to_owned(), out["stopRequested"].as_u64()?))
+}
+
 pub(crate) fn selected_sessions(
     devices: &[serde_json::Value],
     selected: &std::collections::HashSet<String>,
 ) -> Vec<String> {
     devices
         .iter()
-        .filter(|d| d["ready"] == true && selected.contains(&device_key(d)))
+        .filter(|d| can_start_task(d) && selected.contains(&device_key(d)))
         .filter_map(|d| d["id"].as_str().map(str::to_owned))
         .collect()
 }
@@ -120,8 +146,49 @@ mod p2_tests {
         let new = json!({"id":"s2","deviceId":"d1","platform":"ios","ready":true});
         assert_eq!(selected_sessions(std::slice::from_ref(&new), &selected), vec!["s2"]);
         let mut unavailable = new;
+        unavailable["stale"] = json!(true);
+        assert!(selected_sessions(std::slice::from_ref(&unavailable), &selected).is_empty());
+        unavailable["stale"] = json!(false);
         unavailable["ready"] = json!(false);
         assert!(selected_sessions(&[unavailable], &selected).is_empty());
+    }
+    #[test]
+    fn stop_all_needs_a_new_epoch_and_explicit_count() {
+        for invalid in [
+            json!(null),
+            json!({}),
+            json!({"taskEpoch":"new"}),
+            json!({"stopRequested":1}),
+            json!({"taskEpoch":" ","stopRequested":1}),
+            json!({"taskEpoch":"old","stopRequested":1}),
+            json!({"taskEpoch":"new","stopRequested":-1}),
+            json!({"taskEpoch":"new","stopRequested":"0"}),
+        ] {
+            assert_eq!(stop_receipt(&invalid, "old"), None);
+        }
+        assert_eq!(stop_receipt(&json!({"taskEpoch":"new","stopRequested":0}), "old"), Some(("new".into(), 0)));
+    }
+    #[test]
+    fn a_reserved_or_running_phone_keeps_its_controls_but_is_excluded_from_new_batches() {
+        let mut device = json!({"id":"s1","deviceId":"d1","platform":"ios","ready":true,"taskRegistered":true});
+        let selected = std::collections::HashSet::from([device_key(&device)]);
+        assert!(available(&device));
+        assert!(selected_sessions(std::slice::from_ref(&device), &selected).is_empty());
+        device["taskRegistered"] = json!(false);
+        device["task"] = json!({"state":"awaiting_confirmation"});
+        assert!(available(&device));
+        assert!(selected_sessions(std::slice::from_ref(&device), &selected).is_empty());
+        device["task"]["state"] = json!("stopped");
+        assert!(can_start_task(&device));
+        device["busy"] = json!(true);
+        assert!(available(&device));
+        assert!(!can_start_task(&device));
+        device["busy"] = json!(false);
+        device["mcpActivity"] = json!({"control":{"phase":"HumanOwned"}});
+        assert!(available(&device));
+        assert!(!can_start_task(&device));
+        device["mcpActivity"]["control"]["phase"] = json!("ActorOwned");
+        assert_eq!(selected_sessions(&[device], &selected), vec!["s1"]);
     }
     #[test]
     fn p2_reconnected_device_keeps_old_frame_and_fetches_new_revision_epoch() {

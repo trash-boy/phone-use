@@ -769,7 +769,11 @@ contract('ask pauses without holding a model request, replies preserve the goal 
   assert.equal(state.conversation[0].kind, 'start');
   assert.equal(state.conversation[1].text, 'Which alarm should I inspect?');
   assert.equal(state.conversation[1].kind, 'ask');
-  const answer = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'The second alarm'});
+  const {messageContext} = state;
+  assert.equal(messageContext.taskId, fixture.task.id);
+  assert.equal(messageContext.intent, 'reply');
+  assert.equal(messageContext.revision, 0);
+  const answer = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'The second alarm',messageContext});
   assert.equal(answer.status, 200, await answer.clone().text());
   assert.equal((await answer.json()).instruction, 'Inspect the fixture safely');
   await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed'; });
@@ -782,6 +786,10 @@ contract('ask pauses without holding a model request, replies preserve the goal 
   for (const message of state.conversation) {
     assert.ok(message.id && message.at && message.taskId);
   }
+  const late = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'The second alarm',messageContext});
+  assert.equal(late.status, 409, 'a retry of an old reply must never start a new task');
+  assert.equal((await fixture.snapshot()).task.id, fixture.task.id);
+  assert.equal(fixture.requests.length, 2);
   const next = await fixture.app.api(fixture.route + '/messages', fixture.session.token, {instruction:'Inspect another alarm'});
   assert.equal(next.status, 201, await next.clone().text());
   await until(async () => { state = await fixture.snapshot(); return state.task?.state === 'completed' && state.task.id !== fixture.task.id; });

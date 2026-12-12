@@ -7,11 +7,13 @@ use routes::handle;
 #[cfg(test)]
 pub(crate) mod boundary_tests;
 mod fleet;
+mod task_runs;
+pub(crate) use task_runs::TaskTicket;
 mod ledger;
 mod limits;
 use crate::{
     browser::BrowserController,
-    commands::command_request,
+    commands::parse_command,
     error::{ApiError, Result},
     identity::{Device, Platform, device_uid, validate_device},
     model::Model,
@@ -83,6 +85,7 @@ pub struct Gateway {
     auth: Arc<Auth>,
     base_path: String,
     registry: Mutex<Registry>,
+    task_runs: task_runs::TaskRuns,
     task_store: crate::tasks::TaskStore,
     limits: limits::Limits,
     services: Services,
@@ -126,6 +129,7 @@ struct CachedCommand {
 }
 struct SharedRead {
     result: JobResult,
+    receipt: crate::tasks::ReadReply,
     links: Arc<std::sync::Mutex<Vec<phone_use_protocol::TraceContext>>>,
 }
 #[derive(Default)]
@@ -158,8 +162,15 @@ fn mcp_changes_device(req: &phone_use_protocol::Request) -> bool {
         )
 }
 
+enum CommandSource {
+    Manual,
+    Mcp,
+    Task(crate::tasks::StepDispatch),
+    Shared(crate::tasks::ReadReply),
+}
+
 enum JobRequest {
-    Command(Value, bool),
+    Command(Value, CommandSource),
     Observe { include_elements: bool },
     Preview,
 }
@@ -169,17 +180,15 @@ impl JobRequest {
     /// action budget in the queue.
     fn shared_key(&self) -> Option<String> {
         match self {
-            Self::Command(_, true) => None,
-            Self::Command(request, false) => {
-                match serde_json::from_value::<phone_use_protocol::Request>(request.clone()) {
-                    Ok(
-                        phone_use_protocol::Request::Screenshot { .. }
-                        | phone_use_protocol::Request::Observe { .. }
-                        | phone_use_protocol::Request::ListElements { .. },
-                    ) => Some(format!("command:{request}")),
-                    _ => None,
-                }
-            }
+            Self::Command(_, CommandSource::Mcp) => None,
+            Self::Command(request, _) => match serde_json::from_value::<phone_use_protocol::Request>(request.clone()) {
+                Ok(
+                    phone_use_protocol::Request::Screenshot { .. }
+                    | phone_use_protocol::Request::Observe { .. }
+                    | phone_use_protocol::Request::ListElements { .. },
+                ) => Some(format!("command:{request}")),
+                _ => None,
+            },
             Self::Observe { include_elements } => Some(format!("observe:{include_elements}")),
             Self::Preview => Some("preview".into()),
         }
@@ -191,6 +200,22 @@ struct CapturedScreen {
     fresh: bool,
     image: Value,
     jpeg: Option<Arc<[u8]>>,
+}
+impl CapturedScreen {
+    fn etag(revision: u64, fresh: bool) -> String {
+        // An input can invalidate a capture before another frame is available.
+        // Include that change so previously fresh metadata can no longer authorize it.
+        let state = if fresh { "fresh" } else { "stale" };
+        format!("\"frame-{revision}-{state}\"")
+    }
+    fn preview(&self) -> Value {
+        let mut image = self.image.clone();
+        image["frameAgeMs"] = json!(self.at.elapsed().as_millis() as u64);
+        image["frameRevision"] = json!(self.revision);
+        image["frameFresh"] = json!(self.fresh);
+        image["frameETag"] = json!(Self::etag(self.revision, self.fresh));
+        image
+    }
 }
 pub struct Session {
     pub id: String,
@@ -217,12 +242,15 @@ pub struct Session {
     /// `wdaSign` runs for up to minutes: one per session, beside the other service calls.
     sign_calls: Arc<Semaphore>,
     latest_screen: Mutex<Option<CapturedScreen>>,
+    last_card: std::sync::Mutex<Option<Value>>,
     preview_lock: Mutex<()>,
     attachments: crate::attachments::Attachments,
     close_lock: Mutex<bool>,
     close_reason: crate::heartbeat::CloseReason,
     mcp: Arc<crate::mcp::HttpMcpService>,
     pub(crate) mcp_activity: crate::mcp_activity::McpActivity,
+    #[cfg(test)]
+    test_observer: crate::mcp_activity::McpObserver,
     pub tasks: TaskManager,
     /// MCP tool calls on this session, for their log lines
     pub(crate) tool_calls: std::sync::Mutex<crate::mcp::ToolCalls>,
@@ -293,19 +321,42 @@ impl Gateway {
             )?)
         };
         let cancel = CancellationToken::new();
-        Ok(Arc::new_cyclic(|weak| Self {
+        let gateway = Arc::new_cyclic(|weak| Self {
             config,
             auth,
             base_path,
             model,
             registry: Mutex::new(Registry::default()),
+            task_runs: Default::default(),
             task_store,
             limits,
             services,
             apple,
             mcp: crate::mcp::pool_service(weak.clone(), cancel.clone()),
             cancel,
-        }))
+        });
+        // A single sweeper for idle sessions; never hold the registry or a
+        // gateway reference while waiting for filesystem I/O.
+        let weak = Arc::downgrade(&gateway);
+        let shutdown = gateway.cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+                }
+                let Some(g) = weak.upgrade() else { break };
+                let sessions = g.active_sessions().await;
+                drop(g);
+                for session in sessions {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    session.attachments.expire_idle().await;
+                }
+            }
+        });
+        Ok(gateway)
     }
     pub(crate) async fn get_session(&self, id: &str) -> Option<Arc<Session>> {
         self.registry.lock().await.sessions.get(id).cloned()
@@ -318,11 +369,16 @@ impl Gateway {
     }
     /// Every connected device for the fleet console (`GET /api/fleet`).
     pub(crate) async fn fleet(&self) -> Value {
-        let mut devices = Vec::new();
-        for s in self.active_sessions().await {
-            devices.push(s.fleet_card().await);
+        let sessions = self.active_sessions().await;
+        // Each future has its own deadline. join_all retains stable display order
+        // without making the wait proportional to the number of busy sessions.
+        let mut devices = futures_util::future::join_all(sessions.iter().map(|s| s.fleet_card())).await;
+        // Include queued starts even if the card still has no running task.
+        let (epoch, registered) = self.task_runs.fleet_snapshot();
+        for (session, card) in sessions.iter().zip(&mut devices) {
+            card["taskRegistered"] = json!(registered.contains(&session.id));
         }
-        json!({ "devices": devices })
+        json!({ "devices": devices, "taskEpoch": epoch.to_string(), "registeredTasks": registered.len() })
     }
     pub(crate) async fn list_sessions(&self) -> Vec<SessionSummary> {
         let sessions = self.active_sessions().await;
@@ -429,11 +485,14 @@ impl Gateway {
             service_calls: Services::limiter(),
             sign_calls: Arc::new(Semaphore::new(1)),
             latest_screen: Mutex::new(None),
+            last_card: Default::default(),
             preview_lock: Mutex::new(()),
             close_lock: Mutex::new(false),
             close_reason: crate::heartbeat::CloseReason::default(),
             mcp: crate::mcp::session_service(weak.clone(), session_cancel),
             mcp_activity: crate::mcp_activity::McpActivity::new(control.clone()),
+            #[cfg(test)]
+            test_observer: Default::default(),
             tasks: TaskManager::with_store(self.task_store.clone(), namespace.clone()),
             tool_calls: Default::default(),
             hello_name: Default::default(),
@@ -586,12 +645,60 @@ impl Session {
             local_attached: self.local_attached,
         }
     }
+    /// Validate actual evidence only when a read can restore control. Normal
+    /// streaming and status polls should not incur an extra image decode.
+    async fn valid_observation(&self, request: Option<&phone_use_protocol::Request>, value: &Value) -> bool {
+        use base64::Engine;
+        use phone_use_protocol::Request;
+        let observation;
+        let encoded = match request {
+            Some(Request::Screenshot { .. }) if value["kind"] == "image" => value["jpeg_base64"].as_str(),
+            Some(Request::ListElements { max_age_ms: 0, .. }) => {
+                return value["kind"] == "text"
+                    && (value["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        || (value["data"]["type"] == "elements"
+                            && value["data"]["elements"].as_array().is_some_and(|items| !items.is_empty())));
+            }
+            Some(Request::Observe { .. }) | None => {
+                let screen = if request.is_some() {
+                    let Some(v) = value["text"].as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+                        return false;
+                    };
+                    observation = v;
+                    &observation
+                } else {
+                    value
+                };
+                if screen["deviceId"] != self.device.serial_number {
+                    return false;
+                }
+                screen["imageBase64"].as_str()
+            }
+            _ => return false,
+        };
+        let Some(encoded) = encoded.filter(|s| !s.is_empty()).map(str::to_owned) else { return false };
+        tokio::task::spawn_blocking(move || {
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded) else { return false };
+            image::guess_format(&bytes).is_ok_and(|format| crate::attachments::valid_image(&bytes, format))
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(test)]
     /// Execute a validated MCP request through the same admission, job queue, MJPEG pause,
     /// and preview cache lifecycle as manual/browser control.
     pub(crate) async fn execute_mcp_request(
         &self,
         req: &phone_use_protocol::Request,
         cancel: CancellationToken,
+    ) -> Result<phone_use_protocol::Response> {
+        self.execute_mcp_for(req, cancel, &self.test_observer).await
+    }
+    pub(crate) async fn execute_mcp_for(
+        &self,
+        req: &phone_use_protocol::Request,
+        cancel: CancellationToken,
+        observer: &crate::mcp_activity::McpObserver,
     ) -> Result<phone_use_protocol::Response> {
         if mcp_changes_device(req)
             && let Some(message) = self.mcp_activity.action_blocked().await
@@ -608,16 +715,25 @@ impl Session {
         let admission = if req.requires_control() { Some(self.control.manual_for(true)?) } else { None };
         if mcp_changes_device(req)
             && crate::mcp::CALL_CONTROL
-                .try_with(|lease| lease.as_ref().is_none_or(|lease| lease.check().is_err()))
+                .try_with(|intent| {
+                    !intent.as_ref().zip(admission.as_ref()).is_some_and(|(grant, permit)| grant.valid_for(permit))
+                })
                 .unwrap_or(false)
         {
             return Ok(phone_use_protocol::Response::error("MCP call control generation revoked; input not sent")
                 .with_failure(phone_use_protocol::Delivery::NotSent, phone_use_protocol::FailureStage::Preflight));
         }
+        let (handback, needs_evidence) = self.mcp_activity.handback(observer).await;
+        if needs_evidence && mcp_changes_device(req) {
+            return Ok(phone_use_protocol::Response::error(
+                "Observe the device in this MCP conversation after handback; input not sent",
+            )
+            .with_failure(phone_use_protocol::Delivery::NotSent, phone_use_protocol::FailureStage::Preflight));
+        }
+        let stamp = self.control.fence().observation();
         let mut fresh_request = req.clone();
-        if self.mcp_activity.needs_reobserve().await
-            && let phone_use_protocol::Request::ListElements { max_age_ms, .. } = &mut fresh_request
-        {
+        let needs_observation = needs_evidence || self.mcp_activity.needs_reobserve().await;
+        if needs_observation && let phone_use_protocol::Request::ListElements { max_age_ms, .. } = &mut fresh_request {
             *max_age_ms = 0;
         }
         let request_value =
@@ -626,7 +742,7 @@ impl Session {
             .enqueue(Job {
                 links: Default::default(),
                 trace: crate::mcp::CallTrace::capture(),
-                request: JobRequest::Command(request_value, true),
+                request: JobRequest::Command(request_value, CommandSource::Mcp),
                 result: watch::channel(None).0,
                 cancel: cancel.clone(),
                 queued_at: entered,
@@ -635,25 +751,14 @@ impl Session {
             })
             .await?;
         let receiver = sender.subscribe();
-        let output = self.wait_result(receiver, cancel).await?;
-        let resp: phone_use_protocol::Response = serde_json::from_value(output.value.clone())
-            .map_err(|_| ApiError::unavailable("Invalid device response"))?;
-        if matches!(req, phone_use_protocol::Request::Screenshot { region: None })
-            && let phone_use_protocol::Response::Image { jpeg_base64, caption, .. } = &resp
-        {
-            let mut preview = json!({
-                "imageBase64": jpeg_base64,
-                "caption": caption,
-                "coordinateMapping": coordinate_mapping(&output.value),
-                "elementsText": "",
-                "deviceId": self.device.serial_number,
-                "capturedAt": chrono::Utc::now().to_rfc3339(),
-            });
-            let jpeg = crate::model::decode_image(&preview);
-            preview.as_object_mut().unwrap().remove("elementsError");
-            self.cache_screen(preview, jpeg).await;
+        let output = self.wait_result(receiver, cancel.clone()).await?;
+        let fresh = needs_observation && self.valid_observation(Some(&fresh_request), &output.value).await;
+        let response =
+            serde_json::from_value(output.value).map_err(|_| ApiError::unavailable("Invalid device response"))?;
+        if fresh {
+            self.mcp_activity.observed_by_mcp(stamp, handback, observer, &cancel).await;
         }
-        Ok(resp)
+        Ok(response)
     }
     pub async fn screen(&self, cancel: CancellationToken) -> Result<Value> {
         let entered = Instant::now();
@@ -719,7 +824,7 @@ impl Session {
             && frame.fresh
             && frame.at.elapsed() < Duration::from_millis(250)
         {
-            return Ok(frame.image.clone());
+            return Ok(frame.preview());
         }
         let admission = match self.manual_admission() {
             Ok(admission) => Some(admission),
@@ -741,44 +846,69 @@ impl Session {
         let receiver = sender.subscribe();
         self.wait_result(receiver, self.cancel.clone()).await.map(|output| output.value)
     }
-    /// The latest captured frame's image bytes, capturing first under the same
-    /// rules as the JSON preview (never during a task, which reuses its frames).
+    /// A conditional read only serves the exact preview and never recaptures.
+    /// Bare requests retain the original capture-on-demand behavior for older clients.
     async fn screen_bytes(
         &self,
         queued_at: Instant,
         deadline: phone_use_protocol::ActionDeadline,
-    ) -> Result<Arc<[u8]>> {
-        self.preview_at(queued_at, deadline).await?;
-        self.latest_screen
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|frame| frame.jpeg.clone())
-            .ok_or_else(|| ApiError::new(404, "No captured screen"))
+        expected: Option<&str>,
+    ) -> Result<(Arc<[u8]>, String)> {
+        if expected.is_none() {
+            self.preview_at(queued_at, deadline).await?;
+        }
+        let cached = self.latest_screen.lock().await;
+        let Some(frame) = cached.as_ref() else {
+            return Err(ApiError::new(if expected.is_some() { 412 } else { 404 }, "No captured screen"));
+        };
+        let etag = CapturedScreen::etag(frame.revision, frame.fresh);
+        if expected.is_some_and(|tag| tag != etag) {
+            return Err(ApiError::new(412, "Preview changed; fetch a new preview"));
+        }
+        let bytes = frame.jpeg.clone().ok_or_else(|| ApiError::new(404, "No captured screen"))?;
+        Ok((bytes, etag))
     }
     async fn cached_preview(&self) -> Value {
-        self.latest_screen
-            .lock()
-            .await
-            .as_ref()
-            .map(|s| {
-                let mut image = s.image.clone();
-                image["frameAgeMs"] = json!(s.at.elapsed().as_millis() as u64);
-                image["frameRevision"] = json!(s.revision);
-                image["frameFresh"] = json!(s.fresh);
-                image
-            })
-            .unwrap_or(Value::Null)
+        self.latest_screen.lock().await.as_ref().map(CapturedScreen::preview).unwrap_or(Value::Null)
     }
-    async fn cache_screen(&self, image: Value, jpeg: Option<Arc<[u8]>>) {
+    async fn cache_screen(&self, image: Value, jpeg: Option<Arc<[u8]>>) -> u64 {
         let mut cached = self.latest_screen.lock().await;
         let revision = cached.as_ref().map_or(1, |f| f.revision + 1);
         *cached = Some(CapturedScreen { revision, at: Instant::now(), fresh: true, image, jpeg });
+        revision
     }
 
     /// One device for the fleet console: identity, state, the task with only its latest steps, pending MCP takeover
     /// and recent MCP calls, and whether a captured frame exists (read with `frame.jpg`, never captured for it).
     async fn fleet_card(&self) -> Value {
+        // A checkpoint can hold the task lock across fsync. Never wait on it (or
+        // another session lock) for a full UI polling interval. The cache is
+        // scoped to this session, not the device, and contains no image bytes.
+        if let Ok(card) = tokio::time::timeout(Duration::from_millis(40), self.live_fleet_card()).await {
+            *self.last_card.lock().unwrap() = Some(card.clone());
+            return card;
+        }
+        let mut card = self.last_card.lock().unwrap().clone().unwrap_or_else(|| {
+            json!({
+                "id":self.id, "deviceId":self.device.serial_number, "platform":self.device.platform,
+                "productName":self.product_name(), "localAttached":self.local_attached,
+                "task":null, "frameRevision":null, "mcpActivity":{"events":[]}
+            })
+        });
+        card["state"] = json!("stale");
+        card["stale"] = json!(true);
+        card["ready"] = json!(false);
+        card["busy"] = json!(true);
+        card["frameAgeMs"] = Value::Null;
+        card["frameFresh"] = json!(false);
+        // Do not offer stale confirmations or takeover requests as live controls.
+        if let Some(task) = card["task"].as_object_mut() {
+            task.remove("confirmation");
+        }
+        card["mcpActivity"]["takeover"] = Value::Null;
+        card
+    }
+    async fn live_fleet_card(&self) -> Value {
         let summary = self.summary().await;
         let mut task = self.tasks.snapshot().await;
         if let Some(steps) = task.get_mut("steps").and_then(Value::as_array_mut) {
@@ -797,7 +927,8 @@ impl Session {
             let keep = events.len().saturating_sub(FLEET_MCP_EVENTS);
             events.drain(..keep);
         }
-        let frame = self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.as_ref().map(|_| (f.at, f.revision)));
+        let frame =
+            self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.as_ref().map(|_| (f.at, f.revision, f.fresh)));
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
@@ -806,11 +937,13 @@ impl Session {
             "productName": self.product_name(),
             "state": summary.state,
             "ready": summary.ready,
+            "stale": false,
             "busy": summary.busy,
             "task": task,
             "mcpActivity": mcp,
-            "frameAgeMs": frame.map(|(at, _)| at.elapsed().as_millis() as u64),
-            "frameRevision": frame.map(|(_, revision)| revision),
+            "frameAgeMs": frame.map(|(at, _, _)| at.elapsed().as_millis() as u64),
+            "frameRevision": frame.map(|(_, revision, _)| revision),
+            "frameFresh": frame.is_some_and(|(_, _, fresh)| fresh),
         })
     }
     /// The device's name: from its hello when that named it, else from its USB descriptor.
@@ -828,6 +961,8 @@ impl Session {
                 json!({"ready":false,"daemon":null,"setup":{"state":"idle","transcript":"","exitCode":null},"device":null})
             }
         };
+        let epoch = self.gateway.upgrade().map(|g| g.task_runs.snapshot().0);
+        let (task, target) = self.tasks.snapshot_with_target().await;
         json!({
             "id": self.id,
             "deviceId": self.device.serial_number,
@@ -840,7 +975,8 @@ impl Session {
             "health": device["health"],
             "setup": device["setup"],
             "device": device["device"],
-            "task": self.tasks.snapshot().await,
+            "task": task,
+            "messageContext": epoch.map(|epoch| target.wire(&self.id, epoch)),
             "conversation": self.tasks.conversation().await,
             "mcpActivity": self.mcp_activity.snapshot().await
         })

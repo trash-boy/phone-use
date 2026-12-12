@@ -226,9 +226,10 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def wait_file(self, name):
         path = self.work / name
         async with asyncio.timeout(3):
-            while not path.exists():
+            # Opening the file makes it visible before the fixture flushes the PID.
+            while not path.exists() or not (pid := path.read_text().strip()):
                 await asyncio.sleep(0.01)
-        return int(path.read_text())
+        return int(pid)
 
     async def wait_idle(self):
         async with asyncio.timeout(3):

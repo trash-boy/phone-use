@@ -260,7 +260,8 @@ async fn gateway_leases_are_local_device_bound_and_released_on_end_or_drop() {
     assert_eq!(finish["op"], "task_finish");
     assert_eq!(finish[protocol::TASK], "daemon-only");
     next(&mut f.closed).await;
-    assert!(node.prepare(json!({"op":"status","task":"untrusted"})).unwrap().get(protocol::TASK).is_none());
+    let (_, forwarded) = node.prepare(json!({"op":"status","task":"untrusted"})).unwrap();
+    assert!(forwarded.get(protocol::TASK).is_none());
     assert!(matches!(node.task_lease(true).await, Response::Text { .. }));
     drop(node);
     next(&mut f.closed).await;
@@ -270,7 +271,7 @@ async fn gateway_leases_are_local_device_bound_and_released_on_end_or_drop() {
 fn gateway_deadlines_use_remaining_time_and_preserve_input_restrictions() {
     let node = backend(false);
     let before = protocol::monotonic_ns().unwrap();
-    let req = node
+    let (_, req) = node
         .prepare(json!({"op":"screenshot", "relay_remaining_ms": 43,
         "relay_input_blocked":true,"action_deadline_monotonic_ns":u64::MAX}))
         .unwrap();
@@ -394,6 +395,46 @@ async fn daemon_node_memory_transport_preserves_refusals_and_fences_and_closes_o
     }
     let mut rest = String::new();
     assert_eq!(tokio::time::timeout(Duration::from_secs(1), daemon.read_line(&mut rest)).await.unwrap().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn daemon_node_preserves_the_legacy_read_receipt_before_relay() {
+    let backend = backend(false);
+    let trace = protocol::TraceContext {
+        trace_id: "abcd".into(),
+        span_id: "1234".into(),
+        operation_id: "5678".into(),
+        ..Default::default()
+    };
+    let request = json!({"op":"wait_for","text":"item","timeout_ms":1000,"trace":trace});
+    // Reproduce the old daemon's actual encoder, not today's ExecutionResponse::new.
+    let envelope = protocol::ExecutionResponse {
+        response: Response::error("Timed out"),
+        operation_id: trace.operation_id.clone(),
+        trace: trace.clone(),
+        delivery: protocol::Delivery::NotSent,
+        error: Some(protocol::ExecutionError::legacy_error_adapter(None, trace)),
+    };
+    let mut wire = serde_json::to_value(envelope).unwrap();
+    assert_eq!(wire["error"]["delivery"], "unknown");
+    assert!(wire.get("failure").is_none());
+    for delivery in ["not_sent", "unknown"] {
+        wire["delivery"] = json!(delivery);
+        let (client, server) = tokio::io::duplex(4096);
+        let daemon = async {
+            let mut server = BufReader::new(server);
+            let mut line = String::new();
+            server.read_line(&mut line).await.unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["op"], "wait_for");
+            server.get_mut().write_all(format!("{wire}\n").as_bytes()).await.unwrap();
+        };
+        let (response, ()) = tokio::join!(backend.handle_with(request.clone(), async { Ok(client) }), daemon);
+        let relay = serde_json::to_value(response).unwrap();
+        assert_eq!(relay["message"], "Timed out");
+        assert_eq!(relay["error"]["delivery"], delivery);
+        assert_eq!(relay["failure"]["delivery"], delivery);
+        assert_eq!(relay["error"]["operationId"], "5678");
+    }
 }
 
 #[test]
@@ -590,4 +631,46 @@ fn daemon_node_dev_tools_cli_defaults_off_and_can_be_enabled() {
             _ => panic!("expected the node subcommand"),
         }
     }
+}
+
+#[tokio::test]
+async fn metadata_changes_keep_the_relay_and_refresh_the_next_hello() {
+    let mut f = Fixture::new().await;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (socket, node) = (f.socket.clone(), f.node.clone());
+    let running = tokio::spawn(async move {
+        follow(
+            &socket,
+            &node,
+            false,
+            Selection::Empty,
+            async {
+                let _ = stopped.await;
+            },
+            Duration::from_millis(10),
+        )
+        .await
+    });
+    f.device.send_replace(Some(phone("android:PIXEL", "Desk phone", "Pixel 9")));
+    assert_eq!(next(&mut f.events).await.0, "POST /api/sessions");
+    let mut ws = next(&mut f.relays).await;
+    assert_eq!(receive(&mut ws).await.kind, HELLO);
+    f.device.send_replace(Some(phone("android:PIXEL", "Desk phone renamed", "Pixel 9")));
+    let action = tokio::time::timeout(Duration::from_millis(400), f.events.recv()).await;
+    assert!(action.is_err(), "same physical device and only the display name changed: {action:?}");
+    f.device.send_replace(Some(phone("android:PIXEL", "Desk phone renamed", "Pixel 9 Pro")));
+    assert!(tokio::time::timeout(Duration::from_millis(100), f.events.recv()).await.is_err());
+    send(&mut ws, PING, 1, Value::Null).await;
+    assert_eq!(receive(&mut ws).await.kind, PONG);
+    ws.close(None).await.unwrap();
+    assert_eq!(next(&mut f.events).await.0, "DELETE /api/sessions/s1");
+    let (event, body) = next(&mut f.events).await;
+    assert_eq!(event, "POST /api/sessions");
+    assert_eq!(body["device"]["productName"], "Desk phone renamed (Pixel 9 Pro)");
+    let mut reconnected = next(&mut f.relays).await;
+    let hello = receive(&mut reconnected).await.value().unwrap();
+    assert_eq!(hello["deviceName"], "Desk phone renamed");
+    assert_eq!(hello["model"], "Pixel 9 Pro");
+    stop.send(()).unwrap();
+    running.await.unwrap();
 }

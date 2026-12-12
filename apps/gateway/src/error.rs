@@ -24,6 +24,16 @@ impl ApiError {
             execution: Some(Box::new(error.envelope(crate::mcp::CallTrace::capture().context.clone()))),
         }
     }
+    /// Only for refusals known to precede submission. A missing or evicted
+    /// receipt cannot tell us whether an earlier request reached the device.
+    pub(crate) fn preflight(self, code: phone_use_protocol::ErrorCode) -> Self {
+        self.with_execution(phone_use_protocol::ExecutionError::new(
+            code,
+            phone_use_protocol::Delivery::NotSent,
+            phone_use_protocol::FailureStage::Preflight,
+            crate::mcp::CallTrace::capture().context.clone(),
+        ))
+    }
     pub fn with_execution(mut self, error: phone_use_protocol::ExecutionError) -> Self {
         self.contract_code = Some(error.code);
         self.execution = Some(Box::new(error));

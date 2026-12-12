@@ -22,6 +22,7 @@ fn DeviceView(c: Console) -> impl IntoView {
     let d = c.device;
     let position = RwSignal::new(String::new());
     let text = RwSignal::new(String::new());
+    let edits = StoredValue::new(0u64);
     let live_pending = RwSignal::new(false);
     let disabled = Signal::derive(move || {
         !d.can_control() || d.busy.get() || d.input.with(|s| s.blocked) || (d.live() && !d.live_fresh())
@@ -61,13 +62,18 @@ fn DeviceView(c: Console) -> impl IntoView {
         if !enter_only {
             text.set(String::new());
         }
+        let current = d.input_guard();
+        let revision = edits.get_value();
         spawn_local(async move {
-            let result = if d.viewer_attached() {
-                d.type_text_submit(value.clone(), submit).await
-            } else {
-                d.type_text(value.clone()).await
-            };
-            if result.is_err() && !enter_only && text.get_untracked().is_empty() {
+            if !current() {
+                return;
+            }
+            let delivery = d.type_text(value.clone(), submit).await;
+            if delivery != phone_use_protocol::Delivery::Sent
+                && !enter_only
+                && current()
+                && edits.try_get_value() == Some(revision)
+            {
                 text.set(value);
             }
         });
@@ -206,7 +212,10 @@ fn DeviceView(c: Console) -> impl IntoView {
                 maxlength="10000"
                 disabled=disabled
                 prop:value=move || text.get()
-                on:input=move |e| text.set(event_target_value(&e))
+                on:input=move |e| {
+                    edits.update_value(|revision| *revision += 1);
+                    text.set(event_target_value(&e));
+                }
                 on:keydown=move |e| {
                     if d.viewer_attached() && e.key() == "Enter" && !e.is_composing() && e.key_code() != 229 {
                         e.prevent_default();

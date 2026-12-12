@@ -31,12 +31,14 @@ impl TaskImages {
         });
         images
     }
-    pub fn clear(self) {
-        self.entries.set(vec![]);
+    pub fn ids(self) -> Vec<String> {
+        self.entries.with_untracked(|entries| entries.iter().map(|image| image.id.clone()).collect())
     }
-    pub fn ids(self) -> JsValue {
-        let ids: Vec<_> = self.entries.get_untracked().into_iter().map(|i| i.id).collect();
-        if ids.is_empty() { JsValue::UNDEFINED } else { json(value!(ids)) }
+    /// Acknowledgements belong to one submission, not to the current composer.
+    pub fn acknowledge(self, submitted: &[String]) {
+        if !submitted.is_empty() {
+            self.entries.update(|entries| entries.retain(|image| !submitted.contains(&image.id)));
+        }
     }
     pub fn add(self, c: Console, files: FileList) {
         if self.uploading.get_untracked() {
@@ -120,9 +122,10 @@ impl TaskImages {
             if !c.device.is_current(&session) {
                 return;
             }
+            // The server may already have expired the file while this draft was open.
             match result {
-                Ok(_) => self.entries.update(|entries| entries.retain(|image| image.id != id)),
-                Err(e) => self.error.set(e.into()),
+                Err(e) if !matches!(number(&e, "status") as u16, 404 | 410) => self.error.set(e.into()),
+                _ => self.entries.update(|entries| entries.retain(|image| image.id != id)),
             }
             self.uploading.set(false);
         });

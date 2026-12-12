@@ -60,17 +60,25 @@ pub(crate) struct Dispatch {
     pub lease: Option<phone_use_execution::control::ControlLease>,
     pub input_blocked: bool,
     pub sent: bool,
+    pub step: Option<crate::tasks::StepDispatch>,
+    pub read: Option<crate::tasks::ReadReply>,
     pub(super) task_lease: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct BrowserController(Arc<Inner>);
+struct PendingCall {
+    sender: oneshot::Sender<Value>,
+    request: Option<phone_use_protocol::Request>,
+    step: Option<crate::tasks::StepDispatch>,
+    read: Option<crate::tasks::ReadReply>,
+}
 struct Inner {
     platform: Platform,
     device_id: String,
     outbound: mpsc::Sender<Frame>,
     next: AtomicU32,
-    pending: Mutex<HashMap<u32, oneshot::Sender<Value>>>,
+    pending: Mutex<HashMap<u32, PendingCall>>,
     state: watch::Sender<DeviceState>,
     health: std::sync::Mutex<Option<(phone_use_protocol::HealthSnapshot, std::time::Instant)>>,
     cancel: CancellationToken,
@@ -257,8 +265,8 @@ impl BrowserController {
         let platform = label(self.0.platform);
         // A status/daemon read does not borrow input authority, even when its caller
         // carries a task's pre-recovery grant. The remote scope still forbids implicit input.
-        let read_only =
-            serde_json::from_value::<phone_use_protocol::Request>(request.clone()).is_ok_and(|r| !r.requires_control());
+        let typed = serde_json::from_value::<phone_use_protocol::Request>(request.clone()).ok();
+        let read_only = typed.as_ref().is_some_and(|r| !r.requires_control());
         let lease = lease.filter(|_| !read_only);
         let input_blocked = input_blocked || read_only;
         if self.0.cancel.is_cancelled() || cancel.is_cancelled() {
@@ -292,27 +300,24 @@ impl BrowserController {
             .next
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
             .map_err(|_| anyhow!("{platform} request ID limit reached"))?;
-        let (sender, receiver) = oneshot::channel();
-        {
-            let mut pending = self.0.pending.lock().await;
-            if pending.len() >= MAX_PENDING {
-                bail!("{platform} command queue full");
-            }
-            pending.insert(id, sender);
-        }
+        let (sender, mut receiver) = oneshot::channel();
         // `timeoutMs` is the gateway's wait (the browser may abandon the call after it);
         // `lang` asks for English reply text, which the task loop and agents expect.
         let mut payload = json!({"deviceId":self.0.device_id,"request":request,"cancelReceipt":true,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context,"control":{"generation":lease.as_ref().map(|l|l.generation()),"owner":lease.as_ref().map(|l|format!("{:?}",l.owner())),"inputBlocked":input_blocked}});
         let started = std::time::Instant::now();
         // Count dispatch attempts before waiting: a cancelled caller may finish while its queued worker unwinds.
         let _ = crate::mcp::CALL_TRACE.try_with(|trace| trace.requests.fetch_add(1, Ordering::Relaxed));
-        let op = serde_json::from_value::<phone_use_protocol::Request>(request.clone())
-            .ok()
+        let op = typed
+            .as_ref()
             .and_then(|r| serde_json::to_value(r).ok())
             .and_then(|v| v["op"].as_str().map(str::to_owned))
             .unwrap_or_else(|| "unknown".into());
         let operation = async {
             let slot = self.0.outbound.reserve().await.map_err(|_| anyhow!("{platform} relay closed"))?;
+            let mut pending = self.0.pending.lock().await;
+            if pending.len() >= MAX_PENDING {
+                bail!("{platform} command queue full");
+            }
             if let Some(lease) = &lease {
                 lease.check().map_err(|_| anyhow!("Control revoked before relay send"))?;
             }
@@ -334,9 +339,22 @@ impl BrowserController {
             if deadline.is_some_and(|d| d.expired().unwrap_or(true)) {
                 bail!("Action expired before dispatch; request was not sent");
             }
-            slot.send(frame);
+            // Register the waiter at the actual send, never while queued for a slot.
+            let entry =
+                PendingCall { sender, request: typed, step: dispatch.step.clone(), read: dispatch.read.clone() };
+            let send = || {
+                pending.insert(id, entry);
+                slot.send(frame);
+            };
+            if let Some(step) = &dispatch.step {
+                if !step.submit(send) {
+                    bail!("Task goal changed before relay send");
+                }
+            } else {
+                send();
+            }
+            drop(pending);
             dispatch.sent = true;
-            let mut receiver = receiver;
             if let Some(lease) = &lease {
                 let revoked = lease.cancellation();
                 tokio::select! {
@@ -346,16 +364,23 @@ impl BrowserController {
                     }
                 }
             }
-            receiver.await.map_err(|_| anyhow!("Device response interrupted; sent action is not retried"))
+            (&mut receiver).await.map_err(|_| anyhow!("Device response interrupted; sent action is not retried"))
         };
-        let result = tokio::select! {biased;
+        let mut result = tokio::select! {biased;
             _=self.0.cancel.cancelled()=>Err(anyhow!("{platform} session closed")),
             _=cancel.cancelled()=>Err(anyhow!("{platform} command cancelled; sent actions are not retried")),
             result=tokio::time::timeout(timeout,operation)=>result.unwrap_or_else(|_|Err(anyhow!("Device request timeout; sent action is not retried"))),
         };
+        // Receipt acceptance and cancellation retire the same pending entry.
+        // If the receiver was ready when cancellation won select, the receipt
+        // still settles the control fence and must not generate a second CANCEL.
         self.0.pending.lock().await.remove(&id);
         if result.is_err() && dispatch.sent {
-            let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+            if let Ok(received) = receiver.try_recv() {
+                result = Ok(received);
+            } else {
+                let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+            }
         }
         // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the
         // kind and the image size; an error's text, which is the executor's own, shortened)
@@ -417,8 +442,24 @@ impl BrowserController {
             bail!("{platform} response identity or type mismatch");
         }
         let _: phone_use_protocol::Response = serde_json::from_value(value["result"].clone())?;
-        if let Some(sender) = self.0.pending.lock().await.remove(&frame.request_id) {
-            let _ = sender.send(value["result"].clone());
+        let mut result = value["result"].clone();
+        result.as_object_mut().unwrap().remove("deliveryInferred");
+        phone_use_protocol::DeliveryFacts::normalize(&mut result);
+        let mut pending = self.0.pending.lock().await;
+        if let Some(call) = pending.remove(&frame.request_id) {
+            let ios = self.0.platform == Platform::Ios;
+            if let Some(request) = &call.request {
+                if ios && matches!(request, phone_use_protocol::Request::TypeText { .. }) {
+                    crate::error::normalize_legacy_typing_failure(&mut result);
+                }
+                if let Some(step) = call.step {
+                    step.record_reply(request, &result, ios);
+                }
+                if let Some(read) = call.read {
+                    read.record(request, &result, ios);
+                }
+            }
+            let _ = call.sender.send(result);
         }
         Ok(())
     }

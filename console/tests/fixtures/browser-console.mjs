@@ -243,16 +243,22 @@ const fetchImpl = async (url, options = {}) => {
   if (url.endsWith("/preview/stream") && fixture.enableStream) {
     return reply({ url: `/api/sessions/${fixture.state.id}/preview/mjpeg/browser-fixture` });
   }
+  if (fixture.expiredImage && url.includes('/attachments/') && options.method === 'DELETE') {
+    return new Response(JSON.stringify({error:'image expired'}),{status:404});
+  }
   if (url.endsWith("/attachments") && options.method === "POST") {
     return reply({ id: `image-${fixture.calls.length}`, name: body.name, mimeType: body.mimeType, size: atob(body.dataBase64).length });
   }
   // Older gateways have no screen.jpg route: the default reply below is JSON,
   // which the client must treat as unsupported and fall back to imageBase64.
   if (url.endsWith("/screen.jpg") && fixture.serveScreenJpeg) {
+    const etag = `"frame-${fixture.frames}-fresh"`;
+    if (options.headers['If-Match'] !== etag) return new Response(null, { status: 412 });
     const bytes = Uint8Array.from(atob(fixture.image.imageBase64), (c) => c.charCodeAt(0));
-    return new Response(bytes, { headers: { "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
+    return new Response(bytes, { headers: { ETag: etag, "Content-Type": "image/jpeg", "Cache-Control": "no-store" } });
   }
   if (/\/preview(\?image=0)?$/.test(url)) {
+    if (fixture.failPreview) return new Response('{}', { status: 503 });
     if (fixture.liveCanvas) fixture.liveCanvas.__ictlFrameAt = performance.now();
     if (fixture.holdNextPreview) {
       fixture.holdNextPreview = false;
@@ -276,9 +282,15 @@ const fetchImpl = async (url, options = {}) => {
     canvas.getContext("2d").fillStyle = fixture.frames % 2 ? "#234" : "#567";
     canvas.getContext("2d").fillRect(0, 0, 100, 200);
     fixture.image.imageBase64 = canvas.toDataURL("image/jpeg").split(",")[1];
+    if (url.endsWith('?image=0') && typeof fixture.serveScreenJpeg === 'boolean') {
+      return reply({ ...fixture.image, imageBase64: undefined, frameRevision: fixture.frames, frameETag: `"frame-${fixture.frames}-fresh"` });
+    }
     return reply(fixture.image);
   }
   if (url.endsWith("/command")) {
+    if (fixture.deferredCommands) {
+      return new Promise(resolve => fixture.deferredCommands.push(result => resolve(reply(result))));
+    }
     if (fixture.holdNextCommand) {
       fixture.holdNextCommand = false;
       fixture.heldCommand = url;
@@ -328,6 +340,7 @@ const fetchImpl = async (url, options = {}) => {
     recordTask();
     const uploaded = fixture.calls.filter(c => c.url?.endsWith("/attachments") && c.body);
     fixture.state.conversation.find(m => m.kind === "start").attachments = uploaded.map(c => ({name:c.body.name,url:`data:${c.body.mimeType};base64,${c.body.dataBase64}`}));
+    if (fixture.holdMessage) await new Promise(resolve => {fixture.releaseMessage = resolve;});
     return reply(fixture.state.task);
   }
   if (url.endsWith("/instruction")) {

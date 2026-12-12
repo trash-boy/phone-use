@@ -50,7 +50,11 @@ impl LiveFixture {
         Self::new_on(Platform::Ios, replies, script).await
     }
     async fn new_on(platform: Platform, replies: Vec<Value>, script: Script) -> Self {
-        let serial = if platform == Platform::Android { "android:AI_TEST" } else { SERIAL };
+        let serial = match platform {
+            Platform::Ios => SERIAL,
+            Platform::Android => "android:AI_TEST",
+            Platform::Harmony => "harmony:AI_TEST",
+        };
         let dir = tempfile::tempdir().unwrap();
         let gateway = Gateway::new(
             Config {
@@ -99,12 +103,12 @@ impl LiveFixture {
                         state.observation_grants.push(envelope["control"]["inputBlocked"] == true);
                         state.observations.pop_front().unwrap_or_else(|| json!({"kind":"text","text":json!({
                             "deviceId":if state.foreign_after_action && !state.inputs.is_empty() { "another-device" } else { serial },
-                            "imageBase64":"AQID", "caption":"fresh 390x844 points", "elementsText":""
+                            "imageBase64":crate::gateway::boundary_tests::test_jpeg(), "caption":"fresh 390x844 points", "elementsText":""
                         }).to_string()}))
                     } else if op == "status" {
                         json!({"kind":"text","text":json!({"taps":state.inputs.iter().filter(|op| *op == "tap").count()}).to_string()})
                     } else if op == "screenshot" {
-                        json!({"kind":"image","jpeg_base64":"AQID","caption":"fresh 390x844 points"})
+                        json!({"kind":"image","jpeg_base64":crate::gateway::boundary_tests::test_jpeg(),"caption":"fresh 390x844 points"})
                     } else {
                         state.inputs.push(op.into());
                         state.actions.pop_front().unwrap_or_else(ok)
@@ -160,7 +164,7 @@ impl LiveFixture {
 async fn unavailable_initial_and_post_navigation_observations_keep_the_task_lease() {
     for initial in [true, false] {
         let f = LiveFixture::new(if initial { vec![done()] } else { vec![tap(), done()] }, Script {
-            observations: if initial { vec![unavailable()] } else { vec![json!({"kind":"text","text":json!({"deviceId":SERIAL,"imageBase64":"AQID","caption":"initial 390x844 points","elementsText":""}).to_string()}), unavailable()] }.into(),
+            observations: if initial { vec![unavailable()] } else { vec![json!({"kind":"text","text":json!({"deviceId":SERIAL,"imageBase64":crate::gateway::boundary_tests::test_jpeg(),"caption":"initial 390x844 points","elementsText":""}).to_string()}), unavailable()] }.into(),
             ..Default::default()
         }).await;
         let generation = f.generation();
@@ -175,7 +179,7 @@ async fn unavailable_initial_and_post_navigation_observations_keep_the_task_leas
 
 #[tokio::test(start_paused = true)]
 async fn uncertain_action_reconciles_with_fresh_observation_without_replaying() {
-    let initial = json!({"kind":"text","text":json!({"deviceId":SERIAL,"imageBase64":"AQID","caption":"initial 390x844 points","elementsText":""}).to_string()});
+    let initial = json!({"kind":"text","text":json!({"deviceId":SERIAL,"imageBase64":crate::gateway::boundary_tests::test_jpeg(),"caption":"initial 390x844 points","elementsText":""}).to_string()});
     let f = LiveFixture::new(
         vec![tap(), done()],
         Script {
@@ -193,7 +197,7 @@ async fn uncertain_action_reconciles_with_fresh_observation_without_replaying() 
         .session
         .run_task_command(
             json!({"deviceId":SERIAL,"requestId":"later","tool":"phone_tap","args":{"x":2,"y":3}}),
-            f.cancel.clone(),
+            StepDispatch::new(&f.cancel),
             f.lease.as_ref().unwrap(),
         )
         .await
@@ -367,6 +371,7 @@ async fn android_unicode_submit_waits_for_confirmation_then_sends_once() {
             let state = f.session.tasks.snapshot().await;
             if state["state"] == "awaiting_confirmation" {
                 assert!(f.input_ops().is_empty(), "no typing or submit before approval");
+                assert_mcp_takeover_rejected(&f).await;
                 f.session
                     .tasks
                     .confirm("task", state["confirmation"]["actionId"].as_str().unwrap(), true)
@@ -544,7 +549,7 @@ async fn supervisor_health_drives_existing_task_recovery_without_a_restart_reque
     supervisor.lost(tokio::time::Instant::now(), "runner exited");
     publish(&supervisor);
     let mut task = f.task();
-    let refused = task.device.execute(tap(), f.cancel.clone()).await.unwrap();
+    let refused = task.device.execute(tap(), StepDispatch::new(&f.cancel)).await.unwrap();
     assert_eq!(refused["failure"]["delivery"], "not_sent");
     assert!(recoverable_wda_error(refused["message"].as_str().unwrap()));
     assert!(f.script.lock().unwrap().inputs.is_empty());
@@ -586,4 +591,328 @@ async fn p0a_supervisor_terminal_human_states_fail_ready_immediately() {
         assert!(device.ready(f.cancel.clone()).await.is_err(), "{phase}");
         f.close().await;
     }
+}
+
+#[tokio::test]
+async fn new_goal_invalidates_a_previously_planned_action() {
+    let f = LiveFixture::new(vec![tap(), done()], Script::default()).await;
+    let mut worker = f.task();
+    let Next::Action { action, observation_id, timings, planned } = worker.next_action().await.unwrap() else {
+        panic!("no action")
+    };
+    assert!(f.input_ops().is_empty());
+    let update = f.session.tasks.steer("task", "Do not tap. Only read the current screen.").await.unwrap();
+    assert_eq!(update["instruction"], "Do not tap. Only read the current screen.");
+    worker.dispatch(action, &observation_id, timings, planned).await.unwrap();
+    let actual = f.input_ops();
+    drop(worker);
+    f.close().await;
+    assert!(actual.is_empty(), "old plan reached device after goal update: {actual:?}");
+}
+#[tokio::test]
+async fn an_unknown_side_effect_cannot_trigger_a_focus_retry() {
+    let mut error = phone_use_protocol::ExecutionError::new(
+        phone_use_protocol::ErrorCode::DeliveryUnknown,
+        phone_use_protocol::Delivery::NotSent,
+        phone_use_protocol::FailureStage::Preflight,
+        phone_use_protocol::TraceContext::default(),
+    );
+    error.side_effect_delivery = Some(phone_use_protocol::Delivery::Unknown);
+    let reply = json!({"kind":"error", "message":FOCUS_EN, "error":error,
+        "failure":{"delivery":"not_sent", "stage":"preflight"}});
+    let f = LiveFixture::new(vec![typing(), tap()], Script { actions: vec![reply].into(), ..Default::default() }).await;
+    assert!(f.task().run().await.is_err());
+    assert_eq!(f.input_ops(), ["type_text"]);
+    assert_eq!(f.session.tasks.snapshot().await["steps"][0]["state"], "uncertain");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn undelivered_focus_tap_stops_the_plan_across_platforms() {
+    for platform in [Platform::Android, Platform::Harmony, Platform::Ios] {
+        let reply = json!({"kind":"text","text":"skipped","delivery":"not_sent"});
+        let plan = json!({"type":"plan","actions":[tap(),typing()]});
+        let f = LiveFixture::new_on(platform, vec![plan], Script { actions: vec![reply].into(), ..Default::default() }).await;
+        let err = f.task().run().await.unwrap_err();
+        assert_eq!(err.status,409,"{}",err.message);
+        assert_eq!(f.input_ops(),["tap"]);
+        f.session.tasks.finish("task", TaskPhase::Failed, None, Some(err.message)).await;
+        let snapshot = f.session.tasks.snapshot().await;
+        let history = f.session.tasks.store.as_ref().unwrap().0.history().await;
+        assert_eq!(snapshot["steps"][0]["state"],"failed");
+        assert_eq!(history["tasks"][0]["lastStep"],"failed");
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_delivery_controls_task_and_history_on_all_platforms() {
+    for platform in [Platform::Android, Platform::Harmony, Platform::Ios] {
+        for (delivery, expected, uncertain) in [("unknown", "uncertain", json!(1)), ("not_sent", "failed", Value::Null)]
+        {
+            // The same non-WDA error text must not determine the delivery state.
+            let reply = json!({"kind":"error", "message":"执行器未返回成功", "deliveryInferred":true,
+                "failure":{"delivery":delivery, "stage":"reply"}});
+            let f = LiveFixture::new_on(
+                platform,
+                vec![tap()],
+                Script { actions: vec![reply].into(), ..Default::default() },
+            )
+            .await;
+            let err = f.task().run().await.unwrap_err();
+            assert_eq!(f.input_ops(), ["tap"]);
+            if delivery == "unknown" {
+                assert!(f.session.mcp_activity.action_blocked().await.is_some());
+            }
+            f.session.tasks.finish("task", TaskPhase::Failed, None, Some(err.message)).await;
+            let snap = f.session.tasks.snapshot().await;
+            let history = f.session.tasks.store.as_ref().unwrap().0.history().await;
+            let row = &history["tasks"][0];
+            assert_eq!(snap["steps"][0]["state"], expected);
+            assert_eq!(row["lastStep"], expected);
+            assert_eq!(row["lastUncertainStep"], uncertain);
+            f.close().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn steering_while_pending_cancels_the_old_step_before_dispatch() {
+    let f = LiveFixture::new(vec![tap(), done(), done()], Script::default()).await;
+    let history = &f.session.tasks.store.as_ref().unwrap().0;
+    let steer = async {
+        loop {
+            if history.history().await["tasks"][0]["lastStep"] == "pending" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let updated = f.session.tasks.steer("task", "Stop. No further device input.").await.unwrap();
+        assert!(f.input_ops().is_empty());
+        assert_eq!(updated["steps"][0]["state"], "pending");
+    };
+    let (_, outcome) =
+        tokio::time::timeout(std::time::Duration::from_secs(4), async { tokio::join!(biased; steer, f.task().run()) })
+            .await
+            .unwrap();
+    let inputs = f.input_ops();
+    assert_eq!(outcome.unwrap(), "verified");
+    assert_eq!(history.history().await["tasks"][0]["lastStep"], "cancelled");
+    f.close().await;
+    assert!(inputs.is_empty(), "old plan executed by full worker after accepted goal change");
+}
+
+#[tokio::test]
+async fn superseded_confirmation_cannot_authorize_the_previous_goal() {
+    let submit = act("phone_type_text", json!({"text":"draft","submit":true}), "Submit draft");
+    let f = LiveFixture::new_on(Platform::Android, vec![submit, done()], Script::default()).await;
+    f.session.tasks.update("task", |t| t.state.auto_confirm = false).await.unwrap();
+    let change = async {
+        loop {
+            let state = f.session.tasks.snapshot().await;
+            if let Some(id) = state["confirmation"]["actionId"].as_str() {
+                let updated = f.session.tasks.steer("task", "Stop. Do not submit").await.unwrap();
+                assert!(updated["confirmation"].is_null());
+                assert_eq!(f.session.tasks.confirm("task", id, true).await.unwrap_err().status, 409);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (outcome, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(f.task().run(), change)
+    }).await.unwrap();
+    assert_eq!(outcome.unwrap(), "verified");
+    assert!(f.input_ops().is_empty());
+    assert_eq!(f.session.tasks.snapshot().await["steps"][0]["state"], "cancelled");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn explicit_unknown_text_ack_is_not_success() {
+    let reply = json!({"kind":"text","text":"ack","delivery":"unknown"});
+    let f = LiveFixture::new_on(
+        Platform::Android,
+        vec![tap(), tap(), done()],
+        Script { actions: vec![reply].into(), ..Default::default() },
+    )
+    .await;
+    let result = f.task().run().await;
+    let status = f.session.tasks.snapshot().await["steps"][0]["state"].clone();
+    let actual = f.input_ops();
+    assert!(f.session.mcp_activity.action_blocked().await.is_some());
+    f.close().await;
+    assert_eq!(status, "uncertain", "explicit unknown became {status}, inputs={actual:?}, outcome={result:?}");
+    assert_eq!(actual, ["tap"]);
+    assert!(result.is_err());
+}
+#[tokio::test]
+async fn unknown_side_effect_blocks_following_action() {
+    let reply = json!({"kind":"text","text":"element missing","outcome":{"tapped_nothing":true,"side_effect_delivery":"unknown"}});
+    let f = LiveFixture::new_on(
+        Platform::Android,
+        vec![missed_element("A"), done()],
+        Script { actions: vec![reply].into(), ..Default::default() },
+    )
+    .await;
+    let result = f.task().run().await;
+    assert!(result.is_err());
+    let status = f.session.tasks.snapshot().await["steps"][0]["state"].clone();
+    assert_eq!(status, "uncertain");
+    let blocked = f.session.mcp_activity.action_blocked().await.is_some();
+    f.close().await;
+    assert!(blocked, "task=uncertain, but actor still owns input without observation");
+}
+#[tokio::test]
+async fn legacy_read_only_wait_not_uncertain() {
+    let reply = json!({"kind":"error","message":"Timed out"});
+    let wait = act("phone_wait_for", json!({"text":"Missing"}), "find label");
+    let f = LiveFixture::new_on(
+        Platform::Android,
+        vec![wait, done()],
+        Script { actions: vec![reply].into(), ..Default::default() },
+    )
+    .await;
+    let result = f.task().run().await;
+    let status = f.session.tasks.snapshot().await["steps"][0]["state"].clone();
+    let calls = f.input_ops();
+    f.close().await;
+    assert_eq!(status, "failed", "read-only wait became {status}, calls={calls:?}, outcome={result:?}");
+    assert_eq!(calls, ["wait_for"]);
+    assert_eq!(result.unwrap(), "verified");
+}
+
+#[tokio::test]
+async fn explicit_top_level_unknown_prevents_legacy_typing_fallback() {
+    let reply = json!({"kind":"error", "message":FOCUS_EN, "delivery":"unknown"});
+    let f = LiveFixture::new(vec![typing(), tap()], Script { actions: vec![reply].into(), ..Default::default() }).await;
+    assert!(f.task().run().await.is_err());
+    assert_eq!(f.input_ops(), ["type_text"]);
+    assert_eq!(f.session.tasks.snapshot().await["steps"][0]["state"], "uncertain");
+    assert!(f.session.mcp_activity.action_blocked().await.is_some());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn executing_checkpoint_failure_is_not_an_unknown_device_action() {
+    let submit = act("phone_type_text", json!({"text":"draft","submit":true}), "Submit draft");
+    let f = LiveFixture::new_on(Platform::Android, vec![submit], Script::default()).await;
+    f.session.tasks.update("task", |t| t.state.auto_confirm = false).await.unwrap();
+    let blocked = f._dir.path().join(phone_use_storage::FILE).with_extension("tmp");
+    let approve = async {
+        loop {
+            let state = f.session.tasks.snapshot().await;
+            if let Some(id) = state["confirmation"]["actionId"].as_str() {
+                std::fs::create_dir(&blocked).unwrap();
+                f.session.tasks.confirm("task", id, true).await.unwrap();
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let (result, ()) =
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(f.task().run(), approve) }).await.unwrap();
+    let error = result.unwrap_err();
+    assert!(error.message.contains("checkpoint"));
+    std::fs::remove_dir(&blocked).unwrap();
+    f.session.tasks.finish("task", TaskPhase::Failed, None, Some(error.message)).await;
+    assert!(f.input_ops().is_empty());
+    let history = f.session.tasks.store.as_ref().unwrap().0.history().await;
+    assert_eq!(history["tasks"][0]["lastStep"], "failed");
+    assert!(history["tasks"][0]["lastUncertainStep"].is_null());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn stop_waiting_on_task_lock_preserves_an_already_received_success() {
+    struct Paused(CancellationToken);
+    impl TaskDevice for Paused {
+        fn device_id(&self) -> &str {
+            "fake-device"
+        }
+        fn platform(&self) -> Platform {
+            Platform::Android
+        }
+        async fn observe(&self, _: bool, _: CancellationToken) -> Result<Observation> {
+            unreachable!()
+        }
+        async fn ready(&self, _: CancellationToken) -> Result<bool> {
+            unreachable!()
+        }
+        async fn execute(&self, _: Value, dispatch: StepDispatch) -> Result<Value> {
+            assert!(dispatch.submit(|| {}));
+            self.0.cancelled().await;
+            Ok(ok())
+        }
+    }
+    let f = fixture(vec![], vec![], None, true).await;
+    let acknowledge = CancellationToken::new();
+    let mut worker = TaskLoop::new(
+        &f.tasks,
+        "session",
+        "task",
+        Paused(acknowledge.clone()),
+        f.planner.clone(),
+        vec![],
+        vec![],
+        f.cancel.clone(),
+    );
+    let action = worker.dispatch(tap(), "observation", json!({}), false);
+    tokio::pin!(action);
+    assert!(futures_util::poll!(&mut action).is_pending());
+    let held = f.tasks.task.lock().await;
+    let stop = f.tasks.stop("task");
+    tokio::pin!(stop);
+    assert!(futures_util::poll!(&mut stop).is_pending());
+    acknowledge.cancel();
+    assert!(futures_util::poll!(&mut action).is_pending());
+    drop(held);
+    let (stopped, _) = tokio::join!(stop, action);
+    let snapshot = stopped.unwrap();
+    assert_eq!(snapshot["state"], "stopped");
+    assert_eq!(snapshot["steps"][0]["state"], "succeeded");
+}
+
+async fn assert_mcp_takeover_rejected(f: &LiveFixture) {
+    let activity = &f.session.mcp_activity;
+    let before = activity.snapshot().await;
+    let observer = crate::mcp_activity::McpObserver::default();
+    let error = activity.request_mcp_takeover("check".into(), &observer, CancellationToken::new()).await.unwrap_err();
+    assert_eq!(error.status, 409);
+    assert!(error.message.contains("Task owns session control"));
+    assert_eq!(activity.snapshot().await, before);
+    assert!(f.lease.as_ref().unwrap().valid(&f.session.control));
+    assert!(!activity.needs_reobserve().await);
+    let shot = f
+        .session
+        .execute_mcp_for(&phone_use_protocol::Request::Screenshot { region: None }, CancellationToken::new(), &observer)
+        .await;
+    assert_eq!(shot.unwrap_err().status, 409);
+}
+
+#[tokio::test]
+async fn morecheck_mcp_handoff_while_task_awaits_reply() {
+    let f = LiveFixture::new_on(
+        Platform::Android,
+        vec![json!({"type":"ask","question":"Which page?"}), done()],
+        Script::default(),
+    )
+    .await;
+    let answer = async {
+        while f.session.tasks.snapshot().await["state"] != "awaiting_reply" {
+            tokio::task::yield_now().await;
+        }
+        assert_mcp_takeover_rejected(&f).await;
+        assert_eq!(f.session.tasks.snapshot().await["state"], "awaiting_reply");
+        f.session.tasks.steer("task", "The second page").await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(Box::pin(f.task().run()), answer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap(), "verified");
+    assert_eq!(f.script.lock().unwrap().observation_grants, [true, true]);
+    assert!(f.input_ops().is_empty());
+    f.close().await;
 }

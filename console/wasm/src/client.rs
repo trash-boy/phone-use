@@ -47,6 +47,7 @@ struct Inner {
     custody: HashSet<u64>,
     next_id: u64,
     refresh_sequence: u64,
+    preview_sequence: u64,
 }
 #[wasm_bindgen]
 #[derive(Clone)]
@@ -77,6 +78,7 @@ impl BrowserClient {
                 custody: HashSet::new(),
                 next_id: 0,
                 refresh_sequence: 0,
+                preview_sequence: 0,
             })),
         }
     }
@@ -413,6 +415,13 @@ impl BrowserClient {
     /// Capture a preview. With `lean`, ask the gateway to leave out `imageBase64`
     /// (the picture is then loaded from `screen.jpg`); older gateways ignore it.
     pub fn screen(&self, lean: bool) -> Promise {
+        // Manual refreshes and background captures can finish in either order,
+        // even when their page-clock timestamps are equal.
+        let sequence = {
+            let mut inner = self.inner.borrow_mut();
+            inner.preview_sequence += 1;
+            inner.preview_sequence
+        };
         let requested_at = now();
         let pending =
             self.session_promise(if lean { "/preview?image=0" } else { "/preview" }, "GET", JsValue::UNDEFINED);
@@ -420,16 +429,16 @@ impl BrowserClient {
             let image = resolved(pending.into()).await?;
             if image.is_object() {
                 set(&image, "localRequestedAt", &requested_at.into());
+                set(&image, "localPreviewSequence", &(sequence as f64).into());
             }
             Ok(image)
         })
     }
-    /// Fetch the latest captured screen as JPEG bytes and return an object URL
-    /// (the caller revokes it). Rejects with `status` set when the gateway has no
-    /// `screen.jpg` route (older gateways) or the response is not an image.
+    /// With a preview ETag, never accept pixels from a different revision. A bare
+    /// call is kept for clients fetching a standalone image without metadata.
     #[wasm_bindgen(js_name=screenImage)]
-    pub fn screen_image(&self) -> Promise {
-        let (_, response) = match self.session_fetch("/screen.jpg", "GET", JsValue::UNDEFINED) {
+    pub fn screen_image(&self, expected: Option<String>) -> Promise {
+        let (_, response) = match self.session_fetch("/screen.jpg", "GET", JsValue::UNDEFINED, expected.as_deref()) {
             Ok(started) => started,
             Err(e) => return Promise::reject(&e),
         };
@@ -445,6 +454,16 @@ impl BrowserClient {
                 set(&e, "status", &status);
                 set(&e, "unsupported", &(truth(&get(&response, "ok")) || number(&response, "status") == 404.0).into());
                 return Err(e);
+            }
+            if let Some(expected) = expected {
+                let received =
+                    call(&get(&response, "headers"), "get", &["ETag".into()]).ok().and_then(|v| v.as_string());
+                if received.as_deref() != Some(expected.as_str()) {
+                    let e = error("屏幕图片版本已变化");
+                    set(&e, "status", &412.into());
+                    set(&e, "unsupported", &received.is_none().into());
+                    return Err(e);
+                }
             }
             let blob = invoke(&response, "blob", &[]).await?;
             call(&get(&global(), "URL"), "createObjectURL", &[blob])
@@ -651,7 +670,33 @@ impl BrowserClient {
         attachments: JsValue,
         auto_confirm: Option<bool>,
     ) -> Promise {
+        self.send_message_bound(instruction, model, attachments, auto_confirm, self.message_context())
+    }
+    /// Capture the intended task at the user's click, before the UI queue can yield.
+    pub(crate) fn message_context(&self) -> JsValue {
+        let session = get(&self.snapshot(), "session");
+        obj(&[("id", get(&session, "id")), ("target", get(&session, "messageContext"))])
+    }
+    pub(crate) fn send_message_bound(
+        &self,
+        instruction: String,
+        model: Option<String>,
+        attachments: JsValue,
+        auto_confirm: Option<bool>,
+        context: JsValue,
+    ) -> Promise {
+        let session = get(&self.snapshot(), "session");
+        if text(&context, "id") != text(&session, "id") {
+            return Promise::reject(&error("设备会话已更换，请重新核对消息"));
+        }
         let data = obj(&[("instruction", instruction.into())]);
+        let target = get(&context, "target");
+        if target.is_object() && !target.is_null() {
+            set(&data, "messageContext", &target);
+        } else if truth(&get(&session, "messageContext")) {
+            // The click preceded the initial task snapshot. Never reinterpret it.
+            return Promise::reject(&error("任务或问题已变化，请刷新后核对消息"));
+        }
         if let Some(model) = model.filter(|m| !m.is_empty()) {
             set(&data, "model", &model.into());
         }
@@ -714,10 +759,24 @@ impl BrowserClient {
             let value = resolved(request.into()).await?;
             if let Some(a) = attempt {
                 let session = get(&this.snapshot(), "session");
-                if this.current(&a) && text(&get(&session, "task"), "id") == id {
+                if this.current(&a) && text(&get(&session, "task"), "id") == id && text(&value, "id") == id {
                     this.inner.borrow_mut().refresh_sequence += 1;
                     let next = copy(&session);
                     set(&next, "task", &value);
+                    // Publish the terminal task and its next-message target together.
+                    // Keep the observed epoch; only the gateway can change it.
+                    let target = get(&session, "messageContext");
+                    if matches!(text(&value, "state").as_str(), "stopped" | "completed" | "failed")
+                        && text(&target, "taskId") == id
+                    {
+                        let target = copy(&target);
+                        set(&target, "intent", &"start".into());
+                        let messages = get(&value, "userMessages");
+                        if Array::is_array(&messages) {
+                            set(&target, "revision", &get(&messages, "length"));
+                        }
+                        set(&next, "messageContext", &target);
+                    }
                     this.update(obj(&[("session", next)]));
                 }
             }
@@ -971,6 +1030,7 @@ impl BrowserClient {
         route: &str,
         method: &str,
         data: JsValue,
+        if_match: Option<&str>,
     ) -> Result<(Rc<RefCell<Attempt>>, PendingFetch), JsValue> {
         let Some(a) = self.inner.borrow().attempt.clone() else {
             return Err(error("请先连接手机"));
@@ -987,6 +1047,9 @@ impl BrowserClient {
         let manual = method == "POST" && route == "/command" && !text(&session, "approvalToken").is_empty();
         let token = text(&session, if approval || manual { "approvalToken" } else { "token" });
         let headers = object();
+        if let Some(tag) = if_match {
+            set(&headers, "If-Match", &tag.into());
+        }
         if !truth(&get(&session, "localAttached")) && !token.is_empty() {
             set(&headers, "Authorization", &format!("Bearer {token}").into());
         }
@@ -1005,7 +1068,7 @@ impl BrowserClient {
         Ok((a, apply(&fetch, &global(), &[url.into(), options])))
     }
     fn session_promise(&self, route: &str, method: &str, data: JsValue) -> Promise {
-        let (a, response) = match self.session_fetch(route, method, data) {
+        let (a, response) = match self.session_fetch(route, method, data, None) {
             Ok(started) => started,
             Err(e) => return Promise::reject(&e),
         };
@@ -1026,9 +1089,12 @@ impl BrowserClient {
                         text(&value, "error")
                     });
                     set(&e, "status", &get(&response, "status"));
-                    let delivery = text(&get(&value, "executionError"), "delivery");
-                    if matches!(delivery.as_str(), "not_sent" | "sent" | "unknown") {
-                        set(&e, "delivery", &delivery.into());
+                    let execution_error = get(&value, "executionError");
+                    for key in ["delivery", "sideEffectDelivery"] {
+                        let delivery = text(&execution_error, key);
+                        if matches!(delivery.as_str(), "not_sent" | "sent" | "unknown") {
+                            set(&e, key, &delivery.into());
+                        }
                     }
                     return Err(e);
                 }
@@ -1039,6 +1105,7 @@ impl BrowserClient {
                 let safe = error(this.safe_error(&e, &a));
                 set(&safe, "status", &get(&e, "status"));
                 set(&safe, "delivery", &get(&e, "delivery"));
+                set(&safe, "sideEffectDelivery", &get(&e, "sideEffectDelivery"));
                 safe
             })
         })

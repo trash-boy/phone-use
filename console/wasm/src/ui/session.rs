@@ -33,8 +33,19 @@
 //!    `screen::LiveScreen`.
 
 use super::*;
-use crate::interaction::safety::{Event as InputEvent, Geometry, Interaction, Status};
+use crate::interaction::safety::{Event as InputEvent, Geometry, Interaction, Receipt, Status, receipt};
+use phone_use_protocol::Delivery;
 use std::{cell::RefCell, future::Future, rc::Rc};
+
+fn command_receipt(reply: &Result<Value, JsValue>) -> Receipt {
+    match reply {
+        Ok(value) => receipt(value),
+        Err(e) => receipt(&value!({"error": {
+            "delivery": get(e, "delivery").as_string(),
+            "sideEffectDelivery": get(e, "sideEffectDelivery").as_string(),
+        }})),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Platform {
@@ -207,6 +218,42 @@ pub const VIEWER_LIVE: &str = "viewer:live";
 /// A live MJPEG stream counts as stale after this long without a new frame.
 pub const LIVE_STALE_MS: u64 = 5000;
 
+/// Order metadata before starting image loads, including full-JSON responses
+/// and older gateways that lack revision numbers. A session owns its revisions.
+#[derive(Default)]
+struct PreviewOrder {
+    session: String,
+    sequence: u64,
+    revision: Option<u64>,
+    invalidated: bool,
+}
+
+impl PreviewOrder {
+    fn accept(&mut self, session: &str, meta: &Value) -> bool {
+        if session != self.session {
+            *self = Self { session: session.into(), ..Default::default() };
+        }
+        let sequence = meta["localPreviewSequence"].as_u64().unwrap_or_default();
+        let revision = meta["frameRevision"].as_u64();
+        let invalidated = meta["frameFresh"] == false;
+        if sequence < self.sequence {
+            return false;
+        }
+        // A legacy full-JSON fallback can omit the revision even when a lean
+        // response had one. Order it by request without losing the last known revision.
+        if let Some(revision) = revision {
+            if self.revision.is_some_and(|old| revision < old || (revision == old && self.invalidated && !invalidated))
+            {
+                return false;
+            }
+            self.revision = Some(revision);
+            self.invalidated = invalidated;
+        }
+        self.sequence = sequence;
+        true
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct DeviceSession {
     client: StoredValue<BrowserClient, LocalStorage>,
@@ -224,6 +271,7 @@ pub struct DeviceSession {
     /// An action (manual, chat, setup) is in flight for this session.
     pub busy: RwSignal<bool>,
     pub input: RwSignal<Interaction>,
+    input_epoch: StoredValue<u64, LocalStorage>,
     pub input_mode: RwSignal<String>,
     /// Element bounds in device points, only used by the embedded local screen.
     pub element_highlight: RwSignal<Value>,
@@ -247,6 +295,7 @@ pub struct DeviceSession {
     pending_platform: RwSignal<Option<Platform>>,
     /// Discards image loads that finish after a newer screen or a session change.
     frame_generation: StoredValue<u64, LocalStorage>,
+    preview_order: StoredValue<PreviewOrder, LocalStorage>,
     /// Session whose gateway has no `screen.jpg` route; skip straight to base64.
     screen_jpg_unsupported: StoredValue<String, LocalStorage>,
     /// Operation errors go here (the console shows them as toasts).
@@ -355,6 +404,7 @@ impl DeviceSession {
             frame,
             busy,
             input: RwSignal::new(Interaction { stale: true, ..Interaction::default() }),
+            input_epoch: StoredValue::new_local(0),
             input_mode: RwSignal::new("auto".into()),
             element_highlight: RwSignal::new(Value::Null),
             viewer_zoom: RwSignal::new(
@@ -379,6 +429,7 @@ impl DeviceSession {
             live_rate,
             pending_platform,
             frame_generation: StoredValue::new_local(0),
+            preview_order: StoredValue::new_local(PreviewOrder::default()),
             screen_jpg_unsupported: StoredValue::new_local(String::new()),
             report: StoredValue::new_local(report),
         };
@@ -403,7 +454,7 @@ impl DeviceSession {
                 if current.0 != old.0 {
                     device.input_geometry.set_value(None);
                     device.geometry_revision.update_value(|revision| *revision += 1);
-                    device.input.set(Interaction { stale: true, ..Interaction::default() });
+                    device.reset_input();
                 }
                 if current.0 != old.0 || current.1 != old.1 || !current.2 {
                     device.frame_at.set(None);
@@ -619,6 +670,24 @@ impl DeviceSession {
         let _ = self.client().disconnect();
     }
 
+    fn reset_input(self) {
+        self.input_epoch.update_value(|epoch| *epoch += 1);
+        self.reconcile_after.set(None);
+        self.input.set(Interaction { stale: true, ..Interaction::default() });
+    }
+
+    /// An interaction reset reuses operation IDs, even when reconnecting to the same device.
+    pub(super) fn input_guard(self) -> impl Fn() -> bool {
+        let epoch = self.input_epoch.get_value();
+        let session = self.session_id();
+        let device = self.info.with_untracked(|i| i.device_id.clone());
+        move || {
+            self.input_epoch.get_value() == epoch
+                && self.is_current(&session)
+                && self.info.with_untracked(|i| i.device_id == device)
+        }
+    }
+
     /// Single-flight discrete queue. The gateway/host owns any physical contact and its cleanup.
     pub fn input_event(self, event: InputEvent) {
         if matches!(event, InputEvent::Move { .. }) {
@@ -661,14 +730,16 @@ impl DeviceSession {
         if self.input.with_untracked(|s| s.flight.as_ref().is_none_or(|f| f.id != op.id)) {
             return;
         }
-        let session = self.session_id();
+        let current = self.input_guard();
         let control = self.session.with_untracked(|s| {
             value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
         });
         spawn_local(async move {
+            if !current() {
+                return;
+            }
             self.run(move |client| {
-                if !self.is_current(&session)
-                    || !untrack(|| self.can_control())
+                if !untrack(|| self.can_control())
                     || self.session.with_untracked(|s| {
                         value!([s["mcpActivity"]["control"]["phase"], s["mcpActivity"]["control"]["generation"]])
                             != control
@@ -683,15 +754,10 @@ impl DeviceSession {
                     .command(op.command["tool"].as_str().unwrap_or_default().into(), json(op.command["args"].clone()));
                 future_to_promise(async move {
                     let result = resolved(pending.into()).await;
-                    let status = match result.as_ref() {
-                        Ok(v) => crate::interaction::safety::receipt(&value_from_js(v.clone())),
-                        // A transport error after dispatch is never proof of NotSent.
-                        Err(e) => match text(e, "delivery").as_str() {
-                            "not_sent" => Status::NotSent,
-                            "sent" => Status::Sent,
-                            _ => Status::Unknown,
-                        },
-                    };
+                    if !current() {
+                        return Ok(JsValue::UNDEFINED);
+                    }
+                    let status = command_receipt(&result.map(value_from_js)).status;
                     self.input_event(InputEvent::Reply { now: now(), id: op.id, status });
                     if status == Status::Unknown {
                         self.report("操作结果未知，先核对；不会自动重试".into());
@@ -699,8 +765,8 @@ impl DeviceSession {
                     if status == Status::NotSent {
                         self.report("操作未发送".into());
                     }
-                    if status == Status::Sent && self.is_current(&session) && !self.stream_is_local() {
-                        self.capture(session);
+                    if status == Status::Sent && !self.stream_is_local() {
+                        self.capture(self.session_id());
                     }
                     Ok(JsValue::UNDEFINED)
                 })
@@ -727,13 +793,10 @@ impl DeviceSession {
         }));
     }
     pub async fn press(self, button: Button) -> Result<(), UiText> {
-        self.command("phone_press_button", value!({"button": button.id()})).await
+        self.command_reply("phone_press_button", value!({"button": button.id()})).await.map(|_| ())
     }
-    pub async fn type_text(self, text: String) -> Result<(), UiText> {
-        self.type_text_submit(text, false).await
-    }
-    pub async fn type_text_submit(self, text: String, submit: bool) -> Result<(), UiText> {
-        self.command("phone_type_text", value!({"text": text, "submit": submit})).await
+    pub async fn type_text(self, text: String, submit: bool) -> Delivery {
+        self.command("phone_type_text", value!({"text": text, "submit": submit})).await.0
     }
     /// Capture a fresh screen into `frame`.
     pub async fn screenshot(self) -> Result<(), UiText> {
@@ -760,73 +823,72 @@ impl DeviceSession {
         outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
     }
 
-    /// One manual device operation, then a fresh screen.
-    async fn command(self, tool: &'static str, args: Value) -> Result<(), UiText> {
-        self.command_reply(tool, args).await.map(|_| ())
+    pub(super) async fn command_reply(self, tool: &'static str, args: Value) -> Result<Value, UiText> {
+        self.command(tool, args).await.1
     }
 
-    pub(super) async fn command_reply(self, tool: &'static str, args: Value) -> Result<Value, UiText> {
+    /// Keep primary delivery separate from execution errors and any subsequent screen refresh.
+    async fn command(self, tool: &'static str, args: Value) -> (Delivery, Result<Value, UiText>) {
         if self.input.with_untracked(|s| s.blocked) {
             self.input.update(|s| s.notice = "操作结果未知，先核对并刷新画面后再输入".into());
-            return Err("Unknown · 先核对".into());
+            return (Delivery::NotSent, Err("Unknown · 先核对".into()));
         }
         if !untrack(|| self.can_control()) || self.busy.get_untracked() {
-            return Err("设备当前不可操作".into());
+            return (Delivery::NotSent, Err("设备当前不可操作".into()));
         }
+        let current = self.input_guard();
         let session_id = self.session_id();
-        let device_id = self.info.with_untracked(|i| i.device_id.clone());
         let outcome = Rc::new(RefCell::new(None));
         let slot = outcome.clone();
         self.run(move |client| {
-            if !self.is_current(&session_id) || self.info.with_untracked(|i| i.device_id != device_id) {
+            if !current() {
                 return Promise::resolve(&JsValue::UNDEFINED);
             }
-            // EXECUTOR: dispatch to the in-browser executor instead of the gateway route.
             let pending = client.command(tool.into(), json(args));
             future_to_promise(async move {
-                let result = async {
-                    let reply = resolved(pending.into()).await;
-                    if !self.is_current(&session_id) {
-                        return Ok(Value::Null);
-                    }
-                    let status = match &reply {
-                        Ok(v) => crate::interaction::safety::receipt(&value_from_js(v.clone())),
-                        Err(e) => match text(e, "delivery").as_str() {
-                            "not_sent" => Status::NotSent,
-                            "sent" => Status::Sent,
-                            _ => Status::Unknown,
-                        },
-                    };
+                let reply = resolved(pending.into()).await.map(value_from_js);
+                if !current() {
+                    return Ok(JsValue::UNDEFINED);
+                }
+                let Receipt { primary, status } = command_receipt(&reply);
+                // Waiting observes the screen. Its result does not acknowledge an input.
+                let input = tool != "phone_wait_for";
+                if input {
                     self.input_event(InputEvent::CommandReply { now: now(), status });
-                    let result = reply?;
-                    if !self.is_current(&session_id) {
-                        return Ok(Value::Null);
-                    }
-                    if text(&result, "kind") == "error" {
-                        let reason = text(&result, "message");
-                        return Err(error(if reason.is_empty() {
+                }
+                let result = match reply {
+                    Err(e) => Err(UiText::from(e)),
+                    Ok(v) if v["kind"] == "error" => {
+                        let reason = string(&v, "message");
+                        Err(if reason.is_empty() {
                             "设备操作失败。已经发出的操作不会自动重试。".into()
                         } else {
-                            reason
-                        }));
+                            reason.into()
+                        })
                     }
-                    // the page's own live view already shows the result
-                    if self.stream_is_local() {
-                        return Ok(value_from_js(result));
-                    }
-                    self.accept_screen(
-                        &session_id,
-                        resolved(client.screen(self.lean_screen(&session_id)).into()).await?,
-                    );
-                    Ok(value_from_js(result))
+                    Ok(_) if input && status == Status::Unknown => Err("操作结果未知，先核对；不会自动重试".into()),
+                    Ok(_) if input && status == Status::NotSent => Err("操作未发送".into()),
+                    Ok(v) => Ok(v),
+                };
+                if let Err(e) = &result {
+                    self.report(e.clone());
                 }
-                .await;
-                *slot.borrow_mut() = Some(result.as_ref().cloned().map_err(|e| UiText::from(e.clone())));
-                result.map(|_| JsValue::UNDEFINED)
+                let refresh = result.is_ok() && !self.stream_is_local();
+                *slot.borrow_mut() = Some((primary, result));
+                if refresh {
+                    let screen = resolved(client.screen(self.lean_screen(&session_id)).into()).await;
+                    if current() {
+                        match screen {
+                            Ok(image) => self.accept_screen(&session_id, image),
+                            Err(e) => self.report(UiText::Format("刷新屏幕失败（{}）", vec![e.into()])),
+                        }
+                    }
+                }
+                Ok(JsValue::UNDEFINED)
             })
         })
         .await;
-        outcome.take().unwrap_or_else(|| Err("设备正忙，请稍后再试".into()))
+        outcome.take().unwrap_or_else(|| (Delivery::NotSent, Err("设备正忙，请稍后再试".into())))
     }
 
     /// Panel reads use ordinary commands for operators. View visitors use the host's
@@ -937,7 +999,7 @@ impl DeviceSession {
     /// Drop the shown frame and any image load still in flight.
     fn clear_frame(self) {
         self.cancel_input("连接或画面已清除");
-        self.input.set(Interaction { stale: true, ..Interaction::default() });
+        self.reset_input();
         self.frame_at.set(None);
         self.frame_generation.update_value(|g| *g += 1);
         self.stream.set(String::new());
@@ -954,13 +1016,16 @@ impl DeviceSession {
         if !self.is_current(session_id) || screen.is_null() || screen.is_undefined() {
             return;
         }
-        // Keep the base64 payload as a JS handle: it is only copied into WASM for
-        // the fallback data URL. The displayed image comes from `screen.jpg`.
+        // A complete JSON image is already atomic. A lean response must bind the
+        // binary fetch to this session's exact frame, including its freshness.
         let base64 = get(&screen, "imageBase64");
         let metadata = copy(&screen);
         let _ = js_sys::Reflect::delete_property(metadata.unchecked_ref::<js_sys::Object>(), &"imageBase64".into());
         let meta = value_from_js(metadata);
         if meta.is_null() || meta["deviceId"] != self.session.with_untracked(|s| s["deviceId"].clone()) {
+            return;
+        }
+        if self.preview_order.try_update_value(|order| order.accept(session_id, &meta)) != Some(true) {
             return;
         }
         self.frame_generation.update_value(|g| *g += 1);
@@ -979,27 +1044,53 @@ impl DeviceSession {
             previous,
         );
         let session_id = session_id.to_string();
-        let blob = self.lean_screen(&session_id).then(|| self.client().screen_image());
+        let blob = meta["frameETag"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !base64.is_string())
+            .map(|tag| self.client().screen_image(Some(tag.to_owned())));
         spawn_local(async move {
-            let source = match blob {
+            let current = || self.frame_generation.get_value() == generation && self.is_current(&session_id);
+            let src = match blob {
                 Some(pending) => match resolved(pending.into()).await {
                     Ok(url) => url.as_string(),
                     Err(e) => {
-                        // Older gateways: remember for this session and use the JSON image.
+                        if !current() {
+                            return;
+                        }
+                        let changed = get(&e, "status").as_f64() == Some(412.0);
                         if truth(&get(&e, "unsupported")) {
                             self.screen_jpg_unsupported.set_value(session_id.clone());
+                        } else if !changed {
+                            return;
+                        }
+                        if changed && !self.frame.with_untracked(|frame| matches!(frame, Frame::Stream(_))) {
+                            self.invalidate_frame();
                         }
                         None
                     }
                 },
-                None => None,
+                None if base64.is_string() => base64.as_string().map(|b| format!("data:image/jpeg;base64,{b}")),
+                None => {
+                    if !current() {
+                        return;
+                    }
+                    // Older gateways may understand image=0 but not frame binding.
+                    self.screen_jpg_unsupported.set_value(session_id.clone());
+                    None
+                }
             };
-            // A lean preview has no base64: keep the current frame; the next capture
-            // asks for the JSON image if the route turned out to be unsupported.
-            let Some(src) = source.or_else(|| base64.as_string().map(|b| format!("data:image/jpeg;base64,{b}"))) else {
+            let Some(src) = src else {
+                // Missing binding or an evicted revision: request one atomic JSON
+                // replacement. Never combine the old geometry with newer pixels.
+                if let Ok(full) = resolved(self.client().screen(false).into()).await
+                    && current()
+                    && get(&full, "imageBase64").is_string()
+                {
+                    self.accept_screen(&session_id, full);
+                }
                 return;
             };
-            if self.frame_generation.get_value() != generation || !self.is_current(&session_id) {
+            if !current() {
                 revoke(&src);
                 return;
             }

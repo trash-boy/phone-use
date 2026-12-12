@@ -1,5 +1,6 @@
 //! U1's pure, clock-injected discrete input state machine. No device I/O or DOM state.
 use super::{Point, Rect, to_phone_point};
+use phone_use_protocol::{Delivery, DeliveryFacts};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -484,16 +485,23 @@ pub fn observation_stamp(now: f64, requested: f64, cutoff: f64, fresh: bool, age
     }
 }
 
-/// Only protocol delivery/acceptance is a transport receipt; HTTP success alone is insufficient.
-pub fn receipt(value: &Value) -> Status {
-    let delivery = value["failure"]["delivery"].as_str().or(value["outcome"]["delivery"].as_str());
-    match delivery {
-        Some("not_sent") => Status::NotSent,
-        Some("sent") => Status::Sent,
-        Some("unknown") => Status::Unknown,
-        _ if value["kind"] == "text" => Status::Sent,
-        _ => Status::Unknown,
-    }
+/// A side effect can require review even when the requested text was definitely sent.
+pub struct Receipt {
+    pub primary: Delivery,
+    pub status: Status,
+}
+
+pub fn receipt(value: &Value) -> Receipt {
+    let facts = DeliveryFacts::reported(value);
+    // Older executors acknowledge a successful input with a plain text reply.
+    let primary = facts.primary.unwrap_or(if value["kind"] == "text" { Delivery::Sent } else { Delivery::Unknown });
+    let status = match primary {
+        _ if facts.uncertain() => Status::Unknown,
+        Delivery::NotSent => Status::NotSent,
+        Delivery::Sent => Status::Sent,
+        Delivery::Unknown => Status::Unknown,
+    };
+    Receipt { primary, status }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -666,11 +674,15 @@ mod tests {
     }
     #[test]
     fn receipts_distinguish_not_sent_unknown_and_accepted_input() {
-        assert_eq!(receipt(&json!({"kind":"error","failure":{"delivery":"not_sent"}})), Status::NotSent);
-        assert_eq!(receipt(&json!({"kind":"error","failure":{"delivery":"sent"}})), Status::Sent);
-        assert_eq!(receipt(&json!({"kind":"error"})), Status::Unknown);
-        assert_eq!(receipt(&json!({"ok":true})), Status::Unknown);
-        assert_eq!(receipt(&json!({"kind":"text","text":"accepted"})), Status::Sent);
+        let status = |value: Value| receipt(&value).status;
+        assert_eq!(status(json!({"kind":"error","failure":{"delivery":"not_sent"}})), Status::NotSent);
+        assert_eq!(status(json!({"kind":"error","failure":{"delivery":"sent"}})), Status::Sent);
+        assert_eq!(status(json!({"kind":"error"})), Status::Unknown);
+        assert_eq!(status(json!({"ok":true})), Status::Unknown);
+        assert_eq!(status(json!({"kind":"text","text":"accepted"})), Status::Sent);
+        assert_eq!(status(json!({"kind":"text","delivery":"sent","outcome":{"delivery":"not_sent"}})), Status::Unknown);
+        let side = receipt(&json!({"kind":"error","error":{"delivery":"sent","sideEffectDelivery":"unknown"}}));
+        assert_eq!((side.primary, side.status), (Delivery::Sent, Status::Unknown));
     }
     #[test]
     fn frame_expiry_does_not_grant_authority_and_reconnect_needs_new_frame() {

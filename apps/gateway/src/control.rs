@@ -4,16 +4,19 @@ use crate::{
     error::{ApiError, Result},
 };
 use phone_use_scheduler::AdmissionError;
-pub(crate) use phone_use_scheduler::{Admission, Control, TaskLease};
+pub(crate) use phone_use_scheduler::{Admission, Control, InputIntent, TaskLease};
 
 impl From<AdmissionError> for ApiError {
     fn from(error: AdmissionError) -> Self {
-        let status = match error {
-            AdmissionError::Closed => 410,
-            AdmissionError::AdmissionLimit | AdmissionError::GenerationLimit => 429,
-            _ => 409,
+        use phone_use_protocol::ErrorCode;
+        let (status, code) = match error {
+            AdmissionError::Closed => (410, ErrorCode::DeviceDisconnected),
+            AdmissionError::AdmissionLimit | AdmissionError::GenerationLimit => (429, ErrorCode::ControlBusy),
+            AdmissionError::Owned | AdmissionError::Busy => (409, ErrorCode::ControlBusy),
+            AdmissionError::Stale => (409, ErrorCode::LeaseRevoked),
+            AdmissionError::ObservationRequired => (409, ErrorCode::OperationNeedsReconciliation),
         };
-        Self::new(status, error.to_string())
+        Self::new(status, error.to_string()).preflight(code)
     }
 }
 

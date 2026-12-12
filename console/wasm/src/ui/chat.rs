@@ -77,8 +77,9 @@ fn ChatMessage(c: Console, id: String) -> impl IntoView {
                     disabled=move || c.running() || !c.device.can_control() || c.device.busy.get() || !c.ai_ready()
                     on:click=move |_| {
                         let task = entry.get_untracked()["task"].clone();
+                        let context = c.device.client().message_context();
                         spawn_local(c.device.run(move |client| {
-                            client.send_message(continue_instruction(&task), Some(string(&task, "model")), JsValue::NULL, Some(task["autoConfirm"] == true))
+                            client.send_message_bound(continue_instruction(&task), Some(string(&task, "model")), JsValue::NULL, Some(task["autoConfirm"] == true), context)
                         }));
                     }
                 >
@@ -114,6 +115,11 @@ fn Confirmation(c: Console) -> impl IntoView {
 pub(super) fn ChatPanel(c: Console) -> impl IntoView {
     let d = c.device;
     let instruction = RwSignal::new(String::new());
+    let edits = StoredValue::new(0_u64);
+    let edit = move |text| {
+        edits.update_value(|revision| *revision += 1);
+        instruction.set(text);
+    };
     let auto_confirm = RwSignal::new(false);
     let images = attachments::TaskImages::new(c);
     let model = RwSignal::new(String::new());
@@ -142,19 +148,22 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             return;
         }
         let text = instruction.get_untracked();
+        let revision = edits.get_value();
         let chosen = selected();
-        let attachments = images.ids();
+        let submitted = images.ids();
+        let attachments = if submitted.is_empty() { JsValue::UNDEFINED } else { json(value!(submitted)) };
         let session = d.session_id();
+        let context = d.client().message_context();
+        let auto = auto_confirm.get_untracked();
         spawn_local(d.run(move |client| {
-            let pending =
-                client.send_message(text.clone(), Some(chosen), attachments, Some(auto_confirm.get_untracked()));
+            let pending = client.send_message_bound(text, Some(chosen), attachments, Some(auto), context);
             future_to_promise(async move {
                 let result = resolved(pending.into()).await?;
                 if d.is_current(&session) {
-                    if instruction.get_untracked() == text {
+                    if edits.get_value() == revision {
                         instruction.set(String::new());
                     }
-                    images.clear();
+                    images.acknowledge(&submitted);
                 }
                 Ok(result)
             })
@@ -186,7 +195,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         <div class="suggestions">
                             {["打开设置，查看系统版本", "打开时钟，查看已有闹钟", "回到主屏幕"].into_iter().map(move |key| {
                                 let label = Memo::new(move |_| tr(key));
-                                view! { <button type="button" on:click=move |_| instruction.set(label.get_untracked().into())>{move || label.get()}</button> }
+                                view! { <button type="button" on:click=move |_| edit(label.get_untracked().into())>{move || label.get()}</button> }
                             }).collect_view()}
                         </div>
                     </div>
@@ -197,6 +206,9 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     children={move |id| view! { <ChatMessage c=c id=id /> }}
                 />
                 <Confirmation c />
+                <Show when=move || d.task.with(|t| t["persisted"] == false)>
+                    <p class="inline-error" role="alert">{move || tr("任务已结束，但回执尚未保存。请检查网关存储。")}</p>
+                </Show>
                 <Show when=move || c.running()>
                     <div class="task-status" role="status">
                         <span class="typing-dots" aria-hidden="true"><i /><i /><i /></span>
@@ -252,7 +264,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         }
                     }
                     on:input=move |e| {
-                        instruction.set(event_target_value(&e));
+                        edit(event_target_value(&e));
                         if let Some(target) = e.target().and_then(|t| t.dyn_into::<web_sys::HtmlTextAreaElement>().ok()) {
                             let _ = target.set_attribute("style", "height:auto");
                             let _ = target.set_attribute("style", &format!("height:{}px", target.scroll_height().min(180)));

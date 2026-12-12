@@ -81,7 +81,7 @@ pub(super) async fn handle(State(gateway): State<Arc<Gateway>>, request: Request
     };
     if let Some(origin) = origin {
         response.headers_mut().insert("access-control-allow-origin", origin.parse().unwrap());
-        response.headers_mut().insert("access-control-expose-headers", "Mcp-Session-Id".parse().unwrap());
+        response.headers_mut().insert("access-control-expose-headers", "Mcp-Session-Id, ETag".parse().unwrap());
         response.headers_mut().insert("vary", "Origin".parse().unwrap());
     }
     response
@@ -96,6 +96,9 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
     let control_deadline = control_path.then(phone_use_protocol::ActionDeadline::admit);
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
+    // Fence even requests whose JSON body or model selection is still pending.
+    let task_epoch = (method == Method::POST && (path.ends_with("/tasks") || path.ends_with("/messages")))
+        .then(|| g.task_runs.snapshot().0);
     if path == "/ios/device/ws" || path == "/device/ws" {
         let origin = request.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
         if !g.config.origins.contains(origin) {
@@ -130,7 +133,7 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
         let mut response = StatusCode::NO_CONTENT.into_response();
         response.headers_mut().insert(
             "access-control-allow-headers",
-            "Authorization, Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Phone-Session"
+            "Authorization, Content-Type, If-Match, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Phone-Session"
                 .parse()
                 .unwrap(),
         );
@@ -198,7 +201,13 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
     // credentials too, while leaving scoped execution/approval requests out of the login bucket.
     let global_route = matches!(
         path.as_str(),
-        "/mcp" | "/api/tasks/history" | "/api/fleet" | "/api/fleet/tasks" | "/api/sessions" | "/api/apple"
+        "/mcp"
+            | "/api/tasks/history"
+            | "/api/fleet"
+            | "/api/fleet/tasks"
+            | "/api/fleet/stop-all"
+            | "/api/sessions"
+            | "/api/apple"
     ) || path.starts_with("/api/apple/");
     if global_route && matches!(identity, Verdict::Wrong) && matches!(g.auth.failed(), Verdict::Limited) {
         return Err(ApiError::new(429, "Too many wrong tokens; try again in a minute"));
@@ -221,7 +230,7 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
         require_role(who, Role::Operate)?;
         return crate::mcp::serve_http(&g.mcp, request).await;
     }
-    if path == "/api/fleet" || path == "/api/fleet/tasks" {
+    if matches!(path.as_str(), "/api/fleet" | "/api/fleet/tasks" | "/api/fleet/stop-all") {
         require_role(who, if method == Method::GET && path == "/api/fleet" { Role::View } else { Role::Operate })?;
         return match (method, path.as_str()) {
             (Method::GET, "/api/fleet") => Ok(reply(200, g.fleet().await)),
@@ -230,7 +239,13 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
                 // JSON reader; fleet_tasks validates the configured count before any dispatch.
                 let input = body(request).await?;
                 require_auto_confirm_authority(who, &input)?;
-                Ok(reply(200, g.fleet_tasks(input).await?))
+                Ok(reply(200, g.fleet_tasks_at(input, task_epoch.expect("task submission")).await?))
+            }
+            (Method::POST, "/api/fleet/stop-all") => {
+                if !body(request).await?.as_object().unwrap().is_empty() {
+                    return Err(ApiError::new(400, "Invalid stop-all request"));
+                }
+                Ok(reply(202, g.task_runs.stop_all()))
             }
             _ => Err(ApiError::new(404, "Route not found")),
         };
@@ -441,11 +456,9 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             let deadline = control_deadline
                 .expect("control route captured admission")
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
+            let origin = s.manual_origin(human_authorized);
             let input = body(request).await?;
-            Ok(reply(
-                200,
-                s.run_command_admitted(input, s.cancel.clone(), entered, deadline, None, human_authorized).await?,
-            ))
+            Ok(reply(200, s.run_command_admitted(input, s.cancel.clone(), entered, deadline, origin).await?))
         }
         (Method::GET, ["screen"]) => {
             let deadline = control_deadline
@@ -464,8 +477,15 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             let deadline = control_deadline
                 .expect("control route captured admission")
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-            let bytes = s.screen_bytes(entered, deadline).await?;
+            let expected = request
+                .headers()
+                .get("if-match")
+                .map(|tag| tag.to_str())
+                .transpose()
+                .map_err(|_| ApiError::new(400, "Invalid preview ETag"))?;
+            let (bytes, etag) = s.screen_bytes(entered, deadline, expected).await?;
             let mut response = Response::new(Body::from(bytes.to_vec()));
+            response.headers_mut().insert("etag", etag.parse().unwrap());
             response.headers_mut().insert("content-type", image_type(&bytes).parse().unwrap());
             response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
             Ok(response)
@@ -484,6 +504,11 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             Ok(reply(200, preview))
         }
         (Method::POST, ["tasks"]) | (Method::POST, ["messages"]) => {
+            use crate::tasks::MessageTarget;
+            let epoch = task_epoch.expect("task submission");
+            // Legacy senders do not supply a context. Pin their intent before
+            // reading the body, not after an upload or model lookup finishes.
+            let target = if route == ["messages"] { Some(s.tasks.message_target().await) } else { None };
             let base = g.config.public_url.as_ref().map(|u| u.origin().ascii_serialization()).unwrap_or_else(|| {
                 let scheme = request.extensions().get::<http::uri::Scheme>().map_or("http", |s| s.as_str());
                 format!(
@@ -492,36 +517,45 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
                 )
             });
             let input = body(request).await?;
-            if input
-                .as_object()
-                .unwrap()
-                .keys()
-                .any(|k| !["instruction", "model", "attachments", "autoConfirm"].contains(&k.as_str()))
-                || input.get("autoConfirm").is_some_and(|v| !v.is_boolean())
+            if input.as_object().unwrap().keys().any(|k| {
+                !["instruction", "model", "attachments", "autoConfirm", "messageContext"].contains(&k.as_str())
+            }) || input.get("autoConfirm").is_some_and(|v| !v.is_boolean())
             {
                 return Err(ApiError::new(400, "Invalid task request"));
+            }
+            if let Some(context) = input.get("messageContext") {
+                let target = target.as_ref().ok_or_else(|| ApiError::new(400, "Unexpected message context"))?;
+                if *context != target.wire(&s.id, epoch) {
+                    return Err(MessageTarget::stale());
+                }
             }
             if local_access {
                 require_auto_confirm_authority(who, &input)?;
             }
             let base = format!("{base}{}", g.base_path);
             let images = s.attachments.references(input.get("attachments"), &base, &s.id).await?;
-            if route == ["messages"] && s.tasks.active().await {
-                let task = s.tasks.snapshot().await;
-                return Ok(reply(
-                    200,
-                    s.tasks
-                        .message(task["id"].as_str().unwrap(), input["instruction"].as_str().unwrap_or(""), images)
-                        .await?,
-                ));
+            if let Some(target) = &target
+                && !target.starts_task()
+            {
+                if epoch != g.task_runs.snapshot().0 {
+                    return Err(MessageTarget::stale());
+                }
+                let updated = s.tasks.message_to(target, input["instruction"].as_str().unwrap_or(""), images).await?;
+                return Ok(reply(200, updated));
             }
             let model = g.model.select(input.get("model")).await?;
-            s.ready().await?;
+            let ticket = g.task_runs.register(s.clone(), epoch)?;
+            // Once registered no competing start can replace this session's task.
+            if let Some(target) = target
+                && s.tasks.message_target().await != target
+            {
+                return Err(MessageTarget::stale());
+            }
             Ok(reply(
                 201,
                 s.tasks
-                    .start(
-                        s.clone(),
+                    .start_registered(
+                        ticket,
                         input["instruction"].as_str().unwrap_or(""),
                         model,
                         images,
@@ -537,13 +571,14 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             Ok(reply(200, s.tasks.stop(task).await?))
         }
         (Method::POST, ["tasks", task, "instruction"]) => {
+            let target = s.tasks.message_target().await;
             let input = body(request).await?;
             if input.as_object().unwrap().keys().any(|k| !["instruction"].contains(&k.as_str()))
                 || !input["instruction"].is_string()
             {
                 return Err(ApiError::new(400, "Invalid instruction update"));
             }
-            Ok(reply(200, s.tasks.steer(task, input["instruction"].as_str().unwrap()).await?))
+            Ok(reply(200, s.tasks.steer_to(task, &target, input["instruction"].as_str().unwrap()).await?))
         }
         (Method::POST, ["tasks", task, "confirm"]) => {
             let input = body(request).await?;

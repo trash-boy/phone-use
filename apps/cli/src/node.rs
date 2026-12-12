@@ -145,7 +145,7 @@ fn preflight_error(message: &str) -> Response {
 }
 
 impl DaemonBackend {
-    fn prepare(&self, json: Value) -> Result<Value, Response> {
+    fn prepare(&self, json: Value) -> Result<(Request, Value), Response> {
         let request: Request = serde_json::from_value(json.clone())
             .map_err(|_| preflight_error(phone_use_l10n::tr!("网关节点请求无效", "Invalid gateway node request")))?;
         // Exhaustive on purpose: adding a protocol operation must include a security decision here.
@@ -210,7 +210,7 @@ impl DaemonBackend {
         }
         // Re-serialize only protocol fields. Never pass caller task tokens, task identity,
         // view/admission overrides, or other extra keys to the trusted local socket.
-        let mut forwarded = serde_json::to_value(request)
+        let mut forwarded = serde_json::to_value(&request)
             .map_err(|_| preflight_error(phone_use_l10n::tr!("网关节点请求无效", "Invalid gateway node request")))?;
         forwarded[protocol::EXPECT_UDID] = self.device.udid.clone().into();
         forwarded[protocol::CANCEL_ON_CLOSE] = true.into();
@@ -242,7 +242,7 @@ impl DaemonBackend {
             forwarded[protocol::TRACE_CONTEXT] = json!({"traceId": trace.trace_id,
                 "spanId": trace.span_id, "parentSpanId": trace.parent_span_id, "operationId": trace.operation_id});
         }
-        Ok(forwarded)
+        Ok((request, forwarded))
     }
 
     async fn handle_with<S: AsyncRead + AsyncWrite + Unpin>(
@@ -250,19 +250,19 @@ impl DaemonBackend {
         request: Value,
         connect: impl Future<Output = std::io::Result<S>>,
     ) -> Response {
-        let request = match self.prepare(request) {
+        let (request, forwarded) = match self.prepare(request) {
             Ok(request) => request,
             Err(response) => return response,
         };
         let exchange = async {
             // Admission must finish before the connection future is ever polled.
             let mut stream = BufReader::new(connect.await?);
-            let mut line = request.to_string();
+            let mut line = forwarded.to_string();
             line.push('\n');
             stream.get_mut().write_all(line.as_bytes()).await?;
             let mut reply = String::new();
             stream.read_line(&mut reply).await?;
-            serde_json::from_str(&reply).map_err(std::io::Error::other)
+            protocol::ExecutionResponse::decode_daemon(&request, &reply).map_err(std::io::Error::other)
             // No half-close: dropping this future on CANCEL closes the entire connection.
         };
         exchange.await.unwrap_or_else(|e| Response::error(format!("Daemon call failed: {e}")))
@@ -274,6 +274,17 @@ enum Selection {
     Empty,
     Device(ControlledDevice),
     Stopped,
+}
+
+impl Selection {
+    // The daemon namespaces Android/Harmony IDs. Display metadata may change
+    // during a lease and must not disconnect the selected physical device.
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Device(a), Self::Device(b)) => a.udid == b.udid,
+            _ => self == other,
+        }
+    }
 }
 
 async fn selected(socket: &Path) -> Result<Selection> {
@@ -336,12 +347,11 @@ async fn follow(
                 result = selected(socket) => result.unwrap_or(Selection::Empty),
             };
             tx.send_if_modified(|old| {
-                if *old == selection {
-                    false
-                } else {
-                    *old = selection;
-                    true
-                }
+                // Retain the latest label for the next HELLO, but only wake the
+                // serving loop (ending this session) for an identity change.
+                let changed = !old.same_target(&selection);
+                *old = selection;
+                changed
             });
             tokio::select! {
                 _ = &mut stop => break,
@@ -405,7 +415,7 @@ pub(crate) async fn follow_embedded(socket: &Path, gateway: &phone_use_gateway::
                     let stop = async {
                         loop {
                             tokio::time::sleep(POLL).await;
-                            if selected(socket).await.unwrap_or(Selection::Empty) != selection {
+                            if !selected(socket).await.unwrap_or(Selection::Empty).same_target(&selection) {
                                 break;
                             }
                         }
@@ -421,7 +431,7 @@ pub(crate) async fn follow_embedded(socket: &Path, gateway: &phone_use_gateway::
                     attachment.detach().await;
                 }
                 Err(_) => {
-                    if current != selection {
+                    if !current.same_target(&selection) {
                         eprintln!("phone-use viewer: local console attachment unavailable; retrying");
                     }
                 }

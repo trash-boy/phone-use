@@ -1,6 +1,16 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+pub(crate) fn test_jpeg() -> &'static str {
+    static IMAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        use base64::Engine;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(1, 1).write_to(&mut buf, image::ImageFormat::Jpeg).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(buf.into_inner())
+    });
+    &IMAGE
+}
+
 pub(crate) async fn fixture() -> (Arc<Gateway>, Arc<Session>, Arc<AtomicUsize>, tempfile::TempDir) {
     fixture_with_input(false, false).await
 }
@@ -59,7 +69,7 @@ async fn fixture_with_input(
                 let result = if unknown_input && request["request"]["op"] == "tap" {
                     json!({"kind":"error","message":"lost input receipt","failure":{"delivery":"unknown","stage":"reply"}})
                 } else if request["request"]["op"] == "screenshot" {
-                    json!({"kind":"image","jpeg_base64":"/9j/","caption":"fixture"})
+                    json!({"kind":"image","jpeg_base64":test_jpeg(),"caption":"fixture"})
                 } else {
                     json!({"kind":"text","text":"dispatched"})
                 };
@@ -469,12 +479,15 @@ async fn queued_mcp_action_is_rechecked_at_dispatch_and_manual_input_is_allowed(
     // This job represents an MCP action admitted before takeover but still waiting in the queue.
     let value = json!({"op":"tap","x":5,"y":7,"count":1});
     let result = session
-        .execute(JobRequest::Command(value.clone(), true), CancellationToken::new(), None, Instant::now())
+        .execute(JobRequest::Command(value.clone(), CommandSource::Mcp), CancellationToken::new(), None, Instant::now())
         .await
         .unwrap();
     assert_eq!(result.value["failure"]["delivery"], "not_sent");
     assert_eq!(sent.load(Ordering::SeqCst), 0);
-    session.execute(JobRequest::Command(value, false), CancellationToken::new(), None, Instant::now()).await.unwrap();
+    session
+        .execute(JobRequest::Command(value, CommandSource::Manual), CancellationToken::new(), None, Instant::now())
+        .await
+        .unwrap();
     assert_eq!(sent.load(Ordering::SeqCst), 1);
     session.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
     gateway.close().await;
@@ -719,7 +732,7 @@ async fn deadline_is_rechecked_after_readiness_wait_without_reset() {
     let operation = tokio::spawn(async move {
         running
             .execute(
-                JobRequest::Command(json!({"op":"tap","x":1,"y":2}), false),
+                JobRequest::Command(json!({"op":"tap","x":1,"y":2}), CommandSource::Manual),
                 running.cancel.clone(),
                 Some(deadline),
                 Instant::now(),
@@ -791,7 +804,8 @@ async fn node_lease_blocks_manual_input_until_release_receipt() {
         let lease = session.claim_task().await.unwrap();
         let mut cmd = tap("owned");
         cmd["deviceId"] = json!("android:leased");
-        let result = session.run_task_command(cmd, session.cancel.clone(), &lease).await.unwrap();
+        let result =
+            session.run_task_command(cmd, crate::tasks::StepDispatch::new(&session.cancel), &lease).await.unwrap();
         assert_eq!(result["text"], "ok");
         drop(lease);
         releasing.cancelled().await;
@@ -909,6 +923,31 @@ async fn a_task_waits_for_a_running_command_instead_of_failing() {
 }
 
 #[tokio::test]
+async fn refused_input_preserves_prior_receipts_and_reports_not_sent() {
+    let (g, s, sent, _dir) = fixture().await;
+    let first = s.run_command(tap("first"), s.cancel.clone()).await.unwrap();
+    for i in 1..s.limits.replies {
+        let status =
+            json!({"deviceId":"android:fixture","requestId":format!("status-{i}"),"tool":"phone_status","args":{}});
+        s.run_command(status, s.cancel.clone()).await.unwrap();
+    }
+    let before = sent.load(Ordering::SeqCst);
+    let task = s.claim_task().await.unwrap();
+    let (code, refusal) =
+        call(&g, Method::POST, &format!("/api/sessions/{}/command", s.id), &s.approval_token, Some(tap("busy"))).await;
+    drop(task);
+    assert_eq!(code, 409);
+    assert_eq!(sent.load(Ordering::SeqCst), before);
+    let cached = s.run_command(tap("first"), s.cancel.clone()).await;
+    g.close().await;
+    assert!(cached.is_ok(), "a refused command evicted an earlier receipt: {cached:?}; refusal={refusal}");
+    assert_eq!(cached.unwrap(), first);
+    assert_eq!(refusal["executionError"]["delivery"], "not_sent");
+    assert_eq!(refusal["executionError"]["stage"], "preflight");
+    assert_eq!(sent.load(Ordering::SeqCst), before);
+}
+
+#[tokio::test]
 async fn evicted_command_cannot_be_dispatched_again() {
     let (_gateway, session, sent, _dir) = fixture().await;
     session.run_command(tap("first"), session.cancel.clone()).await.unwrap();
@@ -1017,4 +1056,418 @@ async fn a_cancelled_waiter_does_not_fail_the_shared_read() {
 }
 mod m6a_tests {
     include!("../m6a_tests.rs");
+}
+
+#[tokio::test]
+async fn late_mcp_frame_cannot_become_fresh_after_write() {
+    let (g, s, sent, _dir) = fixture().await;
+    let req = phone_use_protocol::Request::Screenshot { region: None };
+    let shot = s.execute_mcp_request(&req, s.cancel.clone());
+    tokio::pin!(shot);
+    assert!(futures_util::poll!(&mut shot).is_pending());
+    // The screenshot caller is descheduled; the session worker remains live.
+    let tap_result = s.run_command(tap("write"), s.cancel.clone()).await.unwrap();
+    assert_eq!(tap_result["kind"], "text");
+    assert_eq!(sent.load(Ordering::SeqCst), 2);
+    assert!(matches!(shot.await.unwrap(), phone_use_protocol::Response::Image { .. }));
+    let cached = s.cached_preview().await;
+    let _ = s.preview().await.unwrap();
+    let count = sent.load(Ordering::SeqCst);
+    assert_eq!(cached["frameFresh"], false);
+    assert_eq!(cached["frameRevision"], 1);
+    assert_eq!(s.cached_preview().await["frameRevision"], 2);
+    g.close().await;
+    assert_eq!(count, 3, "device preview reused the earlier MCP capture after a successful tap");
+}
+
+#[tokio::test]
+async fn preview_and_image_must_describe_same_capture() {
+    let (gw, s, sent, _dir) = fixture().await;
+    let a = Arc::<[u8]>::from(&b"frame-A"[..]);
+    s.cache_screen(json!({"caption":"portrait","deviceId":"android:fixture","capturedAt":"A"}), Some(a)).await;
+    let base = format!("/api/sessions/{}", s.id);
+    let (status, meta) = call(&gw, Method::GET, &format!("{base}/preview?image=0"), &s.token, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(meta["capturedAt"], "A");
+    assert_eq!(meta["frameRevision"], 1);
+    let image = |tag: &str| {
+        Request::get(format!("{base}/screen.jpg"))
+            .header("authorization", format!("Bearer {}", s.token))
+            .header("if-match", tag)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let tag_a = meta["frameETag"].as_str().unwrap();
+    let reply = dispatch(gw.clone(), image(tag_a)).await.unwrap();
+    assert_eq!(reply.headers()["etag"], tag_a);
+    let bytes = http_body_util::BodyExt::collect(reply.into_body()).await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"frame-A");
+    s.cache_screen(
+        json!({"caption":"landscape","deviceId":"android:fixture","capturedAt":"B"}),
+        Some(Arc::from(&b"frame-B"[..])),
+    )
+    .await;
+    assert_eq!(dispatch(gw.clone(), image(tag_a)).await.unwrap_err().status, 412);
+    let (_, next) = call(&gw, Method::GET, &format!("{base}/preview?image=0"), &s.token, None).await;
+    let tag_b = next["frameETag"].as_str().unwrap();
+    assert_ne!(tag_a, tag_b);
+    assert_eq!(next["caption"], "landscape");
+    let reply = dispatch(gw.clone(), image(tag_b)).await.unwrap();
+    let bytes = http_body_util::BodyExt::collect(reply.into_body()).await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], b"frame-B");
+    // Invalidating a frame without replacing it must also invalidate its fresh ETag.
+    s.latest_screen.lock().await.as_mut().unwrap().fresh = false;
+    assert_eq!(dispatch(gw.clone(), image(tag_b)).await.unwrap_err().status, 412);
+    let stale = s.cached_preview().await;
+    assert_eq!(stale["frameFresh"], false);
+    assert_ne!(stale["frameETag"], tag_b);
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "conditional reads must not capture again");
+    gw.close().await;
+}
+
+#[tokio::test]
+async fn freshly_captured_and_cached_previews_share_an_etag() {
+    let (gw, s, sent, _dir) = fixture().await;
+    let first = s.preview().await.unwrap();
+    let cached = s.cached_preview().await;
+    assert!(first["frameETag"].is_string());
+    assert_eq!(first["frameETag"], cached["frameETag"]);
+    assert_eq!(first["frameRevision"], cached["frameRevision"]);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    gw.close().await;
+}
+
+#[tokio::test]
+async fn stop_all_includes_tasks_waiting_for_admission() {
+    let (g, slow, _, _dir) = fixture().await;
+    let (fast, _, _frames) = g.create_test_android_session("android:fast").await;
+    let _held = slow.manual_admission().unwrap();
+    let submit = {
+        let g = g.clone();
+        let ids = json!([fast.id, slow.id]);
+        tokio::spawn(async move { g.fleet_tasks(json!({"sessions":ids,"instruction":"go home"})).await.unwrap() })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !fast.tasks.active().await || !slow.control.task_owned() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let fleet = g.fleet().await;
+    // Only one card has an ID. Stopping just the visible card would miss the other device.
+    assert_eq!(fleet["devices"].as_array().unwrap().iter().filter(|d| d["task"]["id"].is_string()).count(), 1);
+    assert_eq!(fleet["registeredTasks"], 2);
+    assert!(!submit.is_finished());
+    let (status, stopped) = call(&g, Method::POST, "/api/fleet/stop-all", "fixture", Some(json!({}))).await;
+    assert_eq!(status, 202);
+    assert_eq!(stopped["stopRequested"], 2);
+    assert_ne!(stopped["taskEpoch"], fleet["taskEpoch"]);
+    // Cancellation must not depend on the caller releasing this permit.
+    let result = tokio::time::timeout(Duration::from_secs(2), submit).await.unwrap().unwrap();
+    assert_eq!(result["results"][1]["ok"], false);
+    assert_eq!(result["results"][1]["status"], 409);
+    drop(_held);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while g.task_runs.snapshot().1 > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(fast.tasks.snapshot().await["state"], "stopped");
+    assert!(slow.tasks.snapshot().await.is_null());
+    assert!(!slow.control.task_owned());
+    g.close().await;
+}
+
+#[tokio::test]
+async fn preview_is_not_actor_observation() {
+    let (g, s, calls, _dir) = fixture().await;
+    let (id, _waiting) = s.mcp_activity.request_takeover("inspect".into()).await.unwrap();
+    s.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+    assert!(s.mcp_activity.needs_reobserve().await);
+    let (status, _) = call(&g, Method::GET, &format!("/api/sessions/{}/preview?image=0", s.id), &s.token, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(s.mcp_activity.needs_reobserve().await, "browser preview alone cleared the AI re-observation requirement");
+    let shot = json!({"deviceId":"android:fixture","requestId":"manual-shot","tool":"phone_screenshot","args":{}});
+    let (status, _) = call(&g, Method::POST, &format!("/api/sessions/{}/command", s.id), &s.token, Some(shot)).await;
+    assert_eq!(status, 200);
+    assert!(s.mcp_activity.needs_reobserve().await);
+    s.execute_mcp_request(&phone_use_protocol::Request::Screenshot { region: None }, s.cancel.clone()).await.unwrap();
+    assert!(!s.mcp_activity.needs_reobserve().await);
+    g.close().await;
+}
+#[tokio::test]
+async fn old_message_never_changes_new_task() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, token, _frames) = g.create_test_android_session("android:message").await;
+    let original = s.tasks.start(s.clone(), "Inspect the first page", g.model.clone(), vec![], false).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let request = Request::post(format!("/api/sessions/{}/messages", s.id))
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from_stream(futures_util::stream::once(async move { Ok::<_, std::io::Error>(rx.await.unwrap()) })))
+        .unwrap();
+    let old = dispatch(g.clone(), request);
+    tokio::pin!(old);
+    assert!(futures_util::poll!(&mut old).is_pending());
+    let (code, _) = call(&g, Method::POST, "/api/fleet/stop-all", "fixture", Some(json!({}))).await;
+    assert_eq!(code, 202);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while g.task_runs.snapshot().1 > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let new = s.tasks.start(s.clone(), "Inspect the second page", g.model.clone(), vec![], false).await.unwrap();
+    assert_ne!(original["id"], new["id"]);
+    tx.send(json!({"instruction":"Old task instruction"}).to_string()).unwrap();
+    let status = match old.await {
+        Ok(response) => response.status().as_u16(),
+        Err(e) => e.status,
+    };
+    let now = s.tasks.snapshot().await;
+    assert_eq!(status, 409);
+    assert_eq!(new["id"], now["id"]);
+    g.close().await;
+    assert_eq!(
+        now["instruction"], new["instruction"],
+        "delayed message accepted after stop-all and restart (HTTP {status})"
+    );
+}
+
+#[tokio::test]
+async fn messages_are_bound_to_session_task_intent_and_revision() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, token, _peer) = g.create_test_android_session("android:chat").await;
+    let path = format!("/api/sessions/{}/messages", s.id);
+    let send = |context: Value| {
+        call(
+            &g,
+            Method::POST,
+            &path,
+            &token,
+            Some(json!({"messageContext":context,"instruction":"Inspect this screen only"})),
+        )
+    };
+    let initial = s.snapshot().await["messageContext"].clone();
+    assert_eq!(initial["intent"], "start");
+    let (status, task) = send(initial.clone()).await;
+    assert_eq!(status, 201);
+    assert_eq!(send(initial).await.0, 409, "an old start cannot become a steer");
+    let target = s.snapshot().await["messageContext"].clone();
+    assert_eq!(target["intent"], "steer");
+    assert_eq!(target["taskId"], task["id"]);
+    for field in ["taskId", "sessionId", "taskEpoch", "intent"] {
+        let mut stale = target.clone();
+        stale[field] = json!("obsolete");
+        assert_eq!(send(stale).await.0, 409, "{field}");
+    }
+    let (a, b) = tokio::join!(send(target.clone()), send(target.clone()));
+    assert!(matches!((a.0, b.0), (200, 409) | (409, 200)));
+    let next = s.snapshot().await["messageContext"].clone();
+    assert_eq!(next["revision"], 1);
+    s.tasks.stop(task["id"].as_str().unwrap()).await.unwrap();
+    assert_eq!(send(next).await.0, 409, "an old steer cannot start another task");
+    assert_eq!(s.tasks.snapshot().await["id"], task["id"]);
+    g.close().await;
+}
+
+#[tokio::test]
+async fn followup_fleet_shows_invalidated_frame() {
+    let (g, s, _, _dir) = fixture().await;
+    s.preview().await.unwrap();
+    assert_eq!(s.cached_preview().await["frameFresh"], true);
+    let reply = s.run_command(tap("real-input"), s.cancel.clone()).await.unwrap();
+    assert_eq!(reply["kind"], "text");
+    let preview = s.cached_preview().await;
+    assert_eq!(preview["frameFresh"], false);
+    let fleet = g.fleet().await;
+    let card = &fleet["devices"][0];
+    assert_eq!(card["frameRevision"], preview["frameRevision"]);
+    g.close().await;
+    assert!(
+        card["frameFresh"] == false || card["frameAgeMs"].is_null(),
+        "invalidated after tap but fleet age={} rev={} frameFresh={}",
+        card["frameAgeMs"],
+        card["frameRevision"],
+        card["frameFresh"]
+    );
+}
+#[tokio::test]
+async fn followup_instruction_steer_race() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, token, _peer) = g.create_test_android_session("android:instruction").await;
+    let task = s.tasks.start(s.clone(), "Original", g.model.clone(), vec![], false).await.unwrap();
+    let route = format!("/api/sessions/{}/tasks/{}/instruction", s.id, task["id"].as_str().unwrap());
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let req = Request::post(&route)
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::from_stream(futures_util::stream::once(async move { Ok::<_, std::io::Error>(rx.await.unwrap()) })))
+        .unwrap();
+    let old = dispatch(g.clone(), req);
+    tokio::pin!(old);
+    assert!(futures_util::poll!(&mut old).is_pending());
+    let context = s.snapshot().await["messageContext"].clone();
+    let (status, _) = call(
+        &g,
+        Method::POST,
+        &format!("/api/sessions/{}/messages", s.id),
+        &token,
+        Some(json!({"instruction":"Inspect the new page","messageContext":context})),
+    )
+    .await;
+    assert_eq!(status, 200);
+    tx.send(json!({"instruction":"Old goal"}).to_string()).unwrap();
+    let code = match old.await {
+        Ok(r) => r.status().as_u16(),
+        Err(e) => e.status,
+    };
+    let now = s.tasks.snapshot().await;
+    g.close().await;
+    assert_eq!(
+        now["instruction"],
+        "Inspect the new page",
+        "late legacy instruction returned HTTP {code}, updates={}",
+        now["instructionUpdates"].as_array().unwrap().len()
+    );
+}
+#[tokio::test]
+async fn followup_after_mcp_disappeared() {
+    let (g, s, _, _dir) = fixture().await;
+    let (id, wait) = s.mcp_activity.request_takeover("check".into()).await.unwrap();
+    s.mcp_activity.cancel_takeover(&id).await;
+    drop(wait);
+    s.mcp_activity.resolve_takeover(&id, false, "cancel").await.unwrap();
+    s.preview().await.unwrap();
+    let (status, _) =
+        call(&g, Method::POST, &format!("/api/sessions/{}/command", s.id), &s.approval_token, Some(tap("manual")))
+            .await;
+    let result = s.claim_task().await;
+    let phase = s.control.fence().snapshot().phase;
+    g.close().await;
+    assert!(
+        result.is_ok() || status == 200,
+        "MCP caller gone, user declined, manual={status}, task={:?}, phase={phase:?}",
+        result.err().map(|e| e.status)
+    );
+}
+
+#[tokio::test]
+async fn morecheck_delayed_manual_tap_cannot_cross_handback() {
+    let (g, s, sent, _dir) = fixture().await;
+    let (id, _wait) = s.mcp_activity.request_takeover("inspect".into()).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let req = Request::post(format!("/api/sessions/{}/command", s.id))
+        .header("authorization", format!("Bearer {}", s.approval_token))
+        .body(Body::from_stream(futures_util::stream::once(async move { Ok::<_, std::io::Error>(rx.await.unwrap()) })))
+        .unwrap();
+    let delayed = dispatch(g.clone(), req);
+    tokio::pin!(delayed);
+    assert!(futures_util::poll!(&mut delayed).is_pending());
+    s.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+    s.execute_mcp_request(&phone_use_protocol::Request::Screenshot { region: None }, s.cancel.clone()).await.unwrap();
+    assert!(!s.mcp_activity.needs_reobserve().await);
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+    tx.send(tap("old-human-tap").to_string()).unwrap();
+    let status = match delayed.await {
+        Ok(r) => r.status().as_u16(),
+        Err(e) => e.status,
+    };
+    g.close().await;
+    assert_eq!(sent.load(Ordering::SeqCst), 1, "old manual tap dispatched after handback, HTTP {status}");
+    assert_eq!(status, 409);
+}
+#[tokio::test]
+async fn delayed_manual_command_cannot_outlive_an_intervening_device_task() {
+    let (g, s, sent, _dir) = fixture().await;
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    let request = Request::post(format!("/api/sessions/{}/command", s.id))
+        .header("authorization", format!("Bearer {}", s.approval_token))
+        .body(Body::from_stream(futures_util::stream::once(async move { Ok::<_, std::io::Error>(rx.await.unwrap()) })))
+        .unwrap();
+    let delayed = dispatch(g.clone(), request);
+    tokio::pin!(delayed);
+    assert!(futures_util::poll!(&mut delayed).is_pending());
+    let task = s.claim_task().await.unwrap();
+    s.run_task_command(tap("task-tap"), crate::tasks::StepDispatch::new(&s.cancel), &task).await.unwrap();
+    drop(task);
+    assert!(!s.control.task_owned());
+    tx.send(tap("before-task").to_string()).unwrap();
+    let result = delayed.await;
+    assert_eq!(sent.load(Ordering::SeqCst), 1, "late tap was sent after the task had already changed the screen");
+    let error = result.unwrap_err();
+    assert_eq!(error.status, 409);
+    assert_eq!(error.execution.unwrap().delivery, phone_use_protocol::Delivery::NotSent);
+    s.run_command(tap("after-task"), s.cancel.clone()).await.unwrap();
+    assert_eq!(sent.load(Ordering::SeqCst), 2);
+    g.close().await;
+}
+
+#[tokio::test]
+async fn an_mcp_call_cannot_resume_input_after_an_intervening_task() {
+    let (g, s, sent, _dir) = fixture().await;
+    let tap = phone_use_protocol::Request::Tap { x: 1., y: 2., count: 1 };
+    crate::mcp::CALL_CONTROL
+        .scope(s.control.input_intent(true), async {
+            s.execute_mcp_request(&phone_use_protocol::Request::Status, s.cancel.clone()).await.unwrap();
+            drop(s.claim_task().await.unwrap());
+            let refused = s.execute_mcp_request(&tap, s.cancel.clone()).await.unwrap();
+            assert_eq!(refused.delivery(&tap), phone_use_protocol::Delivery::NotSent);
+            assert_eq!(sent.load(Ordering::SeqCst), 1);
+        })
+        .await;
+    let next = crate::mcp::CALL_CONTROL
+        .scope(s.control.input_intent(true), s.execute_mcp_request(&tap, s.cancel.clone()))
+        .await
+        .unwrap();
+    assert_eq!(next.delivery(&tap), phone_use_protocol::Delivery::Sent);
+    assert_eq!(sent.load(Ordering::SeqCst), 2);
+    g.close().await;
+}
+
+#[tokio::test]
+async fn morecheck_readonly_status_preserves_fleet_frame() {
+    let (g, s, _, _dir) = fixture().await;
+    let _ = s.preview().await.unwrap();
+    let before = g.fleet().await["devices"][0].clone();
+    assert_eq!(before["frameFresh"], true);
+    let result = s.execute_mcp_request(&phone_use_protocol::Request::Status, s.cancel.clone()).await.unwrap();
+    assert!(matches!(result, phone_use_protocol::Response::Text { .. }));
+    let after = g.fleet().await["devices"][0].clone();
+    g.close().await;
+    assert_eq!(before["frameRevision"], after["frameRevision"]);
+    assert_eq!(after["frameFresh"], true, "phone_status invalidated unchanged frame, age {}ms", after["frameAgeMs"]);
+}
+
+#[tokio::test]
+async fn handback_requires_usable_evidence() {
+    let (g, _, _, _dir) = fixture().await;
+    let (s, _, mut frames) = g.create_test_android_session("android:proof").await;
+    let (id, _wait) = s.mcp_activity.request_takeover("check".into()).await.unwrap();
+    s.mcp_activity.resolve_takeover(&id, true, "").await.unwrap();
+    for (encoded, usable) in [("???", false), ("AQID", false), (test_jpeg(), true)] {
+        let respond = async {
+            let frame = frames.recv().await.unwrap();
+            s.controller.get().unwrap().handle_result(Frame::json(relay::RESULT,frame.request_id,
+                &json!({"deviceId":s.device.serial_number,"result":{"kind":"image","caption":"test","jpeg_base64":encoded}}))).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            s.execute_mcp_request(&phone_use_protocol::Request::Screenshot { region: None }, s.cancel.clone()),
+            respond
+        );
+        result.unwrap();
+        assert_eq!(s.mcp_activity.needs_reobserve().await, !usable);
+    }
+    let elements = phone_use_protocol::Request::ListElements {
+        filter: String::new(),
+        limit: 5,
+        max_age_ms: 0,
+        keep_locked: false,
+    };
+    assert!(!s.valid_observation(Some(&elements), &json!({"kind":"text","text":"  "})).await);
+    assert!(s.valid_observation(Some(&elements), &json!({"kind":"text","text":"1. Button"})).await);
+    g.close().await;
 }

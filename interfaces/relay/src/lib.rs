@@ -287,6 +287,48 @@ pub async fn serve_in_process<D: RelayBackend>(
     result
 }
 
+// A stalled write must end the transport before the gateway's usual 45s
+// device timeout. As in the gateway writer the bound includes the sink flush.
+const WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+struct Outbound {
+    message: Message,
+    deadline: tokio::time::Instant,
+    flushed: tokio::sync::oneshot::Sender<()>,
+}
+
+struct Outbox {
+    frames: tokio::sync::mpsc::Sender<Outbound>,
+    last_flush: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+impl Outbox {
+    fn write(&mut self, message: Message) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + WRITE_TIMEOUT;
+        let (flushed, done) = tokio::sync::oneshot::channel();
+        self.frames
+            .try_send(Outbound { message, deadline, flushed })
+            .map_err(|_| anyhow!("Relay output queue full or closed"))?;
+        // The writer is FIFO. Acknowledging the newest frame covers earlier
+        // frames too, including receipts queued while a write was blocked.
+        self.last_flush = Some(done);
+        Ok(())
+    }
+
+    fn send(&mut self, frame: Frame) -> Result<()> {
+        self.write(Message::Binary(frame.encode()?.into()))
+    }
+
+    async fn flushed(&mut self) -> Result<()> {
+        // Re-entering select after a read must keep waiting for this flush.
+        if let Some(done) = &mut self.last_flush {
+            done.await.context("Relay writer stopped")?;
+            self.last_flush = None;
+        }
+        Ok(())
+    }
+}
+
 async fn relay_io<D, S, R>(
     device: &mut D,
     identity: Value,
@@ -301,42 +343,71 @@ where
     S::Error: std::error::Error + Send + Sync + 'static,
     R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
 {
-    let send = |f: Frame| -> Result<Message> { Ok(Message::Binary(f.encode()?.into())) };
+    // Drive the writer alongside device work without spawning a Send task. A
+    // blocked pong must not stall gesture cleanup or processing of CANCEL. The
+    // queue is bounded; never retry a frame after a partial write or silently
+    // drop a receipt and continue the session.
+    let (out, mut frames) = tokio::sync::mpsc::channel::<Outbound>(8);
+    let writer = async move {
+        while let Some(frame) = frames.recv().await {
+            tokio::time::timeout_at(frame.deadline, sink.send(frame.message))
+                .await
+                .context("Relay write timed out")??;
+            let _ = frame.flushed.send(());
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+    let shutdown = async move {
+        tokio::select! {
+            biased;
+            _ = stop => Ok(()),
+            result = writer => result,
+        }
+    };
+    tokio::pin!(shutdown);
+    let mut outbox = Outbox { frames: out, last_flush: None };
 
     let mut hello = identity.clone();
     hello["build"] = json!(env!("CARGO_PKG_VERSION"));
     if device.supports_task_lease() {
         hello["taskLease"] = json!(true);
     }
-    sink.send(send(Frame::json(HELLO, 0, &hello))?).await?;
+    outbox.send(Frame::json(HELLO, 0, &hello))?;
 
     let device_id = device_id.to_owned();
     let mut queue = VecDeque::<Queued>::new();
     let mut last_id = 0u32;
-    tokio::pin!(stop);
     loop {
-        let Some(Queued { id, payload, arrived }) = queue.pop_front() else {
-            tokio::select! {
-                _ = &mut stop => return Ok(()),
-                message = stream.next() => {
-                    match incoming(message, &mut last_id)? {
-                        Incoming::Request(item) => queue.push_back(item),
-                        Incoming::Cancel(id) => if let Some(reply) = cancel_queued(&mut queue, id, &device_id) { sink.send(send(reply)?).await?; },
-                        Incoming::Ping(id) => sink.send(send(Frame::json(PONG, id, &Value::Null))?).await?,
-                        Incoming::Ready => {
-                            let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
-                            sink.send(send(Frame::json(EVENT, 0, &event))?).await?;
+        // Keep consuming CANCEL while a receipt is blocked. If flush and
+        // input become ready together, drain buffered cancellations first.
+        // Only start work once the previous writes have actually flushed.
+        tokio::select! {
+            biased;
+            result = &mut shutdown => return result,
+            message = stream.next() => {
+                match incoming(message, &mut last_id)? {
+                    Incoming::Request(item) => enqueue(&mut queue, item)?,
+                    Incoming::Cancel(id) => {
+                        if let Some(receipt) = cancel_queued(&mut queue, id, &device_id) {
+                            outbox.send(receipt)?;
                         }
-                        Incoming::Nothing => {}
                     }
+                    Incoming::Ping(id) => outbox.send(Frame::json(PONG, id, &Value::Null))?,
+                    Incoming::Ready => {
+                        let event = json!({"deviceId": device_id, "event": {"type": "ready"}});
+                        outbox.send(Frame::json(EVENT, 0, &event))?;
+                    }
+                    Incoming::Nothing => {}
                 }
+                continue;
             }
-            continue;
-        };
+            result = outbox.flushed(), if !queue.is_empty() => result?,
+        }
+        let Queued { id, payload, arrived } = queue.pop_front().expect("dispatch requires a queued request");
         if payload["deviceId"].as_str().is_some_and(|d| d != device_id) {
             let refused = Response::error(format!("this relay serves {device_id}"));
             let frame = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": refused}));
-            sink.send(send(frame)?).await?;
+            outbox.send(frame)?;
             continue;
         }
         let lang = payload["lang"].as_str().and_then(phone_use_l10n::parse).unwrap_or_else(phone_use_l10n::own_lang);
@@ -356,7 +427,7 @@ where
         });
         if remaining == Some(0) {
             let response = not_sent("Action expired in node queue");
-            sink.send(send(Frame::json(RESULT, id, &json!({"deviceId":device_id,"result":response})))?).await?;
+            outbox.send(Frame::json(RESULT, id, &json!({"deviceId":device_id,"result":response})))?;
             continue;
         }
         if let Some(fields) = request.as_object_mut() {
@@ -391,27 +462,33 @@ where
             tokio::pin!(work);
             let mut cancelled = false;
             loop {
-                tokio::select! {
-                    _ = &mut stop => {
-                        if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
-                        return Ok(());
-                    },
+                let end = tokio::select! {
+                    biased;
+                    result = &mut shutdown => result,
                     response = &mut work => break if cancelled && !receipt { None } else { Some(response) },
-                    message = stream.next() => match incoming(message, &mut last_id) {
-                        Err(error)=>{
-                            if cancellation.is_some() {quiesce(cancellation.as_ref(), &mut work).await;}
-                            return Err(error);
-                        }
-                        Ok(Incoming::Request(item)) => queue.push_back(item),
-                        Ok(Incoming::Cancel(c)) if c == id => {
-                            if let Some(cancel) = &cancellation { cancel.cancel(); cancelled=true; }
-                            else {break None;}
-                        },
-                        Ok(Incoming::Cancel(c)) => if let Some(reply) = cancel_queued(&mut queue, c, &device_id) { sink.send(send(reply)?).await?; },
-                        Ok(Incoming::Ping(p)) => sink.send(send(Frame::json(PONG, p, &Value::Null))?).await?,
-                        Ok(Incoming::Ready | Incoming::Nothing) => {}
-                    },
+                    message = stream.next() => {
+                        let result = match incoming(message, &mut last_id) {
+                            Err(error) => Err(error),
+                            Ok(Incoming::Request(item)) => enqueue(&mut queue, item),
+                            Ok(Incoming::Cancel(c)) if c == id => {
+                                if let Some(cancel) = &cancellation {
+                                    cancel.cancel();
+                                    cancelled = true;
+                                    continue;
+                                }
+                                break None;
+                            }
+                            Ok(Incoming::Cancel(c)) => cancel_queued(&mut queue, c, &device_id).map_or(Ok(()), |f| outbox.send(f)),
+                            Ok(Incoming::Ping(p)) => outbox.send(Frame::json(PONG, p, &Value::Null)),
+                            Ok(Incoming::Ready | Incoming::Nothing) => continue,
+                        };
+                        match result { Ok(()) => continue, Err(e) => Err(e) }
+                    }
+                };
+                if cancellation.is_some() {
+                    quiesce(cancellation.as_ref(), &mut work).await;
                 }
+                return end;
             }
         };
         let response = match response {
@@ -432,22 +509,31 @@ where
             response["timing"] = json!(timing);
         }
         let result = Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": response}));
-        let message = match send(result) {
-            Ok(m) => m,
+        let bytes = match result.encode() {
+            Ok(bytes) => bytes,
             // a picture too large for the relay: say so instead of leaving the call to time out
-            Err(e) => send(Frame::json(
-                RESULT,
-                id,
-                &json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}),
-            ))?,
+            Err(e) => {
+                Frame::json(RESULT, id, &json!({"deviceId": device_id, "result": Response::error(format!("{e:#}"))}))
+                    .encode()?
+            }
         };
-        sink.send(message).await?;
+        outbox.write(Message::Binary(bytes.into()))?;
     }
 }
 struct Queued {
     id: u32,
     payload: Value,
     arrived: tokio::time::Instant,
+}
+// Match the gateway's pending request bound. Never stop reading at capacity:
+// doing so would also stop the peer from cancelling an enqueued command.
+const MAX_QUEUED: usize = 64;
+fn enqueue(queue: &mut VecDeque<Queued>, item: Queued) -> Result<()> {
+    if queue.len() >= MAX_QUEUED {
+        bail!("Relay request queue full");
+    }
+    queue.push_back(item);
+    Ok(())
 }
 fn not_sent(reason: &str) -> Response {
     Response::error(reason)
