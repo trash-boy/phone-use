@@ -9,8 +9,8 @@
 > **第一次试用。**「列出已连接的手机。在我选中的那台上打开设置，告诉我屏幕上显示的系统版本。」
 
 <p align="center">
-  <img src="docs/images/demo-stopwatch.webp" alt="AI 客户端在 iPhone 真机上启动秒表。" width="780"><br>
-  <sub>AI 客户端在 iPhone 真机上启动秒表。</sub>
+  <img src="docs/images/demo-stopwatch.webp" alt="iPhone 13 真机录制：通过 Phone Use 控制台启动秒表，画面实时计时，随后停止。" width="780"><br>
+  <sub>真机实录：iPhone 13（iOS 26.3.1）通过 USB 接入 Phone Use，控制台启动并停止秒表。</sub>
 </p>
 
 ## 为什么选 Phone Use？

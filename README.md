@@ -9,8 +9,8 @@
 > **First test.** “List my connected phones. On the one I select, open Settings and tell me the OS version shown on screen.”
 
 <p align="center">
-  <img src="docs/images/demo-stopwatch.webp" alt="An AI client starts the stopwatch on a real iPhone." width="780"><br>
-  <sub>An AI client starts the stopwatch on a real iPhone.</sub>
+  <img src="docs/images/demo-stopwatch.webp" alt="Live footage from an iPhone 13 shows the stopwatch starting, running, and stopping from the Phone Use console." width="780"><br>
+  <sub>Recorded on a real iPhone 13 (iOS 26.3.1) over USB. The Phone Use console starts and stops the stopwatch.</sub>
 </p>
 
 ## Why Phone Use?
