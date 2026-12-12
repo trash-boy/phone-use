@@ -78,10 +78,10 @@ idevice = { version = "=0.1.68", default-features = false, features = [
 ] }
 # transport-streamable-http-server：控制台的 /mcp（MCP over HTTP）
 rmcp = { version = "=3.11.0", features = ["server", "transport-io", "transport-streamable-http-server"] }
-http = "=1.5.0"
+http = "=1.6.0"
 http-body-util = "=0.1.5"
 # the viewer's HTTP/1.1 server (already in the tree through reqwest and rmcp)
-hyper = { version = "=1.13.0", default-features = false, features = ["server", "http1"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
 http-body = "=1.1.0"
 tokio-util = { version = "=0.7.20", default-features = false }
@@ -89,19 +89,19 @@ bytes = "=1.12.2"
 tokio = { version = "=1.54.1", features = ["full"] }
 # rustls-no-provider：不编进 aws-lc-rs（C 代码，编译慢、体积大）；idevice/plume_core 用 ring，入口处显式装 ring 为默认 provider
 reqwest = { version = "=0.13.5", default-features = false, features = ["form", "rustls-no-provider"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring"] }
+rustls = { version = "=0.23.48", default-features = false, features = ["ring"] }
 # 控制台的 HTTPS（viewer --lan）：两者已经在依赖树里（idevice、reqwest、plume_core），同样只用 ring
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
-rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
+rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "pem"] }
 quick-xml = "=0.42.0"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 nusb = { version = "=0.2.9", features = ["tokio"] }
 clap = { version = "=4.6.10", features = ["derive", "env"] }
 clap_complete = "=4.6.12"
-console = "=0.16.6"
+console = "=0.16.8"
 termion = "=4.0.6"
-serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
 thiserror = "=2.0.21"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
@@ -115,7 +115,7 @@ x509-certificate = "=0.24.0"
 zip = { version = "=9.9.0", default-features = false, features = ["deflate"] }
 regex = "=1.13.2"
 libc = "=0.2.191"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 hex = "=0.4.3"
 
 # vendored Impactor 组件（见 THIRD_PARTY.md）
