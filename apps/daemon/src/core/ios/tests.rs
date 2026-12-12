@@ -14,6 +14,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 enum Phone {
     Scene(ScriptedWda, bool),
     Locked(Arc<FakeLockScreen>),
+    Reconnected(Arc<FakeLockScreen>, ScriptedWda),
     UnlockText(Arc<FakeLockScreen>, ScriptedWda, Arc<std::sync::atomic::AtomicBool>),
     SlowUnlockText(Arc<FakeLockScreen>, ScriptedWda, Arc<std::sync::atomic::AtomicBool>),
 }
@@ -83,7 +84,12 @@ impl IdeviceProvider for Provider {
                             result
                         }
                     }
-                    Phone::Locked(lock) => (&**lock).send(method, path, body, Duration::from_secs(60)).await,
+                    Phone::Reconnected(lock, w) if !lock.state().locked => {
+                        w.send(method, path, body, Duration::from_secs(60)).await
+                    }
+                    Phone::Locked(lock) | Phone::Reconnected(lock, _) => {
+                        (&**lock).send(method, path, body, Duration::from_secs(60)).await
+                    }
                 };
                 let Ok((status, bytes)) = result else { return };
                 let header = format!(
@@ -1093,6 +1099,211 @@ async fn p0a_wait_timeout_and_missing_app_are_not_sent() {
     let error = d.resolve_app(&mut g, "Missing App").await.unwrap_err().response();
     assert_eq!(error.delivery(&Request::LaunchApp { app: "Missing App".into() }), Delivery::NotSent);
     assert_eq!(error.failure_stage(), Some(FailureStage::Preflight));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn reconnected_wda(d: &Daemon, lock: Arc<FakeLockScreen>, scene: ScriptedWda) {
+    let mut g = d.inner.lock().await;
+    connect(d, &mut g, Phone::Reconnected(lock, scene), false).await;
+    d.cfg.write_passcode("M4", "1234").unwrap();
+    g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+    d.wda_replaced(&mut g);
+    g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+    d.set_state(&mut g, crate::machine::DeviceState::Ready);
+    d.publish(&g);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_unlock_requires_a_fresh_read_before_restoring_control() {
+    use phone_use_execution::control::{ControlPhase, Owner};
+    for request in [
+        Request::Screenshot { region: None },
+        Request::ListElements { filter: String::new(), limit: 20, max_age_ms: 0, keep_locked: false },
+        Request::Observe { limit: 20, snapshot_timeout_ms: 1000 },
+    ] {
+        let (d, dir) = test_daemon("reconnect-read");
+        let lock = Arc::new(FakeLockScreen::new("1234"));
+        let scene = scripted();
+        let old = d.tasks.fence.lease(Owner::Actor).unwrap();
+        reconnected_wda(&d, lock.clone(), scene.clone()).await;
+        assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+        let tap = Request::Tap { x: 10., y: 10., count: 1 };
+        let blocked = d.handle(tap.clone(), Instant::now(), Default::default()).await;
+        assert_eq!(blocked.delivery(&tap), Delivery::NotSent);
+        assert_eq!(lock.state().digits_typed, 0);
+        let ctx = crate::core::CallCtx {
+            expect_udid: Some("M4".into()),
+            relay_input_blocked: Some(false),
+            ..Default::default()
+        };
+        let result = d.handle(request.clone(), Instant::now(), ctx).await;
+        assert!(!lock.state().locked, "{request:?}: {result:?}");
+        assert_eq!(lock.state().digits_typed, 4);
+        assert!(!matches!(result, Response::Error { .. }), "{result:?}");
+        assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::ActorOwned);
+        assert_eq!(d.tasks.fence.snapshot().in_flight, 0);
+        assert!(old.check().is_err());
+        assert_eq!(scene.count("POST", "/actions"), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_after_usb_loss_rechecks_the_tree_even_when_the_lock_bit_is_stale() {
+    use phone_use_execution::control::ControlPhase;
+    let (d, dir) = test_daemon("reconnect-usb-loss");
+    let lock = Arc::new(FakeLockScreen::new("1234"));
+    lock.stale_wda_lock();
+    {
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(scripted(), false), false).await;
+        d.cfg.write_passcode("M4", "1234").unwrap();
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+        d.wda_lost(&mut g, "USB disconnected");
+        g.ios.device = None;
+        g.info = None;
+        d.forget_device(&mut g).await;
+        g.lease = None;
+        d.publish(&g);
+        connect(&d, &mut g, Phone::Reconnected(lock.clone(), scripted()), false).await;
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+        d.set_state(&mut g, crate::machine::DeviceState::Ready);
+        d.publish(&g);
+    }
+    let status = d.handle(Request::Status, Instant::now(), Default::default()).await;
+    assert!(matches!(status, Response::Text { .. }));
+    assert_eq!(lock.state().requests_to_actions, 0);
+    assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::Reobserving);
+    let req = Request::ListElements { filter: String::new(), limit: 20, max_age_ms: 0, keep_locked: false };
+    let result = d.handle(req, Instant::now(), Default::default()).await;
+    assert!(matches!(result, Response::Text { .. }), "{result:?}");
+    assert_eq!(lock.state().digits_typed, 4);
+    assert!(!lock.state().locked);
+    assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::ActorOwned);
+    let next = d.handle(Request::Screenshot { region: None }, Instant::now(), Default::default()).await;
+    assert!(matches!(next, Response::Image { .. }));
+    assert_eq!(lock.state().digits_typed, 4, "subsequent reads must not repeat unlock");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wda_reconnect_does_not_unlock_for_read_only_or_unverified_requests() {
+    use phone_use_execution::control::ControlPhase;
+    for mode in [
+        "blocked relay",
+        "watched",
+        "background",
+        "keep locked",
+        "cached",
+        "foreign",
+        "no lease",
+        "takeover",
+        "handback",
+        "revoked",
+        "unknown contact",
+        "active task",
+        "cancelled",
+        "stale",
+        "not ready",
+        "different loss",
+    ] {
+        let (d, dir) = test_daemon("reconnect-guard");
+        let lock = Arc::new(FakeLockScreen::new("1234"));
+        reconnected_wda(&d, lock.clone(), scripted()).await;
+        let mut ctx = crate::core::CallCtx::default();
+        let mut req = Request::Screenshot { region: None };
+        let mut queued = Instant::now();
+        match mode {
+            "blocked relay" => ctx.relay_input_blocked = Some(true),
+            "watched" => ctx.watched = true,
+            "background" => ctx.background = true,
+            "keep locked" | "cached" => {
+                req = Request::ListElements {
+                    filter: String::new(),
+                    limit: 20,
+                    max_age_ms: if mode == "cached" { 500 } else { 0 },
+                    keep_locked: mode == "keep locked",
+                }
+            }
+            "foreign" => ctx.expect_udid = Some("different".into()),
+            "no lease" => d.inner.lock().await.lease = None,
+            "takeover" => d.tasks.fence.request_takeover().unwrap(),
+            "handback" => {
+                d.tasks.fence.request_takeover().unwrap();
+                d.tasks.fence.return_control().unwrap();
+            }
+            "revoked" => d.tasks.fence.revoke(),
+            "unknown contact" => d.inner.lock().await.ios.dev.core.release_unknown = true,
+            "active task" => {
+                d.tasks.open("task", "test", Some("M4"), vec![], None).unwrap();
+            }
+            "cancelled" => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                tx.send(()).unwrap();
+                ctx.gone = Some(rx);
+            }
+            "stale" => queued -= Duration::from_secs(31),
+            "not ready" => d.inner.lock().await.ios.wda_supervisor.replaced(),
+            "different loss" => d.inner.lock().await.ios.pending_wda_read = Some(("another".into(), 0)),
+            _ => unreachable!(),
+        }
+        let r = d.handle(req, queued, ctx).await;
+        assert!(matches!(r, Response::Error { .. }), "{mode}: {r:?}");
+        assert!(lock.state().locked, "{mode}");
+        assert_eq!(lock.state().requests_to_actions, 0, "{mode}");
+        assert_eq!(lock.state().digits_typed, 0, "{mode}");
+        assert_ne!(d.tasks.fence.snapshot().phase, ControlPhase::ActorOwned, "{mode}");
+        assert_eq!(d.tasks.fence.snapshot().in_flight, 0, "{mode}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_requires_lock_screen_evidence_not_just_ready_or_locked_status() {
+    let (d, dir) = test_daemon("reconnect-proof");
+    let w = scripted();
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.springboard"})));
+    w.on("GET", "/wda/locked", Reply::value(json!(true)));
+    w.on("GET", "/source", Reply::value(json!("")));
+    {
+        let mut g = d.inner.lock().await;
+        connect(&d, &mut g, Phone::Scene(w.clone(), false), false).await;
+        d.cfg.write_passcode("M4", "1234").unwrap();
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+        d.wda_lost(&mut g, "fixture");
+        g.ios.wda_supervisor.ready(tokio::time::Instant::now());
+        d.set_state(&mut g, crate::machine::DeviceState::Ready);
+        d.publish(&g);
+    }
+    let req = Request::Screenshot { region: None };
+    let result = d.handle(req.clone(), Instant::now(), Default::default()).await;
+    assert_eq!(result.delivery(&req), Delivery::NotSent);
+    assert_eq!(result.failure_stage(), Some(FailureStage::Preflight));
+    let Response::Error { message, .. } = result else { panic!("missing manual unlock notice") };
+    assert!(message.contains("需要人工解锁") || message.contains("unlock it by hand"));
+    assert_eq!(w.count("GET", "/source"), 1);
+    assert_eq!(w.count("POST", "/wda/pressButton"), 0);
+    assert_eq!(w.count("POST", "/actions"), 0);
+    assert_eq!(d.tasks.fence.snapshot().phase, phone_use_execution::control::ControlPhase::Reobserving);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconnect_unlock_failure_retains_existing_quarantine() {
+    use phone_use_execution::control::ControlPhase;
+    let (d, dir) = test_daemon("reconnect-interrupted");
+    let lock = Arc::new(FakeLockScreen::new("1234"));
+    reconnected_wda(&d, lock.clone(), scripted()).await;
+    lock.broken_after_press(2);
+    let request = Request::Screenshot { region: None };
+    let r = d.handle(request.clone(), Instant::now(), Default::default()).await;
+    assert_eq!(r.delivery(&request), Delivery::Unknown);
+    assert!(d.unlock_cfg(Some("M4")).disabled_by_failure());
+    assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
+    let n = lock.state().digits_typed;
+    let _ = d.handle(request, Instant::now(), Default::default()).await;
+    assert_eq!(n, lock.state().digits_typed);
+    assert_eq!(d.tasks.fence.snapshot().phase, ControlPhase::NeedsReconciliation);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

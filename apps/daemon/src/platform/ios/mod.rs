@@ -31,6 +31,9 @@ pub(crate) struct IosState {
     pub tunnel: Option<Tunnel>,
     pub wda_supervisor: phone_use_execution::wda_supervisor::Supervisor,
     pub wda_health_epoch: u64,
+    /// Identity and control generation of an idle WDA loss. Survives a USB
+    /// reconnect, but must never apply to a different device or handback.
+    pub pending_wda_read: Option<(String, u64)>,
     pub wda_checked_at: Option<tokio::time::Instant>,
     pub runner: Option<WdaRunner>,
     pub wda: Option<WdaClient<DeviceTransport>>,
@@ -84,6 +87,7 @@ impl IosState {
             tunnel: None,
             wda_supervisor: Default::default(),
             wda_health_epoch: 1,
+            pending_wda_read: None,
             wda_checked_at: None,
             runner: None,
             wda: None,

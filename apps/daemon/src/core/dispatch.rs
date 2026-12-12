@@ -173,6 +173,22 @@ impl Daemon {
         let t0 = Instant::now();
         let looks =
             crate::tasks::observes(&req) && !matches!(req, Request::ListElements { max_age_ms, .. } if max_age_ms > 0);
+        // On a clean WDA reconnect the first ordinary read can itself need
+        // auto-unlock. Observe the lock screen first, strictly read-only. Only
+        // then perform the normal admission below with the original request.
+        if looks
+            && !ctx.background
+            && !ctx.watched
+            && ctx.relay_input_blocked != Some(true)
+            && !matches!(req, Request::ListElements { keep_locked: true, .. })
+            && matches!(admission, crate::tasks::Admission::Free)
+            && self.tasks.fence.snapshot().phase == phone_use_execution::control::ControlPhase::Reobserving
+            && let Err(error) = phone_use_execution::control::InputScope::read_only()
+                .run(Box::pin(self.observe_reconnected_wda(&req, queued_at, &mut ctx)))
+                .await
+        {
+            return error.with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
         let observation = self.tasks.fence.observation();
         let _active = crate::diagnostics::Diagnostics::active(
             &self.diagnostics,
@@ -261,6 +277,82 @@ impl Daemon {
             observation.observed();
         }
         resp
+    }
+
+    /// A Ready flag or a lock bit alone is not an observation. Require a new
+    /// SpringBoard element tree that positively identifies the lock screen.
+    /// Keep both the device lease and the original observation stamp across I/O.
+    async fn observe_reconnected_wda(&self, req: &Request, queued: Instant, ctx: &mut CallCtx) -> Result<(), Response> {
+        use phone_use_execution::control::ControlPhase;
+        let Some(id) = self.controlled_udid().filter(|id| !id.contains(':')) else { return Ok(()) };
+        let stamp = self.tasks.fence.observation();
+        let mut g = self.lock_counted(&mut ctx.gone).await?;
+        admit(req, queued, ctx, g.current_id())?;
+        let control = self.tasks.fence.snapshot();
+        let same_loss = g
+            .ios
+            .pending_wda_read
+            .as_ref()
+            .is_some_and(|(udid, generation)| *udid == id && *generation == control.generation);
+        if !same_loss
+            || control.phase != ControlPhase::Reobserving
+            || control.in_flight != 0
+            || self.tasks.fence.contact_held()
+            || self.tasks.active().is_some()
+            || g.current_id() != Some(id.as_str())
+            || !g.lease.as_ref().is_some_and(|lease| lease.is_for(&id))
+            || g.state != DeviceState::Ready
+            || g.ios.dev.core.release_unknown
+            || g.ios.wda_supervisor.phase() != phone_use_execution::wda_supervisor::Phase::Ready
+            || self.gate.check_open().is_err()
+            || queued.elapsed() > STALE
+        {
+            return Ok(());
+        }
+        let cfg = self.unlock_cfg(Some(&id));
+        if !cfg.enabled() || cfg.disabled_by_failure() {
+            return Ok(());
+        }
+        let Some(wda) = self.wda(&mut g) else { return Ok(()) };
+        if wda.stalled() {
+            return Ok(());
+        }
+        let unverified = || {
+            Response::error(phone_use_l10n::tr!(
+                "重连后无法确认锁屏界面，需要人工解锁后重新读屏；未发送输入",
+                "Could not verify the lock screen after reconnect; unlock it by hand and observe again. No input sent."
+            ))
+        };
+        let observed = wda.check_lock(None, false).await.map_err(|_| unverified())?;
+        if !observed.locked && !observed.uncertain {
+            return Ok(());
+        }
+        if !observed
+            .tree
+            .as_ref()
+            .is_some_and(|tree| phone_use_ui::cover_sheet(tree) == phone_use_ui::CoverSheet::Locked)
+        {
+            return Err(unverified());
+        }
+        admit(req, queued, ctx, g.current_id())?;
+        if ctx.gone.as_mut().is_some_and(|gone| gone.try_recv().is_ok()) {
+            return Err(cancelled());
+        }
+        if queued.elapsed() > STALE
+            || self.gate.check_open().is_err()
+            || self.tasks.active().is_some()
+            || !stamp.observed()
+        {
+            return Err(Response::error(phone_use_l10n::tr!(
+                "重连读屏期间控制状态已变化，请重新读屏；未发送输入",
+                "Device control changed during reconnect observation; input not sent"
+            )));
+        }
+        ctx.expect_udid = Some(id);
+        g.ios.pending_wda_read = None;
+        g.elements_cache = None;
+        g.ios.dev.settled_frame = None;
+        Ok(())
     }
 
     /// Selection may leave a dead backend without borrowing an input grant.

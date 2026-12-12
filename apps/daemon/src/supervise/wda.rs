@@ -254,12 +254,30 @@ impl Daemon {
             "reason":s.reason(), "retryInMs":s.due().map(|at| at.saturating_duration_since(tokio::time::Instant::now()).as_millis() as u64)})
     }
 
+    fn invalidate_wda(&self, g: &mut Inner) {
+        use phone_use_execution::control::ControlPhase;
+        let state = self.tasks.fence.snapshot();
+        let same_loss = g
+            .ios
+            .pending_wda_read
+            .as_ref()
+            .is_some_and(|(id, generation)| g.current_id() == Some(id.as_str()) && *generation == state.generation);
+        let idle = state.in_flight == 0 && !self.tasks.fence.contact_held() && self.tasks.active().is_none();
+        g.ios.pending_wda_read = match state.phase {
+            ControlPhase::ActorOwned if idle => g.current_id().map(|id| (id.to_owned(), state.generation)),
+            ControlPhase::Reobserving if idle && same_loss => g.ios.pending_wda_read.take(),
+            _ => None,
+        };
+        self.tasks.fence.backend_lost();
+        g.ios.dev.core.invalidate();
+        g.ios.dev.settled_frame = None;
+        g.elements_cache = None;
+    }
+
     #[cfg(any(feature = "ios-signing", test))]
     pub(crate) fn wda_replaced(&self, g: &mut Inner) {
         g.ios.wda_supervisor.replaced();
-        self.tasks.fence.backend_lost();
-        g.ios.dev.core.invalidate();
-        g.elements_cache = None;
+        self.invalidate_wda(g);
     }
 
     pub(crate) fn health_loss(&self, g: &mut Inner, confirmed: bool) {
@@ -272,9 +290,7 @@ impl Daemon {
         let before = g.ios.wda_supervisor.revision();
         g.ios.wda_supervisor.lost(tokio::time::Instant::now(), reason);
         if g.ios.wda_supervisor.revision() != before {
-            self.tasks.fence.backend_lost();
-            g.ios.dev.core.invalidate();
-            g.elements_cache = None;
+            self.invalidate_wda(g);
             let state = if g.ios.wda_supervisor.phase() == Phase::Failed {
                 DeviceState::WdaFailed { last_error: reason.into() }
             } else {

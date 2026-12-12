@@ -6,6 +6,10 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Fixes
+
+- After an idle WDA reconnect, the first fresh read can use configured iPhone auto-unlock again. The daemon must first verify the lock screen on the same device with a new read-only element tree.
+
 ## [0.7.1] - 2026-12-12
 
 ### Upgrade notes
