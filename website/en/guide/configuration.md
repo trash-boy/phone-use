@@ -90,6 +90,8 @@ You normally leave these alone. If you do change them, put them in the [settings
 
 The native Docker image sets `ICTL_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `ICTL_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/browser-control/README.md).
 
+`ICTL_BIN` selected the native executable in the legacy gateway. The current gateway does not launch a local daemon, so the variable can be removed from older deployment configurations.
+
 Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; override its port with `ANDROID_ADB_SERVER_PORT`.
 
 ## Local platform settings
