@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+### 升级注意事项
+
+建议将网关、Node 和控制台一起升级到 0.7.1，确保群控停止能覆盖排队任务。配合旧网关使用时，控制台只能逐个停止当前已知的任务。
+
 ### 修复
 
 - 修改任务目标会取消旧目标下尚未发送的操作和确认请求；已发送的操作仍等待实际回执。
@@ -684,7 +690,8 @@ chmod 600 ~/.config/phone-use/env
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0

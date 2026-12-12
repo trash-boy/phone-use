@@ -3672,7 +3672,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phone-use"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3723,7 +3723,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-android"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-auth"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "http",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-capabilities"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -3764,7 +3764,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-console"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3794,7 +3794,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-daemon"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3829,7 +3829,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-execution"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "futures-util",
  "phone-use-protocol",
@@ -3840,7 +3840,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-gateway"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3885,7 +3885,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-harmony"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3907,7 +3907,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-http"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "http",
  "phone-use-auth",
@@ -3915,7 +3915,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
  "idevice",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-ax"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "idevice",
  "phone-use-runtime",
@@ -3952,7 +3952,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-device"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "idevice",
  "phone-use-execution",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-inspector"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "idevice",
  "phone-use-execution",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-sign"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "hex",
  "libc",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-unlock"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "phone-use-ios-wda",
@@ -4028,7 +4028,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ios-wda"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.23.1",
  "idevice",
@@ -4050,14 +4050,14 @@ dependencies = [
 
 [[package]]
 name = "phone-use-l10n"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "phone-use-mcp"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "http",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-node"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-perception"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "phone-use-l10n",
  "phone-use-protocol",
@@ -4101,7 +4101,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-protocol"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "phone-use-capabilities",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-relay"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "futures-channel",
@@ -4130,7 +4130,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-runtime"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "futures-channel",
  "tokio",
@@ -4140,7 +4140,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-scheduler"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "phone-use-execution",
  "phone-use-protocol",
@@ -4151,7 +4151,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-storage"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "libc",
@@ -4163,7 +4163,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-tasks"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "serde",
@@ -4172,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "phone-use-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "phone-use-l10n",
  "quick-xml",

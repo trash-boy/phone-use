@@ -6,6 +6,12 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+### Upgrade notes
+
+Upgrade the gateway, node and console together to 0.7.1 so Stop all covers queued tasks. With an older gateway, the console can only stop tasks it already knows about.
+
 ### Fixes
 
 - Changing a task goal discards unsent actions and obsolete confirmations. Actions already sent still receive their real outcome.
@@ -684,7 +690,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/trash-boy/phone-use/compare/v0.3.3...v0.5.0
