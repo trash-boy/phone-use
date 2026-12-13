@@ -11,7 +11,8 @@ use std::time::Instant;
 async fn emulator_window_reads() {
     let serial = std::env::var("PHONE_USE_TEST_EMULATOR").unwrap();
     assert!(serial.strip_prefix("emulator-").is_some_and(|port| port.parse::<u16>().is_ok()));
-    let accelerated = std::env::var_os("PHONE_USE_ANDROID_UI_DEX").is_some();
+    let accelerated = phone_use_protocol::env::get_os(phone_use_protocol::env::ANDROID_UI_DEX)
+        .is_some_and(|path| std::path::Path::new(&path).is_absolute());
     let shell = AdbServer::default().shell(&serial);
     let mut executor = AndroidExecutor::new(serial, shell, NativeImages);
     for n in 0..6 {

@@ -38,7 +38,7 @@ impl std::fmt::Debug for WindowReader {
 impl WindowReader {
     pub(super) fn configured() -> Option<Arc<Self>> {
         // Only the local daemon operator can select executable code, never an RPC.
-        let path = PathBuf::from(std::env::var_os("PHONE_USE_ANDROID_UI_DEX")?);
+        let path = PathBuf::from(phone_use_protocol::env::get_os(phone_use_protocol::env::ANDROID_UI_DEX)?);
         path.is_absolute().then(|| Arc::new(Self { path, state: Mutex::default() }))
     }
 

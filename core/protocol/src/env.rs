@@ -48,6 +48,9 @@ pub const CAPTURE_POLICY: &str = "PHONE_USE_CAPTURE_POLICY";
 
 pub const LOW_LATENCY: &str = "PHONE_USE_LOW_LATENCY";
 
+/// Absolute path to the optional Android 14+ window reader loaded by the native daemon.
+pub const ANDROID_UI_DEX: &str = "PHONE_USE_ANDROID_UI_DEX";
+
 /// Milliseconds each iOS 27 accessibility (remoteAXService) request may take, instead of 2 s: the browser gateway
 /// raises it for the phones it relays
 pub const AX_REQUEST_TIMEOUT_MS: &str = "PHONE_USE_AX_REQUEST_TIMEOUT_MS";
@@ -152,6 +155,7 @@ pub const ALL: &[Var] = &[
     var(SIGNING_LEGACY_DATA_ROOT, Kind::Given, false),
     var(SIGNING_ROOT, Kind::Given, false),
     var(LOW_LATENCY, Kind::Experiment, false),
+    var(ANDROID_UI_DEX, Kind::Experiment, false),
     var(CAPTURE_POLICY, Kind::Experiment, false),
     var(AX_REQUEST_TIMEOUT_MS, Kind::Experiment, false),
     var(USBMUXD_BIN, Kind::Setting, false),

@@ -244,6 +244,8 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`PHONE_USE_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`PHONE_USE_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`PHONE_USE_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`PHONE_USE_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
 
+Android 14 及以上版本可通过 `PHONE_USE_ANDROID_UI_DEX` 指定可信的[窗口读取适配器](../platforms/android/ui/README.md)绝对路径。此实验功能默认关闭。启用后，本机守护进程在读取元素时会通过 ADB 临时运行适配器，失败时在剩余时间内回退到系统命令。浏览器 WebUSB 路线不使用此设置。
+
 <a id="m1-tool-contract-rollout"></a>
 
 ### M1 唯一工具契约路径
