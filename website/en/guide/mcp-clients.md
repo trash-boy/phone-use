@@ -64,6 +64,6 @@ The server already explains the tools to the agent, so usually nothing else is n
 
 ## Tool name migration
 
-MCP tools use canonical `phone_*` names. All `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment (local or gateway) to advertise only legacy names. Batch schemas continue to show canonical step names.
+MCP tools use canonical `phone_*` names. Previously published `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names. `PHONE_USE_LEGACY_TOOL_NAMES=1` lists historical aliases where available. `phone_request_human_takeover` has no old alias. Batch schemas always use canonical step names.
 
 For Claude Code, update permissions such as `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`, or keep both during migration. Replace the middle `phone` with your registered server name (for example `iphone` for an existing registration). The legacy listing switch lets existing permission examples and allowlists keep working. phone-use does not rewrite your saved permission allowlists.

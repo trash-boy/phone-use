@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { contract, token, harness, peer } from './helpers/rust-gateway.mjs';
 
 // Apple ID on the gateway (/api/apple*) and the `wdaSign` service call with the fake signer
-// (ICTL_FIXTURE_WDA_SIGN=1: any password asks for a code, 123456 signs in, packages are dummies).
+// (PHONE_USE_FIXTURE_WDA_SIGN=1: any password asks for a code, 123456 signs in, packages are dummies).
 
-const fake = { ICTL_FIXTURE_WDA_SIGN: '1' };
+const fake = { PHONE_USE_FIXTURE_WDA_SIGN: '1' };
 
 contract('Apple ID sign-in takes the access token, a password and a 6-digit code, and never echoes the password', async t => {
   const app = await harness(t, fake);

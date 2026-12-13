@@ -3,7 +3,7 @@
 //!
 //! One Apple ID per access account. Its files are v1's account directory (`phone_use_ios_sign::AccountDir`: `accounts.json`,
 //! `keys/<team>/key.pem`, the anisette state) under `RUNTIME_DIR/apple/<account hash>/account/`, or the directory
-//! `ICTL_APPLE_ACCOUNT_DIR` names (an existing v1 account, shared by every access account). Signed packages are cached
+//! `PHONE_USE_APPLE_ACCOUNT_DIR` names (an existing v1 account, shared by every access account). Signed packages are cached
 //! per device under `RUNTIME_DIR/apple/<account hash>/wda/` and signed again when the provisioning profile has less
 //! than [`RESIGN_BEFORE`] left, when this machine's certificate is gone from the team, or on request.
 //!
@@ -21,7 +21,7 @@ use std::{
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-/// Where the Docker image keeps the unsigned WDA package (`ICTL_WDA_UNSIGNED` overrides it).
+/// Where the Docker image keeps the unsigned WDA package (`PHONE_USE_WDA_UNSIGNED` overrides it).
 pub const DEFAULT_WDA_UNSIGNED: &str = "/usr/share/phone-use/WDA-unsigned.ipa";
 /// Prefix of the `wdaSign` error that means the user has to sign in to an Apple ID first.
 pub const SIGNIN_REQUIRED: &str = "apple_signin_required:";
@@ -42,13 +42,13 @@ const FIXTURE_TEAM: &str = "FIXTURETM1";
 const FIXTURE_CODE: &str = "123456";
 
 pub struct AppleConfig {
-    /// `ICTL_APPLE_ACCOUNT_DIR`: an existing v1 account directory used for every access account.
+    /// `PHONE_USE_APPLE_ACCOUNT_DIR`: an existing v1 account directory used for every access account.
     pub account_dir: Option<PathBuf>,
-    /// `ICTL_ANISETTE_URL`
+    /// `PHONE_USE_ANISETTE_URL`
     pub anisette_url: Option<String>,
-    /// `ICTL_WDA_UNSIGNED`, else [`DEFAULT_WDA_UNSIGNED`].
+    /// `PHONE_USE_WDA_UNSIGNED`, else [`DEFAULT_WDA_UNSIGNED`].
     pub wda_unsigned: PathBuf,
-    /// `ICTL_FIXTURE_WDA_SIGN=1`: an in-memory Apple ID and dummy packages, for tests; never talks to Apple.
+    /// `PHONE_USE_FIXTURE_WDA_SIGN=1`: an in-memory Apple ID and dummy packages, for tests; never talks to Apple.
     pub fixture: bool,
 }
 impl Default for AppleConfig {
@@ -345,7 +345,7 @@ impl Apple {
         if self.shared && self.fixture.is_none() {
             return Err(ApiError::new(
                 409,
-                "This gateway uses the Apple ID configured by ICTL_APPLE_ACCOUNT_DIR; sign out where it is managed",
+                "This gateway uses the Apple ID configured by PHONE_USE_APPLE_ACCOUNT_DIR; sign out where it is managed",
             ));
         }
         {
@@ -450,7 +450,7 @@ impl Apple {
             let signed = if fixture {
                 fixture_sign(&files.ipa, &udid)
             } else if !unsigned.is_file() {
-                Err("The unsigned WDA package is missing on the gateway (ICTL_WDA_UNSIGNED)".into())
+                Err("The unsigned WDA package is missing on the gateway (PHONE_USE_WDA_UNSIGNED)".into())
             } else {
                 english(|| {
                     tokio::runtime::Handle::current().block_on(async {

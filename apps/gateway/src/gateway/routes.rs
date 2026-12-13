@@ -466,24 +466,21 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
             Ok(reply(200, s.screen_admitted(s.cancel.clone(), None, entered, deadline, true).await?.value))
         }
-        (Method::GET, ["frame.jpg"]) => {
-            let bytes = s.cached_frame().await.ok_or_else(|| ApiError::new(404, "No captured screen"))?;
-            let mut response = Response::new(Body::from(bytes.to_vec()));
-            response.headers_mut().insert("content-type", image_type(&bytes).parse().unwrap());
-            response.headers_mut().insert("cache-control", "no-store".parse().unwrap());
-            Ok(response)
-        }
-        (Method::GET, ["screen.jpg"]) => {
-            let deadline = control_deadline
-                .expect("control route captured admission")
-                .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
+        (Method::GET, ["frame.jpg" | "screen.jpg"]) => {
             let expected = request
                 .headers()
                 .get("if-match")
                 .map(|tag| tag.to_str())
                 .transpose()
                 .map_err(|_| ApiError::new(400, "Invalid preview ETag"))?;
-            let (bytes, etag) = s.screen_bytes(entered, deadline, expected).await?;
+            // Only a bare single-device preview is allowed to capture on demand.
+            if route == ["screen.jpg"] && expected.is_none() {
+                let deadline = control_deadline
+                    .expect("control route captured admission")
+                    .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
+                s.preview_at(entered, deadline).await?;
+            }
+            let (bytes, etag) = s.cached_frame(expected).await?;
             let mut response = Response::new(Body::from(bytes.to_vec()));
             response.headers_mut().insert("etag", etag.parse().unwrap());
             response.headers_mut().insert("content-type", image_type(&bytes).parse().unwrap());

@@ -62,11 +62,11 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 - **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`phone-use setup --reconfigure`, pick *Proxy*).
 - **The phone is locked:** keep it unlocked while it gets ready.
-- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
+- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `PHONE_USE_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
 
 ## WDA won't start
 
-For devices on WDA only: iOS 26 and earlier, or with `ICTL_IOS_BACKEND=wda`.
+For devices on WDA only: iOS 26 and earlier, or with `PHONE_USE_IOS_BACKEND=wda`.
 
 - **"Untrusted developer":** after the first install, trust your Apple ID under *Settings → General → VPN & Device Management* (the phone needs internet).
 - <a id="cert"></a>**Signing certificate revoked:** `status` says `unexpected response` although the profile is still valid; tapping the WebDriverAgentRunner icon on the device says the app can't be verified.
@@ -76,12 +76,12 @@ For devices on WDA only: iOS 26 and earlier, or with `ICTL_IOS_BACKEND=wda`.
   - Don't sign with the same Apple ID in two places at once: stop old deployments you no longer use, or give them different Apple IDs.
 - **Expired signature:** free signatures last 7 days and are renewed automatically. `status` shows the time left; `resign --force` re-signs now.
 - **Apple ID session expired:** you get a notification. Run `phone-use setup --reconfigure` and pick *Apple ID* to sign in again and re-sign WDA.
-- **Developer Disk Image fails:** the first line of `status` says `WDA 启动失败，稍后重试：开发者镜像：…`, with details in `logs/daemon.log`; `doctor` has no separate check for it. Downloading needs GitHub; set a proxy (`phone-use setup --reconfigure`, pick *Proxy*), or point `ICTL_DDI_DIR` at a directory extracted from Xcode; see [Configuration](../guide/configuration#advanced).
+- **Developer Disk Image fails:** the first line of `status` says `WDA 启动失败，稍后重试：开发者镜像：…`, with details in `logs/daemon.log`; `doctor` has no separate check for it. Downloading needs GitHub; set a proxy (`phone-use setup --reconfigure`, pick *Proxy*), or point `PHONE_USE_DDI_DIR` at a directory extracted from Xcode; see [Configuration](../guide/configuration#advanced).
 
 ## Login
 
 - **Can't type the code:** `login`, `setup` and the first run of `phone-use` are interactive; run them in a terminal, not from a script or a pipe.
-- **Anisette errors:** when the default public anisette server has a transient hiccup or timeout, the daemon backs off and retries automatically (up to 3 attempts), and the daily session check re-checks in 1 hour rather than raising a false "session expired" alert. If it stays unreachable, retry later or run your own and set `ICTL_ANISETTE_URL`.
+- **Anisette errors:** when the default public anisette server has a transient hiccup or timeout, the daemon backs off and retries automatically (up to 3 attempts), and the daily session check re-checks in 1 hour rather than raising a false "session expired" alert. If it stays unreachable, retry later or run your own and set `PHONE_USE_ANISETTE_URL`.
 
 ## AI clients
 

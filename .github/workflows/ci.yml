@@ -44,6 +44,10 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+      - name: Check public identity and license notices
+        run: |
+          python3 -I -m unittest discover -s tests -p test_identity.py
+          python3 -I tests/check_identity.py
       - name: Viewer interaction tests
         run: node --test tests/viewer/*.test.mjs
       # 回归清单里点名的测试都还在（改名、删掉后清单会指向不存在的测试）
@@ -85,6 +89,16 @@ jobs:
       - run: cargo test --locked -p phone-use-daemon --no-default-features
       # Runs phone-use-gateway and phone-use-console native tests too; browser.yml does not repeat them.
       - run: cargo test --workspace --all-features --locked
+      - name: Verify offline Rust OCR with the pinned mobile models
+        env:
+          OCR_MODEL_DIR: ${{ runner.temp }}/pp-ocrv5
+          OCR_WORKER: ${{ github.workspace }}/target/release/phone-use-ocr
+        run: |
+          cargo build --locked --release -p phone-use-ocr --bin phone-use-ocr --example fetch_models
+          target/release/examples/fetch_models "$OCR_MODEL_DIR"
+          "$OCR_WORKER" --prepare
+          cargo test --locked -p phone-use-ocr --bin phone-use-ocr -- --ignored
+          cargo test --locked -p phone-use-gateway --test ocr_inference -- --ignored
       # The vendored jktcp carries local fixes and regression tests (THIRD_PARTY.md).
       # local_tcp/handle_speed need root to create a TUN device.
       - name: vendored jktcp regression tests
@@ -164,6 +178,7 @@ jobs:
           sudo apt-get install -y ./dist/phone-use.deb
           dpkg -s phone-use | grep -E '^(Version|Depends):'
           dpkg -L phone-use
+          python3 -I tests/check_identity.py --debian-docs /usr/share/doc/phone-use
           test -x /usr/sbin/usbmuxd
           test -f /usr/lib/systemd/user/phone-use.service
           grep -q '^ExecStart=/usr/bin/phone-use daemon$' /usr/lib/systemd/user/phone-use.service
@@ -176,7 +191,7 @@ jobs:
       - name: Homebrew formula
         run: |
           shellcheck -s sh packaging/homebrew/formula.sh
-          ICTL_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc ddd > phone-use.rb
+          PHONE_USE_UPDATE_PUBLISHER="$GITHUB_REPOSITORY" sh packaging/homebrew/formula.sh v0.0.0 aaa bbb ccc ddd > phone-use.rb
           grep -F "https://github.com/$GITHUB_REPOSITORY/releases/" phone-use.rb
           ruby -c phone-use.rb
 

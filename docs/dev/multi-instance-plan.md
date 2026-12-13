@@ -39,7 +39,7 @@ phone-use --instance ipad mcp-config
 phone-use instance remove ipad      # 停服务并确认停下后才删登记；实例数据目录保留，--purge 才删
 ```
 
-agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP 服务各连各的 socket，socket 写成绝对路径。
+agent1 用 `phone`（默认实例），agent2 用 `phone-ipad`。两个 MCP 服务各连各的 socket，socket 写成绝对路径。
 
 ## 3. 实例模型
 
@@ -48,8 +48,8 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 **登记目录**：`~/.config/phone-use/instances/`。每个命名实例一个 `<n>.env`，由 `instance add` 写，用户不该手改，文件头有注释说明。内容分两组：
 
 - **受管键**（实例身份）：
-  - `ICTL_SOCKET`：`add` 时解析好的绝对路径；
-  - `ICTL_DATA_DIR`：绝对路径；
+  - `PHONE_USE_SOCKET`：`add` 时解析好的绝对路径；
+  - `PHONE_USE_DATA_DIR`：绝对路径；
   - `IPHONE_UDID`；
   - `PHONE_USE_VIEWER_PORT`；
   - `PHONE_USE_INSTANCE_ID`：`add` 时随机生成，用于 4.7 的 cookie，同名重建也会换。
@@ -62,7 +62,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 **解析**：在读设置文件之前，像 #222 的 `--task-token-file` 那样，先从原始参数和真实环境认出实例名。
 - 没有实例名，或者是 `default`：行为不变。
 - 命名实例：按 `env` → `<n>.env` 的用户键 → 真实环境 → 命令行 的顺序合并，后面的覆盖前面的；`<n>.env` 里写成空值表示清掉共用 `env` 里的值。然后套用受管键。
-- 冲突时报错并说明出处：从任何地方（命令行、真实环境、共用 `env`）拿到了和受管键不同的 `--socket`、`--data-dir`、`ICTL_SOCKET`、`ICTL_DATA_DIR`、`IPHONE_UDID`。
+- 冲突时报错并说明出处：从任何地方（命令行、真实环境、共用 `env`）拿到了和受管键不同的 `--socket`、`--data-dir`、`PHONE_USE_SOCKET`、`PHONE_USE_DATA_DIR`、`IPHONE_UDID`。
 - 合并在启动任何线程之前完成。
 - 登记里没有这个名字（也不是 4.4 的待定登记）时报错。
 
@@ -111,7 +111,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 | `account/`（Apple ID 会话、签名证书私钥、Anisette 状态、凭据代次） | 共用 | 写入全部经账号锁（4.2） |
 | `wda/WDA-unsigned.ipa` | 分开 | `wda_pkg.rs:46–54` 下载时用固定的 `.part` 文件名 |
 | 签名暂存、`WDA-signed.ipa`、`wda_bundle` | 分开 | 暂存文件名固定（`supervise/resign.rs:247–276`）；签好的包和设备绑定（`phone-use-ios-sign/src/lib.rs:443–467`）；不跨实例复用签好的包 |
-| `ddi/` | 分开 | 冷下载共用 `.part`，失败时会清缓存（`phone-use-ios-device/src/ddi.rs:69–133`，`supervise.rs:343–351,422–433`）。用户自己设的 `ICTL_DDI_DIR` 照用户配置 |
+| `ddi/` | 分开 | 冷下载共用 `.part`，失败时会清缓存（`phone-use-ios-device/src/ddi.rs:69–133`，`supervise.rs:343–351,422–433`）。用户自己设的 `PHONE_USE_DDI_DIR` 照用户配置 |
 | `secrets/passcodes/<UDID>` | 共用 | 原子写（4.3） |
 | `secrets/unlock-disabled/` | 共用 | 4.3 |
 | `hid-open/<UDID>` | 共用，按 UDID | 4.6 |
@@ -465,7 +465,7 @@ agent1 用 `iphone`（默认实例），agent2 用 `iphone-ipad`。两个 MCP �
 
 ### 5.4 `mcp-config`
 
-命令里写绝对 `--socket`（3.1）。命名实例的 MCP 服务名是 `iphone-<n>`。
+命令里写绝对 `--socket`（3.1）。命名实例的 MCP 服务名是 `phone-<n>`。
 
 ### 5.5 `status`、`doctor`
 

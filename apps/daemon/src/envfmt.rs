@@ -21,12 +21,17 @@ pub fn parse(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Each key once, with its last value (an empty last one too: it unsets the key, as in the shell)
+/// Resolve one file before layering it with others. Last assignment wins within a spelling;
+/// a canonical assignment (even empty) always wins over its old spelling in the same file.
 pub fn last_values(pairs: Vec<(String, String)>) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    for (k, v) in pairs {
-        out.retain(|(o, _)| *o != k);
-        out.push((k, v));
+    for (k, v) in &pairs {
+        let name = crate::protocol::env::canonical(k);
+        if name != k && pairs.iter().any(|(n, _)| n == name) {
+            continue;
+        }
+        out.retain(|(o, _)| o != name);
+        out.push((name.to_owned(), v.clone()));
     }
     out
 }

@@ -112,7 +112,8 @@ fn pct(v: &mut [f64], p: f64) -> f64 {
 #[tokio::test]
 #[ignore]
 async fn measure_recording() {
-    let dir = std::env::var(phone_use_daemon::protocol::env::RECORDING).expect("ICTL_RECORDING=<dir of <ms>.jpg>");
+    let dir = phone_use_daemon::protocol::env::get_os(phone_use_daemon::protocol::env::RECORDING)
+        .expect("PHONE_USE_RECORDING=<dir of <ms>.jpg>");
     let mut files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()
@@ -137,8 +138,8 @@ async fn measure_recording() {
         span as f64 / 1000.0,
         jpeg_bytes as f64 / 1024.0 / (span as f64 / 1000.0)
     );
-    let qps: Vec<u8> = std::env::var(phone_use_daemon::protocol::env::QPS)
-        .unwrap_or_else(|_| "20".into())
+    let qps: Vec<u8> = phone_use_daemon::protocol::env::get(phone_use_daemon::protocol::env::QPS)
+        .unwrap_or_else(|| "20".into())
         .split(',')
         .filter_map(|q| q.trim().parse().ok())
         .collect();

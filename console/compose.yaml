@@ -10,8 +10,8 @@ services:
       HOST: 0.0.0.0
       PORT: 8787
       RUNTIME_DIR: /app/.runtime
-      OCR_PYTHON: /opt/ocr/bin/python3
-      OCR_WORKER: /app/ocr/worker.py
+      OCR_WORKER: /usr/local/bin/phone-use-ocr
+      OCR_MODEL_DIR: /usr/share/phone-use/ocr
     ports:
       - "127.0.0.1:8787:8787"
     volumes:

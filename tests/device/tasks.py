@@ -14,10 +14,10 @@ request (CONTRIBUTING.md, "Required tests", part 4).
 Harmless by design: it presses Home, opens Settings and Clock, takes screenshots, and refuses the two links it tries
 to open (one of them a scheme no app handles). Nothing is sent, bought, deleted or changed.
 
-Environment: ICTL_BIN (default `phone-use`; your branch's build for a pull request), MCP_CMD (default
-`$ICTL_BIN mcp`; or MCP_URL for MCP over HTTP, see mcp_http.py), ICTL_SOCKET (default `$XDG_RUNTIME_DIR/phone-use/ctl.sock`), ICTL_VIEWER (the control page of
+Environment: PHONE_USE_BIN (default `phone-use`; your branch's build for a pull request), MCP_CMD (default
+`$PHONE_USE_BIN mcp`; or MCP_URL for MCP over HTTP, see mcp_http.py), PHONE_USE_SOCKET (default `$XDG_RUNTIME_DIR/phone-use/ctl.sock`), PHONE_USE_VIEWER (the control page of
 the same build, such as `http://127.0.0.1:8202`; the `self` scenario then also tries the page's API from inside a
-task), ICTL_VIEWER_TOKEN (its login token, `phone-use viewer token`; also sent to MCP_URL).
+task), PHONE_USE_VIEWER_TOKEN (its login token, `phone-use viewer token`; also sent to MCP_URL).
 """
 
 import argparse
@@ -36,23 +36,28 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 import mcp_http
 
-BIN = shlex.split(os.environ.get("ICTL_BIN", "phone-use"))
+# Normalize once, before spawning anything, so removing a login also removes its old spelling.
+for suffix in ("BIN", "SOCKET", "VIEWER", "VIEWER_TOKEN"):
+    old = os.environ.pop("ICTL_" + suffix, None)
+    if old is not None:
+        os.environ.setdefault("PHONE_USE_" + suffix, old)
+
+BIN = shlex.split(os.environ.get("PHONE_USE_BIN", "phone-use"))
 MCP_CMD = shlex.split(os.environ.get("MCP_CMD", "")) or [*BIN, "mcp"]
-SOCKET = os.environ.get("ICTL_SOCKET") or os.path.join(
+SOCKET = os.environ.get("PHONE_USE_SOCKET") or os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"), "phone-use", "ctl.sock"
 )
 TOKEN_ENV = "PHONE_USE_TASK_TOKEN"
 OWNER = "device-test"
 HERE = os.path.dirname(os.path.abspath(__file__))
-VIEWER = os.environ.get("ICTL_VIEWER", "").rstrip("/")
+VIEWER = os.environ.get("PHONE_USE_VIEWER", "").rstrip("/")
 
 # Run under `task run`: asks the control page to pause the task it runs in, prints the answer
 PAGE_PAUSE = """
 import json, os, sys, urllib.error, urllib.request
 v, task = sys.argv[1], os.environ["PHONE_USE_TASK_ID"]
 headers = {"Content-Type": "application/json", "Origin": v}
-if os.environ.get("ICTL_VIEWER_TOKEN"):
-    headers["Authorization"] = "Bearer " + os.environ["ICTL_VIEWER_TOKEN"]
+assert "PHONE_USE_VIEWER_TOKEN" not in os.environ and "ICTL_VIEWER_TOKEN" not in os.environ
 req = urllib.request.Request(f"{v}/api/agent/tasks/{task}/pause", data=b"{}", method="POST", headers=headers)
 try:
     r = urllib.request.urlopen(req, timeout=15)
@@ -369,7 +374,7 @@ async def self_control(stack):
           p.returncode != 0 and t.get("state") == "failed", f"exit {p.returncode}, {t.get('state')}: {out}")
 
     if not VIEWER:
-        print(f"SKIP [{c}] the page's API from inside a task: set ICTL_VIEWER", flush=True)
+        print(f"SKIP [{c}] the page's API from inside a task: set PHONE_USE_VIEWER", flush=True)
         return
     title = f"真机回归：task run 里调控制台暂停 {int(time.time())}"
     p = await asyncio.create_subprocess_exec(
@@ -380,7 +385,8 @@ async def self_control(stack):
     out = out.decode(errors="replace")
     t = next((t for t in reversed(await tasks()) if t["title"] == title), {})
     paused = any(e["event"] == "control" for e in await events(t["id"])) if t else True
-    check(c, "nor through the control page's API (Linux)", '"ok":false' in out.replace(" ", "") and not paused,
+    refused = '"ok":false' in out.replace(" ", "") or any(line.startswith("401 ") for line in out.splitlines())
+    check(c, "nor through the control page's API (Linux)", refused and not paused,
           f"{t.get('state')}: {out}")
 
 
@@ -483,9 +489,9 @@ async def remote(stack):
     has only the task's token, works through /mcp and can't control the task; closing the response abandons it.
     Then `task run --url`, the same from the command line"""
     c = "remote"
-    login = os.environ.get("ICTL_VIEWER_TOKEN")
+    login = os.environ.get("PHONE_USE_VIEWER_TOKEN")
     if not (VIEWER and login and mcp_http.URL):
-        print(f"SKIP [{c}] needs ICTL_VIEWER, ICTL_VIEWER_TOKEN and MCP_URL (the branch's viewer)", flush=True)
+        print(f"SKIP [{c}] needs PHONE_USE_VIEWER, PHONE_USE_VIEWER_TOKEN and MCP_URL (the branch's viewer)", flush=True)
         return
     import ssl
 
@@ -529,7 +535,7 @@ async def remote(stack):
 
     url = ["--url", VIEWER] + (["--ca", ca] if ca else [])
     # the platform's command line (the login) and the agent's shell (the task's token and the address, no login)
-    platform_env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "ICTL_VIEWER_TOKEN")}
+    platform_env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "PHONE_USE_VIEWER_TOKEN")}
     platform_env["PHONE_USE_VIEWER_TOKEN"] = login
 
     async def rcli(*args, env=None):
@@ -555,11 +561,11 @@ async def remote(stack):
     stack.callback(follower.cancel)
 
     # the agent: the task's token and the address, no login
-    saved = os.environ.pop("ICTL_VIEWER_TOKEN")
+    saved = os.environ.pop("PHONE_USE_VIEWER_TOKEN")
     try:
         agent = await mcp(stack, token)
     finally:
-        os.environ["ICTL_VIEWER_TOKEN"] = saved
+        os.environ["PHONE_USE_VIEWER_TOKEN"] = saved
     err, text, _ = await call(agent, "phone_press_button", {"button": "home"})
     check(c, "the agent acts through /mcp with the task's token alone", not err, text)
     hdr = {"Phone-Use-Task-Token": token}
@@ -576,7 +582,7 @@ async def remote(stack):
     check(c, "`task pause --url` pauses it", code == 0 and await state_is(task_id, "paused"), out)
     code, out = await rcli("resume", task_id)
     check(c, "`task resume --url` resumes it", code == 0 and await state_is(task_id, "running"), out)
-    agent_env = {k: v for k, v in os.environ.items() if k not in ("ICTL_VIEWER_TOKEN", "PHONE_USE_VIEWER_TOKEN")}
+    agent_env = {k: v for k, v in os.environ.items() if k != "PHONE_USE_VIEWER_TOKEN"}
     agent_env.update({TOKEN_ENV: token, "PHONE_USE_URL": VIEWER, **({"PHONE_USE_CA": ca} if ca else {})})
     code, out = await rcli("pause", task_id, env=agent_env)
     check(c, "in the agent's shell (no login) `task pause` is refused",
@@ -623,8 +629,8 @@ async def remote(stack):
           f"{len(lines)} events, last {lines[-1]['event'] if lines else None}")
 
     # `task run --url`: run.py under it, through the viewer only (no daemon socket here)
-    env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "MCP_URL", "MCP_CA", "ICTL_VIEWER_TOKEN")}
-    env.update({"PHONE_USE_VIEWER_TOKEN": login, "ICTL_SOCKET": "/nonexistent/ctl.sock",
+    env = {k: v for k, v in os.environ.items() if k not in (TOKEN_ENV, "MCP_URL", "MCP_CA", "PHONE_USE_VIEWER_TOKEN")}
+    env.update({"PHONE_USE_VIEWER_TOKEN": login, "PHONE_USE_SOCKET": "/nonexistent/ctl.sock",
                 "SHOTS_DIR": tempfile.mkdtemp(prefix="ictl-shots-")})
     steps = [["phone_status", {}], ["phone_press_button", {"button": "home"}], ["phone_list_elements", {"limit": 3}]]
     title = f"真机回归：task run --url {int(time.time())}"
@@ -658,7 +664,7 @@ async def remote(stack):
           (last[-1] if last else out[-300:]) + f" / {t.get('state')}, {t.get('steps')} steps")
 
     title = f"真机回归：task run --url finish {int(time.time())}"
-    script = '[ -z "$PHONE_USE_VIEWER_TOKEN" ] || exit 9; "$@" task finish 远端完成'
+    script = '[ -z "$PHONE_USE_VIEWER_TOKEN$ICTL_VIEWER_TOKEN" ] || exit 9; "$@" task finish 远端完成'
     p = await asyncio.create_subprocess_exec(
         *BIN, "task", "run", *url, "--title", title, "--owner", OWNER, "--", "sh", "-c", script, "sh", *BIN, env=env,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,

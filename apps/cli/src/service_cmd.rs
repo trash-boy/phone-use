@@ -48,6 +48,9 @@ pub(crate) async fn service_cmd(socket: &Path, data_dir: &Path, action: ServiceA
         )
     };
     match action {
+        ServiceAction::MigrateLaunchd { apply, installed_binary } => {
+            service::migration::run(apply, installed_binary, socket, data_dir).await?;
+        }
         ServiceAction::Install => {
             let s = service::install()?;
             println!("{}", phone_use_l10n::trf!("已安装并启动：{}", "Installed and started: {}", s.describe()));

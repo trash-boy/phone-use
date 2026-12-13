@@ -24,7 +24,7 @@ phone-use instance add ipad --device <另一台的 UDID>
 添加之前要满足：
 
 - 默认实例的守护进程在运行，并且是这个版本；
-- 设置目录用默认的 `~/.config/phone-use`，数据目录用默认的 `~/.local/share/phone-use`（不支持改过的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME` 或 `ICTL_DATA_DIR`）；
+- 设置目录用默认的 `~/.config/phone-use`，数据目录用默认的 `~/.local/share/phone-use`（不支持改过的 `XDG_CONFIG_HOME`、`XDG_DATA_HOME` 或 `PHONE_USE_DATA_DIR`）；
 - 登录过 Apple ID 时，Anisette 状态要先确认来源：旧版本生成的状态没有记录，`instance add` 会提示先运行 `phone-use login --reprovision-anisette`（确知就是现在配置的地址生成的，也可以 `--confirm-anisette-origin`）。
 
 ## 使用
@@ -33,7 +33,7 @@ phone-use instance add ipad --device <另一台的 UDID>
 phone-use instance list                     # 每个实例一行：设备、状态、控制台端口
 phone-use status --all                      # 同上
 phone-use --instance ipad status            # 对 ipad 实例运行任何命令
-phone-use --instance ipad mcp-config        # 打印注册 MCP 的命令，服务名 iphone-ipad
+phone-use --instance ipad mcp-config        # 打印注册 MCP 的命令，服务名 phone-ipad
 ```
 
 - 每个命令都认 `--instance <名字>`，也可以设环境变量 `PHONE_USE_INSTANCE`。命令行上写了 `--socket` 时，环境和设置文件里的实例名不起作用。

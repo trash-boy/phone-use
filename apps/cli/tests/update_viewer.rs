@@ -9,7 +9,9 @@ use tokio::process::Command;
 
 #[tokio::test]
 async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
-    if option_env!("ICTL_UPDATE_PUBLISHER").is_some_and(|s| !s.is_empty()) || unsafe { libc::geteuid() } == 0 {
+    if option_env!("PHONE_USE_UPDATE_PUBLISHER").or(option_env!("ICTL_UPDATE_PUBLISHER")).is_some_and(|s| !s.is_empty())
+        || unsafe { libc::geteuid() } == 0
+    {
         return Ok(());
     }
     let temp = tempfile::tempdir_in("/tmp")?;
@@ -19,7 +21,7 @@ async fn viewer_and_cli_share_the_unbound_report() -> Result<()> {
         cmd.env_clear()
             .env("HOME", dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("ICTL_SOCKET", dir.join("daemon.sock"))
+            .env("PHONE_USE_SOCKET", dir.join("daemon.sock"))
             .env("USBMUXD_SOCKET_ADDRESS", dir.join("absent-usbmuxd.sock"))
             .kill_on_drop(true);
         cmd
@@ -88,7 +90,7 @@ fn a_closed_stdout_ends_printing_commands_quietly() -> Result<()> {
             .env_clear()
             .env("HOME", dir)
             .env("PATH", "/usr/bin:/bin")
-            .env("ICTL_SOCKET", dir.join("daemon.sock"))
+            .env("PHONE_USE_SOCKET", dir.join("daemon.sock"))
             .stdout(writer)
             .stderr(Stdio::piped())
             .output()?;

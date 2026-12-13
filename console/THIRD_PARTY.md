@@ -2,6 +2,8 @@
 
 The gateway image builds `phone-use-gateway` and the browser assets from this repository. It redistributes the unsigned WDA IPA, repackaged from the checksum-verified Appium release, and includes Appium's BSD-3-Clause license at `/usr/share/licenses/WebDriverAgent/LICENSE`.
 
+The Rust `phone-use-ocr` worker uses RTen with PaddlePaddle's [PP-OCRv5 mobile detection](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx) and [recognition](https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx) models and the [PaddleOCR dictionary](https://github.com/PaddlePaddle/PaddleOCR/blob/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/dict/ppocrv5_dict.txt). The image includes the unmodified files and their Apache-2.0 license in `/usr/share/phone-use/ocr/` and the worker's dependency notices in `/usr/share/doc/phone-use/OCR_LICENSES.html`. The worker adapts legacy ONNX operator attributes in memory when loading the recognition graph. The pinned revisions are in `apps/ocr/examples/fetch_models.rs`.
+
 The repository [MIT license](../LICENSE), [third-party notices](../THIRD_PARTY.md), and `GATEWAY_LICENSES.html` generated from the locked Rust dependencies ship in `/usr/share/doc/phone-use/`. Vendored components retain their licenses under `/usr/share/licenses/`. The MPL-2.0 covered source is available in `vendor/` in the [Phone Use repository](https://github.com/trash-boy/phone-use), as described in the [licensing guide](../docs/licensing.md). The browser build serves its generated `WEB_LICENSES.html` at `licenses/rust-wasm.html`, along with the scrcpy and Tango notices in `licenses/`.
 
 | Component | Pinned version/source | License/reuse |

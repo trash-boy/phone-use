@@ -15,12 +15,15 @@ fn main() {
     }
 }
 fn start() -> anyhow::Result<()> {
-    // Load gateway overrides before Tokio creates worker threads.
+    // SAFETY: startup is single-threaded. Inherited aliases must win over canonical `.env` entries.
+    unsafe { phone_use_protocol::env::normalize_process() };
     if let Err(error) = dotenvy::from_path(".env")
         && !matches!(&error, dotenvy::Error::Io(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         anyhow::bail!("Invalid .env configuration");
     }
+    // SAFETY: still before Tokio or any worker threads. Promote aliases from the file too.
+    unsafe { phone_use_protocol::env::normalize_process() };
     let cli = <Cli as clap::Parser>::parse();
     if let Some(Command::Token { action }) = cli.command {
         return manage_token(action);

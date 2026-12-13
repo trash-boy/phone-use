@@ -126,8 +126,8 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         println!(
             "{}",
             phone_use_l10n::tr!(
-                "控制方式  原生（iOS 27 起不用 WDA；要改回 WDA，在 ~/.config/phone-use/env 里设 ICTL_IOS_BACKEND=wda）",
-                "Control   native (no WDA from iOS 27; to go back to WDA, set ICTL_IOS_BACKEND=wda in ~/.config/phone-use/env)"
+                "控制方式  原生（iOS 27 起不用 WDA；要改回 WDA，在 ~/.config/phone-use/env 里设 PHONE_USE_IOS_BACKEND=wda）",
+                "Control   native (no WDA from iOS 27; to go back to WDA, set PHONE_USE_IOS_BACKEND=wda in ~/.config/phone-use/env)"
             )
         );
     } else {

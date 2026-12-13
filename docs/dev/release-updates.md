@@ -8,11 +8,12 @@ Set these GitHub Actions **repository variables** before pushing a release tag.
 
 | Variable | Value |
 | --- | --- |
-| `ICTL_UPDATE_PUBLISHER` | Exact, case-sensitive `owner/repo` of this repository. For this repository use `trash-boy/phone-use`; other publishers use their own repository name. |
-| `ICTL_UPDATE_PUBLIC_KEYS` | Comma-separated Ed25519 public keys. Each is the lowercase hex encoding of the raw 32-byte public key. |
-| `ICTL_UPDATE_TAP` | Optional `owner/tap` Homebrew identity. For `owner/tap`, the push target is `owner/homebrew-tap`. Configure the repository-specific write deploy key in the `HOMEBREW_TAP_DEPLOY_KEY` secret. |
+| `PHONE_USE_BUILD_REVISION` | Source revision for the gateway and WASM page; defaults to `dev`. |
+| `PHONE_USE_UPDATE_PUBLISHER` | Exact, case-sensitive `owner/repo` of this repository. For this repository use `trash-boy/phone-use`; other publishers use their own repository name. |
+| `PHONE_USE_UPDATE_PUBLIC_KEYS` | Comma-separated Ed25519 public keys. Each is the lowercase hex encoding of the raw 32-byte public key. |
+| `PHONE_USE_UPDATE_TAP` | Optional `owner/tap` Homebrew identity. For `owner/tap`, the push target is `owner/homebrew-tap`. Configure the repository-specific write deploy key in the `HOMEBREW_TAP_DEPLOY_KEY` secret. |
 
-Create the GitHub Actions environment `release-signing`, restrict it to release tags and configure the publisher's approval rules. Store the PKCS#8 PEM signing key in its **environment secret** `ICTL_UPDATE_SIGNING_KEY`. The build jobs get only the public keys. Keep access to the private key with the designated release signer.
+Create the GitHub Actions environment `release-signing`, restrict it to release tags and configure the publisher's approval rules. Store the PKCS#8 PEM signing key in its **environment secret** `PHONE_USE_UPDATE_SIGNING_KEY`. The build jobs get only the public keys. Keep access to the private key with the designated release signer. Existing build and release inputs with the `ICTL_` prefix still work if the corresponding new name is absent. An explicitly empty new value never falls back to an old key or publisher.
 
 For example, generate the key in a private directory outside the checkout. With OpenSSL 3, this prints the public pin and leaves the private key in the chosen directory.
 
@@ -28,7 +29,7 @@ The stable tag must match the workspace package version, e.g. `v0.2.1` for `0.2.
 
 Every stable release signs one manifest per archive and, on Linux, one per Debian package (`phone-use_X.Y.Z_<arch>.deb.manifest.json` and `.sig`): `phone-use update` installs a .deb through `sudo apt-get` only after its signature, name, size and SHA-256 match. Any newer signed stable release can be installed from any installed version; there is no rollback command and no per-release compatibility setting (the `ICTL_ROLLBACK_*` variables are gone and can be deleted from the repository settings). An upgrade whose new daemon fails its 60-second health check still puts the old executable back. Archive manifests keep `rollback_compatible: true` and `rollback_from: "0.2.2"` only because 0.2.2's updater refuses a manifest without them (`LEGACY_UPDATER` in `packaging/release.py`).
 
-Set `ICTL_UNATTENDED_TAG` to the same destination tag only after validating patch replacement and recovery without a connected phone, with busy clients, and on the target service managers. Each new tag requires a separate decision.
+Set `PHONE_USE_UNATTENDED_TAG` to the same destination tag only after validating patch replacement and recovery without a connected phone, with busy clients, and on the target service managers. Each new tag requires a separate decision.
 
 Run the signed offline installer tests with `python3 packaging/test_installer.py`. They use a temporary key, a custom prefix and isolated service manager commands. Before enabling unattended updates for a distribution, exercise a good patch and a failing daemon build through its native launchd and systemd user services. Use isolated installations and retain a working CLI for recovery.
 

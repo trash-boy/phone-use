@@ -43,7 +43,7 @@ phone-use 让 AI agent（例如 Claude）操作一台用数据线接在 Linux �
 | 重启后操作 | 仅需人工解锁一次（BFU） | 除 BFU 解锁外，首次启用 UI 自动化需再输一次密码 |
 | 就绪速度 | 几秒至半分钟 | 首次冷启动 10～60 秒；后台常驻切回几秒接管 |
 | 控制台画面 | 手机硬件 HEVC（~60 fps，本机零编码） | WDA MJPEG → 本机 H.264（macOS 免 ffmpeg） |
-| 切换方式 | 设 `ICTL_IOS_BACKEND=wda` 可切回 WDA（期间 WDA 不可用时有 HID 后备） | 固定使用 WDA，持续维护 |
+| 切换方式 | 设 `PHONE_USE_IOS_BACKEND=wda` 可切回 WDA（期间 WDA 不可用时有 HID 后备） | 固定使用 WDA，持续维护 |
 
 ## 兼容性
 
@@ -97,7 +97,7 @@ sudo udevadm control --reload-rules
 - 原生控制（iOS 27 及以上）：屏幕外的列表行读不到，要先滑到才找得到；输入文字一律经剪贴板粘贴，守护进程会自动点「允许粘贴」，输完还原剪贴板。
 - iOS 26 及以下全部经 WebDriverAgent 操作，没有 HID 后备，WDA 重启期间操作会失败。
 - 用 WDA 时：免费 Apple ID 的描述文件 7 天有效。重签是自动的，但 Apple ID 会话失效后要运行 `login` 重新登录。
-- 用 WDA 时，登录 Apple ID 默认用公共的第三方 anisette 服务，可以设 `ICTL_ANISETTE_URL` 换成自建服务，见[配置](./configuration)。
+- 用 WDA 时，登录 Apple ID 默认用公共的第三方 anisette 服务，可以设 `PHONE_USE_ANISETTE_URL` 换成自建服务，见[配置](./configuration)。
 
 **macOS**
 

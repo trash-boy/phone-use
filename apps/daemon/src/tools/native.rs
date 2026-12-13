@@ -1,4 +1,4 @@
-//! Native control of iOS 27 and later, without WebDriverAgent (`ICTL_IOS_BACKEND`, docs/dev/ios27-native.md):
+//! Native control of iOS 27 and later, without WebDriverAgent (`PHONE_USE_IOS_BACKEND`, docs/dev/ios27-native.md):
 //! the screen through remoteAXService (`phone_use_ios_ax`, made into the element tree WDA's `/source` gives), touches,
 //! keys and Home through HID, text through the pasteboard, apps and links through CoreDevice AppService, the lock
 //! state through lockdown.

@@ -76,7 +76,7 @@ impl Services {
     pub fn scope(account: &str) -> String {
         hex::encode(&Sha256::digest(account.as_bytes())[..16])
     }
-    /// `ddi_url` is `ICTL_DDI_URL` (a mirror of the upstream DDI layout), if set.
+    /// `ddi_url` is `PHONE_USE_DDI_URL` (a mirror of the upstream DDI layout), if set.
     pub fn new(
         runtime: &std::path::Path,
         account: &str,
@@ -89,7 +89,7 @@ impl Services {
             Allowed::prefix(&reqwest::Url::parse(&format!("{DEFAULT_DDI_PREFIX}x"))?).expect("default DDI prefix"),
         ];
         if let Some(url) = ddi_url {
-            allowed.push(Allowed::prefix(url).ok_or_else(|| anyhow::anyhow!("Invalid ICTL_DDI_URL"))?);
+            allowed.push(Allowed::prefix(url).ok_or_else(|| anyhow::anyhow!("Invalid PHONE_USE_DDI_URL"))?);
         }
         let allowed = Arc::new(allowed);
         let redirects = allowed.clone();

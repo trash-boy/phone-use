@@ -46,6 +46,8 @@ jobs:
       - name: Optimized production build
         run: npm run build -- --base=/iphone/
         working-directory: console
+      - name: Check built console identity
+        run: python3 -I tests/check_identity.py --web-dist console/dist
       - name: Build native viewer with embedded console
         run: |
           npm run build

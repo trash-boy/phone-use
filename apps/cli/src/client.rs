@@ -21,7 +21,7 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
     };
     protocol::call(socket, &req, timeout).await.with_context(|| {
         phone_use_l10n::trf!("连不上守护进程（{}）：先启动它（phone-use service start；没装后台服务的，运行 phone-use 按引导装，或在另一个终端运行 phone-use daemon）；\
-             守护进程以别的用户运行时，用 --socket 或 ICTL_SOCKET 指到它的控制接口", "Can't reach the daemon ({}): start it first (phone-use service start; without a background service, run phone-use and let the guide set one up, or run phone-use daemon in another terminal); if the daemon runs as another user, point --socket or ICTL_SOCKET at its control socket",
+             守护进程以别的用户运行时，用 --socket 或 PHONE_USE_SOCKET 指到它的控制接口", "Can't reach the daemon ({}): start it first (phone-use service start; without a background service, run phone-use and let the guide set one up, or run phone-use daemon in another terminal); if the daemon runs as another user, point --socket or PHONE_USE_SOCKET at its control socket",
             socket.display()
         )
     })
@@ -72,7 +72,7 @@ pub fn account_dir(data_dir: &Path) -> phone_use_ios_sign::AccountDir {
     cfg.account()
 }
 
-/// The data directory this command was started with (`--data-dir`, `ICTL_DATA_DIR`, a named instance's), set once
+/// The data directory this command was started with (`--data-dir`, `PHONE_USE_DATA_DIR`, a named instance's), set once
 /// clap has read the command line ([`set_data_dir`])
 static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 

@@ -24,6 +24,7 @@ COPY console/scripts/build-wasm.sh console/scripts/build-wasm.sh
 # it never reuses artifacts written by the native rust-build stage above.
 ENV CARGO_TARGET_DIR=/src/target-wasm
 ARG ICTL_BUILD_REVISION=dev
+ARG PHONE_USE_BUILD_REVISION=${ICTL_BUILD_REVISION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=phone-use-wasm-target,target=/src/target-wasm,sharing=locked \
@@ -45,6 +46,8 @@ FROM ${RUST_IMAGE} AS build
 WORKDIR /src
 COPY . .
 COPY --from=web-build /web/dist/ /console-dist/
+ARG ICTL_BUILD_REVISION=dev
+ARG PHONE_USE_BUILD_REVISION=${ICTL_BUILD_REVISION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
@@ -88,13 +91,12 @@ COPY vendor/omnisette/LICENSE /usr/share/licenses/omnisette/LICENSE
 COPY vendor/apple-codesign/LICENSE /usr/share/licenses/apple-codesign/LICENSE
 # usbmuxd 把配对记录写在 /var/lib/lockdown，指到数据目录里，删掉重建容器也不丢
 RUN rm -rf /var/lib/lockdown && ln -s /var/lib/phone-use/lockdown /var/lib/lockdown
-ENV ICTL_MANAGE_USBMUXD=1
-ENV ICTL_DATA_DIR=/var/lib/phone-use
 # 截图处理时临时分配几十 MB；glibc 默认按线程开很多 arena，释放后也不还给系统，看起来像内存涨了不回落
 ENV MALLOC_ARENA_MAX=2
 LABEL org.opencontainers.image.title="phone-use" \
       org.opencontainers.image.description="Drive a real iPhone from Linux: WebDriverAgent + CoreDevice HID + MCP, single Rust binary" \
       org.opencontainers.image.licenses="MIT AND MPL-2.0" \
       org.opencontainers.image.source="https://github.com/trash-boy/phone-use"
-ENTRYPOINT ["phone-use"]
+# Apply image defaults only when neither spelling was supplied by the operator.
+ENTRYPOINT ["/bin/sh", "-c", "export PHONE_USE_MANAGE_USBMUXD=\"${PHONE_USE_MANAGE_USBMUXD-${ICTL_MANAGE_USBMUXD-1}}\" PHONE_USE_DATA_DIR=\"${PHONE_USE_DATA_DIR-${ICTL_DATA_DIR-/var/lib/phone-use}}\"; exec phone-use \"$@\"", "phone-use"]
 CMD ["daemon"]

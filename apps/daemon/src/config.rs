@@ -63,11 +63,11 @@ pub struct Config {
     /// 0 表示不提醒
     pub offline_alert: Duration,
     pub notify: NotifyConfig,
-    /// iOS 27 及以上怎么控制（`ICTL_IOS_BACKEND`）
+    /// iOS 27 及以上怎么控制（`PHONE_USE_IOS_BACKEND`）
     pub ios_backend: IosBackend,
 }
 
-/// iOS 27 及以上的手机怎么控制（`ICTL_IOS_BACKEND`）。iOS 26 及以下没有 HID，总是 WDA
+/// iOS 27 及以上的手机怎么控制（`PHONE_USE_IOS_BACKEND`）。iOS 26 及以下没有 HID，总是 WDA
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IosBackend {
     /// 原生（默认）
@@ -86,7 +86,7 @@ impl IosBackend {
         }
     }
 
-    /// Whether a phone is driven natively: iOS 27 and later (HID needs `dtuhidd`), unless `ICTL_IOS_BACKEND=wda`
+    /// Whether a phone is driven natively: iOS 27 and later (HID needs `dtuhidd`), unless `PHONE_USE_IOS_BACKEND=wda`
     pub fn drives_natively(self, info: Option<&phone_use_ios_device::DeviceInfo>) -> bool {
         self != Self::Wda && info.is_some_and(|i| i.major_version() >= 27)
     }
@@ -125,7 +125,7 @@ pub fn env(k: &str) -> Option<String> {
 }
 
 /// Where to look for ffmpeg (the viewer's H.264 picture; on macOS only the fallback for the native VideoToolbox
-/// encoder), in order: `ICTL_FFMPEG`, else `ffmpeg` on `PATH` and, on macOS, Homebrew's places (a launchd service
+/// encoder), in order: `PHONE_USE_FFMPEG`, else `ffmpeg` on `PATH` and, on macOS, Homebrew's places (a launchd service
 /// doesn't have them on its `PATH`)
 pub fn ffmpeg_paths() -> Vec<PathBuf> {
     if let Some(p) = env(crate::protocol::env::FFMPEG) {
@@ -190,7 +190,7 @@ impl Config {
             },
             instance,
             registry,
-            // 实际值由命令行给（--socket / ICTL_SOCKET，见 apps/cli）
+            // 实际值由命令行给（--socket / PHONE_USE_SOCKET，见 apps/cli）
             socket: crate::protocol::default_socket(),
             udid: env(crate::protocol::env::UDID),
             wda_unsigned: env(crate::protocol::env::WDA_UNSIGNED).map(PathBuf::from).unwrap_or_else(|| {
@@ -338,11 +338,11 @@ impl Config {
     pub fn wda_signed(&self) -> PathBuf {
         self.wda_dir().join("WDA-signed.ipa")
     }
-    /// 未签名的 WDA 用的是数据目录里下载来的那份（不是镜像自带或 ICTL_WDA_UNSIGNED 指定的）
+    /// 未签名的 WDA 用的是数据目录里下载来的那份（不是镜像自带或 PHONE_USE_WDA_UNSIGNED 指定的）
     pub fn wda_unsigned_is_cache(&self) -> bool {
         self.wda_unsigned == wda_unsigned_cache(&self.data_dir)
     }
-    /// 守护进程自己下载的开发者镜像缓存（没设 `ICTL_DDI_DIR` 时用）
+    /// 守护进程自己下载的开发者镜像缓存（没设 `PHONE_USE_DDI_DIR` 时用）
     pub fn ddi_cache(&self) -> PathBuf {
         self.data_dir.join("ddi")
     }

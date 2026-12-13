@@ -100,9 +100,9 @@ fn key_bytes(key: &str) -> Option<[u8; 32]> {
     Some(decoded)
 }
 
-/// The release signing keys this build trusts (`ICTL_UPDATE_PUBLIC_KEYS`)
+/// The release signing keys this build trusts (`PHONE_USE_UPDATE_PUBLIC_KEYS`)
 pub(super) fn keys() -> anyhow::Result<&'static str> {
-    option_env!("ICTL_UPDATE_PUBLIC_KEYS")
+    super::public_keys()
         .filter(|s| !s.is_empty())
         .context(phone_use_l10n::tr!("这个版本没有内置更新用的公钥", "this build has no update trust key"))
 }

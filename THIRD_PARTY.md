@@ -7,6 +7,7 @@ Phone Use is independently maintained and distributed under the MIT license. It 
 notice are preserved in [LICENSE](LICENSE). The historical task design discussion is [issue #50](https://github.com/Derrors/iphone-control/issues/50).
 
 Phone Use 独立维护和发布。继承代码的原始版权及许可声明见 [LICENSE](LICENSE)。
+模块级历史对照、审计方法和统计边界见 [Module provenance / 代码来源审计](https://github.com/trash-boy/phone-use/blob/main/docs/provenance.md)。
 
 ## Dependencies / 依赖组件
 

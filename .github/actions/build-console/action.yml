@@ -19,3 +19,6 @@ runs:
       run: |
         npm ci
         npm run build
+    - name: Check the console before embedding
+      shell: bash
+      run: python3 -I tests/check_identity.py --web-dist console/dist

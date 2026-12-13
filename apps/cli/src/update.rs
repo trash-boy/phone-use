@@ -44,11 +44,15 @@ fn repository(s: &str) -> bool {
 }
 
 pub fn publisher() -> Option<&'static str> {
-    option_env!("ICTL_UPDATE_PUBLISHER").filter(|s| repository(s))
+    option_env!("PHONE_USE_UPDATE_PUBLISHER").or(option_env!("ICTL_UPDATE_PUBLISHER")).filter(|s| repository(s))
+}
+
+fn public_keys() -> Option<&'static str> {
+    option_env!("PHONE_USE_UPDATE_PUBLIC_KEYS").or(option_env!("ICTL_UPDATE_PUBLIC_KEYS"))
 }
 
 fn tap() -> Option<&'static str> {
-    option_env!("ICTL_UPDATE_TAP").filter(|s| repository(s))
+    option_env!("PHONE_USE_UPDATE_TAP").or(option_env!("ICTL_UPDATE_TAP")).filter(|s| repository(s))
 }
 
 pub fn target() -> Option<&'static str> {
@@ -232,11 +236,11 @@ fn availability(
     platform: Option<&str>,
     release: Option<&Release>,
 ) -> Availability {
-    let keys = !option_env!("ICTL_UPDATE_PUBLIC_KEYS").unwrap_or("").is_empty();
+    let keys = public_keys().is_some_and(|keys| !keys.is_empty());
     availability_with(local_version, method, platform, release, keys)
 }
 
-/// [`availability`] with whether this build carries release signing keys (`ICTL_UPDATE_PUBLIC_KEYS`)
+/// [`availability`] with whether this build carries release signing keys (`PHONE_USE_UPDATE_PUBLIC_KEYS`)
 fn availability_with(
     local_version: &str,
     method: InstallMethod,

@@ -38,7 +38,7 @@ export async function harness(t, env = {}, fileEnv = {}) {
   const child = spawn(binary, [], { cwd: dir, env: { ...process.env, HOST: '127.0.0.1', PORT: '0', CONTROL_ACCESS_TOKEN: token,
     ALLOWED_ORIGINS: origin, RUNTIME_DIR: path.join(dir, 'runtime'),
     LLM_BACKEND: 'openai', WEB_DIST_DIR: distPath(), LLM_BASE_URL: '', LLM_MODEL: '', LLM_API_KEY: '',
-    AI_OBSERVATION: 'ocr', OCR_PYTHON: process.execPath, OCR_WORKER: fixturePath('ocr-worker.mjs'), ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+    AI_OBSERVATION: 'ocr', OCR_WORKER: fixturePath('ocr-worker.mjs'), ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '', errors = '', startupError;
   child.on('error', error => { startupError = error; });
   child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { errors += chunk; });

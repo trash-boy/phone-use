@@ -60,11 +60,11 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
 
 - **开发者镜像下载失败：** 要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」）。
 - **手机锁着：** 准备时手机要保持解锁。
-- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/trash-boy/phone-use/issues/new/choose)。临时可以在 `~/.config/phone-use/env` 里设 `ICTL_IOS_BACKEND=wda` 改回 WDA，再 `phone-use service restart`（要 Apple ID，见下一节）。
+- **还是不行：** 运行 `doctor` 看卡在哪一层，[提 issue](https://github.com/trash-boy/phone-use/issues/new/choose)。临时可以在 `~/.config/phone-use/env` 里设 `PHONE_USE_IOS_BACKEND=wda` 改回 WDA，再 `phone-use service restart`（要 Apple ID，见下一节）。
 
 ## WDA 起不来
 
-只对用 WDA 的设备：iOS 26 及以下，或设了 `ICTL_IOS_BACKEND=wda` 的。
+只对用 WDA 的设备：iOS 26 及以下，或设了 `PHONE_USE_IOS_BACKEND=wda` 的。
 
 - **「不受信任的开发者」：** 首次安装后在 设置 → 通用 → VPN 与设备管理 里信任你的 Apple ID（手机要联网）。
 - <a id="cert"></a>**签名证书被吊销了：**`status` 报 `unexpected response`，描述文件却还有效；在设备上点 WebDriverAgentRunner 图标提示「无法验证 App」。
@@ -74,12 +74,12 @@ iOS 27 及以上默认原生控制，只要配对、开发者模式、开发者�
   - 别让两处同时用同一个 Apple ID 签名：不用的旧部署停掉，或给它们用不同的 Apple ID。
 - **签名过期：** 免费签名 7 天有效，会自动重签。`status` 能看到还剩多久，`resign --force` 立即重签。
 - **Apple ID 会话失效：** 会收到通知。运行 `phone-use setup --reconfigure` 选「Apple ID」，重新登录并重签 WDA。
-- **开发者镜像失败：** `status` 第一行显示「WDA 启动失败，稍后重试：开发者镜像：…」，详情在 `logs/daemon.log`；`doctor` 没有单独的镜像检查。下载需要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」），或用 `ICTL_DDI_DIR` 指向从 Xcode 提取的目录，见[配置](../guide/configuration#高级)。
+- **开发者镜像失败：** `status` 第一行显示「WDA 启动失败，稍后重试：开发者镜像：…」，详情在 `logs/daemon.log`；`doctor` 没有单独的镜像检查。下载需要能访问 GitHub，配好代理（`phone-use setup --reconfigure` 选「代理」），或用 `PHONE_USE_DDI_DIR` 指向从 Xcode 提取的目录，见[配置](../guide/configuration#高级)。
 
 ## 登录
 
 - **输不了验证码：** `login`、`setup` 和第一次运行的 `phone-use` 都要在终端里交互运行，不能放进脚本或管道。
-- **anisette 报错：** 默认公共 anisette 服务偶发抖动或超时时，程序会自动退避重试（最多 3 次），日常会话检查也不会因此误报「会话已失效」（而是 1 小时后复查）。若长期不可用，稍后重试或自建后设 `ICTL_ANISETTE_URL`。
+- **anisette 报错：** 默认公共 anisette 服务偶发抖动或超时时，程序会自动退避重试（最多 3 次），日常会话检查也不会因此误报「会话已失效」（而是 1 小时后复查）。若长期不可用，稍后重试或自建后设 `PHONE_USE_ANISETTE_URL`。
 
 ## AI 客户端
 

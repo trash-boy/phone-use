@@ -1,6 +1,6 @@
 # Wi-Fi 控制（设计）
 
-状态：设计，未实现。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](wda-dependency-research.md)。
+状态：设计，未实现。目标是手机和主机在同一个 Wi-Fi 下时，不接线也能控制手机；插上线时照旧走 USB，拔线、插线时自动换过去。相关：[架构](../architecture.md)、[关键决策](../decisions.md)（D3、D5、D10、D11、D17、D18）、[iOS 27 原生控制](ios27-native.md)、[WDA 依赖调研](archive/wda-dependency-research.md)。
 
 ## 1. 范围
 
@@ -114,7 +114,7 @@ pub fn watch() -> impl Stream<Item = MuxEvent>;           // usbmuxd Listen：�
 
 - **合并**：巡检先把 `list_endpoints` 的结果按 UDID 合并，每台手机一项，记下有哪几条线。网络项只留 `wifi_udids` 里的（4.3）。`machine::pick_device` 照旧按 UDID 选台；选中后用哪条线：有 USB 用 USB，否则 Wi-Fi。
 - **换线**：控制中的手机换了线，就是一次已有的「重新接入」：`online` 发现编号变了，丢掉旧隧道、HID、无障碍会话和缓存，按新线重建。排队中和执行中的操作按现在的规则失败，不重放。换线写事件日志（「改经 Wi-Fi 控制」「改经 USB 控制」），不推送通知。
-- **USB 拔掉、Wi-Fi 还没出现**：usbmuxd 往往要几秒才列出网络项。正在控制的手机打开了 Wi-Fi 控制时，USB 断开后等一段时间（`ICTL_WIFI_HANDOFF_SECS`，默认 30 秒）：期间状态是「正在换到 Wi-Fi」，自动选设备时**不换到别的手机**（D11：宁可等，不换台）；超时才算离线。
+- **USB 拔掉、Wi-Fi 还没出现**：usbmuxd 往往要几秒才列出网络项。正在控制的手机打开了 Wi-Fi 控制时，USB 断开后等一段时间（30 秒）：期间状态是「正在换到 Wi-Fi」，自动选设备时**不换到别的手机**（D11：宁可等，不换台）；超时才算离线。
 - **更快发现**：`watch()` 的接入、断开事件叫醒巡检（`Daemon::wake`），不等 10 秒那一轮。Listen 连接断了就退回只靠巡检，退避后重连。
 - **插回 USB**：USB 项出现时，正在控制的手机在 Wi-Fi 上就换回 USB。正在执行的请求先做完再换（等设备锁），不打断一个进行中的操作。
 - **AI 任务**：任务绑定的是 UDID，换线不结束任务。换线后的下一个操作要求先看一次屏幕（和「用户交还后先看一次」同一套规则，D17）：断开期间屏幕可能变了。

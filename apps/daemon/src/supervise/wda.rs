@@ -467,7 +467,7 @@ impl Daemon {
                 self.set_state(g, DeviceState::NeedsUnlock);
             }
             StartOutcome::Ddi { error: e, mount_failed } => {
-                // 只有挂载失败才可能是缓存坏了；ICTL_DDI_DIR 是用户自己的文件，从不删
+                // 只有挂载失败才可能是缓存坏了；PHONE_USE_DDI_DIR 是用户自己的文件，从不删
                 self.ddi_failed(g, mount_failed);
                 let reason = phone_use_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
                 if g.ios.wda_supervisor.prerequisite_failed(tokio::time::Instant::now(), reason.clone()) {

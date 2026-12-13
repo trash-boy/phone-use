@@ -568,6 +568,26 @@ async fn fleet_frame_revision_advances_only_when_a_frame_is_captured() {
 }
 
 #[tokio::test]
+async fn fleet_frame_rejects_superseded_or_invalidated_tags_without_capture() {
+    let (gateway, session, sent, _dir) = fixture().await;
+    session.cache_screen(Value::Null, Some(Arc::from(&b"A"[..]))).await;
+    let a = session.fleet_card().await["frameETag"].as_str().unwrap().to_owned();
+    assert_eq!(&*session.cached_frame(Some(&a)).await.unwrap().0, b"A");
+    session.cache_screen(Value::Null, Some(Arc::from(&b"B"[..]))).await;
+    assert_eq!(session.cached_frame(Some(&a)).await.unwrap_err().status, 412);
+    let b = session.fleet_card().await["frameETag"].as_str().unwrap().to_owned();
+    assert_eq!(&*session.cached_frame(Some(&b)).await.unwrap().0, b"B");
+    session.latest_screen.lock().await.as_mut().unwrap().fresh = false;
+    assert_eq!(session.cached_frame(Some(&b)).await.unwrap_err().status, 412);
+    let card = session.fleet_card().await;
+    let stale = card["frameETag"].as_str().unwrap();
+    assert_ne!(b, stale);
+    assert_eq!(&*session.cached_frame(Some(stale)).await.unwrap().0, b"B");
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    gateway.close().await;
+}
+
+#[tokio::test]
 async fn shutdown_waits_until_gateway_close_finishes() {
     let (gateway, session, _, _dir) = fixture().await;
     let closing = session.close_lock.lock().await;

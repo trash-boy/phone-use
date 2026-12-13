@@ -11,6 +11,10 @@ Most of the code comments, design documents and commit messages in this reposito
 - **Tests:** every pull request must pass the tests in [Required tests](#required-tests); read it before you start, since the device part needs a phone.
 - **Security problems:** don't open an issue — see [SECURITY.md](SECURITY.md).
 
+Current architecture and migration notes are in [docs/architecture.md](docs/architecture.md).
+For the origin of inherited modules, see [the provenance audit](docs/provenance.md). Historical plans and
+verification reports live in [the engineering archive](docs/dev/archive/README.md), not in installation instructions.
+
 ## Building and testing without a phone
 
 You need rustup and a C compiler. [`rust-toolchain.toml`](rust-toolchain.toml) pins the toolchain CI uses (1.99.1, with clippy, rustfmt and the `wasm32-unknown-unknown` target), so rustup installs and selects it automatically. The minimum supported version is 1.89 (`rust-version`); CI checks it separately with `RUSTUP_TOOLCHAIN=1.89.0 cargo check --workspace --locked`. Everything except the device tests runs offline:
@@ -18,6 +22,8 @@ You need rustup and a C compiler. [`rust-toolchain.toml`](rust-toolchain.toml) p
 ```bash
 # Check dependency directions (including target-specific dependencies)
 python3 -I tests/check_architecture.py
+# Check product branding, upgrade compatibility boundaries and MIT attribution
+python3 -I tests/check_identity.py
 # --all-features also builds the debug-cmds feature, as CI does
 cargo test --workspace --all-features --locked
 # Linux/macOS PTY regression; temporary settings only, no daemon or device actions
@@ -89,12 +95,12 @@ python3 tests/device/compare.py main.json branch.json                 # marks st
 AI tasks (anything in `apps/daemon/src/tasks.rs`, `task`, the viewer's task API, the MCP server's task handling) have their own scenarios in `tests/device/tasks.py`, each check a PASS / FAIL line:
 
 ```bash
-export ICTL_BIN="$PWD/target/release/phone-use"         # your build (the daemon too)
+export PHONE_USE_BIN="$PWD/target/release/phone-use"         # your build (the daemon too)
 .venv/bin/python tests/device/tasks.py                       # every scenario but restart
 .venv/bin/python tests/device/tasks.py pause confirm         # only these
 ```
 
-With `MCP_URL` (the viewer's `/mcp`) the agents connect over HTTP instead of stdio, and `ICTL_VIEWER_TOKEN` is the viewer's login token (`phone-use viewer token`); `ICTL_VIEWER` (the viewer's address) adds the checks through its API, and the `remote` scenario, which plays a platform on another machine, needs all three. `MCP_CA` trusts the viewer's self-signed certificate for an `https://` address. The scenarios are harmless (Home, Settings, Clock, screenshots) and stop any task they leave behind.
+With `MCP_URL` (the viewer's `/mcp`) the agents connect over HTTP instead of stdio, and `PHONE_USE_VIEWER_TOKEN` is the viewer's login token (`phone-use viewer token`); `PHONE_USE_VIEWER` (the viewer's address) adds the checks through its API, and the `remote` scenario, which plays a platform on another machine, needs all three. `MCP_CA` trusts the viewer's self-signed certificate for an `https://` address. The scenarios are harmless (Home, Settings, Clock, screenshots) and stop any task they leave behind.
 `tests/device/run.py` is manual only: CI has no phone and never runs it, so a green CI run says nothing about device behaviour. `run.py` prints every result with its wall time and saves screenshots to `./shots`. Set `MCP_CMD` for a source install (for example `MCP_CMD="phone-use mcp"`). Please mention in the pull request what you ran on which device and iOS version.
 
 On macOS, the full checklist (setup, `debug` checks, coexistence with Finder, reconnect) is in [docs/dev/macos-verification.md](docs/dev/macos-verification.md).

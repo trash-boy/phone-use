@@ -37,7 +37,7 @@ jobs:
           file: console/Dockerfile
           platforms: linux/amd64
           build-args: |
-            ICTL_BUILD_REVISION=${{ github.sha }}
+            PHONE_USE_BUILD_REVISION=${{ github.sha }}
             WEB_BASE=/iphone/
             CARGO_BUILD_JOBS=${{ steps.cpus.outputs.jobs }}
           load: true

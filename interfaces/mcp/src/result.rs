@@ -132,7 +132,7 @@ pub fn to_result(r: Response) -> CallToolResult {
 /// Tools that expose delivery of their primary tap, gesture, or text input.
 pub fn reports_input(name: &str) -> bool {
     matches!(
-        name,
+        canonical_tool_name(name).unwrap_or(name),
         "phone_tap"
             | "phone_tap_element"
             | "phone_type_text"
@@ -154,11 +154,8 @@ pub(crate) fn input_error(
     stage: Option<FailureStage>,
 ) -> CallToolResult {
     let mut message = message.into();
-    let stage = if matches!(name, "phone_select_device" | "iphone_select_device") {
-        Some(FailureStage::Preflight)
-    } else {
-        stage
-    };
+    let stage =
+        if canonical_tool_name(name) == Some("phone_select_device") { Some(FailureStage::Preflight) } else { stage };
     let delivery = if reports_input(name) { delivery } else { Delivery::NotSent };
     if delivery == Delivery::Unknown {
         message += phone_use_l10n::tr!(
@@ -501,6 +498,16 @@ mod p0a_tests {
             assert_eq!(data["delivery"], "not_sent");
             assert_eq!(data["error"]["stage"], "preflight");
         }
+    }
+
+    #[test]
+    fn transport_errors_preserve_the_same_delivery_for_aliases() {
+        for &(legacy, canonical) in TOOL_ALIASES {
+            let error = |name| input_error("interrupted", name, Delivery::Unknown, None).structured_content.unwrap();
+            assert_eq!(error(legacy), error(canonical), "{legacy}");
+        }
+        assert!(reports_input("iphone_tap"));
+        assert!(!reports_input("iphone_status"));
     }
 
     #[test]

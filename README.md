@@ -75,7 +75,7 @@ Open the standalone gateway console on the computer beside the phone. Sign in, c
 - **Build for localhost.** From `console`, copy `.env.example` to `.env` and set a long random `CONTROL_ACCESS_TOKEN`. For this loopback HTTP setup, add `GATEWAY_COOKIE_SECURE=0` to `.env`. Run `docker compose up --build -d` and open `http://127.0.0.1:8787`.
 - **WebUSB and remote access.** Chrome/Edge needs HTTPS or localhost. For remote access, use one HTTPS origin for the console, API and WebSockets, and set `PUBLIC_BASE_URL` and `ALLOWED_ORIGINS` to match. The phone stays attached to the browser computer. See [gateway authentication and deployment](deploy/README.md#gateway-authentication).
 - **Gateway MCP.** Configure your client for Streamable HTTP. Send `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` to the standalone gateway's root `/mcp` for pool access. To share one phone, copy the console's `/api/sessions/{id}/mcp` URL and its session Bearer token. This access ends with the session.
-- **Optional gateway AI.** Manual control and external MCP work without a configured gateway model. For tasks started in the standalone console, configure a Claude Code or Codex bridge or an OpenAI-compatible endpoint. Local agent tasks in Viewer use installed and authenticated agents on the host. See [model configuration](console/README.md#环境变量).
+- **Optional gateway AI.** Manual control and external MCP work without a configured gateway model. For tasks started in the standalone console, configure the [Rust host bridge](deploy/README.md#host-planning-bridge) for Claude Code or Codex or an OpenAI-compatible endpoint. Local agent tasks in Viewer use installed and authenticated agents on the host. See [model configuration](console/README.md#环境变量).
 
 </details>
 
@@ -120,7 +120,7 @@ Secure fields, protected screens, and inaccessible UI can limit observation. Use
 
 The `phone_*` tool names work across all three platforms. Available tools depend on the backend and connection route.
 
-MCP tools use canonical `phone_*` names. All `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment (local or gateway) to advertise only legacy names. Batch schemas continue to show canonical step names.
+MCP tools use canonical `phone_*` names. Previously published `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names. `PHONE_USE_LEGACY_TOOL_NAMES=1` lists historical aliases where available. `phone_request_human_takeover` has no old alias. Batch schemas always use canonical step names.
 
 For Claude Code, update permissions such as `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`, or keep both during migration. Replace the middle `phone` with your registered server name (for example `iphone` for an existing registration). The legacy listing switch lets existing permission examples and allowlists keep working. phone-use does not rewrite your saved permission allowlists.
 

@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // JSONL PaddleOCR stand-in for gateway contracts. Actual PaddleOCR is tested separately.
 import readline from 'node:readline';
 const input = readline.createInterface({ input: process.stdin });

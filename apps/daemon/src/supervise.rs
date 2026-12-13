@@ -492,7 +492,7 @@ impl Daemon {
         self.spawn_start(g, device, bundle);
     }
 
-    /// A mount that failed may be a broken cache: after a few in a row it is downloaded again (`ICTL_DDI_DIR` is the
+    /// A mount that failed may be a broken cache: after a few in a row it is downloaded again (`PHONE_USE_DDI_DIR` is the
     /// user's own and never deleted)
     fn ddi_failed(&self, g: &mut Inner, mount_failed: bool) {
         if mount_failed && self.cfg.ddi_dir.is_none() {

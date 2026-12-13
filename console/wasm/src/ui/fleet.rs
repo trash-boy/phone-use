@@ -10,65 +10,41 @@
 use super::*;
 use std::collections::{HashMap, HashSet};
 
-const POLL_MS: u64 = 2_000;
+const POLL_MS: f64 = 2_000.0;
 /// Activity feed length.
 const FEED: usize = 60;
 
 use crate::fleet::{can_start_task, task_running};
 use crate::mount::{api_url, embedded as embedded_console};
 
-/// `fetch` with the controller token; JSON in and out. Errors carry the gateway's message.
-async fn api(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, UiText> {
-    request(token, method, path, body).await.map_err(|(_, message)| message)
+mod network;
+use futures_util::future::{AbortHandle, Abortable};
+use network::{api, frame_url, request};
+
+// An open connection is not evidence that the last snapshot is still usable.
+const SNAPSHOT_AGE_MS: f64 = 8_000.0;
+
+#[derive(Clone, PartialEq, Eq)]
+struct FrameKey {
+    session: String,
+    revision: u64,
+    tag: Option<String>,
 }
 
-/// Preserve the HTTP status for draft recovery; no response means delivery is unknown.
-async fn request(token: &str, method: &str, path: &str, body: Option<Value>) -> Result<Value, (u16, UiText)> {
-    let headers = object();
-    if !token.is_empty() {
-        set(&headers, "Authorization", &format!("Bearer {token}").into());
+impl FrameKey {
+    fn matches(&self, d: &Value) -> bool {
+        d["id"] == self.session
+            && d["frameRevision"].as_u64() == Some(self.revision)
+            && d["frameETag"].as_str() == self.tag.as_deref()
     }
-    let init = obj(&[("method", method.into()), ("headers", headers.clone()), ("cache", "no-store".into())]);
-    if let Some(body) = body {
-        set(&headers, "Content-Type", &"application/json".into());
-        set(&init, "body", &body.to_string().into());
-    }
-    let response = resolved(global_call("fetch", &[api_url("", path).into(), init]).map_err(|e| (0, UiText::from(e)))?)
-        .await
-        .map_err(|e| (0, UiText::Format("网络错误：{}", vec![message(&e).into()])))?;
-    let status = number(&response, "status") as u16;
-    let value = match invoke(&response, "json", &[]).await {
-        Ok(v) => value_from_js(v),
-        Err(_) => Value::Null,
-    };
-    if (200..300).contains(&status) {
-        Ok(value)
-    } else if status == 401 || status == 403 {
-        clear_access_token();
-        Err((status, "访问令牌无效".into()))
-    } else {
-        let error = value["error"]
-            .as_str()
-            .map(|s| UiText::Raw(s.to_owned()))
-            .unwrap_or_else(|| UiText::Format("服务器返回 {}", vec![status.to_string().into()]));
-        Err((status, error))
-    }
-}
 
-/// The frame as an object URL (the request needs the token header, so no plain `<img src>`).
-async fn frame_url(token: &str, session: &str) -> Option<String> {
-    let headers = object();
-    if !token.is_empty() {
-        set(&headers, "Authorization", &format!("Bearer {token}").into());
+    fn from_device(d: &Value) -> Option<Self> {
+        Some(Self {
+            session: d["id"].as_str()?.to_owned(),
+            revision: d["frameRevision"].as_u64()?,
+            tag: d["frameETag"].as_str().map(str::to_owned),
+        })
     }
-    let init = obj(&[("headers", headers), ("cache", "no-store".into())]);
-    let path = format!("/api/sessions/{session}/frame.jpg");
-    let response = resolved(global_call("fetch", &[api_url("", &path).into(), init]).ok()?).await.ok()?;
-    if !truth(&get(&response, "ok")) {
-        return None;
-    }
-    let blob = invoke(&response, "blob", &[]).await.ok()?;
-    call(&get(&global(), "URL"), "createObjectURL", &[blob]).ok()?.as_string()
 }
 
 fn revoke(url: &str) {
@@ -117,8 +93,9 @@ struct Fleet {
     devices: RwSignal<Vec<Value>>,
     error: RwSignal<UiText>,
     selected: RwSignal<HashSet<String>>,
-    /// stable device key → (object URL, capture session, revision)
-    frames: RwSignal<HashMap<String, (String, String, u64)>>,
+    frames: RwSignal<HashMap<String, (String, FrameKey)>>,
+    downloads: StoredValue<HashMap<String, (FrameKey, AbortHandle)>>,
+    uncertain: RwSignal<bool>,
     notice: RwSignal<Option<(bool, UiText)>>,
     stop_warning: RwSignal<UiText>,
     sending: RwSignal<bool>,
@@ -145,6 +122,72 @@ impl Fleet {
         })
     }
 
+    fn current(self) -> bool {
+        self.error.with(UiText::is_empty) && self.clock.get() - self.updated_at.get() <= SNAPSHOT_AGE_MS
+    }
+
+    // A suspended tab can receive a click before its next clock tick.
+    fn current_at_click(self) -> bool {
+        self.error.with_untracked(UiText::is_empty) && now() - self.updated_at.get_untracked() <= SNAPSHOT_AGE_MS
+    }
+
+    fn refresh_frames(self, token: &str, devices: &[Value]) {
+        let needed: HashMap<_, _> = self.frames.with_untracked(|frames| {
+            devices
+                .iter()
+                .filter_map(|d| {
+                    if d["stale"] == true {
+                        return None;
+                    }
+                    let key = crate::fleet::device_key(d);
+                    let frame = FrameKey::from_device(d)?;
+                    let cached = frames.get(&key).map(|(_, frame)| frame);
+                    let missing =
+                        crate::fleet::needs_device_frame(d, cached.map(|old| (old.session.as_str(), old.revision)));
+                    (missing || cached.is_some_and(|old| old.tag != frame.tag)).then_some((key, frame))
+                })
+                .collect()
+        });
+        self.downloads.update_value(|pending| {
+            pending.retain(|key, (frame, handle)| {
+                let keep = needed.get(key) == Some(frame);
+                if !keep {
+                    handle.abort();
+                }
+                keep
+            });
+            for (key, frame) in needed {
+                if pending.contains_key(&key) {
+                    continue;
+                }
+                let (handle, registration) = AbortHandle::new_pair();
+                pending.insert(key.clone(), (frame.clone(), handle.clone()));
+                let token = token.to_owned();
+                spawn_local(async move {
+                    let fetch = frame_url(&token, &frame.session, frame.tag.as_deref());
+                    let Ok(url) = Abortable::new(fetch, registration).await else { return };
+                    // A superseded completion must not remove its replacement.
+                    if handle.is_aborted() || self.token.get_untracked() != token {
+                        if let Some(url) = url {
+                            revoke(&url);
+                        }
+                        return;
+                    }
+                    self.downloads.update_value(|map| {
+                        map.remove(&key);
+                    });
+                    if let Some(url) = url {
+                        self.frames.update(|map| {
+                            if let Some((old, _)) = map.insert(key, (url, frame)) {
+                                revoke(&old);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+    }
+
     async fn refresh(self) {
         self.clock.set(now());
         let token = self.token.get_untracked();
@@ -160,7 +203,7 @@ impl Fleet {
         }
         match response {
             Ok(fleet) => {
-                self.epoch.set_value(fleet.get("taskEpoch").map(|_| string(&fleet, "taskEpoch")));
+                self.epoch.set_value(fleet["taskEpoch"].as_str().map(str::to_owned));
                 self.registered.set(fleet["registeredTasks"].as_u64().unwrap_or(0) as usize);
                 let devices = self.devices.with_untracked(|old| {
                     crate::fleet::ordered_devices(old, fleet["devices"].as_array().cloned().unwrap_or_default())
@@ -169,7 +212,7 @@ impl Fleet {
                 // forget phones that left
                 self.selected.update(|s| s.retain(|id| ids.contains(id)));
                 self.frames.update(|f| {
-                    f.retain(|id, (url, _, _)| {
+                    f.retain(|id, (url, _)| {
                         let keep = ids.contains(id);
                         if !keep {
                             revoke(url);
@@ -177,54 +220,14 @@ impl Fleet {
                         keep
                     })
                 });
-                // A frame missed during an outage still has a newer revision, however old it is now.
-                let stale: Vec<(String, String, u64)> = devices
-                    .iter()
-                    .filter_map(|d| {
-                        let id = d["id"].as_str()?;
-                        let key = crate::fleet::device_key(d);
-                        let revision = d["frameRevision"].as_u64()?;
-                        let needed = self.frames.with_untracked(|f| {
-                            crate::fleet::needs_device_frame(
-                                d,
-                                f.get(&key).map(|(_, session, r)| (session.as_str(), *r)),
-                            )
-                        });
-                        needed.then(|| (key, id.to_owned(), revision))
-                    })
-                    .collect();
+                self.refresh_frames(&token, &devices);
                 self.updated_at.set(requested_at);
                 self.devices.set(devices);
                 self.error.set(UiText::Empty);
-                for (key, id, revision) in stale {
-                    let token = token.clone();
-                    spawn_local(async move {
-                        if let Some(url) = frame_url(&token, &id).await {
-                            if self.token.get_untracked() != token
-                                || !self.devices.with_untracked(|ds| {
-                                    ds.iter().any(|d| d["id"] == id && d["frameRevision"].as_u64() == Some(revision))
-                                })
-                            {
-                                revoke(&url);
-                                return;
-                            }
-                            self.frames.update(|f| {
-                                let downloaded =
-                                    f.get(&key).filter(|(_, session, _)| session == &id).map(|(_, _, r)| *r);
-                                if crate::fleet::needs_frame(Some(revision), downloaded) {
-                                    if let Some((old, _, _)) = f.insert(key, (url, id, revision)) {
-                                        revoke(&old);
-                                    }
-                                } else {
-                                    revoke(&url);
-                                }
-                            });
-                        }
-                    });
-                }
             }
             Err(e) => {
                 if e == UiText::Key("访问令牌无效") {
+                    clear_access_token();
                     self.token.set(String::new());
                 }
                 self.error.set(e);
@@ -243,7 +246,7 @@ impl Fleet {
             || sessions.is_empty()
             || self.sending.get_untracked()
             || self.stopping.get_untracked()
-            || !self.error.with_untracked(UiText::is_empty)
+            || !self.current_at_click()
         {
             return false;
         }
@@ -308,7 +311,10 @@ impl Fleet {
                     rejected(instruction);
                     self.notice.set(Some((true, error.clone())));
                 }
-                _ => self.notice.set(Some((true, UiText::Key("群控结果未知，请先核对设备状态。不会自动重试。")))),
+                _ => {
+                    self.uncertain.set(true);
+                    self.notice.set(Some((true, UiText::Key("群控结果未知，请先核对设备状态。不会自动重试。"))));
+                }
             }
             self.sending.set(false);
             self.refresh().await;
@@ -352,6 +358,7 @@ impl Fleet {
             return;
         }
         self.stopping.set(true);
+        let generation = self.send_seq.get_value();
         self.notice.set(None);
         self.stop_warning.set(UiText::Empty);
         let token = self.token.get_untracked();
@@ -359,7 +366,7 @@ impl Fleet {
         spawn_local(async move {
             let Some(epoch) = epoch else {
                 let warning = self.stop_known_tasks(&token).await;
-                if self.token.get_untracked() == token {
+                if self.token.get_untracked() == token && self.send_seq.get_value() == generation {
                     self.stop_warning.set(warning);
                     self.stopping.set(false);
                     self.refresh().await;
@@ -367,7 +374,7 @@ impl Fleet {
                 return;
             };
             let result = api(&token, "POST", "/api/fleet/stop-all", Some(serde_json::json!({}))).await;
-            if self.token.get_untracked() != token {
+            if self.token.get_untracked() != token || self.send_seq.get_value() != generation {
                 return;
             }
             // A proxy or an older gateway may return a 2xx page with no cancellation receipt.
@@ -379,6 +386,7 @@ impl Fleet {
                     // clear the sending flag of a subsequent submission.
                     self.send_seq.update_value(|seq| *seq += 1);
                     self.sending.set(false);
+                    self.uncertain.set(false);
                     self.epoch.set_value(Some(next_epoch));
                     self.notice.set(Some((
                         false,
@@ -388,7 +396,10 @@ impl Fleet {
                         ),
                     )));
                 }
-                Err(error) => self.stop_warning.set(error),
+                Err(error) => {
+                    self.uncertain.set(true);
+                    self.stop_warning.set(error);
+                }
             }
             self.stopping.set(false);
             self.refresh().await;
@@ -396,9 +407,15 @@ impl Fleet {
     }
 
     fn task_action(self, session: String, path: String, body: Value) {
+        let token = self.token.get_untracked();
+        let generation = self.send_seq.get_value();
         spawn_local(async move {
             let route = format!("/api/sessions/{session}/{path}");
-            if let Err(e) = api(&self.token.get_untracked(), "POST", &route, Some(body)).await {
+            let result = api(&token, "POST", &route, Some(body)).await;
+            if self.token.get_untracked() != token || self.send_seq.get_value() != generation {
+                return;
+            }
+            if let Err(e) = result {
                 self.notice.set(Some((true, UiText::Format("{}：{}", vec![self.device_name(&session).into(), e]))));
             }
             self.refresh().await;
@@ -425,6 +442,8 @@ pub fn FleetApp() -> impl IntoView {
         error: RwSignal::new(UiText::Empty),
         selected: RwSignal::new(HashSet::new()),
         frames: RwSignal::new(HashMap::new()),
+        downloads: StoredValue::new(HashMap::new()),
+        uncertain: RwSignal::new(false),
         notice: RwSignal::new(None),
         stop_warning: RwSignal::new(UiText::Empty),
         sending: RwSignal::new(false),
@@ -441,8 +460,15 @@ pub fn FleetApp() -> impl IntoView {
         f.token.track();
         f.devices.set(Vec::new());
         f.selected.set(HashSet::new());
+        f.downloads.update_value(|pending| {
+            for (_, (_, handle)) in pending.drain() {
+                handle.abort();
+            }
+        });
+        f.uncertain.set(false);
+        f.updated_at.set(0.0);
         f.frames.update(|frames| {
-            for (url, _, _) in frames.values() {
+            for (url, _) in frames.values() {
                 revoke(url);
             }
             frames.clear();
@@ -456,16 +482,18 @@ pub fn FleetApp() -> impl IntoView {
         f.epoch.set_value(None);
         f.send_seq.update_value(|seq| *seq += 1);
     });
+    // Independent browser timers keep the frame-age ticks from repeatedly cancelling
+    // the fleet poll's shared wasmtimer callback while JS garbage collection is delayed.
     spawn_local(async move {
         loop {
             f.refresh().await;
-            wasmtimer::tokio::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+            let _ = resolved(timeout(POLL_MS).into()).await;
         }
     });
     spawn_local(async move {
         loop {
             f.clock.set(now());
-            wasmtimer::tokio::sleep(std::time::Duration::from_millis(250)).await;
+            let _ = resolved(timeout(250.0).into()).await;
         }
     });
     view! {
@@ -565,9 +593,11 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     <h1>{move || tr("总控台")}</h1>
                     <span class="build-tag">{crate::BUILD}</span>
                 </div>
-                <span class="status-pill ok" role="status">
+                <span class="status-pill" class:ok=move || f.current() class:error=move || !f.current() role="status">
                     <span class="dot" aria-hidden="true" />
-                    <span class="status-text">{move || trf("{} 台在线 · {} 个任务进行中", &[(count.get()).to_string(), (running.get()).to_string()])}</span>
+                    <span class="status-text">{move || if f.current() {
+                        trf("{} 台在线 · {} 个任务进行中", &[(count.get()).to_string(), (running.get()).to_string()])
+                    } else { tr("状态暂不可用").to_owned() }}</span>
                 </span>
                 <div class="topbar-actions"><preferences::Preferences />
                     <a class="button ghost" href=move || crate::mount::page_url(if embedded_console() { "/connect" } else { "/" })><Icon name="phone" /><span class="hide-narrow">{move || tr("设备工作台")}</span></a>
@@ -579,8 +609,10 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     </Show>
                 </div>
             </header>
-            <Show when=move || !f.error.with(UiText::is_empty)>
-                <div class="stale-banner" role="alert"><span>{move || f.error.with(UiText::render)}</span></div>
+            <Show when=move || !f.current()>
+                <div class="stale-banner" role="alert"><span>{move || f.error.with(|error| {
+                    if error.is_empty() { tr("设备状态已过期，正在重新获取。").to_owned() } else { error.render() }
+                })}</span></div>
             </Show>
             <section class="fleet-command" aria-label=move || tr("批量下达任务")>
                 <form on:submit=move |e| {
@@ -604,7 +636,7 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                     />
                     <div class="fleet-command-row">
                         <label class="check">
-                            <input type="checkbox" prop:checked=all_selected on:change=move |e| {
+                            <input type="checkbox" disabled=move || !f.current() prop:checked=all_selected on:change=move |e| {
                                 let on = event_target_checked(&e);
                                 f.selected.update(|s| {
                                     if on { s.extend(eligible_ids.get_untracked()); } else { s.clear(); }
@@ -620,12 +652,12 @@ fn FleetConsole(f: Fleet) -> impl IntoView {
                             {move || tr("自动确认敏感操作")}
                         </label>
                         <span class="spacer" />
-                        <button type="button" class="button danger small" disabled=move || f.stopping.get() || (running.get() == 0 && f.registered.get() == 0 && !f.sending.get())
+                        <button type="button" class="button danger small" disabled=move || f.stopping.get() || (running.get() == 0 && f.registered.get() == 0 && !f.sending.get() && !f.uncertain.get())
                             on:click=move |_| f.stop_all()>
                             <Icon name="stop" />{move || if f.stopping.get() { tr("正在停止…") } else { tr("全部停止") }}
                         </button>
                         <button type="submit" class="button primary"
-                            disabled=move || f.sending.get() || f.stopping.get() || !f.error.with(UiText::is_empty) || instruction.get().trim().is_empty()
+                            disabled=move || f.sending.get() || f.stopping.get() || !f.current() || instruction.get().trim().is_empty()
                                 || recipients.with(Vec::is_empty)>
                             <Icon name="send" />
                             {move || if f.sending.get() { tr("正在下达…").to_string() }
@@ -667,7 +699,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
         })
     });
     let id = move || device.with(|d| string(d, "id"));
-    let ready = move || f.error.with(UiText::is_empty) && device.with(crate::fleet::available);
+    let ready = move || f.current() && device.with(crate::fleet::available);
     let task = Memo::new(move |_| device.with(|d| d["task"].clone()));
     let steps = Memo::new(move |_| {
         device.with(|d| {
@@ -697,7 +729,7 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
     });
     let selected = move || f.selected.with(|s| s.contains(&key.get_value()));
     let confirm = move |approved| {
-        if !ready() {
+        if !f.current_at_click() || !ready() {
             return;
         }
         let t = task.get_untracked();
@@ -714,11 +746,12 @@ fn DeviceCard(f: Fleet, key: String) -> impl IntoView {
             <div class="fleet-frame">
                 <Show when=move || !ready() || device.with(|d| {
                     d["frameFresh"] == false || d["frameAgeMs"].as_f64().is_none_or(|age| age+f.clock.get()-f.updated_at.get()>5000.0)
-                        || f.frames.with(|frames| frames.get(&key.get_value()).filter(|(_,session,_)| d["id"] == *session).map(|(_,_,revision)|*revision)) != d["frameRevision"].as_u64()
+                        || d["frameETag"].is_null()
+                        || !f.frames.with(|frames| frames.get(&key.get_value()).is_some_and(|(_, frame)| frame.matches(d)))
                 })>
                     <span class="frame-stale" role="status">{move || tr("过期 · 缓存画面")}</span>
                 </Show>
-                <img alt=move || tr("手机画面") hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_,_)|url.clone())) />
+                <img alt=move || tr("手机画面") hidden=move || !f.frames.with(|m| m.contains_key(&key.get_value())) src=move || f.frames.with(|m| m.get(&key.get_value()).map(|(url,_)|url.clone())) />
                 <Show when=move || !f.frames.with(|m| m.contains_key(&key.get_value()))><div class="fleet-noframe"><Icon name="image" /><span>{move || tr("暂无画面")}</span></div></Show>
                 <Show when=move || device.with(|d| d["mcpActivity"]["takeover"].is_object())><span class="fleet-flag warn" role="status" aria-live="polite">{move || tr("请求人工接管")}</span></Show>
             </div>

@@ -122,7 +122,7 @@ If the MCP client cancels the call, the remaining steps don't run; a request sti
 
 ## Native control and WDA
 
-iOS 27 and later are controlled natively by default; `ICTL_IOS_BACKEND=wda` goes back to WebDriverAgent, which iOS 26 and earlier always use. The tools and their results are the same, so agents needn't care, with a few differences:
+iOS 27 and later are controlled natively by default; `PHONE_USE_IOS_BACKEND=wda` goes back to WebDriverAgent, which iOS 26 and earlier always use. The tools and their results are the same, so agents needn't care, with a few differences:
 
 - **Rows off the screen aren't listed:** scroll a long list to a row before finding or tapping it by text (WDA lists such rows but can't tap them).
 - **Text is always pasted:** `phone_type_text` puts the text on the phone's pasteboard and pastes it; the daemon taps *Allow Paste*, reads the field back and restores the pasteboard at once.
@@ -140,6 +140,6 @@ When WDA can't be reached, screenshots, taps, swipes and buttons fall back to Co
 
 ## Tool name migration
 
-MCP tools use canonical `phone_*` names. All `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names; set `PHONE_USE_LEGACY_TOOL_NAMES=1` in the MCP server environment (local or gateway) to advertise only legacy names. Batch schemas continue to show canonical step names.
+MCP tools use canonical `phone_*` names. Previously published `iphone_*` names remain permanent input aliases, including in `phone_batch` steps. By default `tools/list` advertises only canonical names. `PHONE_USE_LEGACY_TOOL_NAMES=1` lists historical aliases where available. `phone_request_human_takeover` has no old alias. Batch schemas always use canonical step names.
 
 For Claude Code, update permissions such as `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`, or keep both during migration. Replace the middle `phone` with your registered server name (for example `iphone` for an existing registration). The legacy listing switch lets existing permission examples and allowlists keep working. phone-use does not rewrite your saved permission allowlists.

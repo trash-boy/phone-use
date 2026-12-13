@@ -49,11 +49,11 @@ use tokio::sync::{Mutex, OnceCell, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-/// The source revision this gateway (and the page served with it) was built from (`ICTL_BUILD_REVISION` at build
+/// The source revision this gateway (and the page served with it) was built from (`PHONE_USE_BUILD_REVISION` at build
 /// time; `dev` otherwise)
-pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
-    Some(v) => v,
-    None => "dev",
+pub const BUILD: &str = match (option_env!("PHONE_USE_BUILD_REVISION"), option_env!("ICTL_BUILD_REVISION")) {
+    (Some(v), _) | (None, Some(v)) => v,
+    (None, None) => "dev",
 };
 
 /// How long a new task waits for commands already running on its session before it is refused
@@ -74,7 +74,7 @@ pub struct Config {
     pub public_url: Option<reqwest::Url>,
     pub runtime: PathBuf,
     pub web_dist: PathBuf,
-    /// `ICTL_DDI_URL`: a mirror of the developer disk image layout the fetch service may reach.
+    /// `PHONE_USE_DDI_URL`: a mirror of the developer disk image layout the fetch service may reach.
     pub ddi_url: Option<reqwest::Url>,
     /// The Apple ID and WDA signing settings.
     pub apple: crate::apple::AppleConfig,
@@ -846,17 +846,9 @@ impl Session {
         let receiver = sender.subscribe();
         self.wait_result(receiver, self.cancel.clone()).await.map(|output| output.value)
     }
-    /// A conditional read only serves the exact preview and never recaptures.
-    /// Bare requests retain the original capture-on-demand behavior for older clients.
-    async fn screen_bytes(
-        &self,
-        queued_at: Instant,
-        deadline: phone_use_protocol::ActionDeadline,
-        expected: Option<&str>,
-    ) -> Result<(Arc<[u8]>, String)> {
-        if expected.is_none() {
-            self.preview_at(queued_at, deadline).await?;
-        }
+    /// Check the tag and copy the bytes under one lock. Fleet reads must never
+    /// trigger a new screen capture, even for an unconditional legacy request.
+    async fn cached_frame(&self, expected: Option<&str>) -> Result<(Arc<[u8]>, String)> {
         let cached = self.latest_screen.lock().await;
         let Some(frame) = cached.as_ref() else {
             return Err(ApiError::new(if expected.is_some() { 412 } else { 404 }, "No captured screen"));
@@ -943,16 +935,13 @@ impl Session {
             "mcpActivity": mcp,
             "frameAgeMs": frame.map(|(at, _, _)| at.elapsed().as_millis() as u64),
             "frameRevision": frame.map(|(_, revision, _)| revision),
+            "frameETag": frame.map(|(_, revision, fresh)| CapturedScreen::etag(revision, fresh)),
             "frameFresh": frame.is_some_and(|(_, _, fresh)| fresh),
         })
     }
     /// The device's name: from its hello when that named it, else from its USB descriptor.
     pub fn product_name(&self) -> Option<String> {
         self.hello_name.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| self.device.product_name.clone())
-    }
-    /// The latest captured frame, without asking the phone for a new one.
-    async fn cached_frame(&self) -> Option<Arc<[u8]>> {
-        self.latest_screen.lock().await.as_ref().and_then(|f| f.jpeg.clone())
     }
     async fn snapshot(&self) -> Value {
         let device = match self.controller.get() {

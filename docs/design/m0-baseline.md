@@ -1,12 +1,14 @@
 # M0：P0 契约与真实性能基线
 
+> 历史基线。下文保留测量时的包名和命令。当前的测量程序可用 `cargo build -p phone-use-daemon --example m0_baseline --release --locked` 编译。
+
 依据：[execution-core.md](execution-core.md) §12、§13.1/13.2/13.4、§16。起点为
 `95823cf`（P0）与 `5a2db35`（设计），分支 `feat/m0-baseline`。本登记不是 M1–M6、U1/U2/X1 的实现或验收通过声明。
 维护者已接受全部推荐默认值；下文目标均是产品预算，**不是实测**。
 
 ## 测量工具与安全边界
 
-工具为 [m0_baseline.rs](../../crates/ictl-daemon/examples/m0_baseline.rs)，采用 Rust example，
+工具为 [m0_baseline.rs](../../apps/daemon/examples/m0_baseline.rs)，采用 Rust example，
 因为 daemon 已依赖本机 ADB、图像处理、协议类型及 Tokio；仅增加开发依赖 `ictl-mcp`，复用现有
 `finish_response`，使 tap 的 no-then、then=screenshot、then=elements 包含原有弹窗检查、settle、回读与组装。
 不向正式 CLI、协议或执行策略增加基准模式，不引入新 core、selector、settle 或提交核验语义。

@@ -156,8 +156,8 @@ impl Daemon {
                 ),
                 Err(e) => {
                     out.push(phone_use_l10n::trf!(
-                        "❌ 读不了界面：{e}\n     → 等守护进程准备好(状态见上);一直不行就设 ICTL_IOS_BACKEND=wda 改回 WDA",
-                        "❌ Can't read the screen: {e}\n     → wait for the daemon to get the phone ready (state above); if it never does, set ICTL_IOS_BACKEND=wda to go back to WDA"
+                        "❌ 读不了界面：{e}\n     → 等守护进程准备好(状态见上);一直不行就设 PHONE_USE_IOS_BACKEND=wda 改回 WDA",
+                        "❌ Can't read the screen: {e}\n     → wait for the daemon to get the phone ready (state above); if it never does, set PHONE_USE_IOS_BACKEND=wda to go back to WDA"
                     ));
                     fails += 1;
                 }

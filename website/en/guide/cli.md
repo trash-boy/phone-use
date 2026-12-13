@@ -12,8 +12,8 @@ These go before the command, for example `phone-use --socket /path/ctl.sock mcp`
 
 | Option | Environment variable | Meaning |
 |---|---|---|
-| `--data-dir <dir>` | `ICTL_DATA_DIR` | Data directory; defaults in [Configuration](./configuration#directories-and-control-socket) |
-| `--socket <path>` | `ICTL_SOCKET` | The daemon's control socket; defaults in the same place |
+| `--data-dir <dir>` | `PHONE_USE_DATA_DIR` | Data directory; defaults in [Configuration](./configuration#directories-and-control-socket) |
+| `--socket <path>` | `PHONE_USE_SOCKET` | The daemon's control socket; defaults in the same place |
 | `--instance <name>` | `PHONE_USE_INSTANCE` | Run for this named instance, see [Instances](./instances); a `--socket` on the command line wins over an instance named in the environment or the settings file |
 
 ## Running
@@ -22,7 +22,7 @@ These go before the command, for example `phone-use --socket /path/ctl.sock mcp`
 |---|---|
 | `daemon` | The long-running daemon. Usually started by the background service; you can also run it in a terminal |
 | `mcp [--url <viewer> [--ca <PEM>]]` | MCP stdio server, started by the AI client. With `--url` (or `PHONE_USE_URL` set), a bridge to another machine's viewer `/mcp`: for a phone on that machine and a client that only starts a command. With a task's token (`PHONE_USE_TASK_TOKEN`) only that is sent, otherwise the login from `PHONE_USE_VIEWER_TOKEN`; a command under `task run --url` has these set, so a plain `phone-use mcp` works there |
-| `mcp-config` | Prints the command that registers the MCP server with Claude Code (`--socket <absolute path> mcp --local`; a named instance's server is `iphone-<name>`), with a program path that stays the same across upgrades (Homebrew's `opt` link) |
+| `mcp-config` | Prints the command that registers the MCP server with Claude Code (`--socket <absolute path> mcp --local`; a named instance's server is `phone-<name>`), with a program path that stays the same across upgrades (Homebrew's `opt` link) |
 | `mcp --local` | Only `--socket`: `PHONE_USE_URL`, `PHONE_USE_CA` and `PHONE_USE_INSTANCE` in the settings file or the environment are ignored |
 
 ## Shell completion
@@ -75,6 +75,7 @@ The daemon runs as a per-user service: launchd on macOS, a systemd user service 
 
 | Command | What it does |
 |---|---|
+| `service migrate-launchd [--apply]` | On macOS, preview the migration of self-managed services to the current label. `--apply` briefly restarts running services; wait until tasks finish first. Homebrew services are not migrated. |
 | `service install` | Set up the service and start it; if one exists, just start it |
 | `service uninstall` | Stop and remove the service this program set up; data is kept. A service that came with Homebrew or the .deb isn't removed: it is disabled, or you're told how to stop it |
 | `service start` / `stop` | Start or stop it |
@@ -168,4 +169,4 @@ The `debug` subcommand for diagnostics isn't compiled by default; see the [contr
 - **Encoder probe order (H.264):** `viewer` probes encoders at startup and prints the winner in the terminal: NVENC on NVIDIA; VAAPI on AMD and Intel (GPU also decodes JPEG); QSV on Intel; V4L2 on ARM boards such as Raspberry Pi; native VideoToolbox on macOS (hardware JPEG decode too, with ffmpeg's VideoToolbox as fallback); otherwise x264 in software. On Linux the user must be in the `render` group to use the GPU (`doctor` checks this).
 - **Slow links stay responsive:** the page reports received bytes every 100 ms; when the link cannot keep up, fewer frames are encoded so the frame rate drops instead of lagging behind (e.g. a 200 KB/s link catches up within ~0.6 s after scrolling stops).
 - **Active path & device behavior:** shown live under the picture, e.g. `Live · Native · HEVC iPhone 312 KB/s` or `Live · WDA · H.264 VAAPI 254 KB/s`. While watching the phone's HEVC stream, the phone does not auto-lock and the Dynamic Island shows it is being viewed; this ends 30 s after the page closes. Screen rotation updates within ~1–2 s.
-- **Settings:** `PHONE_USE_VIEWER_CODEC` (`auto` / `device` / `mjpeg` or a specific encoder), `PHONE_USE_VIEWER_QP`, `ICTL_FFMPEG` — see [Configuration](./configuration). On Linux install ffmpeg with `sudo apt install ffmpeg` (recommended by the `.deb`); nothing to install on macOS.
+- **Settings:** `PHONE_USE_VIEWER_CODEC` (`auto` / `device` / `mjpeg` or a specific encoder), `PHONE_USE_VIEWER_QP`, `PHONE_USE_FFMPEG` — see [Configuration](./configuration). On Linux install ffmpeg with `sudo apt install ffmpeg` (recommended by the `.deb`); nothing to install on macOS.

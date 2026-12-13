@@ -23,16 +23,21 @@ DEB_ARCH = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 LEGACY_UPDATER = dict(rollback_compatible=True, rollback_from="0.2.2")
 
 
+def setting(name):
+    # An explicitly empty canonical value must not re-enable an old publisher or signing policy.
+    return os.environ.get("PHONE_USE_" + name, os.environ.get("ICTL_" + name, ""))
+
+
 def config():
-    repo = os.environ.get("ICTL_UPDATE_PUBLISHER", "")
-    keys = os.environ.get("ICTL_UPDATE_PUBLIC_KEYS", "")
-    tap = os.environ.get("ICTL_UPDATE_TAP", "")
+    repo = setting("UPDATE_PUBLISHER")
+    keys = setting("UPDATE_PUBLIC_KEYS")
+    tap = setting("UPDATE_TAP")
     if not re.fullmatch(SLUG, repo) or repo != os.environ["GITHUB_REPOSITORY"]:
-        raise ValueError("configure ICTL_UPDATE_PUBLISHER to match this repository")
+        raise ValueError("configure PHONE_USE_UPDATE_PUBLISHER to match this repository")
     if not all(re.fullmatch(r"[a-f0-9]{64}", key) for key in keys.split(",")):
-        raise ValueError("configure ICTL_UPDATE_PUBLIC_KEYS with pinned Ed25519 public keys")
+        raise ValueError("configure PHONE_USE_UPDATE_PUBLIC_KEYS with pinned Ed25519 public keys")
     if tap and not re.fullmatch(SLUG, tap):
-        raise ValueError("ICTL_UPDATE_TAP must name a Homebrew tap (owner/tap)")
+        raise ValueError("PHONE_USE_UPDATE_TAP must name a Homebrew tap (owner/tap)")
     return repo, keys
 
 
@@ -51,6 +56,9 @@ def main():
     cmd.add_argument("directory", type=Path)
     cmd.add_argument("target", choices=tuple(DEB_ARCH))
     args = parser.parse_args()
+    # Neither spelling of the signing secret should be inherited by any subprocess.
+    legacy = os.environ.pop("ICTL_UPDATE_SIGNING_KEY", None)
+    signing_key = os.environ.pop("PHONE_USE_UPDATE_SIGNING_KEY", legacy)
     repo, keys = config()
     tag = os.environ["GITHUB_REF_NAME"]
     if args.command == "validate":
@@ -92,11 +100,11 @@ def main():
         return
     if args.command == "sign-deb":
         asset = args.directory / f"phone-use_{tag[1:]}_{DEB_ARCH[args.target]}.deb"
-        sign(args.directory / f"{asset.name}.manifest.json", manifest_data(repo, tag, args.target, asset, False), keys)
+        sign(args.directory / f"{asset.name}.manifest.json", manifest_data(repo, tag, args.target, asset, False), keys, signing_key)
         return
     archive = args.directory / f"{name}.tar.gz"
-    data = manifest_data(repo, tag, args.target, archive, os.environ.get("ICTL_UNATTENDED_TAG") == tag)
-    sign(manifest, dict(data, **LEGACY_UPDATER), keys)
+    data = manifest_data(repo, tag, args.target, archive, setting("UNATTENDED_TAG") == tag)
+    sign(manifest, dict(data, **LEGACY_UPDATER), keys, signing_key)
 
 
 def manifest_data(repo, tag, target, asset, unattended):
@@ -107,13 +115,15 @@ def manifest_data(repo, tag, target, asset, unattended):
                 sha256=hashlib.sha256(asset.read_bytes()).hexdigest(), size=size, unattended=unattended)
 
 
-def sign(manifest, data, keys):
+def sign(manifest, data, keys, signing_key):
     manifest.write_text(json.dumps(data, separators=(",", ":")) + "\n")
     # The signing key is a PKCS#8 PEM from the protected signing environment. One signature per run: it is taken
     # out of the environment so the child processes don't inherit it.
     with tempfile.TemporaryDirectory() as private:
         key = Path(private) / "key.pem"
-        key.write_text(os.environ.pop("ICTL_UPDATE_SIGNING_KEY"))
+        if not signing_key:
+            raise ValueError("configure PHONE_USE_UPDATE_SIGNING_KEY for signing")
+        key.write_text(signing_key)
         public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
         spki = bytes.fromhex("302a300506032b6570032100")
         if not public.startswith(spki) or public[len(spki):].hex() not in keys.split(","):

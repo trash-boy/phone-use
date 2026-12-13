@@ -24,7 +24,7 @@ To register a device that isn't connected now, add `--force`. If it is interrupt
 Before adding:
 
 - the default instance's daemon runs, of this version;
-- the settings directory is the default `~/.config/phone-use` and the data directory the default `~/.local/share/phone-use` (a changed `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `ICTL_DATA_DIR` isn't supported);
+- the settings directory is the default `~/.config/phone-use` and the data directory the default `~/.local/share/phone-use` (a changed `XDG_CONFIG_HOME`, `XDG_DATA_HOME` or `PHONE_USE_DATA_DIR` isn't supported);
 - if you signed in to an Apple ID, the anisette state's origin must be known: an older version didn't record it, and `instance add` asks you to run `phone-use login --reprovision-anisette` first (or `--confirm-anisette-origin` if you know it came from the address configured now).
 
 ## Use
@@ -33,7 +33,7 @@ Before adding:
 phone-use instance list                     # one line per instance: device, state, control page port
 phone-use status --all                      # the same
 phone-use --instance ipad status            # any command for the ipad instance
-phone-use --instance ipad mcp-config        # the MCP registration, server name iphone-ipad
+phone-use --instance ipad mcp-config        # the MCP registration, server name phone-ipad
 ```
 
 - Every command takes `--instance <name>`, or the environment variable `PHONE_USE_INSTANCE`. A `--socket` on the command line wins over an instance named in the environment or the settings file.

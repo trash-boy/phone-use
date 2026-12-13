@@ -64,6 +64,6 @@ MCP 服务经本机的 Unix socket 找守护进程。客户端在另一台电脑
 
 ## 工具名迁移
 
-MCP 工具统一使用 `phone_*` 名称。所有 `iphone_*` 名称永久作为输入别名保留，`phone_batch` 的步骤也兼容。`tools/list` 默认只列出新名称；在本地 MCP 或网关服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。批量步骤的 schema 仍显示新名称。
+MCP 工具统一使用 `phone_*` 名称。已发布的 `iphone_*` 名称永久保留为输入别名，`phone_batch` 步骤也兼容。`tools/list` 默认只列出新名称。设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 后，有旧别名的工具会显示旧名称。`phone_request_human_takeover` 没有旧别名，批量步骤的 schema 始终使用规范名称。
 
 Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`，迁移期间也可同时保留。中间的 `phone` 要换成实际注册的服务名（已有注册可能为 `iphone`）。旧白名单和权限示例可配合旧名称开关继续使用。phone-use 不会重写用户保存的权限白名单。

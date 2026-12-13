@@ -9,9 +9,9 @@ CI 已经确认项目在 macOS（Apple Silicon）上能编译、链接，单元�
 | # | 问题 | 通过的标准 |
 |---|---|---|
 | 1 | 系统自带的 `usbmuxd`、首次引导与 launchd 服务是否正常 | 装好 launchd 服务后 `phone-use` / `setup` 顺利走完（iOS 27+ 自动跳过 Apple ID/WDA，iOS 26 及以下完成签名安装），`status` 就绪、`doctor` 全绿 |
-| 2 | iOS 27+ 原生控制（免 WDA）与 iOS 26 及以下 WDA 路径是否均正常 | 隧道、开发者镜像、截图、无障碍读树、HID 点击/输入/粘贴均正常；WDA 路径（如有 iOS 26 及以下设备或设 `ICTL_IOS_BACKEND=wda`）正常启动并响应 |
+| 2 | iOS 27+ 原生控制（免 WDA）与 iOS 26 及以下 WDA 路径是否均正常 | 隧道、开发者镜像、截图、无障碍读树、HID 点击/输入/粘贴均正常；WDA 路径（如有 iOS 26 及以下设备或设 `PHONE_USE_IOS_BACKEND=wda`）正常启动并响应 |
 | 3 | MCP 回归脚本与多设备切换是否正常 | `tests/device/run.py` 全部通过；多台设备下 `devices` / `select`、`phone_list_devices` / `phone_select_device` 及按设备存锁屏密码均正常 |
-| 4 | 控制台（`viewer`）、VideoToolbox / HEVC 画面与 `libproc` 进程识别是否正常 | 画面流畅、点击/操作正常；WDA 设备上（iOS 26 及以下，或 iOS 27+ 同时设 `ICTL_IOS_BACKEND=wda` 与 `PHONE_USE_VIEWER_CODEC=videotoolbox`）不依赖 ffmpeg 直出 H.264；任务子进程经本机回环 HTTP API 试图暂停/继续/确认自身任务时被 `409` 拒绝 |
+| 4 | 控制台（`viewer`）、VideoToolbox / HEVC 画面与 `libproc` 进程识别是否正常 | 画面流畅、点击/操作正常；WDA 设备上（iOS 26 及以下，或 iOS 27+ 同时设 `PHONE_USE_IOS_BACKEND=wda` 与 `PHONE_USE_VIEWER_CODEC=videotoolbox`）不依赖 ffmpeg 直出 H.264；任务子进程经本机回环 HTTP API 试图暂停/继续/确认自身任务时被 `409` 拒绝 |
 | 5 | launchd 后台服务、自更新与异常重启自感知是否正常 | `service install` / `service viewer install` / `update check` / 受管更新（或本地签名包演练）通过；`kill -9` 守护进程后 launchd 拉起并写异常重启记录，正常 `service restart` 不误报 |
 | 6 | 和 macOS 自带的 `remoted` / `remotepairingd` 会不会抢连接，拔插能否即时唤醒 | 开着 Finder（及可选 Xcode）连续操作与 30 分钟 `soak` 不掉线；USB 拔插经 `usbmuxd Listen` 立即触发状态更新，锁屏/重启后自动恢复 |
 | 7 | （可选）Intel Mac 预编译包是否可用 | `macos-x86_64` 包在真实 Intel Mac 上直接启动、连机与 VideoToolbox 编码正常（目前仅 Rosetta 跑过单测） |
@@ -23,8 +23,8 @@ CI 已经确认项目在 macOS（Apple Silicon）上能编译、链接，单元�
 - **Mac**：macOS 11 及以上，Apple Silicon（Intel Mac 也可测，结果单独记录）。
 - **iOS 设备**：iOS 17 及以上，用**能传数据的数据线**连接：
   - 测 **iOS 27+ 原生控制**：准备一台 iOS 27 及以上的 iPhone/iPad（默认免 Apple ID、免 WDA）。
-  - 测 **多设备 / WDA 路径**：再准备一台 iOS 26 及以下设备（或对 iOS 27+ 临时在 `~/.config/phone-use/env` 中设置 `ICTL_IOS_BACKEND=wda`）。
-- **Apple ID**：仅测试 WDA 路径（iOS 26 及以下或 `ICTL_IOS_BACKEND=wda`）时需要，免费账号即可，建议专用账号。
+  - 测 **多设备 / WDA 路径**：再准备一台 iOS 26 及以下设备（或对 iOS 27+ 临时在 `~/.config/phone-use/env` 中设置 `PHONE_USE_IOS_BACKEND=wda`）。
+- **Apple ID**：仅测试 WDA 路径（iOS 26 及以下或 `PHONE_USE_IOS_BACKEND=wda`）时需要，免费账号即可，建议专用账号。
 - **不需要装 Xcode**。如果已安装 Xcode，第 6 步多测场景 C。
 - **可选 `ffmpeg`**：macOS 上 WDA 画面直接调用系统 VideoToolbox 编 H.264，无需 `ffmpeg`；但 iOS 27+ 默认走手机原生 HEVC，如果用不支持 HEVC 的浏览器打开控制台，需要 `brew install ffmpeg` 转成 H.264。
 - **充电设置**：把手机「设置 → 电池 → 充电」上限改为 100%，Mac 接上电源。开着「80% 上限」时，手机在 80% 附近反复开始/停止充电，USB-C 重新协商供电会让 USB 断开 3～5 秒（约每分钟一次），导致第 6 步大面积失败；测完改回。
@@ -81,8 +81,10 @@ ls -l /var/run/usbmuxd     # 应该是一个 socket（s 开头）
 ```bash
 phone-use service install
 phone-use service status
-ls -l ~/Library/LaunchAgents/io.github.derrors.phone-use.plist
+ls -l ~/Library/LaunchAgents/io.github.trash-boy.phone-use.plist
 ```
+
+旧安装可能仍由原服务标签管理。先运行 `phone-use service migrate-launchd` 预览，按[迁移说明](launchd-migration.md)操作，不要重复安装第二份服务。
 
 运行首次引导（已运行过引导时改用 `phone-use setup`）：
 
@@ -92,7 +94,7 @@ phone-use
 
 逐步观察并记录设备配置阶段（`setup`）：
 
-| 步骤 | iOS 27+ 原生控制（默认） | iOS 26 及以下 / `ICTL_IOS_BACKEND=wda` | 要特别留意 |
+| 步骤 | iOS 27+ 原生控制（默认） | iOS 26 及以下 / `PHONE_USE_IOS_BACKEND=wda` | 要特别留意 |
 |---|---|---|---|
 | `[1/6]` 等待手机连接 | 打印手机名称/型号/UDID | 同左 | 一直等不到：检查系统 `usbmuxd` |
 | `[2/6]` 配对 | 「已配对」或「配对成功」 | 同左 | 配对记录保存在 `/var/db/lockdown`（和 Finder 共用）；若报错记下原文，并在 Finder 信任后重试 |
@@ -198,7 +200,7 @@ phone-use viewer                   # 或装成后台服务：phone-use service v
 1. **认证与表单登录**：未登录访问返回登录页；手动在登录页粘贴令牌提交表单可正常登录（无 403 / `Origin: null` 报错）；使用带 token 的一次性登录链接会自动去掉 URL query 并写入 Cookie。
 2. **画面与编码**：
    - **iOS 27+ 原生控制**：默认走手机原生 HEVC；在 Safari（支持 HEVC）下流畅出图，点击/滑动/输入正常；在不支持 HEVC 的浏览器下确认若未装 `ffmpeg` 给出提示，装了 `ffmpeg` 后自动转 H.264。
-   - **WDA 设备上的 VideoToolbox（不依赖 `ffmpeg`）**：仅在运行 WDA 的设备上适用——iOS 26 及以下直接满足；若只有 iOS 27+ 设备，需先在 `~/.config/phone-use/env` 设 `ICTL_IOS_BACKEND=wda`（重启守护进程让设备跑 WDA），再设 `PHONE_USE_VIEWER_CODEC=videotoolbox` 关闭手机原生 HEVC（切勿在未运行 WDA 的 iOS 27+ 原生设备上单独设 `videotoolbox`，否则关闭手机原生 HEVC 后又无 WDA MJPEG 源，会导致无画面）。观察控制台启动日志，确认直接调用 macOS **VideoToolbox** 硬件编 H.264（不依赖 `ffmpeg`），拖动滚动流畅、无明显延迟积压。
+   - **WDA 设备上的 VideoToolbox（不依赖 `ffmpeg`）**：仅在运行 WDA 的设备上适用——iOS 26 及以下直接满足；若只有 iOS 27+ 设备，需先在 `~/.config/phone-use/env` 设 `PHONE_USE_IOS_BACKEND=wda`（重启守护进程让设备跑 WDA），再设 `PHONE_USE_VIEWER_CODEC=videotoolbox` 关闭手机原生 HEVC（切勿在未运行 WDA 的 iOS 27+ 原生设备上单独设 `videotoolbox`，否则关闭手机原生 HEVC 后又无 WDA MJPEG 源，会导致无画面）。观察控制台启动日志，确认直接调用 macOS **VideoToolbox** 硬件编 H.264（不依赖 `ffmpeg`），拖动滚动流畅、无明显延迟积压。
 3. **可选局域网 HTTPS 与 `/mcp`**：使用 `phone-use viewer --lan` 启动，在同局域网另一台设备用 HTTPS 打开、核对自签证书指纹、测试只读令牌（`phone-use viewer token add guest --read-only`）仅能查看不能操作。
 
 ### 4.2 `libproc` 回环 HTTP 客户端 PID 识别

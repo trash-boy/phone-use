@@ -1,7 +1,7 @@
 //! 开发者镜像（iOS 17+ 的 Cryptex DDI）下载与缓存。
 //!
 //! 苹果的文件，不能随项目分发，运行时下载到数据目录。默认来源与 pymobiledevice3 相同：
-//! 社区维护的 `doronz88/DeveloperDiskImage` 仓库；也可以指向自己从 Xcode 提取的目录（`ICTL_DDI_DIR`）。
+//! 社区维护的 `doronz88/DeveloperDiskImage` 仓库；也可以指向自己从 Xcode 提取的目录（`PHONE_USE_DDI_DIR`）。
 //! 目录结构就是 `Cryptex1Assets::load` 要的 Restore 目录：BuildManifest.plist + 4 个载荷。
 
 use std::path::{Path, PathBuf};
@@ -42,7 +42,7 @@ pub fn files_for(legacy: bool) -> &'static [&'static str] {
 }
 
 /// Where the classic personalized image is downloaded from: the `Xcode_iOS_DDI_Personalized` directory next to
-/// the cryptex one (`ICTL_DDI_URL` points at a mirror of the upstream layout)
+/// the cryptex one (`PHONE_USE_DDI_URL` points at a mirror of the upstream layout)
 pub fn personalized_url(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     match base.rsplit_once('/') {
@@ -59,7 +59,7 @@ pub fn cache_complete(dir: &Path, files: &[&str]) -> bool {
     files.iter().all(|f| dir.join(f).is_file())
 }
 
-/// 用户自己提供的目录（`ICTL_DDI_DIR`）：不下载、不改动，只检查文件齐不齐
+/// 用户自己提供的目录（`PHONE_USE_DDI_DIR`）：不下载、不改动，只检查文件齐不齐
 pub fn require_complete(dir: &Path, files: &[&str]) -> Result<PathBuf> {
     let missing: Vec<&str> = files.iter().copied().filter(|f| !dir.join(f).is_file()).collect();
     if missing.is_empty() {
@@ -68,8 +68,8 @@ pub fn require_complete(dir: &Path, files: &[&str]) -> Result<PathBuf> {
     Err(DeviceError::Io(std::io::Error::new(
         std::io::ErrorKind::NotFound,
         phone_use_l10n::trf!(
-            "ICTL_DDI_DIR（{}）里缺少 {}",
-            "ICTL_DDI_DIR ({}) is missing {}",
+            "PHONE_USE_DDI_DIR（{}）里缺少 {}",
+            "PHONE_USE_DDI_DIR ({}) is missing {}",
             dir.display(),
             missing.join(phone_use_l10n::tr!("、", ", "))
         ),

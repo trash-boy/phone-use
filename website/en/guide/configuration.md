@@ -27,7 +27,7 @@ phone-use service restart
 | `HTTP_PROXY` / `HTTPS_PROXY` | direct | Proxy for Apple, anisette, Developer Disk Image and notification traffic |
 | `PHONE_USE_LANG` | `zh` | Language: `zh` or `en`. Applies to tool descriptions and results, CLI output, logs and notifications. The MCP server and the CLI each send their own setting and the daemon answers in it; logs and notifications follow the daemon's own setting. See the note below the table |
 | `PHONE_USE_DEV_TOOLS` | off | `1` adds the iPhone/iPad-only [developer tools](./tools#developer-tools-opt-in) to the MCP server: logs, crash reports, installing and removing apps, and Web Inspector (JavaScript in web pages and WebViews). See [Security](./security) for the risks. See the note below the table |
-| `PHONE_USE_LEGACY_TOOL_NAMES` | off | `1` makes local and gateway MCP endpoints list legacy tool names instead of canonical `phone_*` names. Both spellings are always accepted as input; see [migration](./mcp-clients#tool-name-migration) |
+| `PHONE_USE_LEGACY_TOOL_NAMES` | off | `1` makes local and gateway MCP endpoints list legacy tool names where available instead of canonical `phone_*` names. Both spellings are always accepted as input; see [migration](./mcp-clients#tool-name-migration) |
 | `PHONE_USE_INSTANCE` | empty | Like `--instance`: the named instance (one daemon per device, registered by `instance add`) the CLI and the MCP server use; without it the default instance. `daemon` and `viewer` don't take it, only `--instance` on their command line (the default instance's services read the shared settings too) |
 
 ### Control page and remote access
@@ -66,31 +66,31 @@ Notification variables: see [Notifications](./notifications).
 
 | Variable | Meaning |
 |---|---|
-| `ICTL_ANISETTE_URL` | Your own anisette server (the default is a public third-party one; see [Security](./security)) |
-| `ICTL_DDI_URL` | Developer Disk Image download URL; the default is a community-maintained mirror. The classic personalized image for iOS 17–18 is downloaded from the sibling `Xcode_iOS_DDI_Personalized` directory |
-| `ICTL_DDI_DIR` | A Developer Disk Image directory you extracted from Xcode. The daemon doesn't download anything or delete its files, and the error names any missing file. iOS 17–18 take the classic personalized image (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.trustcache`). When unset, the `ddi/` cache in the data directory is used (`ddi/personalized/` for iOS 17–18), and it is deleted and downloaded again after 3 failed mounts in a row |
-| `ICTL_IOS_BACKEND` | How phones on iOS 27 and later are driven. `auto` (the default) and `native`: natively, without WDA: HID for touches, the accessibility service to read the screen, the pasteboard to type. `wda`: still through WDA. iOS 26 and earlier always use WDA |
-| `ICTL_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
-| `ICTL_APPLE_ACCOUNT_DIR` | Browser gateway only: an account directory that is already signed in (such as v1's `<data dir>/account`) signs WDA for every access account, instead of signing in to an Apple ID on the web page |
+| `PHONE_USE_ANISETTE_URL` | Your own anisette server (the default is a public third-party one; see [Security](./security)) |
+| `PHONE_USE_DDI_URL` | Developer Disk Image download URL; the default is a community-maintained mirror. The classic personalized image for iOS 17–18 is downloaded from the sibling `Xcode_iOS_DDI_Personalized` directory |
+| `PHONE_USE_DDI_DIR` | A Developer Disk Image directory you extracted from Xcode. The daemon doesn't download anything or delete its files, and the error names any missing file. iOS 17–18 take the classic personalized image (`BuildManifest.plist`, `Image.dmg`, `Image.dmg.trustcache`). When unset, the `ddi/` cache in the data directory is used (`ddi/personalized/` for iOS 17–18), and it is deleted and downloaded again after 3 failed mounts in a row |
+| `PHONE_USE_IOS_BACKEND` | How phones on iOS 27 and later are driven. `auto` (the default) and `native`: natively, without WDA: HID for touches, the accessibility service to read the screen, the pasteboard to type. `wda`: still through WDA. iOS 26 and earlier always use WDA |
+| `PHONE_USE_WDA_UNSIGNED` | Path of the unsigned WDA. Default: `wda/WDA-unsigned.ipa` in the data directory, downloaded before the first signing. A path you set yourself is not downloaded |
+| `PHONE_USE_APPLE_ACCOUNT_DIR` | Browser gateway only: an account directory that is already signed in (such as v1's `<data dir>/account`) signs WDA for every access account, instead of signing in to an Apple ID on the web page |
 | `SCREEN_W` / `SCREEN_H` | Screen size in points for the HID fallback, used only while WDA is down and there is no record of this device's size: WDA has never connected, or you switched to a device without one. It applies to every device, so take care with several |
-| `ICTL_LOG` | Log filter, e.g. `info,phone_use_ios_wda::http=debug` logs every WDA request with its duration |
-| `ICTL_FFMPEG` | Path to ffmpeg (the control page's H.264 picture; on macOS only the fallback for VideoToolbox). By default it is looked up on `PATH`, and on macOS in Homebrew's places too |
+| `PHONE_USE_LOG` | Log filter, e.g. `info,phone_use_ios_wda::http=debug` logs every WDA request with its duration |
+| `PHONE_USE_FFMPEG` | Path to ffmpeg (the control page's H.264 picture; on macOS only the fallback for VideoToolbox). By default it is looked up on `PATH`, and on macOS in Homebrew's places too |
 
 ## Directories and control socket
 
-You normally leave these alone. If you do change them, put them in the [settings file](#settings-file) and don't leave them empty: the daemon, the CLI and the MCP server need the same values. The MCP registration carries `--socket`, so after changing `ICTL_SOCKET`, register again (`setup --reconfigure`, MCP registration).
+You normally leave these alone. If you do change them, put them in the [settings file](#settings-file) and don't leave them empty: the daemon, the CLI and the MCP server need the same values. The MCP registration carries `--socket`, so after changing `PHONE_USE_SOCKET`, register again (`setup --reconfigure`, MCP registration).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `ICTL_DATA_DIR` | root: `/var/lib/phone-use`<br>regular user: `$XDG_DATA_HOME/phone-use`, or `~/.local/share/phone-use` if unset | Data directory; same as the CLI's `--data-dir` |
-| `ICTL_SOCKET` | root: `/run/phone-use/ctl.sock`<br>regular user: `$XDG_RUNTIME_DIR/phone-use/ctl.sock`, or in the data directory without that variable (macOS) | The daemon's control socket; same as the CLI's `--socket` |
+| `PHONE_USE_DATA_DIR` | root: `/var/lib/phone-use`<br>regular user: `$XDG_DATA_HOME/phone-use`, or `~/.local/share/phone-use` if unset | Data directory; same as the CLI's `--data-dir` |
+| `PHONE_USE_SOCKET` | root: `/run/phone-use/ctl.sock`<br>regular user: `$XDG_RUNTIME_DIR/phone-use/ctl.sock`, or in the data directory without that variable (macOS) | The daemon's control socket; same as the CLI's `--socket` |
 | `XDG_DATA_HOME` / `XDG_RUNTIME_DIR` | set by the system | Not this project's variables; they only change the two defaults above for a regular user |
 
 ### Native Docker settings
 
-The native Docker image sets `ICTL_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `ICTL_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/console/README.md).
+The native Docker image sets `PHONE_USE_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `PHONE_USE_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/console/README.md).
 
-`ICTL_BIN` selected the native executable in the legacy gateway. The current gateway does not launch a local daemon, so the variable can be removed from older deployment configurations.
+Existing settings with the old `ICTL_` prefix remain readable. The command line takes precedence over the process environment, then the named instance file, then the shared settings file. Within each source the new name wins, even if empty. The legacy gateway executable override is no longer used.
 
 Android: run `adb start-server`. The local ADB server is at `127.0.0.1:5037`; override its port with `ANDROID_ADB_SERVER_PORT`.
 

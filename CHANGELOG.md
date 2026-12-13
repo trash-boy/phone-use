@@ -6,8 +6,25 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- The gateway now uses the Rust `phone-use-agent-bridge` and `phone-use-ocr` executables. Update host service commands, remove `OCR_PYTHON`, and set `OCR_WORKER` to the executable and `OCR_MODEL_DIR` to the verified PP-OCRv5 assets for local OCR. The default `image` mode needs no OCR setup.
+- New settings and build arguments use `PHONE_USE_*`. Supported `ICTL_*` settings remain readable. Within the same source the new name takes precedence, even if explicitly empty. Upgrade the software before changing existing configuration files.
+- On macOS, preview the optional service label migration with `phone-use service migrate-launchd`. Only `--apply` changes the installed services. Run it during an idle maintenance window.
+
+### Changes
+
+- Debian packages identify Phone Use contributors alongside the inherited MIT attribution. See the [module provenance audit](https://github.com/trash-boy/phone-use/blob/main/docs/provenance.md).
+- MCP uses `phone_*` names by default. Existing input aliases preserve the same operation and delivery semantics, including errors. A [NAS migration tool](https://github.com/trash-boy/phone-use/blob/main/deploy/nas-migration.md) previews name changes without changing the running version.
+
 ### Fixes
 
+- Fleet requests now time out even when only the response body stalls. The console retains the last valid cards and stop controls, blocks submissions and approvals while stale, and lets you retry a stop without replaying a task.
+- Fleet cards share one pending download per device. The gateway checks the requested frame tag against the cached image, and the console discards superseded downloads.
+- NAS rollback checks the original container identities and deployment configuration against a private migration record. Keep that record until rollback completes.
+- macOS label migration verifies the daemon socket and Viewer HTTP identity after startup and rollback. A named instance called `viewer` keeps its own daemon and Viewer roles.
+- Remote event streams scan only new bytes and split delimiters, keeping long, fragmented events within the existing timeout.
+- The fleet console keeps refreshing device sessions and activity logs after reconnects. Previously, frame-age updates could stall polling.
 - After an idle WDA reconnect, the first fresh read can use configured iPhone auto-unlock again. The daemon must first verify the lock screen on the same device with a new read-only element tree.
 
 ## [0.7.1] - 2026-12-12

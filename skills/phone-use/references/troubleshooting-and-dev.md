@@ -10,7 +10,7 @@
 
 ## iOS 27 Native Control vs WDA (iOS 17–26)
 
-| Aspect | Native (iOS 27+ default) | WDA (iOS 17–26 or `ICTL_IOS_BACKEND=wda`) |
+| Aspect | Native (iOS 27+ default) | WDA (iOS 17–26 or `PHONE_USE_IOS_BACKEND=wda`) |
 | --- | --- | --- |
 | Signing / WDA | Not needed (requires USB pair + Developer Mode + DDI) | Requires signed WDA + UI Automation enabled |
 | Element tree | Coarser rows (often one element per cell); off-screen rows omitted | Finer sub-nodes; off-screen rows may appear but cannot be tapped without scrolling |

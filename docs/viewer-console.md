@@ -88,16 +88,14 @@ its mount prefix. `attach(identity)` returns byte channels and a session ID; run
 them, retaining the attachment handle until it ends. `detach().await` releases the device namespace and
 waits for cleanup; dropping the handle cancels it. `close().await` closes all sessions. The standalone
 binary still builds its configuration from environment variables and uses the same gateway internals.
-The library does not depend on `phone-use`. Embedding does not warm OCR or require Python at startup;
-model/OCR settings are supplied by the host (the viewer reads existing model environment settings), and
-OCR is only needed if an OCR task is requested.
+The library does not depend on `phone-use`. The embedded viewer reads model settings from the host environment and never preloads OCR. The default `image` mode needs no worker. For `hybrid` or `ocr`, [prepare the Rust worker and its models](../console/README.md) and set `OCR_WORKER` and `OCR_MODEL_DIR` in the viewer environment. The first task that needs OCR starts the worker.
 
 The default-on `console` Cargo feature includes this gateway. Build with
 `--no-default-features --features ios-signing` to omit the console while retaining signing, or
 `--no-default-features` to omit both. The `ios-signing` feature also enables gateway signing when
 `console` is enabled, for browser-owned iOS 17–26 devices; the daemon still owns setup of its local
-attachment. Gateway signing reads `ICTL_APPLE_ACCOUNT_DIR`, `ICTL_ANISETTE_URL`, `ICTL_WDA_UNSIGNED` and
-`ICTL_DDI_URL` when configured; otherwise the console Apple account is kept in `console-apple/` under
+attachment. Gateway signing reads `PHONE_USE_APPLE_ACCOUNT_DIR`, `PHONE_USE_ANISETTE_URL`, `PHONE_USE_WDA_UNSIGNED` and
+`PHONE_USE_DDI_URL` when configured; otherwise the console Apple account is kept in `console-apple/` under
 the viewer data directory. USB access still requires a secure-context WebUSB browser, device trust/
 debugging permission and the platform's normal prerequisites.
 

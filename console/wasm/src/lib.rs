@@ -39,11 +39,11 @@ pub use client::BrowserClient;
 #[cfg(target_arch = "wasm32")]
 mod ui;
 
-/// The source revision this page was built from (`ICTL_BUILD_REVISION` at build time; `dev` otherwise). The
+/// The source revision this page was built from (`PHONE_USE_BUILD_REVISION` at build time; `dev` otherwise). The
 /// gateway's `/api/config` says its own: they differ when a tab was left open across a deploy
-pub const BUILD: &str = match option_env!("ICTL_BUILD_REVISION") {
-    Some(v) => v,
-    None => "dev",
+pub const BUILD: &str = match (option_env!("PHONE_USE_BUILD_REVISION"), option_env!("ICTL_BUILD_REVISION")) {
+    (Some(v), _) | (None, Some(v)) => v,
+    (None, None) => "dev",
 };
 #[cfg(target_arch = "wasm32")]
 pub use ui::mount;

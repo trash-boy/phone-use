@@ -5,7 +5,6 @@
 ARG DEBIAN_IMAGE=debian:trixie-slim@sha256:f6b08b09a05725f9431502d3b5714f5c4576e82c1a84fa1debe0c24a7e0c3ec4
 ARG RUST_IMAGE=rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07
 ARG NODE_IMAGE=node:22-trixie-slim@sha256:68c76cfad89921b927eae28ba21407475e29d0ce450afcdbe70c1532db042b64
-ARG PYTHON_IMAGE=python:3.11-slim-trixie@sha256:07d4824036af339fa1b6ef769cc99d9c10a141769538b52b3b597c84f7a7b535
 
 FROM ${DEBIAN_IMAGE} AS wda
 RUN apt-get update \
@@ -14,8 +13,7 @@ RUN apt-get update \
 COPY docker/package-wda.sh /package-wda.sh
 RUN sh /package-wda.sh /out
 
-# Only the gateway executable is built: device stacks run in the browser, so no
-# per-device phone-use daemon is spawned any more.
+# Device stacks run in the browser. OCR runs in a persistent local worker.
 FROM ${RUST_IMAGE} AS rust-build
 # Parallel rustc jobs. 2 keeps peak memory within a small VPS; CI passes $(nproc).
 ARG CARGO_BUILD_JOBS=2
@@ -32,11 +30,18 @@ COPY packaging/env.example ./packaging/env.example
 # The source revision (the deploy passes the commit): /api/config reports it and the page compares it with its
 # own, so a tab left open across a deploy says to reload. Only the crates reading it rebuild when it changes
 ARG ICTL_BUILD_REVISION=dev
+ARG PHONE_USE_BUILD_REVISION=${ICTL_BUILD_REVISION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -j "${CARGO_BUILD_JOBS}" -p phone-use-gateway \
-    && cp target/release/phone-use-gateway /usr/local/bin/
+    cargo build --release --locked -j "${CARGO_BUILD_JOBS}" -p phone-use-gateway -p phone-use-ocr \
+    && cp target/release/phone-use-gateway target/release/phone-use-ocr /usr/local/bin/
+
+FROM rust-build AS ocr-assets
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo run --release --locked -j "${CARGO_BUILD_JOBS}" -p phone-use-ocr --example fetch_models -- /models
 
 FROM rust-build AS gateway-notices
 COPY docker/about.toml docker/about.hbs docker/web-about.toml /notices/
@@ -49,6 +54,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && tar -xzf "/tmp/${tool}.tar.gz" -C /tmp \
     && install -m 755 "/tmp/${tool}/cargo-about" /usr/local/bin/cargo-about \
     && cargo about generate --locked -m apps/gateway/Cargo.toml -c /notices/about.toml /notices/about.hbs -o /GATEWAY_LICENSES.html \
+    && cargo about generate --locked -m apps/ocr/Cargo.toml -c /notices/about.toml /notices/about.hbs -o /OCR_LICENSES.html \
     && cargo about generate --locked -m console/wasm/Cargo.toml -c /notices/web-about.toml /notices/about.hbs -o /WEB_LICENSES.html
 
 FROM rust-build AS wasm-build
@@ -64,6 +70,7 @@ COPY console/scripts/build-wasm.sh console/scripts/build-wasm.sh
 # it never reuses artifacts written by the native rust-build stage above.
 ENV CARGO_TARGET_DIR=/src/target-wasm
 ARG ICTL_BUILD_REVISION=dev
+ARG PHONE_USE_BUILD_REVISION=${ICTL_BUILD_REVISION}
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=phone-use-wasm-target,target=/src/target-wasm,sharing=locked \
@@ -78,15 +85,14 @@ COPY console/ ./
 COPY --from=wasm-build /src/console/pkg/ ./pkg/
 RUN npm run build:assets -- --base="${WEB_BASE}"
 
-FROM ${PYTHON_IMAGE}
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libstdc++6 libssl3t64 zlib1g libgomp1 libgl1 libglib2.0-0t64 \
+FROM ${DEBIAN_IMAGE}
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libgcc-s1 libstdc++6 libssl3t64 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 1000 control
 WORKDIR /app
-COPY console/ocr/requirements.txt /app/ocr/requirements.txt
-RUN python3 -m venv /opt/ocr \
-    && /opt/ocr/bin/python3 -m pip install --no-cache-dir -r /app/ocr/requirements.txt
-COPY console/ocr/worker.py /app/ocr/worker.py
+COPY --from=ocr-assets /models/ /usr/share/phone-use/ocr/
+COPY --from=rust-build /usr/local/bin/phone-use-ocr /usr/local/bin/
+COPY --from=gateway-notices /OCR_LICENSES.html /usr/share/doc/phone-use/OCR_LICENSES.html
 COPY --from=rust-build /usr/local/bin/phone-use-gateway /usr/local/bin/
 COPY --from=wda /out/WDA-unsigned.ipa /usr/share/phone-use/WDA-unsigned.ipa
 COPY --from=wda /out/licenses/ /usr/share/licenses/
@@ -104,11 +110,8 @@ COPY LICENSE ./LICENSE
 COPY console/THIRD_PARTY.md ./THIRD_PARTY.md
 RUN mkdir -p /app/.runtime && chown -R control:control /app
 USER control
-# Download the two mobile CPU models into a cache carried in this image.
-# Runtime requests reuse this cache and the gateway's persistent Python child.
-ENV PADDLE_PDX_CACHE_HOME=/home/control/.paddlex PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK=True
-RUN /opt/ocr/bin/python3 /app/ocr/worker.py --prepare
-ENV OCR_PYTHON=/opt/ocr/bin/python3 OCR_WORKER=/app/ocr/worker.py
+ENV OCR_WORKER=/usr/local/bin/phone-use-ocr OCR_MODEL_DIR=/usr/share/phone-use/ocr
+RUN --network=none phone-use-ocr --prepare
 ENV HOST=0.0.0.0 PORT=8787 RUNTIME_DIR=/app/.runtime WEB_DIST_DIR=/app/dist MALLOC_ARENA_MAX=2
 EXPOSE 8787
 CMD ["phone-use-gateway"]

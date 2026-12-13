@@ -621,6 +621,11 @@ fn legacy_aliases_cannot_bypass_remote_policy_directly_or_in_batch() {
 #[test]
 fn advertised_names_switch_as_a_set_and_keep_canonical_schemas() {
     let canonical = phone_use_mcp::contract::catalog();
+    let old = phone_use_mcp::tool_names_with_legacy(canonical.clone(), true);
+    let restored = phone_use_mcp::tool_names_with_legacy(old, false);
+    assert!(restored.iter().map(|t| &t.name).eq(canonical.iter().map(|t| &t.name)));
+    assert!(restored.iter().all(|tool| tool.name.starts_with("phone_")));
+    assert_eq!(phone_use_mcp::canonical_tool_name("iphone_request_human_takeover"), None);
     for legacy in [false, true] {
         let listed = phone_use_mcp::tool_names_with_legacy(canonical.clone(), legacy);
         for (actual, original) in listed.iter().zip(&canonical) {

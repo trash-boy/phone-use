@@ -68,7 +68,7 @@
   <text x="1109" y="171" text-anchor="middle" style="font-size:13px;font-weight:700;fill:#22d3ee">按版本选路</text>
   <text x="1109" y="190" class="label" text-anchor="middle" style="font-size:12px;fill:#9198a1">iOS 27+ ?</text>
   <path d="M1080 202 L 1080 310 L 300 310 L 300 330" fill="none" stroke="#22d3ee" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow-brand)"/>
-  <text x="440" y="302" style="font-size:12px;font-weight:700;fill:#22d3ee">是（且未设 ICTL_IOS_BACKEND=wda）→ 原生控制</text>
+  <text x="440" y="302" style="font-size:12px;font-weight:700;fill:#22d3ee">是（且未设 PHONE_USE_IOS_BACKEND=wda）→ 原生控制</text>
   <path d="M1135 202 L 1135 310 L 890 310 L 890 330" fill="none" stroke="#9198a1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" marker-end="url(#arrow)"/>
   <text x="975" y="302" text-anchor="middle" style="font-size:12px;font-weight:700;fill:#9198a1">否（iOS 17–26 或 wda）→ WDA</text>
   <rect x="28" y="334" width="540" height="384" rx="16" fill="#0b2a33" stroke="#22d3ee" stroke-width="2"/>

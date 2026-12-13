@@ -45,6 +45,16 @@ contract('the fleet console lists phones, starts one task on several and stops t
   assert.match(frame.headers.get('content-type'), /^image\//);
   fleet = await (await app.api('/api/fleet')).json();
   assert.equal(typeof fleet.devices.find(d => d.id === a.id).frameAgeMs, 'number');
+  const tag = fleet.devices.find(d => d.id === a.id).frameETag;
+  assert.equal(typeof tag, 'string');
+  assert.equal(frame.headers.get('etag'), tag);
+  const conditional = value => app.api(`/api/sessions/${a.id}/frame.jpg`, token, undefined, {'If-Match':value});
+  const pinned = await conditional(tag);
+  assert.equal(pinned.status, 200);
+  assert.equal(pinned.headers.get('etag'), tag);
+  assert.deepEqual(await pinned.arrayBuffer(), await frame.arrayBuffer());
+  assert.equal((await conditional('"other-frame"')).status, 412);
+  assert.equal((await conditional(tag)).status, 200, 'a mismatch must not recapture the screen');
   // the controller token still cannot act on a phone through its session routes
   assert.equal((await app.api(`/api/sessions/${a.id}/screen`)).status, 401);
   assert.equal((await app.api(`/api/sessions/${a.id}/command`, token, { tool: 'phone_press_button', args: { button: 'home' } })).status, 401);

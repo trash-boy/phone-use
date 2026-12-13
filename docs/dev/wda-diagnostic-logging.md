@@ -209,7 +209,7 @@ runner 的 stop_reason 取固定类别：startup_timeout、startup_cancellation�
 
 ## 采图、动作时限与任务控制边界（2026-11-12）
 
-网关为原生进程强制设置 `ICTL_CAPTURE_POLICY=bounded-remote`，即使 `ICTL_LOW_LATENCY=0` 也生效。采图策略与手势等待时间分开配置。远程采图只读现有的单帧 MJPEG，继续使用 8 秒、2 MiB 上限；读取失败保留原始错误，不转到 WDA `/screenshot` PNG 或 CoreDevice PNG。CoreDevice 的共享截图入口也检查策略，因此 HID 触摸前用于核对方向的隐式截图同样会被拒绝。WDA 解锁检查、稳定性检查等内部采图使用同一策略。未设置此策略的本地原生进程继续保留原有截图和后备路径。
+网关为原生进程强制设置 `PHONE_USE_CAPTURE_POLICY=bounded-remote`，即使 `PHONE_USE_LOW_LATENCY=0` 也生效。采图策略与手势等待时间分开配置。远程采图只读现有的单帧 MJPEG，继续使用 8 秒、2 MiB 上限；读取失败保留原始错误，不转到 WDA `/screenshot` PNG 或 CoreDevice PNG。CoreDevice 的共享截图入口也检查策略，因此 HID 触摸前用于核对方向的隐式截图同样会被拒绝。WDA 解锁检查、稳定性检查等内部采图使用同一策略。未设置此策略的本地原生进程继续保留原有截图和后备路径。
 
 需要控制权的操作共用 `Request::requires_control` 分类。除点击、启动 App 等明确动作外，截图、观察、列元素和等待元素也可能自动解锁，因此也要申请控制权并受动作时限保护。状态、应用列表和设备列表仍可读取；任务期间的预览返回缓存，不向手机发请求。
 

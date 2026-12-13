@@ -1,33 +1,41 @@
 //! Permanent input aliases. Catalogs and policy code always use canonical names.
 use serde_json::{Map, Value};
 
-/// The sole directory of legacy names and their canonical equivalents.
-pub const TOOL_ALIASES: &[(&str, &str)] = &[
-    ("iphone_app_logs", "phone_app_logs"),
-    ("iphone_crash_reports", "phone_crash_reports"),
-    ("iphone_install_app", "phone_install_app"),
-    ("iphone_launch_app", "phone_launch_app"),
-    ("iphone_list_apps", "phone_list_apps"),
-    ("iphone_list_devices", "phone_list_devices"),
-    ("iphone_list_elements", "phone_list_elements"),
-    ("iphone_long_press", "phone_long_press"),
-    ("iphone_open_url", "phone_open_url"),
-    ("iphone_press_button", "phone_press_button"),
-    ("iphone_screenshot", "phone_screenshot"),
-    ("iphone_scroll_collect", "phone_scroll_collect"),
-    ("iphone_select_device", "phone_select_device"),
-    ("iphone_status", "phone_status"),
-    ("iphone_swipe", "phone_swipe"),
-    ("iphone_tap", "phone_tap"),
-    ("iphone_tap_element", "phone_tap_element"),
-    ("iphone_terminate_app", "phone_terminate_app"),
-    ("iphone_type_text", "phone_type_text"),
-    ("iphone_uninstall_app", "phone_uninstall_app"),
-    ("iphone_wait_for", "phone_wait_for"),
-    ("iphone_web_eval", "phone_web_eval"),
-    ("iphone_web_targets", "phone_web_targets"),
-    ("iphone_batch", "phone_batch"),
-    ("iphone_confirm", "phone_confirm"),
+// This is a closed compatibility list, not a rule for inventing aliases for
+// future tools. Keep the public pairs for clients that migrate old configs.
+macro_rules! legacy_pairs {
+    ($($suffix:literal),+ $(,)?) => {
+        &[$((concat!("iphone_", $suffix), concat!("phone_", $suffix))),+]
+    };
+}
+
+/// Historical tool spellings accepted by the parser. Catalogs are canonical.
+pub const TOOL_ALIASES: &[(&str, &str)] = legacy_pairs![
+    "app_logs",
+    "crash_reports",
+    "install_app",
+    "launch_app",
+    "list_apps",
+    "list_devices",
+    "list_elements",
+    "long_press",
+    "open_url",
+    "press_button",
+    "screenshot",
+    "scroll_collect",
+    "select_device",
+    "status",
+    "swipe",
+    "tap",
+    "tap_element",
+    "terminate_app",
+    "type_text",
+    "uninstall_app",
+    "wait_for",
+    "web_eval",
+    "web_targets",
+    "batch",
+    "confirm",
 ];
 
 pub fn canonical_tool_name(name: &str) -> Option<&'static str> {
@@ -63,11 +71,11 @@ pub fn legacy_tool_names_enabled() -> bool {
 }
 
 pub fn tool_names_with_legacy(mut tools: Vec<crate::Tool>, legacy: bool) -> Vec<crate::Tool> {
-    if legacy {
-        for tool in &mut tools {
-            if let Some(&(name, _)) = TOOL_ALIASES.iter().find(|&&(_, canonical)| canonical == tool.name) {
-                tool.name = name.into();
-            }
+    for tool in &mut tools {
+        if let Some(&(old, current)) =
+            TOOL_ALIASES.iter().find(|&&(old, current)| tool.name == current || tool.name == old)
+        {
+            tool.name = if legacy { old } else { current }.into();
         }
     }
     tools

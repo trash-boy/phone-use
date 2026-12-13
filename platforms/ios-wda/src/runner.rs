@@ -160,7 +160,7 @@ fn emit_exit_summary(p: &Progress, diagnostics: &RunnerDiagnostics, lifetime: Du
     );
 }
 
-/// `ICTL_XCTEST_REPORT_ACTIVITIES=0` (or `false`/`off`) asks the runner not to report each
+/// `PHONE_USE_XCTEST_REPORT_ACTIVITIES=0` (or `false`/`off`) asks the runner not to report each
 /// XCTest activity to the host. Experimental: a real session sent ~16k debug messages
 /// (~12 MB) over the browser uplink in 12 minutes. Unset keeps the upstream default.
 fn report_activities(value: Option<&str>) -> bool {
@@ -334,8 +334,9 @@ impl WdaRunner {
                 LOOKUP_TIMEOUT.as_secs()
             ))
         })??;
-        cfg.report_activities =
-            report_activities(std::env::var(phone_use_protocol::env::XCTEST_REPORT_ACTIVITIES).ok().as_deref());
+        cfg.report_activities = report_activities(
+            phone_use_protocol::env::get(phone_use_protocol::env::XCTEST_REPORT_ACTIVITIES).as_deref(),
+        );
         tracing::info!(event = "xctest_report_activities", enabled = cfg.report_activities);
         let env = cfg.runner_env.get_or_insert_with(plist::Dictionary::new);
         for (k, v) in launch_env() {

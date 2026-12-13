@@ -318,18 +318,16 @@ async fn run_command(
     }
     // the command and what it starts may not control the task, only stop it; said before it starts
     backend.agent_follows(&opened.token).await;
-    let spawned = tokio::process::Command::new(&command[0])
-        .args(&command[1..])
-        .env(protocol::TASK_TOKEN_ENV, &opened.token)
-        .env(phone_use_daemon::protocol::env::TASK_ID, &opened.id)
-        .envs(backend.env())
-        // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
-        // confirmations with a login)
-        .env_remove(remote::LOGIN_ENV)
-        // its own group: stopping the task stops everything it started (an agent and its MCP server)
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
+    let spawned = crate::procgroup::spawn_group(
+        tokio::process::Command::new(&command[0])
+            .args(&command[1..])
+            .env(protocol::TASK_TOKEN_ENV, &opened.token)
+            .env(phone_use_daemon::protocol::env::TASK_ID, &opened.id)
+            .envs(backend.env())
+            // the login stays with whoever runs `task run`: the agent only works for its task (it can't approve its own
+            // confirmations with a login)
+            .env_remove(remote::LOGIN_ENV),
+    );
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {

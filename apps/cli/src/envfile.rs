@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use phone_use_daemon::envfmt::{last_values, line_key, parse};
 use phone_use_daemon::instance;
+use phone_use_daemon::protocol::env;
 
 const TEMPLATE: &str = include_str!("../../../packaging/env.example");
 
@@ -49,11 +50,13 @@ impl EnvFile {
 
     /// The value of `key` (last assignment wins, as when the shell or systemd reads it); empty counts as unset
     pub fn get(&self, key: &str) -> Option<String> {
-        parse(&self.text).into_iter().rev().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
+        let key = env::canonical(key);
+        last_values(parse(&self.text)).into_iter().find(|(k, _)| k == key).map(|(_, v)| v).filter(|v| !v.is_empty())
     }
 
     /// Sets `key` (or clears it with `None`/empty). Returns whether anything changed
     pub fn set(&mut self, key: &str, value: Option<&str>) -> anyhow::Result<bool> {
+        let key = env::canonical(key);
         let value = value.map(str::trim).unwrap_or_default();
         if self.get(key).as_deref().unwrap_or_default() == value {
             return Ok(false);
@@ -62,10 +65,11 @@ impl EnvFile {
         let mut out = Vec::new();
         let mut done = false;
         for l in self.text.lines() {
-            if !done && line_key(l) == Some(key) {
+            let matches = line_key(l).map(env::canonical) == Some(key);
+            if !done && matches {
                 out.push(line.clone());
                 done = true;
-            } else if line_key(l) == Some(key) {
+            } else if matches {
                 // a later duplicate would win over the one just set
                 continue;
             } else {
@@ -120,6 +124,8 @@ fn quote(v: &str) -> anyhow::Result<String> {
 /// ([`instance::resolve`]): what is already set there wins (a variable on the command line), the managed keys of a
 /// named instance excepted. Returns the named instance. Called once at start-up, before any thread is started
 pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<String>> {
+    // SAFETY: before clap, Tokio and all other threads; the inherited environment outranks either file.
+    unsafe { env::normalize_process() };
     let shared = match std::fs::read_to_string(path()) {
         Ok(text) => last_values(parse(&text)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -129,8 +135,9 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
             Vec::new()
         }
     };
-    let r = instance::resolve(inv, &shared, &|k| std::env::var(k).ok(), &instance::registry_dir)
-        .map_err(anyhow::Error::msg)?;
+    // Non-UTF-8 path values are still set; keep the original OsString in the environment for clap.
+    let real = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
+    let r = instance::resolve(inv, &shared, &real, &instance::registry_dir).map_err(anyhow::Error::msg)?;
     for k in &r.unset {
         // SAFETY: single-threaded: main() calls this before building the async runtime
         unsafe { std::env::remove_var(k) };
@@ -138,6 +145,13 @@ pub fn load_into_process(inv: &instance::Invocation) -> anyhow::Result<Option<St
     for (k, v) in &r.set {
         // SAFETY: as above
         unsafe { std::env::set_var(k, v) };
+    }
+    // A nested CLI must use the same paths as the command starting it, not stale inherited values.
+    for (k, path) in [(env::SOCKET, &inv.socket), (env::DATA_DIR, &inv.data_dir)] {
+        if let Some(path) = path {
+            // SAFETY: as above
+            unsafe { std::env::set_var(k, path) };
+        }
     }
     Ok(r.name)
 }
@@ -172,6 +186,20 @@ mod tests {
         let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_choose_the_canonical_spelling_and_write_only_that_spelling() {
+        let mut f = EnvFile {
+            path: PathBuf::new(),
+            text: "# keep\nICTL_LOG=warn\nexport ICTL_LOG=debug\nICTL_DDI_URL=old\n".into(),
+        };
+        assert_eq!(f.get(env::LOG).as_deref(), Some("debug"));
+        f.text += "PHONE_USE_LOG=info\nICTL_LOG=warn\nPHONE_USE_DDI_URL=\n";
+        assert_eq!(f.get(env::LOG).as_deref(), Some("info"));
+        assert_eq!(f.get(env::DDI_URL), None, "an empty new assignment clears the old one");
+        assert!(f.set(env::LOG, Some("error")).unwrap());
+        assert_eq!(f.text, "# keep\nPHONE_USE_LOG=error\nICTL_DDI_URL=old\nPHONE_USE_DDI_URL=\n");
     }
 
     #[test]

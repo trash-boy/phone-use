@@ -32,7 +32,7 @@ mod instance_cmd;
 mod mcp_bridge;
 mod node;
 mod phone_logs;
-mod procgroup;
+use phone_use_agent_runtime as procgroup;
 mod remote;
 mod schedule;
 mod service;
@@ -254,6 +254,13 @@ enum UpdateAction {
 
 #[derive(Subcommand)]
 enum ServiceAction {
+    #[command(about = phone_use_l10n::tr!("预览 macOS 所有实例的 launchd 标签迁移，显式加 --apply 才执行", "Preview launchd label migration for all macOS instances. Pass --apply to execute"))]
+    MigrateLaunchd {
+        #[arg(long, value_name = "PATH", conflicts_with = "apply", help = phone_use_l10n::tr!("只读预览时要核对的已安装程序绝对路径", "Absolute path of the installed executable to check during preview only"))]
+        installed_binary: Option<PathBuf>,
+        #[arg(long, help = phone_use_l10n::tr!("执行迁移。正在运行的服务会短暂停机", "Apply the migration, briefly interrupting running services"))]
+        apply: bool,
+    },
     #[command(about = phone_use_l10n::tr!("装成登录后自动启动的后台服务并启动（已有就直接启动）", "Set up the service that starts at login and start it (just start it if it exists)"))]
     Install,
     #[command(about = phone_use_l10n::tr!("停止并移除本程序装的后台服务（数据保留），后台启动的 WDA 也一并结束", "Stop and remove the service this program set up (data is kept), and the WDA launched in the background with it"))]
@@ -331,7 +338,7 @@ enum PasscodeAction {
     },
 }
 
-/// Set by the browser gateway (`ICTL_REMOTE_SETUP=1`) when it runs `setup` for a relayed phone.
+/// Set by the browser gateway (`PHONE_USE_REMOTE_SETUP=1`) when it runs `setup` for a relayed phone.
 fn remote_setup() -> bool {
     std::env::var(phone_use_daemon::protocol::env::REMOTE_SETUP).is_ok_and(|v| v == "1")
 }
@@ -363,7 +370,8 @@ fn invocation(args: impl IntoIterator<Item = std::ffi::OsString>) -> phone_use_d
         let b = arg.as_encoded_bytes();
         let (name, value) = match b.iter().position(|c| *c == b'=') {
             Some(i) if b.starts_with(b"--") => {
-                (&b[..i], Some(std::ffi::OsString::from(String::from_utf8_lossy(&b[i + 1..]).into_owned())))
+                use std::os::unix::ffi::OsStrExt;
+                (&b[..i], Some(std::ffi::OsStr::from_bytes(&b[i + 1..]).to_owned()))
             }
             _ => (b, None),
         };
@@ -458,7 +466,7 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         restore_sigpipe();
     }
     let quiet = matches!(cli.command, Some(Command::Mcp { .. }));
-    // ICTL_LOG 留空（配置文件里常见的 `ICTL_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
+    // PHONE_USE_LOG 留空（配置文件里常见的 `PHONE_USE_LOG=`）当作没设；原来空值会生成一个什么都不放行的过滤器
     let filter = env_nonempty(phone_use_daemon::protocol::env::LOG)
         .and_then(|v| tracing_subscriber::EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| {
@@ -487,6 +495,7 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
             | Command::Mcp { .. }
             | Command::Node { .. }
             | Command::Status { .. }
+            | Command::Service { action: ServiceAction::MigrateLaunchd { apply: false, .. } }
             | Command::Instance { action: instance_cmd::InstanceAction::Check { .. } }
             | Command::Completions { .. },
         ) => None,
@@ -638,7 +647,7 @@ fn refuse_for_named(named: Option<&str>, instead: &str) -> anyhow::Result<()> {
 }
 
 /// MCP 进程由客户端直接拉起本程序：显式带上 socket，免得 Claude Code 的环境里没有 XDG_RUNTIME_DIR 时算出别的位置；
-/// 带 --local，设置文件或环境里连别处的地址、别的实例名都不会把它带走。命名实例的服务名是 iphone-<名字>。
+/// 带 --local，设置文件或环境里连别处的地址、别的实例名都不会把它带走。命名实例的服务名是 phone-<名字>。
 /// 英文、开发者工具开关写进注册命令：MCP 客户端不带用户 shell 的环境
 fn mcp_config(socket: &Path, named: Option<&str>) -> anyhow::Result<String> {
     Ok(mcp_command(&service::stable_exe()?, socket, named))

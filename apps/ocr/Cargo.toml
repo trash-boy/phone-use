@@ -1,0 +1,27 @@
+[package]
+name = "phone-use-ocr"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "phone-use-ocr"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+image.workspace = true
+protobuf = "=1.7.5"
+rlx-onnx-proto = "=0.2.19"
+rten = { version = "=0.24.0", default-features = false, features = ["onnx_format"] }
+rten-imageproc = "=0.24.0"
+rten-tensor = "=0.24.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", features = ["stdio"] }

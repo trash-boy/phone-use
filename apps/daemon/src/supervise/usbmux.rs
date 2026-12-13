@@ -25,7 +25,7 @@ impl Daemon {
                 g.ios.usbmuxd_retry_at = Some(Instant::now() + g.ios.usbmuxd_delay);
                 g.ios.usbmuxd_started = None;
                 self.log.log(&format!(
-                    "usbmuxd 启动后很快就退出了（{why}），{} 秒后再试；宿主机已在运行 usbmuxd 时设 ICTL_MANAGE_USBMUXD=0",
+                    "usbmuxd 启动后很快就退出了（{why}），{} 秒后再试；宿主机已在运行 usbmuxd 时设 PHONE_USE_MANAGE_USBMUXD=0",
                     g.ios.usbmuxd_delay.as_secs()
                 ));
             }

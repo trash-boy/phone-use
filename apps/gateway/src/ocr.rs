@@ -25,8 +25,8 @@ const MAX_CACHED_REFERENCES: usize = 6;
 const MAX_REFERENCE_CACHE_BYTES: usize = 512 * 1024;
 
 pub struct Ocr {
-    python: String,
-    worker: String,
+    worker: std::path::PathBuf,
+    model_dir: Option<std::path::PathBuf>,
     // Owned by a spawned exchange while a request is in flight, so a caller's
     // cancellation never kills a worker that is mid-recognition.
     process: Arc<Mutex<Option<Worker>>>,
@@ -95,18 +95,17 @@ struct Mapping {
     scale_y: f64,
 }
 
-fn default_worker(directory: &std::path::Path) -> &'static str {
-    if directory.join("console/ocr/worker.py").is_file() { "console/ocr/worker.py" } else { "ocr/worker.py" }
+fn default_worker(executable: Option<&std::path::Path>) -> std::path::PathBuf {
+    const NAME: &str = "phone-use-ocr";
+    executable.map(|exe| exe.with_file_name(NAME)).filter(|file| file.is_file()).unwrap_or_else(|| NAME.into())
 }
 
 impl Ocr {
     pub fn new(env: &HashMap<String, String>) -> Self {
-        let setting = |key: &str, fallback: &str| {
-            env.get(key).filter(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| fallback.to_owned())
-        };
+        let path = |key: &str| env.get(key).filter(|s| !s.trim().is_empty()).map(std::path::PathBuf::from);
         Self {
-            python: setting("OCR_PYTHON", "python3"),
-            worker: setting("OCR_WORKER", default_worker(&std::env::current_dir().unwrap_or_default())),
+            worker: path("OCR_WORKER").unwrap_or_else(|| default_worker(std::env::current_exe().ok().as_deref())),
+            model_dir: path("OCR_MODEL_DIR"),
             process: Arc::new(Mutex::new(None)),
             references: Mutex::new(ReferenceCache::default()),
             // Includes queueing and cold model loading. Model HTTP retains its own deadline.
@@ -225,18 +224,20 @@ impl Ocr {
     }
 
     fn spawner(&self) -> Spawner {
-        Spawner { python: self.python.clone(), worker: self.worker.clone() }
+        Spawner { worker: self.worker.clone(), model_dir: self.model_dir.clone() }
     }
 }
 struct Spawner {
-    python: String,
-    worker: String,
+    worker: std::path::PathBuf,
+    model_dir: Option<std::path::PathBuf>,
 }
 impl Spawner {
     fn spawn(&self) -> Result<Worker> {
-        let mut child = Command::new(&self.python)
-            .arg(&self.worker)
-            .env("PYTHONUNBUFFERED", "1")
+        let mut command = Command::new(&self.worker);
+        if let Some(dir) = &self.model_dir {
+            command.env("OCR_MODEL_DIR", dir);
+        }
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Worker stderr can contain library diagnostics and user text. Keep it
@@ -401,6 +402,31 @@ fn observation_text(response: Response, observation: Option<&Value>) -> Result<V
 }
 
 #[cfg(test)]
+pub(crate) fn fixture_worker(dir: &std::path::Path, text: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    // Build once outside the request deadlines. Each test owns its executable
+    // and its fault markers, including when the suite runs in parallel.
+    static BINARY: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = tmp.path().join("worker");
+        let status = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ocr.rs"))
+            .arg("-o")
+            .arg(&output)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(output).unwrap()
+    });
+    let path = dir.join("worker");
+    std::fs::write(&path, &*BINARY).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(dir.join("text"), text).unwrap();
+    path
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -417,22 +443,7 @@ mod tests {
     }
     fn fixture(timeout: Duration) -> (tempfile::TempDir, Ocr) {
         let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("worker.py");
-        std::fs::write(&script, r#"import sys,json,os,time,pathlib
-root=pathlib.Path(__file__).parent
-with open(root/'events','a') as events:
-    events.write(str(os.getpid())+' start\n')
-for line in sys.stdin:
-    request=json.loads(line)
-    with open(root/'events','a') as events:
-        events.write(str(os.getpid())+' request\n')
-    if (root/'delay').exists(): time.sleep(2)
-    reply={'id':request['id'],'width':20,'height':10,'lines':[{'text':'Settings','confidence':0.9,'polygon':[[1,2],[10,2],[10,8],[1,8]]}],'truncated':False}
-    if (root/'invalid').exists(): reply['id']='wrong'
-    if (root/'oversized').exists():
-        print('x'*(1024*1024+1),flush=True)
-    else: print(json.dumps(reply),flush=True)
-"#).unwrap();
+        let script = fixture_worker(dir.path(), "Settings");
         let mut ocr = Ocr::new(&HashMap::from([("OCR_WORKER".into(), script.to_string_lossy().into_owned())]));
         ocr.timeout = timeout;
         (dir, ocr)
@@ -528,7 +539,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn timeout_kills_worker_and_next_request_recovers() {
-        // Leave Python start-up well inside the deadline under parallel test load;
+        // Leave process start-up well inside the deadline under parallel test load;
         // the fixture's delayed reply (2 s) still exceeds it.
         let (dir, ocr) = fixture(Duration::from_millis(1000));
         std::fs::write(dir.path().join("delay"), "").unwrap();
@@ -597,12 +608,19 @@ for line in sys.stdin:
         ocr.recognize(&png(), None, None, CancellationToken::new()).await.unwrap();
     }
     #[test]
-    fn default_worker_supports_repo_root_and_browser_control_entrypoints() {
-        let directory = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(directory.path().join("console/ocr")).unwrap();
-        std::fs::write(directory.path().join("console/ocr/worker.py"), "").unwrap();
-        assert_eq!(default_worker(directory.path()), "console/ocr/worker.py");
-        assert_eq!(default_worker(&directory.path().join("console")), "ocr/worker.py");
+    fn worker_uses_explicit_executable_then_sibling_then_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway = dir.path().join("phone-use-gateway");
+        let sibling = dir.path().join("phone-use-ocr");
+        assert_eq!(default_worker(Some(&gateway)), std::path::Path::new("phone-use-ocr"));
+        std::fs::write(&sibling, "").unwrap();
+        assert_eq!(default_worker(Some(&gateway)), sibling);
+        let ocr = Ocr::new(&HashMap::from([
+            ("OCR_WORKER".into(), "/opt/custom-ocr".into()),
+            ("OCR_MODEL_DIR".into(), "/opt/models".into()),
+        ]));
+        assert_eq!(ocr.worker, std::path::Path::new("/opt/custom-ocr"));
+        assert_eq!(ocr.model_dir.as_deref(), Some(std::path::Path::new("/opt/models")));
     }
 
     #[test]

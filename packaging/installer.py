@@ -166,10 +166,21 @@ def service_files(config):
         agents = Path.home() / "Library/LaunchAgents"
         current = agents / (LABEL + ".plist")
         previous = agents / (LEGACY_LABEL + ".plist")
-        # Mirror the CLI. Do not create a second agent when upgrading an older installation.
-        if not current.exists() and previous.exists():
-            return "launchd", previous
-        return "launchd", current
+        # Keep the installed label until `service migrate-launchd --apply`. lstat
+        # distinguishes absence from an inaccessible file or a dangling link.
+        def present(path):
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return False
+            return True
+
+        if present(agents / ".phone-use-migration"):
+            raise ValueError("launchd migration in progress or interrupted")
+        path, peer = (previous, current) if present(previous) else (current, previous)
+        if present(peer):
+            raise ValueError("conflicting launchd service labels; resolve before continuing")
+        return "launchd", path
     return "systemd", config.parent / "systemd/user/phone-use.service"
 
 
@@ -241,6 +252,14 @@ def owns_service(path, binary, kind):
 
 
 def launchd_loaded(path):
+    # The other label can remain loaded after someone moved or deleted its plist.
+    peer = LEGACY_LABEL if launchd_label(path) == LABEL else LABEL
+    if _launchd_loaded(path.with_name(peer + ".plist")):
+        raise ValueError("conflicting launchd service labels; resolve before continuing")
+    return _launchd_loaded(path)
+
+
+def _launchd_loaded(path):
     result = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{launchd_label(path)}"],
                             env={**os.environ, "LC_ALL": "C"}, text=True, capture_output=True)
     if result.returncode:

@@ -177,8 +177,8 @@ pub fn check_anchor(root: &Path) -> Result<Option<Anchor>, String> {
         }
         if !same_dir(&a.root, root) {
             return Err(phone_use_l10n::trf!(
-                "实例共用的数据目录是 {}，这个进程的却是 {}（XDG_DATA_HOME 或 ICTL_DATA_DIR 不同）：有命名实例时不支持别的数据目录",
-                "The instances share the data directory {}, but this process's is {} (another XDG_DATA_HOME or ICTL_DATA_DIR): with named instances no other data directory is supported",
+                "实例共用的数据目录是 {}，这个进程的却是 {}（XDG_DATA_HOME 或 PHONE_USE_DATA_DIR 不同）：有命名实例时不支持别的数据目录",
+                "The instances share the data directory {}, but this process's is {} (another XDG_DATA_HOME or PHONE_USE_DATA_DIR): with named instances no other data directory is supported",
                 a.root.display(),
                 root.display()
             ));
@@ -371,8 +371,8 @@ pub struct Resolved {
 ///   `PHONE_USE_INSTANCE` from the environment, then from the settings file. `default` is the default instance.
 /// - The default instance: the settings file's values where the environment has none, as always.
 /// - A named one: the settings file, then the user keys of its `<name>.env` (an empty one clears the shared value),
-///   where the environment has none; then its managed keys. A `--socket`, `--data-dir`, `ICTL_SOCKET`,
-///   `ICTL_DATA_DIR` or `IPHONE_UDID` from the command line, the environment or the settings file that differs from
+///   where the environment has none; then its managed keys. A `--socket`, `--data-dir`, `PHONE_USE_SOCKET`,
+///   `PHONE_USE_DATA_DIR` or `IPHONE_UDID` from the command line, the environment or the settings file that differs from
 ///   them is an error naming where it came from.
 ///
 /// `shared`: the settings file's last values; `real`: the process environment (a variable set there, even empty,
@@ -547,7 +547,11 @@ mod tests {
         assert_eq!(parse_registered("ipad", &text).unwrap(), r);
         let without = text.replace("IPHONE_UDID=00008020-000925043499002E\n", "");
         assert!(parse_registered("ipad", &without).is_err());
-        let relative = text.replace("ICTL_DATA_DIR=/home/u", "ICTL_DATA_DIR=home/u");
+        let old = text.replace("PHONE_USE_SOCKET=", "ICTL_SOCKET=").replace("PHONE_USE_DATA_DIR=", "ICTL_DATA_DIR=");
+        assert_eq!(parse_registered("ipad", &old).unwrap(), r);
+        let mixed = format!("{text}ICTL_SOCKET=/stale\nICTL_DATA_DIR=/stale\n");
+        assert_eq!(parse_registered("ipad", &mixed).unwrap(), r, "aliases never leak into user settings");
+        let relative = text.replace("PHONE_USE_DATA_DIR=/home/u", "PHONE_USE_DATA_DIR=home/u");
         assert!(parse_registered("ipad", &relative).is_err());
     }
 
@@ -642,6 +646,21 @@ mod tests {
         let pending = run(&Invocation::default(), &[(env::INSTANCE, "phone")], &[], &dir).unwrap_err();
         assert!(pending.contains("phone.pending"), "{pending}");
         assert!(run(&Invocation { instance: Some("iPad".into()), ..Default::default() }, &[], &[], &dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn service_layers_a_legacy_instance_file_above_new_shared_settings() {
+        let (dir, _) = registry_with("ipad", &[]);
+        let file = dir.join("ipad.env");
+        let old = std::fs::read_to_string(&file).unwrap().replace("PHONE_USE_SOCKET=", "ICTL_SOCKET=");
+        std::fs::write(file, format!("{old}ICTL_LOG=debug\nICTL_DDI_URL=\n")).unwrap();
+        let service = Invocation { service: true, instance: Some("ipad".into()), ..Default::default() };
+        let shared = [(env::LOG, "warn"), (env::DDI_URL, "shared")];
+        let resolved = run(&service, &shared, &[], &dir).unwrap();
+        assert_eq!(get(&resolved, env::LOG), Some("debug"));
+        assert_eq!(get(&resolved, env::DDI_URL), None);
+        assert!(run(&service, &shared, &[(env::SOCKET, "/other")], &dir).unwrap_err().contains(env::SOCKET));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

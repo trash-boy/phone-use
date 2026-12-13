@@ -6,7 +6,7 @@
 flowchart LR
   P[手机 / USB] <--> B[Chrome 标签页\nRust→WASM 设备协议栈]
   B <-->|HTTPS / WSS\n只传高层请求与压缩结果| G[服务器\nRust 网关与网页]
-  G <--> O[同容器常驻 PaddleOCR]
+  G <--> O[按需启动 Rust OCR]
   G --> M[MCP 客户端 / AI 模型]
   G --> S[签名服务\nApple 账号、WDA]
 ```
@@ -44,7 +44,7 @@ Chrome Network 中 5 次空闲设置页面 `/preview` 请求为 494、501、470�
 
 ## Rust/WASM 浏览器客户端
 
-任务最多执行 100 步，默认总时限为 30 分钟（`PHONE_USE_TASK_TIMEOUT_SECS`）。任务输入框支持选择、粘贴和拖入 JPEG/PNG 图片，可预览和移除。每个会话最多 6 张，单张 5 MiB，总计 20 MiB。参考图片经过 PaddleOCR 后，以文字、置信度和参考图像素坐标提供给模型。图片内容和图片链接由服务器及页面管理，模型输入仅包含识别结果。发帖配图需要先通过手机系统界面保存到照片，再从目标 App 选图，导入结果以真机界面为准。
+任务最多执行 100 步，默认总时限为 30 分钟（`PHONE_USE_TASK_TIMEOUT_SECS`）。任务输入框支持选择、粘贴和拖入 JPEG/PNG 图片，可预览和移除。每个会话最多 6 张，单张 5 MiB，总计 20 MiB。`ocr` 模式只将参考图的文字、置信度和参考图像素坐标发给模型。`image` 和 `hybrid` 模式会提供原图和参考图链接。发帖配图需要先通过手机系统界面保存到照片，再从目标 App 选图，导入结果以真机界面为准。
 
 iPhone 预览优先使用 WDA 的独立 MJPEG 通道，在 AI 思考和操作期间持续更新。连接不可用时使用截图后备，过旧的流画面会暂停手动点击。预览链接只能读取对应会话的画面，会话结束后失效。
 
@@ -71,18 +71,20 @@ npm run build
 GATEWAY_BIN="$(cd ../target/release && pwd)/phone-use-gateway" npm start
 ```
 
-AI 识别需要 Python 3.11 和 PaddleOCR CPU 依赖。在 `console` 目录执行下列命令，并将 `.env` 的 `OCR_PYTHON` 设为虚拟环境解释器的绝对路径。`.env.example` 中提供了此启动目录使用的 `OCR_WORKER=ocr/worker.py` 示例。
+**可选的 Rust OCR**
+
+默认 `AI_OBSERVATION=image`，无需准备 OCR。选择 `ocr` 或 `hybrid` 时，网关直接启动 `phone-use-ocr`。Rust 工作进程用 RTen 执行 PP-OCRv5 移动版检测和识别模型，支持中英文。请在仓库根目录准备模型。构建工具调用 `curl` 下载固定版本的两个 ONNX 文件、字典和许可证，逐个核对 SHA-256。已存在的文件必须匹配，工具不会覆盖它们。
 
 ```bash
-python3.11 -m venv .venv
-.venv/bin/python3 -m pip install -r ocr/requirements.txt
-.venv/bin/python3 ocr/worker.py --prepare
-.venv/bin/python3 -m unittest discover -s ocr -p 'test_*.py'
+export OCR_MODEL_DIR="$PWD/target/pp-ocrv5"
+export OCR_WORKER="$PWD/target/release/phone-use-ocr"
+cargo build --locked --release -p phone-use-ocr --bin phone-use-ocr --example fetch_models
+target/release/examples/fetch_models "$OCR_MODEL_DIR"
+"$OCR_WORKER" --prepare
+cargo test --locked -p phone-use-gateway --test ocr_inference -- --ignored
 ```
 
-`--prepare` 预先下载 `PP-OCRv5_mobile_det` 和 `PP-OCRv5_mobile_rec`。模型支持中英文，缓存默认位于运行用户的 `~/.paddlex`，可用 `PADDLE_PDX_CACHE_HOME` 指定目录。网关按需启动同一容器内的常驻 Python 子进程，初始化一次并逐张识别。文档方向分类、文档矫正和文本行方向分类均关闭，文字坐标对应输入图片像素。工作进程的标准输出仅传输 JSONL，依赖库的原生输出被抑制，失败返回固定错误信息。
-
-固定依赖为 PaddlePaddle 3.2.2（3.3.x 在 Linux amd64 CPU 上开启 oneDNN 时推理会崩溃）、PaddleOCR 3.7.0 和 PaddleX 3.7.2。CPU 容器使用 Linux amd64，Mac arm64 可用于本地开发。镜像构建时安装 Python 依赖并预下载模型，`OCR_PYTHON=/opt/ocr/bin/python3`、`OCR_WORKER=/app/ocr/worker.py` 已写入镜像。模型缓存保留在容器内运行用户目录。版本与参数依据 [官方安装说明](https://www.paddleocr.ai/main/en/quick_start.html)、[官方 OCR 参数](https://github.com/PaddlePaddle/PaddleOCR/blob/main/docs/version3.x/pipeline_usage/OCR.en.md)、[PaddlePaddle PyPI](https://pypi.org/project/paddlepaddle/3.2.2/) 和 [PaddleOCR PyPI](https://pypi.org/project/paddleocr/3.7.0/)。
+将上述两个绝对路径以及选定的 `AI_OBSERVATION` 写入 `console/.env`，或在同一个 shell 启动网关。省略 `OCR_WORKER` 时先查找网关旁边的同名程序，再查 `PATH`。从旧配置升级时移除 `OCR_PYTHON`，将原有的脚本路径改成可执行文件路径。容器构建时已打包模型和程序，无需额外挂载。`--prepare` 只在本地验证和加载模型，推理时也不下载文件。工作进程通过 JSONL 顺序处理图片，按输入图片像素返回文字多边形。网关再将整屏和裁剪图映射到手机坐标。
 
 打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)，在页面粘贴服务器访问令牌并点击「连接 iPhone」。令牌仅在本页内存中使用。首次连接需要解锁手机、信任电脑，并根据原生向导完成开发者模式、Apple 账号与 WDA 签名。
 
@@ -110,6 +112,12 @@ Rust 入口测试通过独立服务进程验证 HTTP/WebSocket/TCP/Unix Socket �
 
 AI 任务执行期间暂停手动操作。确认框显示具体操作、参数和原因；拒绝即停止任务。停止会阻止后续步骤，停止前已送出的操作可能仍已执行。动作、任务创建、确认和准备输入都不自动重试，超时后应查看手机再决定下一次操作。
 
+### 总控台断线与恢复
+
+总控台每次读取 `/api/fleet` 后等待 2 秒再轮询。读取设备列表和停止任务的请求各有独立的 5 秒时限，包含响应正文。列表读取失败、结构不完整或最近一次有效快照超过 8 秒时，页面保留卡片和已选设备，暂停下达任务与确认操作。恢复后自动刷新。已知任务仍可停止。停止超时表示结果未知，请核对设备后再决定是否重试。批量下达任务最多等待 45 秒，未收到明确回执时不会自动重发。
+
+每台设备同时最多下载一张缓存画面，时限 8 秒。会话、画面版本变化或退出登录时取消旧下载。支持 `frameETag` 的网关通过 `If-Match` 只返回对应的 `/frame.jpg`，版本不符时返回 412，页面在后续轮询时取新画面。读取缓存不会触发手机截图。旧网关不能校验版本时，画面按缓存标记显示。
+
 ### 画面与识别性能
 
 网页通过 `/api/sessions/:id/preview` 获取纯图片，预览不会读取元素树。AI 运行期间该接口直接返回任务最近采集的真实画面；首张观察尚未完成时返回 `null`，页面保留现有画面。图片本身从 `/api/sessions/:id/screen.jpg` 以 Blob 读取并显示为 object URL（旧 URL 随即释放），base64 不再复制进 WASM；网关没有该路由时退回 JSON 里的 base64。任务状态每秒独立刷新，不再等待截图完成；请求失败时按 1、2、4…最长 30 秒退避，成功后恢复；标签页隐藏时暂停轮询，重新可见时立即刷新。设备空闲时短时间内的并发预览合并，设备命令执行后会使预览缓存失效。
@@ -118,11 +126,11 @@ AI 任务通过原生 `observe` 请求采图。`AI_OBSERVATION` 决定模型看�
 
 - `ocr`：只发 OCR 文字、置信度和手机点坐标，不发截图、元素树和参考图链接，任务观察跳过元素树查询。模型无法识别无文字图标、开关状态和键盘，也不能完成“保存参考图到照片再配图”的流程。
 - `hybrid`：发截图、元素树和参考图（含手机可打开的链接），并附带 OCR 文字与手机点坐标。OCR 失败时这一步退回纯截图。
-- `image`（默认）：发截图、元素树和参考图，不启动 OCR。2 核 VPS 真机实测每步约 8.8 秒，`ocr` 模式约 10.4 秒。
+- `image`（默认）：发截图、元素树和参考图，不启动 OCR。
 
-PaddleOCR 在服务器常驻子进程中识别，网关启动时预热模型。任务取消时，正在识别的子进程会完成当前图片并丢弃结果，不会被终止重启。整屏和裁剪图使用原生引擎提供的精确坐标映射。手动 `/screen` 仍提供截图与限时 1 秒的元素树查询，MCP 快照超时沿用原配置。升级需要同时构建网关和原生引擎。
+网关仅在配置了模型且启用 `ocr` 或 `hybrid` 时预热 OCR 工作进程。任务取消时，正在识别的子进程会完成当前图片并丢弃结果，不会被终止重启。整屏和裁剪图使用原生引擎提供的精确坐标映射。手动 `/screen` 仍提供截图与限时 1 秒的元素树查询，MCP 快照超时沿用原配置。升级需要同时构建网关和原生引擎。
 
-浏览器会话默认启用 `ICTL_LOW_LATENCY=1`：创建 WDA 会话时请求源端高质量 JPEG，并复用低延迟等待设置。设置未被 WDA 明确确认时恢复普通手势路径。确认成功的会话中，点击保留 200 毫秒绘制窗口，滑动仍保留原有稳定检测。图片点尺寸、横竖屏及区域坐标换算保持一致；`ICTL_LOW_LATENCY=0` 可关闭设备端 JPEG/等待配置，重新连接后生效。
+浏览器会话默认启用 `PHONE_USE_LOW_LATENCY=1`：创建 WDA 会话时请求源端高质量 JPEG，并复用低延迟等待设置。设置未被 WDA 明确确认时恢复普通手势路径。确认成功的会话中，点击保留 200 毫秒绘制窗口，滑动仍保留原有稳定检测。图片点尺寸、横竖屏及区域坐标换算保持一致；`PHONE_USE_LOW_LATENCY=0` 可关闭设备端 JPEG/等待配置，重新连接后生效。
 
 WDA HTTP 连接按完整响应边界复用。超时、取消、不完整响应会丢弃连接；空闲连接失效时仅 GET 最多重连一次，发出的 POST/动作不重放。`Connection: close` 或无明确消息边界的响应不入连接池。
 
@@ -144,9 +152,9 @@ WDA HTTP 连接按完整响应边界复用。超时、取消、不完整响应�
 | `PHONE_USE_COMMAND_ID_LIMIT` | 每个会话的命令 ID 上限，默认 1,000,000；结果淘汰后仍保留摘要，不重复执行，达到配额后需重连 |
 | `PHONE_USE_DEVICE_TIMEOUT_SECS` / `PHONE_USE_TASK_TIMEOUT_SECS` | 等待执行器回复和单次模型任务的最长秒数，默认 45 和 1800；不延长点击的发送有效期 |
 | `PUBLIC_BASE_URL` | 反向代理外部 HTTP(S) origin，决定返回的 ws/wss relay 地址 |
-| `ICTL_DDI_URL` | 可选：开发者磁盘镜像镜像站（与上游目录结构相同）；浏览器的 `fetch` 服务调用只允许访问 TSS（`gs.apple.com`）、上游 DDI 仓库和这里配置的目录 |
-| `ICTL_APPLE_ACCOUNT_DIR` | 可选：已登录的 v1 账号目录（`<数据目录>/account`），所有访问账号都用它的 Apple ID 给 WDA 签名；不设时在网页「设备」页登录，存在 `RUNTIME_DIR/apple/` |
-| `ICTL_WDA_UNSIGNED` | 可选：未签名 WDA 的路径，默认镜像里的 `/usr/share/phone-use/WDA-unsigned.ipa` |
+| `PHONE_USE_DDI_URL` | 可选：开发者磁盘镜像镜像站（与上游目录结构相同）；浏览器的 `fetch` 服务调用只允许访问 TSS（`gs.apple.com`）、上游 DDI 仓库和这里配置的目录 |
+| `PHONE_USE_APPLE_ACCOUNT_DIR` | 可选：已登录的 v1 账号目录（`<数据目录>/account`），所有访问账号都用它的 Apple ID 给 WDA 签名；不设时在网页「设备」页登录，存在 `RUNTIME_DIR/apple/` |
+| `PHONE_USE_WDA_UNSIGNED` | 可选：未签名 WDA 的路径，默认镜像里的 `/usr/share/phone-use/WDA-unsigned.ipa` |
 | `WEB_DIST_DIR` | 前端构建目录，默认 `dist`，从仓库根目录运行时自动识别 `console/dist` |
 | `LLM_BACKEND` | 默认 `cc`；只有显式 `openai` 才启用 Magpie/兼容 API；`codex` 保持可选 |
 | `CC_MODEL` / `CC_MODELS` | CC 默认模型及允许选择的逗号分隔列表，默认 `sonnet` / `opus,sonnet,haiku` |
@@ -161,7 +169,7 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 重启后，全局所有者可通过 `GET /api/tasks/history` 查看活动任务及最近 128 条终态回执。中断的任务标为 `stopped`，执行中但未收到结果的步骤标为 `uncertain`，需先查看设备实际状态。此处不保存聊天内容、截图或授权信息，也不会在重连时自动重试操作。
 
-以下为显式 `LLM_BACKEND=openai` 后端行为：模型三个变量缺一即为未配置。客户端向 `/chat/completions` 发送包含 OCR 文字与坐标的 Chat Completions 请求，使用 `temperature: 0`、`max_tokens: 1024`，要求模型返回校验后的纯 JSON 操作或完成消息。它不使用 function tools。服务商需要兼容这些请求参数与响应格式；已配置只表示配置完整，不能证明服务商健康。o-series 等需要不同 token/temperature 参数的模型仍需后续适配，当前没有宣称通用模型兼容性或真实模型评测。
+以下为显式 `LLM_BACKEND=openai` 后端行为：模型三个变量缺一即为未配置。客户端向 `/chat/completions` 按所选观察模式发送 Chat Completions 请求，使用 `temperature: 0`、`max_tokens: 1024`，要求模型返回校验后的纯 JSON 操作或完成消息。它不使用 function tools。服务商需要兼容这些请求参数与响应格式；已配置只表示配置完整，不能证明服务商健康。o-series 等需要不同 token/temperature 参数的模型仍需后续适配，当前没有宣称通用模型兼容性或真实模型评测。
 
 任务模型下拉框来自同一 `LLM_BASE_URL` 的 `/models`，API key 仅由服务器发送。列表成功缓存 60 秒，失败缓存 15 秒，失败时提示并保留默认模型或上次列表。可点「刷新列表」重新读取服务器当前列表。所有返回的合法模型 ID 均可选择，账号权限、结构化输出支持和模型可用性取决于服务商。任务创建可携带 `model`，服务器校验它属于模型列表或默认模型；省略则使用 `LLM_MODEL`。每个任务固定自己的模型，运行期间下拉框禁用，执行记录展示本次模型。切换不会修改其他设备或任务的默认模型。
 
@@ -191,7 +199,7 @@ CC 后端通过宿主机已登录的 Claude Code CLI 处理截图、任务和近
 
 Dockerfile 使用仓库根目录作为构建上下文，从当前源码构建 `phone-use-gateway`。Rust/WASM 阶段编译 Leptos 页面与浏览器控制逻辑，Node 阶段打包 WASM、CSS 和静态资源。构建时下载与本机 Docker 镜像相同的 Appium 官方 WDA 真机包，核对固定的 SHA-256 后打成未签名 IPA，随 Appium 的 BSD 许可证一起放入镜像。网关在 `/usr/share/phone-use/WDA-unsigned.ipa` 读取该文件用于签名。网关和浏览器的依赖声明见 [第三方声明](THIRD_PARTY.md)。
 
-运行镜像包含网关、网页资源、Python CPU OCR 依赖及已下载的 OCR 模型。服务端无需挂载 USB 设备、开启 privileged 或安装系统 usbmuxd。浏览器处理 USB 连接，并通过 WSS 与网关交换会话数据。服务器需要能访问 Apple、签名相关服务、设备支持资源以及模型服务商。
+运行镜像包含网关、网页资源、Rust OCR 工作进程及已校验的 OCR 模型。服务端无需挂载 USB 设备、开启 privileged 或安装系统 usbmuxd。浏览器处理 USB 连接，并通过 WSS 与网关交换会话数据。服务器需要能访问 Apple、签名相关服务、设备支持资源以及模型服务商。
 
 在 `console/.env` 中填写部署值，例如网站 origin `https://phone.example.com`；将 `ALLOWED_ORIGINS` 与 `PUBLIC_BASE_URL` 都设置成这个 origin。不要把真实凭证写入 Dockerfile 或镜像。然后：
 
@@ -214,7 +222,7 @@ phone.example.com {
 
 Dockerfile 默认使用两个 Cargo 构建任务，兼顾小内存 VPS，可通过 `--build-arg CARGO_BUILD_JOBS=1` 等调整；CI 传入 `$(nproc)`。基础镜像按 digest 固定，升级时同时更新 Dockerfile 顶部的标签和 digest。WASM 阶段使用独立的 Cargo 缓存和 `CARGO_TARGET_DIR`，不会复用原生构建的产物。许可证生成复用 cargo-about 0.9.3 官方 Linux 发布包，下载后校验官方 SHA256。`--build-arg WEB_BASE=/iphone/` 可指定 Docker 静态资源前缀，Docker 默认 `/`。本地 Vite 构建默认 `./`（也可用 `WEB_BASE` 或 `--base` 覆盖），因此同一份默认资源可由 `phone-use viewer --console-dir console/dist` 在 `/console/` 提供；该入口共用 Viewer 的 Cookie 登录并使用 `/console/api/*`，见 [Viewer 控制台](../docs/viewer-console.md)。子路径部署时，代理需去除网页路径前缀，并将同 origin 的 `/api/`、`/device/` 与 `/ios/` 转发给网关，`PUBLIC_BASE_URL` 仍填写 origin。
 
-2026-11-09 已在 Linux VPS 实际构建并运行容器，入口为 [云端工作台](https://amazingly.top/iphone/)。公网 HTTPS、静态资源、REST 鉴权、WebSocket 来源校验和升级均已验证。模型通过 VPS 上的 Magpie 网关接入 `codex/gpt-6.1-sol`，独立视觉 API 测试成功。用户选择本次先完成部署，VPS 与真实手机的联调尚未执行。详细范围见 [验证记录](VERIFICATION.md)。原生依赖的说明和许可证见 [THIRD_PARTY.md](THIRD_PARTY.md) 与仓库原有 [第三方声明](../THIRD_PARTY.md)。
+旧版验证过程已归档至[历史验收记录](../docs/dev/archive/console-verification.md)，不代表当前版本或线上环境的状态。当前依赖与许可见[控制台第三方声明](THIRD_PARTY.md)和[项目第三方声明](../THIRD_PARTY.md)。
 
 ## 真机验收与已知证据
 
@@ -229,4 +237,4 @@ Dockerfile 默认使用两个 Cargo 构建任务，兼顾小内存 VPS，可通�
 - [ ] 刷新和重连能恢复 localStorage 配对记录与服务器签名状态，跨设备和并发会话保持隔离。
 - [ ] 配置真实文字模型后任务观察、操作和完成正确；敏感操作确认、拒绝和停止都经过真机验收。
 - [x] 既有 Rust 镜像的 Linux 构建运行、HTTPS、REST/WebSocket 鉴权与代理日志配置已核验。
-- [ ] 新增 PaddleOCR 运行时后的 Linux 镜像构建与跨公网真机性能验收。
+- [ ] Rust OCR 迁移后的 Linux 镜像构建与跨公网真机性能验收。

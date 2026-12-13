@@ -18,7 +18,7 @@ pub enum Kind {
     /// Set by this program for a command it starts (`task run`, the control page's agent), read by
     /// `phone-use` inside it
     Given,
-    /// Read when building (`option_env!`): who publishes releases and their signing keys
+    /// Build and release inputs: source revision, publisher and signing configuration
     /// (docs/dev/release-updates.md)
     Build,
     /// For diagnostics and tests only
@@ -34,31 +34,29 @@ pub struct Var {
     pub in_settings_file: bool,
 }
 
-pub const MANAGE_USBMUXD: &str = "ICTL_MANAGE_USBMUXD";
+pub const MANAGE_USBMUXD: &str = "PHONE_USE_MANAGE_USBMUXD";
 
 /// `1` when the browser gateway runs `setup` for the phone it relays: the phone part of the guide
 /// (pair, Developer Mode, Apple ID, sign and install WDA) reads its answers from the gateway's pipe.
 /// The rest of the guide (language, proxy, background services, MCP registration) does not apply in
 /// the gateway's container and still needs a terminal.
-pub const REMOTE_SETUP: &str = "ICTL_REMOTE_SETUP";
+pub const REMOTE_SETUP: &str = "PHONE_USE_REMOTE_SETUP";
 
-pub const USBMUXD_BIN: &str = "ICTL_USBMUXD_BIN";
+pub const USBMUXD_BIN: &str = "PHONE_USE_USBMUXD_BIN";
 
-pub const CAPTURE_POLICY: &str = "ICTL_CAPTURE_POLICY";
+pub const CAPTURE_POLICY: &str = "PHONE_USE_CAPTURE_POLICY";
 
-pub const LOW_LATENCY: &str = "ICTL_LOW_LATENCY";
+pub const LOW_LATENCY: &str = "PHONE_USE_LOW_LATENCY";
 
 /// Milliseconds each iOS 27 accessibility (remoteAXService) request may take, instead of 2 s: the browser gateway
 /// raises it for the phones it relays
-pub const AX_REQUEST_TIMEOUT_MS: &str = "ICTL_AX_REQUEST_TIMEOUT_MS";
+pub const AX_REQUEST_TIMEOUT_MS: &str = "PHONE_USE_AX_REQUEST_TIMEOUT_MS";
 
-pub const SIGNING_ROOT: &str = "ICTL_SIGNING_ROOT";
+pub const SIGNING_ROOT: &str = "PHONE_USE_SIGNING_ROOT";
 
-pub const SIGNING_LEGACY_DATA_ROOT: &str = "ICTL_SIGNING_LEGACY_DATA_ROOT";
+pub const SIGNING_LEGACY_DATA_ROOT: &str = "PHONE_USE_SIGNING_LEGACY_DATA_ROOT";
 
-pub const XCTEST_REPORT_ACTIVITIES: &str = "ICTL_XCTEST_REPORT_ACTIVITIES";
-
-pub const BIN: &str = "ICTL_BIN";
+pub const XCTEST_REPORT_ACTIVITIES: &str = "PHONE_USE_XCTEST_REPORT_ACTIVITIES";
 
 // the device and the daemon
 pub const UDID: &str = "IPHONE_UDID";
@@ -67,21 +65,21 @@ pub const SCREEN_H: &str = "SCREEN_H";
 pub const RESIGN_CHECK_HOURS: &str = "RESIGN_CHECK_HOURS";
 pub const RESIGN_MIN_DAYS: &str = "RESIGN_MIN_DAYS";
 pub const OFFLINE_ALERT_MIN: &str = "OFFLINE_ALERT_MIN";
-pub const DATA_DIR: &str = "ICTL_DATA_DIR";
-pub const SOCKET: &str = "ICTL_SOCKET";
-pub const LOG: &str = "ICTL_LOG";
-pub const ANISETTE_URL: &str = "ICTL_ANISETTE_URL";
-pub const DDI_URL: &str = "ICTL_DDI_URL";
-pub const DDI_DIR: &str = "ICTL_DDI_DIR";
-pub const FFMPEG: &str = "ICTL_FFMPEG";
-pub const WDA_UNSIGNED: &str = "ICTL_WDA_UNSIGNED";
+pub const DATA_DIR: &str = "PHONE_USE_DATA_DIR";
+pub const SOCKET: &str = "PHONE_USE_SOCKET";
+pub const LOG: &str = "PHONE_USE_LOG";
+pub const ANISETTE_URL: &str = "PHONE_USE_ANISETTE_URL";
+pub const DDI_URL: &str = "PHONE_USE_DDI_URL";
+pub const DDI_DIR: &str = "PHONE_USE_DDI_DIR";
+pub const FFMPEG: &str = "PHONE_USE_FFMPEG";
+pub const WDA_UNSIGNED: &str = "PHONE_USE_WDA_UNSIGNED";
 /// The browser gateway: an existing account directory (v1's `<data dir>/account`) whose Apple ID signs WDA for every
 /// access account, instead of the one signed in on the gateway's page
-pub const APPLE_ACCOUNT_DIR: &str = "ICTL_APPLE_ACCOUNT_DIR";
+pub const APPLE_ACCOUNT_DIR: &str = "PHONE_USE_APPLE_ACCOUNT_DIR";
 /// `1`: the browser gateway fakes the Apple ID and WDA signing (contract tests); never set it in production
-pub const FIXTURE_WDA_SIGN: &str = "ICTL_FIXTURE_WDA_SIGN";
+pub const FIXTURE_WDA_SIGN: &str = "PHONE_USE_FIXTURE_WDA_SIGN";
 /// How iOS 27 and later are driven: `auto` (the default: natively, without WDA), `native`, `wda`
-pub const IOS_BACKEND: &str = "ICTL_IOS_BACKEND";
+pub const IOS_BACKEND: &str = "PHONE_USE_IOS_BACKEND";
 /// Read by `phone_use_l10n` (below this crate), so its name is kept there
 pub const LANG: &str = phone_use_l10n::ENV;
 /// Enable developer tools.
@@ -123,11 +121,11 @@ pub const TASK_ID: &str = "PHONE_USE_TASK_ID";
 pub const MCP_URL: &str = "PHONE_USE_MCP_URL";
 
 // diagnostics (`cargo test … -- --ignored`)
-pub const RECORDING: &str = "ICTL_RECORDING";
-pub const QPS: &str = "ICTL_QPS";
+pub const RECORDING: &str = "PHONE_USE_RECORDING";
+pub const QPS: &str = "PHONE_USE_QPS";
 
 /// A directory where the browser gateway keeps a copy of its stderr in daily files
-pub const EVENT_LOG_DIR: &str = "ICTL_EVENT_LOG_DIR";
+pub const EVENT_LOG_DIR: &str = "PHONE_USE_EVENT_LOG_DIR";
 
 // Bounds for the embedded and standalone gateway.
 pub const MAX_SESSIONS: &str = "PHONE_USE_MAX_SESSIONS";
@@ -149,7 +147,7 @@ pub const ALL: &[Var] = &[
     var(COMMAND_ID_LIMIT, Kind::Setting, false),
     var(DEVICE_TIMEOUT_SECS, Kind::Setting, false),
     var(TASK_TIMEOUT_SECS, Kind::Setting, false),
-    var(BIN, Kind::Setting, false),
+    var(REMOTE_SETUP, Kind::Given, false),
     var(XCTEST_REPORT_ACTIVITIES, Kind::Experiment, false),
     var(SIGNING_LEGACY_DATA_ROOT, Kind::Given, false),
     var(SIGNING_ROOT, Kind::Given, false),
@@ -200,14 +198,78 @@ pub const ALL: &[Var] = &[
     var(TASK_ID, Kind::Given, false),
     var(MCP_URL, Kind::Given, false),
     var("PHONE_USE_CONSOLE_EMBED", Kind::Build, false),
-    var("ICTL_UPDATE_PUBLISHER", Kind::Build, false),
-    var("ICTL_UPDATE_PUBLIC_KEYS", Kind::Build, false),
-    var("ICTL_UPDATE_TAP", Kind::Build, false),
+    var("PHONE_USE_BUILD_REVISION", Kind::Build, false),
+    var("PHONE_USE_UNATTENDED_TAG", Kind::Build, false),
+    var("PHONE_USE_UPDATE_SIGNING_KEY", Kind::Build, false),
+    var("PHONE_USE_UPDATE_PUBLISHER", Kind::Build, false),
+    var("PHONE_USE_UPDATE_PUBLIC_KEYS", Kind::Build, false),
+    var("PHONE_USE_UPDATE_TAP", Kind::Build, false),
     var(RECORDING, Kind::Dev, false),
     var(QPS, Kind::Dev, false),
     var(EVENT_LOG_DIR, Kind::Dev, false),
     var(FIXTURE_WDA_SIGN, Kind::Dev, false),
 ];
+
+/// Runtime aliases only. Never infer aliases for arbitrary prefixed names: removed options must
+/// remain inert, and release inputs (especially signing keys) do not belong in runtime settings.
+const ALIASES: &[(&str, &str)] = &[
+    (MANAGE_USBMUXD, "ICTL_MANAGE_USBMUXD"),
+    (REMOTE_SETUP, "ICTL_REMOTE_SETUP"),
+    (USBMUXD_BIN, "ICTL_USBMUXD_BIN"),
+    (CAPTURE_POLICY, "ICTL_CAPTURE_POLICY"),
+    (LOW_LATENCY, "ICTL_LOW_LATENCY"),
+    (AX_REQUEST_TIMEOUT_MS, "ICTL_AX_REQUEST_TIMEOUT_MS"),
+    (SIGNING_ROOT, "ICTL_SIGNING_ROOT"),
+    (SIGNING_LEGACY_DATA_ROOT, "ICTL_SIGNING_LEGACY_DATA_ROOT"),
+    (XCTEST_REPORT_ACTIVITIES, "ICTL_XCTEST_REPORT_ACTIVITIES"),
+    (DATA_DIR, "ICTL_DATA_DIR"),
+    (SOCKET, "ICTL_SOCKET"),
+    (LOG, "ICTL_LOG"),
+    (ANISETTE_URL, "ICTL_ANISETTE_URL"),
+    (DDI_URL, "ICTL_DDI_URL"),
+    (DDI_DIR, "ICTL_DDI_DIR"),
+    (FFMPEG, "ICTL_FFMPEG"),
+    (WDA_UNSIGNED, "ICTL_WDA_UNSIGNED"),
+    (APPLE_ACCOUNT_DIR, "ICTL_APPLE_ACCOUNT_DIR"),
+    (FIXTURE_WDA_SIGN, "ICTL_FIXTURE_WDA_SIGN"),
+    (IOS_BACKEND, "ICTL_IOS_BACKEND"),
+    (RECORDING, "ICTL_RECORDING"),
+    (QPS, "ICTL_QPS"),
+    (EVENT_LOG_DIR, "ICTL_EVENT_LOG_DIR"),
+    (VIEWER_TOKEN, "ICTL_VIEWER_TOKEN"),
+];
+
+pub fn canonical(name: &str) -> &str {
+    ALIASES.iter().find(|(_, old)| *old == name).map_or(name, |(new, _)| new)
+}
+
+/// Raw path values need not be UTF-8. A present canonical value, even empty, masks the alias.
+pub fn get_os(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name).or_else(|| {
+        let (_, old) = ALIASES.iter().find(|(new, _)| *new == name)?;
+        std::env::var_os(old)
+    })
+}
+
+/// Promote inherited settings before loading a lower-priority source (e.g. `.env`) and before
+/// clap or children read them. Drop the aliases so stale values can't resurface in a child
+/// when a canonical key is replaced or stripped (notably a viewer login in `task run`).
+///
+/// # Safety
+/// Only at process startup, before any other thread can read or write the environment.
+pub unsafe fn normalize_process() {
+    for &(new, old) in ALIASES {
+        if let Some(value) = std::env::var_os(old) {
+            // SAFETY: the caller guarantees single-threaded startup.
+            unsafe {
+                if std::env::var_os(new).is_none() {
+                    std::env::set_var(new, value);
+                }
+                std::env::remove_var(old);
+            }
+        }
+    }
+}
 
 /// A removed environment variable kept here only so the daemon and `doctor` can gently remind users who still have a
 /// non-empty value set in `~/.config/phone-use/env` or their shell.
@@ -247,7 +309,7 @@ pub const REMOVED: &[RemovedVar] = &[
 
 /// A variable's value, trimmed; `None` when it isn't set or is empty
 pub fn get(name: &str) -> Option<String> {
-    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    get_os(name)?.into_string().ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
 /// Removed variables currently set to a non-empty value in this process's environment.
@@ -302,6 +364,51 @@ mod tests {
     }
 
     #[test]
+    fn only_active_runtime_settings_have_aliases() {
+        let mut names = BTreeSet::new();
+        for &(new, old) in ALIASES {
+            assert!(names.insert(old) && names.insert(new));
+            assert!(ALL.iter().any(|v| v.name == new && v.kind != Kind::Build));
+            assert_eq!(canonical(old), new);
+            assert_eq!(old.replacen("ICTL_", "PHONE_USE_", 1), new);
+        }
+        for v in REMOVED {
+            assert_eq!(canonical(v.name), v.name);
+        }
+        assert!(ALL.iter().all(|v| !v.name.starts_with("ICTL_")));
+        assert_eq!(canonical("ICTL_BIN"), "ICTL_BIN"); // legacy gateway, not a daemon setting
+        assert_eq!(canonical("ICTL_UPDATE_SIGNING_KEY"), "ICTL_UPDATE_SIGNING_KEY");
+    }
+
+    #[test]
+    fn library_reads_accept_runtime_aliases_without_cli_startup() {
+        // Direct platform users (signing, WDA) don't go through the CLI's startup normalization.
+        // A child keeps these fixtures out of the rest of the parallel test suite.
+        const CHILD: &str = "PHONE_USE_TEST_ENV_ALIASES";
+        if std::env::var_os(CHILD).is_some() {
+            for &(new, _) in ALIASES {
+                let expected = match new {
+                    DDI_DIR => None,
+                    SIGNING_ROOT => Some("new"),
+                    _ => Some("legacy"),
+                };
+                assert_eq!(get(new).as_deref(), expected, "{new}");
+            }
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "env::tests::library_reads_accept_runtime_aliases_without_cli_startup"])
+            .env_clear()
+            .env(CHILD, "1")
+            .envs(ALIASES.iter().map(|(_, old)| (*old, " legacy ")))
+            .env(DDI_DIR, "")
+            .env(SIGNING_ROOT, "new")
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+    }
+
+    #[test]
     fn removed_env_vars_are_reported_when_non_empty_and_disjoint_from_all() {
         let active = known();
         let mut seen = BTreeSet::new();
@@ -312,8 +419,8 @@ mod tests {
         }
         let hit = active_removed_with(|name| match name {
             "ICTL_WDA_DETACHED" => Some("0".into()),
-            "ICTL_MANAGE_USBMUXD" => Some("   ".into()),
-            "ICTL_USBMUXD_BIN" => Some(String::new()),
+            "PHONE_USE_MANAGE_USBMUXD" => Some("   ".into()),
+            "PHONE_USE_USBMUXD_BIN" => Some(String::new()),
             "ICTL_AGENT_TOKEN" => Some("legacy".into()),
             _ => None,
         });

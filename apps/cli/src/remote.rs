@@ -235,11 +235,13 @@ impl Events {
 
     /// The next event with data, as it came: its name if it had one, and its data
     pub async fn next_raw(&mut self) -> Option<(Option<String>, String)> {
+        let mut scan = 0;
         loop {
-            // events end with a blank line (CRLF too). Found in the bytes: a chunk may end inside a character
-            if let Some((end, next)) = event_end(&self.buf) {
-                let block = String::from_utf8_lossy(&self.buf[..end]).replace("\r\n", "\n");
-                self.buf.drain(..next);
+            // A previous chunk can end inside a UTF-8 character or a blank line.
+            if let Some((end, next)) = event_end(&self.buf[scan..]) {
+                let block = String::from_utf8_lossy(&self.buf[..scan + end]).replace("\r\n", "\n");
+                self.buf.drain(..scan + next);
+                scan = 0;
                 if let Some(e) = parse_block(&block) {
                     return Some(e);
                 }
@@ -250,6 +252,9 @@ impl Events {
             if self.buf.len() > MAX_EVENT {
                 return None;
             }
+            // Only the last three bytes could begin a split CRLF-CRLF. Do not
+            // rescan the whole event on every read of a fragmented response.
+            scan = self.buf.len().saturating_sub(3);
             match tokio::time::timeout(EVENT_SILENCE, self.resp.chunk()).await {
                 Ok(Ok(Some(c))) => self.buf.extend_from_slice(&c),
                 _ => return None,
@@ -313,6 +318,22 @@ mod tests {
         assert_eq!(event_end(b"data: 1\r\n\r\ndata: 2\n\n"), Some((7, 11)));
         assert_eq!(event_end(b"data: 1\n\ndata: 2\r\n\r\n"), Some((7, 9)));
         assert_eq!(event_end("data: \"设".as_bytes()), None, "not yet");
+    }
+
+    #[tokio::test]
+    async fn fragmented_events_keep_split_terminators_and_utf8_after_comments() {
+        let wire = ": ping\r\n\r\nevent: step\r\ndata: \"设置\"\r\n\r\n: ping\n\ndata: 1\n\ndata: 2\n\n";
+        for size in 1..=wire.len() {
+            let chunks = wire.as_bytes().chunks(size).map(|chunk| {
+                Ok::<_, std::convert::Infallible>(http_body::Frame::data(bytes::Bytes::from_static(chunk)))
+            });
+            let body = reqwest::Body::wrap(http_body_util::StreamBody::new(futures_util::stream::iter(chunks)));
+            let mut events = Events::new(http::Response::new(body).into());
+            assert_eq!(events.next_raw().await, Some((Some("step".into()), "\"设置\"".into())));
+            assert_eq!(events.next_raw().await, Some((None, "1".into())));
+            assert_eq!(events.next_raw().await, Some((None, "2".into())));
+            assert_eq!(events.next_raw().await, None);
+        }
     }
 
     /// An event that never ends (no blank line in more than a megabyte) ends the stream instead of growing for ever

@@ -52,6 +52,8 @@ pub(crate) fn ordered_devices(
             // A late snapshot in the same session must not roll back its frame revision.
             if new["id"] == old["id"] && new["frameRevision"].as_u64() < old["frameRevision"].as_u64() {
                 new["frameRevision"] = old["frameRevision"].clone();
+                new["frameETag"] = old["frameETag"].clone();
+                new["frameFresh"] = serde_json::Value::Bool(false);
                 new["frameAgeMs"] = serde_json::Value::Null; // conservative stale, never refreshed by an old revision
             }
             ordered.push(new);
@@ -93,6 +95,33 @@ mod continuity_tests {
         let new = json!({"deviceId":"a","id":"s2","frameRevision":1});
         assert_eq!(ordered_devices(&[old], vec![new.clone()]), vec![new]);
     }
+}
+
+/// Validate replacement snapshots before touching the previous devices, stop
+/// targets, selection or epoch. Older gateways omit epoch and registration data.
+pub(crate) fn valid_snapshot(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    use std::collections::HashSet;
+    let nonempty = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let Some(devices) = value["devices"].as_array() else { return false };
+    let mut sessions = HashSet::new();
+    let mut keys = HashSet::new();
+    value.get("taskEpoch").is_none_or(nonempty)
+        && value.get("registeredTasks").is_none_or(Value::is_u64)
+        && devices.iter().all(|d| {
+            nonempty(&d["id"])
+                && nonempty(&d["deviceId"])
+                && nonempty(&d["platform"])
+                && sessions.insert(d["id"].as_str())
+                && keys.insert(device_key(d))
+                && d["ready"].is_boolean()
+                && ["busy", "stale", "taskRegistered", "frameFresh"]
+                    .iter()
+                    .all(|k| d.get(*k).is_none_or(Value::is_boolean))
+                && (d["task"].is_null() || (nonempty(&d["task"]["id"]) && nonempty(&d["task"]["state"])))
+                && (d["frameRevision"].is_null() || d["frameRevision"].is_u64())
+                && (d["frameETag"].is_null() || (d["frameRevision"].is_u64() && nonempty(&d["frameETag"])))
+        })
 }
 
 pub(crate) fn available(device: &serde_json::Value) -> bool {
@@ -152,6 +181,35 @@ mod p2_tests {
         unavailable["ready"] = json!(false);
         assert!(selected_sessions(&[unavailable], &selected).is_empty());
     }
+    #[test]
+    fn invalid_snapshots_cannot_replace_stop_targets_with_an_empty_fleet() {
+        let d = json!({"id":"a", "deviceId":"phone", "platform":"ios", "ready":true});
+        assert!(valid_snapshot(&json!({"devices":[]})));
+        assert!(valid_snapshot(&json!({"devices":[d], "taskEpoch":"e", "registeredTasks":0})));
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"devices":null}),
+            json!({"devices":[null]}),
+            json!({"devices":[d,d]}),
+            json!({"devices":[],"taskEpoch":null}),
+            json!({"devices":[d],"registeredTasks":-1}),
+        ] {
+            assert!(!valid_snapshot(&bad), "{bad}");
+        }
+        for (key, value) in [
+            ("ready", json!("yes")),
+            ("busy", json!(0)),
+            ("task", json!({})),
+            ("deviceId", json!("")),
+            ("frameETag", json!("tag-without-revision")),
+        ] {
+            let mut bad = d.clone();
+            bad[key] = value;
+            assert!(!valid_snapshot(&json!({"devices":[bad]})), "{key}");
+        }
+    }
+
     #[test]
     fn stop_all_needs_a_new_epoch_and_explicit_count() {
         for invalid in [

@@ -126,7 +126,7 @@ pub(crate) async fn device_setup(cli: &Cli) -> anyhow::Result<()> {
         println!("{}", phone_use_l10n::tr!("  已打开", "  Turned on"));
     }
 
-    // iOS 27 起默认原生控制：不用 WDA，也就不用 Apple ID 和签名（ICTL_IOS_BACKEND=wda 时照旧）
+    // iOS 27 起默认原生控制：不用 WDA，也就不用 Apple ID 和签名（PHONE_USE_IOS_BACKEND=wda 时照旧）
     let backend = phone_use_daemon::config::IosBackend::parse(
         std::env::var(phone_use_daemon::protocol::env::IOS_BACKEND).ok().as_deref(),
     );
@@ -300,8 +300,8 @@ async fn native_setup(socket: &Path, udid: &str) -> anyhow::Result<()> {
     println!(
         "{}",
         phone_use_l10n::tr!(
-            "[4/6] 登录 Apple ID：跳过（iOS 27 起原生控制，不用 WDA，不用签名）\n[5/6] 签名安装 WDA：跳过（要改回 WDA，在 ~/.config/phone-use/env 里设 ICTL_IOS_BACKEND=wda）",
-            "[4/6] Apple ID sign-in: skipped (native control from iOS 27, no WDA, no signing)\n[5/6] Signing and installing WDA: skipped (to go back to WDA, set ICTL_IOS_BACKEND=wda in ~/.config/phone-use/env)"
+            "[4/6] 登录 Apple ID：跳过（iOS 27 起原生控制，不用 WDA，不用签名）\n[5/6] 签名安装 WDA：跳过（要改回 WDA，在 ~/.config/phone-use/env 里设 PHONE_USE_IOS_BACKEND=wda）",
+            "[4/6] Apple ID sign-in: skipped (native control from iOS 27, no WDA, no signing)\n[5/6] Signing and installing WDA: skipped (to go back to WDA, set PHONE_USE_IOS_BACKEND=wda in ~/.config/phone-use/env)"
         )
     );
     println!(

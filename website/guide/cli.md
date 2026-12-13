@@ -12,8 +12,8 @@
 
 | 选项 | 环境变量 | 含义 |
 |---|---|---|
-| `--data-dir <目录>` | `ICTL_DATA_DIR` | 数据目录，默认值见[配置](./configuration#目录和控制接口) |
-| `--socket <路径>` | `ICTL_SOCKET` | 守护进程的控制接口，默认值同上 |
+| `--data-dir <目录>` | `PHONE_USE_DATA_DIR` | 数据目录，默认值见[配置](./configuration#目录和控制接口) |
+| `--socket <路径>` | `PHONE_USE_SOCKET` | 守护进程的控制接口，默认值同上 |
 | `--instance <名字>` | `PHONE_USE_INSTANCE` | 对这个命名实例运行，见[多实例](./instances)；命令行上的 `--socket` 优先于环境和设置文件里的实例名 |
 
 ## 运行
@@ -22,7 +22,7 @@
 |---|---|
 | `daemon` | 常驻守护进程。一般由后台服务启动，也可以在终端里手动运行 |
 | `mcp [--url <控制台> [--ca <PEM>]]` | MCP stdio 服务，由 AI 客户端拉起。加 `--url`（或设了 `PHONE_USE_URL`）时转接另一台机器控制台的 `/mcp`：手机接在那台机器上、客户端又只能填命令时用。有任务口令（`PHONE_USE_TASK_TOKEN`）就只带它，否则用 `PHONE_USE_VIEWER_TOKEN` 登录；`task run --url` 启动的命令已经设好这些，照常配置 `phone-use mcp` 就行 |
-| `mcp-config` | 打印把 MCP 注册到 Claude Code 的命令（`--socket <绝对路径> mcp --local`，命名实例的服务名是 `iphone-<名字>`）。程序路径用升级后不变的那个（Homebrew 用 `opt` 下的链接） |
+| `mcp-config` | 打印把 MCP 注册到 Claude Code 的命令（`--socket <绝对路径> mcp --local`，命名实例的服务名是 `phone-<名字>`）。程序路径用升级后不变的那个（Homebrew 用 `opt` 下的链接） |
 | `mcp --local` | 只连 `--socket`：不管设置文件和环境里的 `PHONE_USE_URL`、`PHONE_USE_CA`、`PHONE_USE_INSTANCE` |
 
 ## Shell 补全
@@ -75,6 +75,7 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 
 | 命令 | 作用 |
 |---|---|
+| `service migrate-launchd [--apply]` | macOS 自管服务的标签迁移，默认只预览。加 `--apply` 会短暂重启原本运行的服务，请先等任务结束。不迁移 Homebrew 服务。 |
 | `service install` | 装成后台服务并启动；已经有服务时直接启动 |
 | `service uninstall` | 停止并移除本程序装的服务，数据保留。Homebrew 或 deb 包带的服务不删，只停用或提示怎么停 |
 | `service start` / `stop` | 启动、停止 |
@@ -168,4 +169,4 @@ Viewer 要用令牌登录（见下面的 `viewer`）。持有令牌的人（只�
 - **编码器探测顺序（H.264）：** `viewer` 启动时按序自动探测并在终端打印当前编码器：NVIDIA 用 NVENC；AMD / Intel 用 VAAPI（JPEG 也交显卡解码）；Intel 另支持 QSV；ARM 板支持 V4L2；macOS 直调原生 VideoToolbox（硬件解 JPEG，装了 ffmpeg 时作备用）；均不可用时退回 x264。Linux 用显卡硬编须将用户加入 `render` 组，`doctor` 会检查。
 - **链路慢时不滞后：** 页面每 100 毫秒上报已读字节，链路跟不上时自动降帧而非堆积缓冲（例如 200 KB/s 链路在滚动停下约 0.6 秒内追平）。
 - **查看当前编码与说明：** 画面下方实时标注，如 `实时画面 · 原生 · HEVC iPhone 312 KB/s` 或 `实时画面 · WDA · H.264 VAAPI 254 KB/s`。使用手机原生 HEVC 时，看画面期间手机不自动锁屏、灵动岛显示「正在被查看」，关掉页面 30 秒后自动恢复。
-- **配置项：** `PHONE_USE_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`PHONE_USE_VIEWER_QP`、`ICTL_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。
+- **配置项：** `PHONE_USE_VIEWER_CODEC`（`auto` / `device` / `mjpeg` 或具体编码器）、`PHONE_USE_VIEWER_QP`、`PHONE_USE_FFMPEG`，见[配置](./configuration)。Linux 推荐安装 ffmpeg：`sudo apt install ffmpeg`（deb 包已推荐）；macOS 无需安装。

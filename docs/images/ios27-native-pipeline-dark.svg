@@ -99,5 +99,5 @@
   <line x1="436" y1="448.0" x2="474" y2="448.0" stroke="#9198a1" stroke-width="2" marker-end="url(#arrow)"/>
   <rect x="24" y="496" width="1152" height="64" rx="12" fill="#0d261a" stroke="#22c55e" stroke-width="1.5"/>
   <text x="44" y="522" style="font-size:14px;font-weight:700;fill:#4ade80">对上层 18 个 MCP 工具 100% 透明兼容（差异极小）</text>
-  <text x="44" y="546" style="font-size:12px;fill:#e6edf3">• 省去 Apple ID、7 天重签、证书吊销、UI 自动化密码与 WDA 卡死  ·  如需切回 WDA，仅需设置 ICTL_IOS_BACKEND=wda（iOS 26 及以下自动走 WDA）</text>
+  <text x="44" y="546" style="font-size:12px;fill:#e6edf3">• 省去 Apple ID、7 天重签、证书吊销、UI 自动化密码与 WDA 卡死  ·  如需切回 WDA，仅需设置 PHONE_USE_IOS_BACKEND=wda（iOS 26 及以下自动走 WDA）</text>
 </svg>

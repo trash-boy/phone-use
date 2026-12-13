@@ -191,8 +191,8 @@ fn check_root(reported: &Path) -> anyhow::Result<PathBuf> {
             same_dir(&mine, dir),
             "{}",
             phone_use_l10n::trf!(
-                "数据目录 {} 和{what} {} 不是同一个（XDG_DATA_HOME 或 ICTL_DATA_DIR 改过）：有命名实例时不支持别的数据目录",
-                "The data directory {} isn't {what} {} (XDG_DATA_HOME or ICTL_DATA_DIR was changed): with named instances no other data directory is supported",
+                "数据目录 {} 和{what} {} 不是同一个（XDG_DATA_HOME 或 PHONE_USE_DATA_DIR 改过）：有命名实例时不支持别的数据目录",
+                "The data directory {} isn't {what} {} (XDG_DATA_HOME or PHONE_USE_DATA_DIR was changed): with named instances no other data directory is supported",
                 mine.display(),
                 dir.display()
             )

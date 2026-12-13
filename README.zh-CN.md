@@ -75,7 +75,7 @@ phone-use node --gateway https://phones.example.com
 - **本机源码构建。** 在 `console` 中将 `.env.example` 复制为 `.env`，将 `CONTROL_ACCESS_TOKEN` 改为足够长的随机值。本机回环 HTTP 还需在 `.env` 中加上 `GATEWAY_COOKIE_SECURE=0`。运行 `docker compose up --build -d`，打开 `http://127.0.0.1:8787`。
 - **WebUSB 与远程访问。** Chrome/Edge 需要 HTTPS 或 localhost。远程访问时，控制台、API 和 WebSocket 使用同一 HTTPS 来源，并设置对应的 `PUBLIC_BASE_URL` 和 `ALLOWED_ORIGINS`。手机仍插在运行浏览器的电脑上。见[网关鉴权与部署](deploy/README.md#gateway-authentication)。
 - **网关 MCP。** 客户端选择 Streamable HTTP。独立网关根路径的 `/mcp` 用请求头 `Authorization: Bearer <CONTROL_ACCESS_TOKEN>` 访问设备池。只共享一台手机时，从控制台复制 `/api/sessions/{id}/mcp` 地址和会话 Bearer 令牌。会话结束后，此授权失效。
-- **按需配置网关 AI。** 手动操作和外部 MCP 无需配置网关模型。要在独立网关的控制台内发起 AI 任务，可配置 Claude Code 或 Codex 桥接，也可接入 OpenAI 兼容接口。Viewer 的本机 Agent 任务使用宿主机上已安装并登录的客户端。见[模型配置](console/README.md#环境变量)。
+- **按需配置网关 AI。** 手动操作和外部 MCP 无需配置网关模型。要在独立网关的控制台内发起 AI 任务，可配置 [Rust 宿主机桥接](deploy/README.md#host-planning-bridge)调用 Claude Code 或 Codex，也可接入 OpenAI 兼容接口。Viewer 的本机 Agent 任务使用宿主机上已安装并登录的客户端。见[模型配置](console/README.md#环境变量)。
 
 </details>
 
@@ -120,7 +120,7 @@ sudo udevadm control --reload-rules
 
 三个平台共用 `phone_*` 工具名，实际可用项取决于后端和接入路线。
 
-MCP 工具统一使用 `phone_*` 名称。所有 `iphone_*` 名称永久作为输入别名保留，`phone_batch` 的步骤也兼容。`tools/list` 默认只列出新名称；在本地 MCP 或网关服务端环境中设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 可只列出旧名称。批量步骤的 schema 仍显示新名称。
+MCP 工具统一使用 `phone_*` 名称。已发布的 `iphone_*` 名称永久保留为输入别名，`phone_batch` 步骤也兼容。`tools/list` 默认只列出新名称。设置 `PHONE_USE_LEGACY_TOOL_NAMES=1` 后，有旧别名的工具会显示旧名称。`phone_request_human_takeover` 没有旧别名，批量步骤的 schema 始终使用规范名称。
 
 Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phone_tap`，迁移期间也可同时保留。中间的 `phone` 要换成实际注册的服务名（已有注册可能为 `iphone`）。旧白名单和权限示例可配合旧名称开关继续使用。phone-use 不会重写用户保存的权限白名单。
 

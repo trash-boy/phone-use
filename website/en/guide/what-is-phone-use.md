@@ -43,7 +43,7 @@ The core is device control: a long-running daemon owns the phone and keeps servi
 | After a phone reboot | Unlock once by hand (BFU) | BFU unlock + one passcode prompt for UI Automation |
 | Time to ready | A few seconds to ~30 s | 10–60 s on cold start; seconds when re-attaching background WDA |
 | Control page video | Phone's hardware HEVC (~60 fps, zero host encoding) | WDA MJPEG → host H.264 (no ffmpeg needed on macOS) |
-| Switching routes | Set `ICTL_IOS_BACKEND=wda` to fall back to WDA (with HID fallback while WDA restarts) | Always uses WDA, actively maintained |
+| Switching routes | Set `PHONE_USE_IOS_BACKEND=wda` to fall back to WDA (with HID fallback while WDA restarts) | Always uses WDA, actively maintained |
 
 ## Compatibility
 
@@ -97,7 +97,7 @@ For startup steps see [Getting Started](./getting-started); the device setup wiz
 - Native control (iOS 27 and later): rows off the screen aren't listed, so a long list has to be scrolled to them first; text is always pasted, and the daemon taps *Allow Paste* itself and puts the pasteboard back afterwards.
 - On iOS 26 and earlier everything goes through WebDriverAgent, with no HID fallback, and actions fail while it restarts.
 - With WDA: free Apple ID profiles last 7 days. Re-signing is automatic, but an expired Apple ID session needs `login`.
-- With WDA, Apple ID logins use a public third-party anisette server by default; set `ICTL_ANISETTE_URL` to use your own, see [Configuration](./configuration).
+- With WDA, Apple ID logins use a public third-party anisette server by default; set `PHONE_USE_ANISETTE_URL` to use your own, see [Configuration](./configuration).
 
 **macOS**
 

@@ -1,7 +1,7 @@
 //! A copy of everything the gateway writes to stderr (its `event=` lines and its tracing) in daily files, so the
 //! timing logs outlive the container: `docker compose up` recreates it and its own log goes with it.
 //!
-//! Set `ICTL_EVENT_LOG_DIR` to a directory (a mounted volume); files are `gateway-YYYY-MM-DD.log` (UTC) and are
+//! Set `PHONE_USE_EVENT_LOG_DIR` to a directory (a mounted volume); files are `gateway-YYYY-MM-DD.log` (UTC) and are
 //! kept [`KEEP_DAYS`] days, each up to [`MAX_DAY_BYTES`]. stderr is a pipe read by one thread that writes each line
 //! to the original stderr and queues it for another that writes the day's file. A file that can't be written (or a
 //! full queue) skips lines, and is tried again later; the original stderr always gets the line.
@@ -70,7 +70,7 @@ pub fn finish() {}
 
 #[cfg(not(unix))]
 pub fn tee_stderr(_dir: PathBuf) -> std::io::Result<()> {
-    Err(std::io::Error::other("ICTL_EVENT_LOG_DIR is supported on Unix only"))
+    Err(std::io::Error::other("PHONE_USE_EVENT_LOG_DIR is supported on Unix only"))
 }
 
 /// Lines waiting for the file: past this, lines go to the original stderr only (a stalled disk must not block the

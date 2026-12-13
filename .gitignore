@@ -22,6 +22,7 @@ THIRD_PARTY_LICENSES.html
 
 # Python release tooling
 /packaging/__pycache__/
+/tests/__pycache__/
 /tests/device/__pycache__/
 # Browser/cloud control development and per-session secrets
 console/node_modules/
@@ -40,5 +41,7 @@ console/pkg-node/
 /browser-control/.runtime/
 /browser-control/pkg/
 /browser-control/pkg-node/
+/console/cc/__pycache__/
+/console/ocr/__pycache__/
 /browser-control/cc/__pycache__/
 /browser-control/ocr/__pycache__/

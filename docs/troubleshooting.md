@@ -26,7 +26,7 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 
 - **The disk image doesn't download:** it comes from GitHub; set a proxy if needed (`phone-use setup --reconfigure`, pick *Proxy*).
 - **The phone is locked:** keep it unlocked while it gets ready.
-- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `ICTL_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
+- **Still stuck:** run `doctor` to see which layer fails and [open an issue](https://github.com/trash-boy/phone-use/issues/new/choose). Meanwhile you can go back to WDA with `PHONE_USE_IOS_BACKEND=wda` in `~/.config/phone-use/env` and `phone-use service restart` (needs an Apple ID; see the next section).
 
 ## WebDriverAgent won't start
 
@@ -34,12 +34,12 @@ iOS 27 and later are controlled natively by default, which needs only pairing, D
 - **Revoked signing certificate:** the launch fails with only `unexpected response` while the profile still looks valid. Each account directory has its own private key (`account/keys/<team>/key.pem`) and certificate; a free team holds two, and plume revokes the first one it can when a new one is needed, whoever it belongs to. Every app signed with the revoked certificate stops launching on every device. The daemon checks two things when the launch is refused: whether the device's WDA profile lists a certificate with this machine's public key (offline, `wda_signed_elsewhere`), and whether this machine's certificate is still in the team (online, cached as `own_cert` by the daily session check and before an automatic re-sign). Either failing triggers an automatic re-sign of that device, at most once per device every `CERT_HEAL_EVERY` (6 h). Signing that creates or revokes a certificate is logged and notified (`cert`). `doctor` shows both checks.
 - **Expired signature:** free provisioning profiles last 7 days. The daemon re-signs when fewer than `RESIGN_MIN_DAYS` (default 2) remain. `status` shows the remaining time; `resign --force` re-signs now. Automatic re-signing only covers the controlled device, and is checked within a minute after it reconnects or you switch to it. A re-sign that takes too long counts as failed and you get a notification.
 - **Apple ID session expired:** you get a notification, and `resign` fails with a login error. Run `login` again.
-- **Developer Disk Image:** a failure shows on the first line of `status` as `WDA 启动失败，稍后重试：开发者镜像：…`; `doctor` has no separate check for it, and the details are in `logs/daemon.log`. Downloading needs access to GitHub; behind a firewall set `HTTP_PROXY`/`HTTPS_PROXY`, or point `ICTL_DDI_DIR` at an image extracted from Xcode. With `ICTL_DDI_DIR` the daemon neither downloads nor deletes anything, and the error names any missing file. The default cache (`ddi/` in the data directory) is deleted and downloaded again after 3 failed mounts in a row.
+- **Developer Disk Image:** a failure shows on the first line of `status` as `WDA 启动失败，稍后重试：开发者镜像：…`; `doctor` has no separate check for it, and the details are in `logs/daemon.log`. Downloading needs access to GitHub; behind a firewall set `HTTP_PROXY`/`HTTPS_PROXY`, or point `PHONE_USE_DDI_DIR` at an image extracted from Xcode. With `PHONE_USE_DDI_DIR` the daemon neither downloads nor deletes anything, and the error names any missing file. The default cache (`ddi/` in the data directory) is deleted and downloaded again after 3 failed mounts in a row.
 
 ## Login and signing
 
 - **Two-factor code:** `login`, `setup` and the first run of `phone-use` ask for it in the terminal, so run them in an interactive terminal (not from a script or a pipe).
-- **Anisette errors:** transient glitches or timeouts on the default public anisette server are retried automatically (up to 3 attempts with short backoff), and routine daily session checks log transient glitches and retry in an hour instead of firing a false "session expired" alert. If the public node stays down, retry later or run your own and set `ICTL_ANISETTE_URL` (see [SECURITY.md](../SECURITY.md)).
+- **Anisette errors:** transient glitches or timeouts on the default public anisette server are retried automatically (up to 3 attempts with short backoff), and routine daily session checks log transient glitches and retry in an hour instead of firing a false "session expired" alert. If the public node stays down, retry later or run your own and set `PHONE_USE_ANISETTE_URL` (see [SECURITY.md](../SECURITY.md)).
 - **Account limits:** free accounts can only have a limited number of app IDs and devices. Use a dedicated Apple ID if your main one is already used with other sideloading tools.
 
 ## Abnormal daemon restart alerts and removed settings
@@ -73,7 +73,7 @@ The HID fallback keeps a screen-mirroring session open while it is in use (the D
 - A daemon started by hand logs to its terminal.
 - macOS system logs: use `/usr/bin/log` (zsh has a built-in `log`).
 - `phone-use service status` shows which service is set up and whether the daemon runs.
-- More detail: set `ICTL_LOG=info,phone_use_ios_wda::http=debug` in `~/.config/phone-use/env` and run `phone-use service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
+- More detail: set `PHONE_USE_LOG=info,phone_use_ios_wda::http=debug` in `~/.config/phone-use/env` and run `phone-use service restart` to log every WebDriverAgent request with its duration. Remove it afterwards; it is verbose.
 
 ## Reporting a bug
 

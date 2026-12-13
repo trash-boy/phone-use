@@ -479,6 +479,12 @@ pub(super) fn english(s: &str) -> &str {
         "缩放" => "Zoom",
         "缺少有效的控制 generation，请刷新状态。" => "No valid control generation. Refresh the status.",
         "网络错误：{}" => "Network error: {}",
+        "设备列表响应无效，已暂停下达任务。" => "Invalid fleet response. New tasks are paused.",
+        "设备状态已过期，正在重新获取。" => "Device status is out of date. Refreshing…",
+        "请求超时，请检查网络连接。" => "Request timed out. Check your connection.",
+        "停止请求超时，结果未知。请核对任务状态，必要时再次停止。" => {
+            "Stop timed out. The outcome is unknown. Check the tasks and try stopping again if needed."
+        }
         "未收到有效的停止回执，请核对设备状态。" => "No valid stop receipt. Check the devices.",
         "旧版网关只能停止已知任务。已确认停止 {} 个，{} 个未确认。请核对未列出或仍在下达的任务。" => {
             "This older gateway can stop only known tasks. {} confirmed stopped, {} unconfirmed. Check for unlisted tasks and pending submissions."
@@ -799,6 +805,7 @@ mod tests {
             include_str!("apple.rs"),
             include_str!("chat.rs"),
             include_str!("fleet.rs"),
+            include_str!("fleet/network.rs"),
             include_str!("login.rs"),
             include_str!("mcp.rs"),
             include_str!("mod.rs"),

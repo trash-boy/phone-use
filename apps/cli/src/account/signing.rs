@@ -58,8 +58,8 @@ pub(crate) async fn login(data_dir: &Path, email: Option<String>) -> anyhow::Res
     println!(
         "{}",
         phone_use_l10n::tr!(
-            "密码和验证码由本程序直接发给苹果；登录时会请求 anisette 服务生成设备标识（默认第三方，可用 ICTL_ANISETTE_URL 改成自建）。",
-            "The password and verification code go straight from this program to Apple; signing in asks an anisette service for device identifiers (a third-party one by default, set ICTL_ANISETTE_URL to use your own)."
+            "密码和验证码由本程序直接发给苹果；登录时会请求 anisette 服务生成设备标识（默认第三方，可用 PHONE_USE_ANISETTE_URL 改成自建）。",
+            "The password and verification code go straight from this program to Apple; signing in asks an anisette service for device identifiers (a third-party one by default, set PHONE_USE_ANISETTE_URL to use your own)."
         )
     );
     let email = match email {

@@ -56,6 +56,10 @@ class InstallerTest(unittest.TestCase):
             "ICTL_UPDATE_TAP": "", "GITHUB_REF_NAME": "v" + VERSION,
             "ICTL_UPDATE_SIGNING_KEY": key.read_text(), "ICTL_UNATTENDED_TAG": "",
         }))
+        # Exercise the legacy fixture even when the parent shell exports current names.
+        for key in list(os.environ):
+            if key.startswith("PHONE_USE_UPDATE_") or key == "PHONE_USE_UNATTENDED_TAG":
+                del os.environ[key]
         self.stack.enter_context(patch.multiple(installer, PUBLISHER=REPO, PUBLIC_KEYS=pub))
         self.stack.enter_context(patch.object(installer, "download", self.download))
         self.target = installer.release_target(sys.platform, platform.machine(),
@@ -108,6 +112,17 @@ class InstallerTest(unittest.TestCase):
         with patch.object(sys, "argv", ["install.sh", "--prefix", str(self.prefix), *args]):
             installer.main()
 
+    def test_release_uses_current_settings_before_legacy_names(self):
+        keys = ("UPDATE_PUBLISHER", "UPDATE_PUBLIC_KEYS", "UPDATE_TAP", "UPDATE_SIGNING_KEY", "UNATTENDED_TAG")
+        settings = {"PHONE_USE_" + k: os.environ["ICTL_" + k] for k in keys}
+        settings["PHONE_USE_UNATTENDED_TAG"] = "v" + VERSION
+        settings.update({"ICTL_" + k: "old-invalid-setting" for k in keys})
+        with patch.dict(os.environ, settings):
+            self.sign()
+        data = json.loads(self.manifest.read_text())
+        self.assertEqual(data["publisher"], REPO)
+        self.assertTrue(data["unattended"])
+
     def test_release_target(self):
         never, always = (lambda: False), (lambda: True)
         self.assertEqual(installer.release_target("darwin", "arm64", never), "macos-arm64")
@@ -150,8 +165,57 @@ class InstallerTest(unittest.TestCase):
             current.write_bytes(legacy.read_bytes())
             self.assertFalse(installer.owns_service(current, self.binary, kind))
             current.write_text(installer.service_text(self.binary, kind, self.config))
-            self.assertEqual(installer.service_files(self.config)[1], current)
+            with self.assertRaisesRegex(ValueError, "conflicting launchd"):
+                installer.service_files(self.config)
             self.assertTrue(installer.owns_service(current, self.binary, kind))
+            legacy.unlink()
+            self.assertEqual(installer.service_files(self.config)[1], current)
+            legacy.symlink_to(self.root / "missing")
+            with self.assertRaisesRegex(ValueError, "conflicting launchd"):
+                installer.service_files(self.config)
+
+    def test_launchd_loaded_peer_or_interrupted_migration_blocks_install(self):
+        with patch.object(installer.sys, "platform", "darwin"):
+            _, current = installer.service_files(self.config)
+            current.parent.mkdir(parents=True)
+            legacy = current.with_name(installer.LEGACY_LABEL + ".plist")
+            self.log.write_text("")
+            with patch.object(installer, "_launchd_loaded", return_value=True) as loaded:
+                with self.assertRaisesRegex(ValueError, "conflicting launchd"):
+                    installer.start_service(self.binary, self.config)
+                loaded.assert_called_once_with(legacy)
+            self.assertFalse(current.exists())
+            (current.parent / ".phone-use-migration").mkdir()
+            with self.assertRaisesRegex(ValueError, "interrupted"):
+                installer.service_files(self.config)
+            self.assertNotIn("bootstrap", self.log.read_text())
+
+    def test_launchd_upgrade_preserves_running_legacy_agent(self):
+        self.install()
+        with patch.object(installer.sys, "platform", "darwin"), patch.object(installer, "release_target", return_value=self.target):
+            _, current = installer.service_files(self.config)
+            current.unlink(missing_ok=True)
+            legacy = current.with_name(installer.LEGACY_LABEL + ".plist")
+            legacy.parent.mkdir(parents=True, exist_ok=True)
+            receipt = json.loads(self.receipt.read_text())
+            receipt["service"] = "launchd"
+            installer.write_receipt(self.receipt, receipt)
+            self.log.write_text("")
+            data = plistlib.loads(installer.service_text(self.binary, "launchd", self.config, legacy.stem).encode())
+            data["EnvironmentVariables"]["CUSTOM"] = "preserve"
+            original = plistlib.dumps(data)
+            legacy.write_bytes(original)
+            with patch.object(installer, "_launchd_loaded", side_effect=lambda p: p == legacy):
+                self.install()
+                self.assertIn("update apply", self.log.read_text())
+                self.assertEqual(installer.service_files(self.config), ("launchd", legacy))
+                self.assertTrue(installer.owns_service(legacy, self.binary, "launchd"))
+                with self.assertRaisesRegex(ValueError, "another launch agent"):
+                    installer.start_service(self.binary, self.config)
+            self.assertEqual(legacy.read_bytes(), original)
+            self.assertFalse(current.exists())
+            self.assertNotIn("bootout", self.log.read_text())
+            self.assertNotIn("bootstrap", self.log.read_text())
 
     def test_service_arguments_are_literal(self):
         binary = self.root / 'custom $(name) " & % path' / "phone-use"

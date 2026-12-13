@@ -32,4 +32,4 @@ console/.env.*
 console/pkg/
 console/pkg-node/
 console/.venv/
-console/ocr/__pycache__/
+console/**/__pycache__/

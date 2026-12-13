@@ -235,14 +235,14 @@ payload of at most 1 MiB (`core/protocol/src/relay.rs`). Code: `browser.rs` (exe
   - `fetch` `{"url","method"?: "GET|HEAD|POST","headers"?: {content-type|accept|range|if-none-match|if-modified-since},
     "bodyBase64"?}` → `{"status","headers": {content-type,content-length,content-range,accept-ranges,etag,last-modified},
     "bodyBase64"}`. Allowed: `http(s)://gs.apple.com/*` (TSS), `https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/*`
-    and the parent directory of `ICTL_DDI_URL`. Request body ≤ 512 KiB, response ≤ 640 KiB (fetch large images in parts
+    and the parent directory of `PHONE_USE_DDI_URL`. Request body ≤ 512 KiB, response ≤ 640 KiB (fetch large images in parts
     with `Range`), 30 s timeout, redirects only within the allowlist.
   - `pairRecord.get` → `{"record": {...}|null}`; `pairRecord.put` `{"record": {...}}` (≤ 64 KiB, `udid` if present must be
     this device) → `{"stored": true}`; `pairRecord.delete` → `{"deleted": bool}`. iOS only; stored per access account
     under `RUNTIME_DIR/pair-records/`, keyed by device, so another browser can reuse them.
   - `wdaSign` `{"force"?: bool}` (iOS only; one per session at a time, outside the 4-call limit) →
     `{"bundleId": <runner bundle ID to launch>, "expiresAt": RFC 3339, "size", "sha256", "url": "/api/sessions/<id>/wda.ipa"}`.
-    Registers the phone's UDID with the Apple ID's team and signs the unsigned WDA (`ICTL_WDA_UNSIGNED`, default
+    Registers the phone's UDID with the Apple ID's team and signs the unsigned WDA (`PHONE_USE_WDA_UNSIGNED`, default
     `/usr/share/phone-use/WDA-unsigned.ipa`) with `phone_use_ios_sign`, as v1's re-signing did (certificate created or
     replaced when needed, bundle ID `<original>.<team>`, profile verified). The package is cached per access account and
     device and signed again when its profile expires within 24 h, when this machine's certificate is no longer in the
@@ -255,9 +255,9 @@ payload of at most 1 MiB (`core/protocol/src/relay.rs`). Code: `browser.rs` (exe
 #### Apple ID (iOS 17–26 need WDA)
 
 One Apple ID per access account, kept as v1's account directory (`accounts.json`, `keys/<team>/key.pem`, anisette
-state) under `RUNTIME_DIR/apple/<account hash>/account/` (0700); signed packages under `…/wda/`. `ICTL_APPLE_ACCOUNT_DIR`
+state) under `RUNTIME_DIR/apple/<account hash>/account/` (0700); signed packages under `…/wda/`. `PHONE_USE_APPLE_ACCOUNT_DIR`
 uses an existing directory (e.g. the NAS's logged-in v1 `<data dir>/account`) instead, for every access account
-(sign-out is refused then). `ICTL_ANISETTE_URL` applies. With the access token (`Authorization: Bearer`):
+(sign-out is refused then). `PHONE_USE_ANISETTE_URL` applies. With the access token (`Authorization: Bearer`):
 
 - `GET /api/apple` → `{"signedIn", "email"?, "team"?, "pending"?: "code"}` (no network).
 - `POST /api/apple/login` `{"email","password"}` → `{"state":"signed_in"}` or `{"state":"needs_code"}` (2FA: the
@@ -267,7 +267,7 @@ uses an existing directory (e.g. the NAS's logged-in v1 `<data dir>/account`) in
   code fails the sign-in (400), sign in again.
 - `POST /api/apple/logout` → `{"signedIn": false}`; drops the credentials (the signing key stays) and the cached packages.
 
-The page shows this in the 设备 tab (「Apple ID（iOS 26 及以下需要）」). `ICTL_FIXTURE_WDA_SIGN=1` fakes all of it for
+The page shows this in the 设备 tab (「Apple ID（iOS 26 及以下需要）」). `PHONE_USE_FIXTURE_WDA_SIGN=1` fakes all of it for
 the contract tests (`tests/rust-gateway-apple.test.mjs`: any password asks for a code, `123456` signs in, dummy packages).
 
   The iOS page uses `fetch` to mount the developer disk image when the phone has none (iOS 27 offers its

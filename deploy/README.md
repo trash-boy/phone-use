@@ -45,7 +45,7 @@ If using the bundled Compose file, check `docker compose ls` first: keep the exi
 (`docker compose -p <existing-project> -f console/compose.yaml …`) to retain the `signing-state` volume and
 avoid starting a second stack. If using an independent stack definition, retain its existing mounts.
 
-- Update service commands, `GATEWAY_BIN`, `RUST_GATEWAY_BIN` and any Compose `command` override from `iphone-control-gateway` to `phone-use-gateway`. The new image already uses this command. Its unsigned WDA lives at `/usr/share/phone-use/WDA-unsigned.ipa`. Remove an old `ICTL_WDA_UNSIGNED` override if you use the bundled copy, or point it at your custom mount.
+- Update service commands, `GATEWAY_BIN`, `RUST_GATEWAY_BIN` and any Compose `command` override from `iphone-control-gateway` to `phone-use-gateway`. The new image already uses this command. Its unsigned WDA lives at `/usr/share/phone-use/WDA-unsigned.ipa`. Remove an old `ICTL_WDA_UNSIGNED` override if you use the bundled copy, or set `PHONE_USE_WDA_UNSIGNED` to your custom mount.
 - New installations use `/opt/stacks/phone-use`. If only `/opt/stacks/iphone-control/compose.yaml` exists, the deploy script continues to use that stack. Use its directory in the rollback commands below. Keeping the same Compose project and volume names preserves the runtime data and signing state.
 - The two optional bridge templates assume the host runtime directory is `/srv/containers/phone-use`. For an existing bind mount, retain the host path from your Compose file in both `--socket` and `--work-dir` when installing the templates. The container still uses `/app/.runtime`.
 - The separate local daemon Compose file defaults to `phone-use:local` and container `phone-use`. Existing `IMAGE` and `CONTAINER_NAME` settings remain effective. Keep the service key `iphone` and the existing `DATA_DIR` when upgrading.
@@ -110,18 +110,23 @@ Role grants and scoped session capability rules are listed in the
 [architecture auth table](../docs/design/platform-neutral-architecture.md#phase-f--one-console-one-auth-decided-2026-12-11).
 The proxy must preserve the public Host and must not log Authorization, cookies, login bodies or relay query strings.
 
-## Claude Code on the VPS
+## Host planning bridge
+
+Build the binary on the host with Cargo. Both service templates use the same executable with different socket paths and provider flags. For an existing installation, stop the old bridge before starting its replacement on that socket. Update the unit and its executable together. Keep the existing work directory, service account, and socket mount. `phone-use-agent-bridge --check --socket /absolute/path/to/bridge.sock` probes the service without calling a model.
+
+### Claude Code
 
 The gateway uses the host Claude Code CLI by default. Magpie/OpenAI-compatible endpoints require explicit `LLM_BACKEND=openai`. CC plans one action from the current screenshot and bounded task history. The Rust task loop still owns the phone lease, command validation, confirmation, cancellation, and execution. CC has no built-in tools or native phone socket access. Model errors never fall back to another provider.
 
-`console/cc/bridge.py` runs as the host account already authenticated with CC. It exposes only a mode-0600 Unix socket, under the runtime directory already shared with the container. It does not expose a TCP port or copy the host's credentials into the image. A disconnected planning request terminates its CC child process group. Requests, responses, duration, and concurrency are bounded.
+The Rust `phone-use-agent-bridge` executable runs as the host account already authenticated with CC. It exposes only a mode-0600 Unix socket, under the runtime directory already shared with the container. It does not expose a TCP port or copy the host's credentials into the image. A disconnected planning request terminates its CC child process group. Requests, responses, duration, and concurrency are bounded.
 
 For the default bridge template, the host socket is `/srv/containers/phone-use/cc/bridge.sock`; the container sees `/app/.runtime/cc/bridge.sock`. With `LLM_BACKEND` unset, the gateway always selects CC, even if the socket is missing. Set `LLM_BACKEND=cc` to document this choice, or `LLM_BACKEND=openai` to explicitly enable the old endpoint. An unavailable bridge reports “Claude Code 暂不可用” and never falls back. `CC_MODEL` defaults to `sonnet`, and `CC_MODELS` defaults to `opus,sonnet,haiku`. A custom `CC_SOCKET` must be absolute. Restart the gateway after changing backend settings. The bridge can start after the gateway. `/api/config` reports the chosen backend and checks bridge health; authentication and model availability require a real planning request to verify.
 
 Start the bridge with an explicit CLI path and a dedicated working directory, for example:
 
 ```bash
-python3 -I console/cc/bridge.py \
+cargo build --locked --release -p phone-use-agent-bridge
+target/release/phone-use-agent-bridge \
   --socket /srv/containers/phone-use/cc/bridge.sock \
   --work-dir /srv/containers/phone-use/cc/work \
   --claude-bin /absolute/path/to/claude
@@ -135,7 +140,7 @@ System prompts larger than 32 KiB are passed to the CLI through a temporary mode
 
 ### Codex agent planner
 
-`LLM_BACKEND=codex` plans with the host Codex agent instead of a model endpoint. The same `bridge.py` runs with `--codex-bin`. By default (`--codex-mode app-server`) it keeps one long-lived `codex app-server` over stdio JSON-RPC (about 1.9 s per step); `--codex-mode exec` instead runs a `codex exec` turn per step. Either way Codex runs in a read-only sandbox (`approval_policy="never"`) with its tool-providing features disabled, `--codex-model`/`--reasoning-effort` (default low) select the planning model, and the bridge keeps one Codex thread per gateway session, resuming it for later steps and tasks of the same phone connection. The agent's own conversation memory therefore spans the connection; a lost thread falls back to a new one with the full rules. Screenshots are written to a per-request directory under the work directory and removed afterwards. Codex uses its own `~/.codex/config.toml` model and provider; `CODEX_MODELS` (default `default`, meaning the CLI's configured model) and `CODEX_MODEL` select `-m`. The host socket is `/srv/containers/phone-use/codex/bridge.sock` (container: `/app/.runtime/codex/bridge.sock`, override with `CODEX_SOCKET`). `deploy/phone-use-codex-bridge.service` is the matching systemd template. Unlike CC, the Codex backend is never selected automatically: set `LLM_BACKEND=codex` and restart the gateway.
+`LLM_BACKEND=codex` plans with the host Codex agent instead of a model endpoint. The same `phone-use-agent-bridge` binary runs with `--codex-bin`. By default (`--codex-mode app-server`) it keeps one long-lived `codex app-server` over stdio JSON-RPC (about 1.9 s per step); `--codex-mode exec` instead runs a `codex exec` turn per step. Either way Codex runs in a read-only sandbox (`approval_policy="never"`) with its tool-providing features disabled, `--codex-model`/`--reasoning-effort` (default low) select the planning model, and the bridge keeps one Codex thread per gateway session, resuming it for later steps and tasks of the same phone connection. The agent's own conversation memory therefore spans the connection; a lost thread falls back to a new one with the full rules. Screenshots are written to a per-request directory under the work directory and removed afterwards. Codex uses its own `~/.codex/config.toml` model and provider; `CODEX_MODELS` (default `default`, meaning the CLI's configured model) and `CODEX_MODEL` select `-m`. The host socket is `/srv/containers/phone-use/codex/bridge.sock` (container: `/app/.runtime/codex/bridge.sock`, override with `CODEX_SOCKET`). `deploy/phone-use-codex-bridge.service` is the matching systemd template. Unlike CC, the Codex backend is never selected automatically: set `LLM_BACKEND=codex` and restart the gateway.
 
 A session's thread is rotated (a fresh thread with the full rules and content) after 30 turns, so accumulated screenshots do not grow its context without bound. With the app-server, a timed-out or disconnected turn is interrupted and the bridge waits up to 3 s for it to end before the thread is used again; if it does not end, the session starts a fresh thread. Only events carrying the current turn's id are taken as its reply. Threads that no session uses any more (closed, evicted beyond 64 sessions, rotated, abandoned, or sessionless) are unsubscribed and archived on the app-server, best effort. The app-server is stopped after 30 minutes without requests and restarted after it has started 200 threads, only while no request uses it; the next request starts a new one, and sessions then begin fresh threads.
 
@@ -149,3 +154,9 @@ All requests are HTTP/1.1 over the Unix socket, one request per connection, JSON
   - `followUp` (nonempty list of blocks, same shape as `content`): a compact delta (current observation and last step result). Both planners send it instead of `content` when continuing an existing conversation; a first turn, a rotated conversation, newly attached reference images and the fresh-thread fallback use the full `content`.
   - Invalid optional fields are rejected with `400`.
 - `POST /session/close` with `{"session":"<id>"}` → `200 {"ok":true}`, also for unknown sessions; `400` for a missing or invalid id. Codex forgets the session's thread, lock and turn count, and unloads the thread from the app-server (best effort). Claude kills the session process and releases its cached state.
+
+## NAS naming migration
+
+For an existing NAS installation, see [the migration and rollback guide](nas-migration.md).
+The preview is read-only. Migrate acceptance first and approve production separately.
+Do not mix a name-only migration with a version upgrade or a change to volume paths.

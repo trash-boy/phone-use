@@ -53,4 +53,4 @@ If `~/.local/share/phone-use` already exists (for example because you already ra
 
 - Move the settings from `.env` to `~/.config/phone-use/env` (same `KEY=value` format) with mode 0600; see [Configuration](../guide/configuration#settings-file). Or just run `phone-use` and let the guide ask again.
 - The container's pairing records are in `./data/lockdown/`, which the system usbmuxd doesn't read. On the first run the phone asks "Trust This Computer?" once more, and the guide walks you through it.
-- Omit `ICTL_MANAGE_USBMUXD` and `ICTL_USBMUXD_BIN` from the host settings. On Linux, install the system usbmuxd (`sudo apt install usbmuxd`; the .deb pulls it in). If you ran `sudo systemctl mask usbmuxd` for Docker, run `sudo systemctl unmask usbmuxd` first.
+- Omit `PHONE_USE_MANAGE_USBMUXD` and `PHONE_USE_USBMUXD_BIN` from the host settings. On Linux, install the system usbmuxd (`sudo apt install usbmuxd`; the .deb pulls it in). If you ran `sudo systemctl mask usbmuxd` for Docker, run `sudo systemctl unmask usbmuxd` first.

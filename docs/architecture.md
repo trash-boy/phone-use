@@ -22,6 +22,8 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 | `phone-use daemon` | 在设备旁运行，本机每个实例维护一台选中的设备及其连接、就绪状态和设备协议。可前台运行，或用 `phone-use service install` 安装 launchd / systemd 用户服务。 |
 | `phone-use mcp` / CLI | 本机 stdio MCP 进程和 CLI 调用各自通过 Unix socket 请求守护进程。`mcp --url` 可将 stdio 桥接到另一台机器的 Viewer 宿主 `/mcp`。 |
 | `phone-use viewer` | 显式启动或由 `service viewer install` 常驻。提供宿主 HTTP/MCP、媒体和本机 Agent API，并在 `/console/` 挂载网关。同进程中继用内存通道接入嵌入会话，再经 socket 调用守护进程。 |
+| 宿主机模型桥接 `phone-use-agent-bridge` | Rust 进程通过独立的 Unix socket 接收规划请求，按配置启动 Claude Code、Codex exec 或 Codex app-server。与本地 Viewer、`task run` 共用 `phone-use-agent-runtime` 的进程组管理。 |
+| 文字识别 `phone-use-ocr` | Rust 子进程按需启动，通过 JSONL 处理图片。RTen 在本地执行校验过的 PP-OCRv5 模型，网关负责坐标换算、缓存、超时和取消。 |
 | 独立网关 `phone-use-gateway` | 运行在同机或远端，托管网页和会话 API，提供 HTTP MCP、WebSocket 中继及可选的模型循环。另提供 iOS WDA 签名服务。 |
 | `phone-use node` | 与守护进程同机，向独立网关注册其当前设备，收到 WebSocket 请求后经 Unix socket 转发。切换或断开设备时更新会话。 |
 | Chrome / Edge 的 WebUSB 标签页 | 除显示控制台外，也可运行浏览器设备栈。Rust/WASM 和浏览器传输适配器执行设备请求，直接通过 WebUSB 连接手机。USB 断开或标签页关闭时，会话随之结束。 |
@@ -67,12 +69,14 @@ Phone Use 通过同一个网页控制台和 MCP 工具契约控制 iPhone/iPad�
 
 网关模型循环在独立网关或嵌入网关的会话内运行，调用已配置的模型后端，再将步骤发给设备执行端。手动操作和外部 MCP 可以直接使用空闲会话。
 
+- **观察模式**：默认 `image` 直接提供图片和可用元素，不启动文字识别。`hybrid` 增加截图识别，失败时保留图片。`ocr` 只提供识别结果与坐标，截图或参考图识别失败时中止该步，禁止回退到发送原图。只有文字查询结果的步骤可以不读屏。
 - **跨进程租约**：对已协商 `taskLease` 的 Node，网关在开始模型任务之前还要拿到设备侧守护进程的独占租约。Node 在本地开任务、核对设备并保管任务口令，释放得到确认后网关才重新开放控制。旧版 Node 只有会话级互斥，应与网关一同升级。
 - **消息归属**：会话快照同时返回 `messageContext`，控制台在点击发送时固定会话、批次代次、任务 ID、已接受消息数和消息用途。目标过期返回 409，不把旧回复当成新任务。旧客户端未传上下文时，服务端在读取请求体之前固定目标。每个任务达到 20 条后续消息时，为模型追问预留一次回答机会。完成、失败和停止都会释放尚未被模型读取的附件内容。
 - **WDA 空闲重连**：本机守护进程记录断开时的设备和控制代次。同一设备恢复就绪后，首次主动读屏先以只读模式取得新的 SpringBoard 元素树；仅确认锁屏界面后才按原流程使用已配置的自动解锁。状态查询、缓存读取、只读中继、人工交还和执行结果未知均不能触发这条恢复路径。验不出锁屏时需要人工解锁。
 - **交还后的观察**：外部接管与网关任务共用调度锁，设备正被任务占用、正在等待或释放租约时不能发起外部接管。每次人工交还都会建立新的观察要求。控制台预览和手动读屏不能代替 AI；各 MCP 对话需要在每台设备上各自获取一份有效的新截图或元素列表。接管被拒绝或请求方离开后，人工读屏可以恢复本机操作与任务准入。读请求在交还前开始、已经取消或没有返回有效画面时不算。
 - **目标切换**：任务消息只追加，规划时见到的消息数就是本轮目标版本。登记动作、开始执行和决定完成时均在任务锁下核对版本。用户修改先被接受时，旧目标的完成结果会被丢弃。任务改目标和提交中继帧使用同一把短锁，先撤销则不发送，先发送则保留回执。人工确认不能沿用到新目标。
 - **画面与群控**：完整 MCP 截图由设备串行工作队列写入预览缓存，调用方只读取结果。群控并发读取各会话的卡片，单卡超时则标记 `stale: true`，不展示可用的旧确认。下一次读到实时状态后恢复。`frameFresh` 标明画面是否仍有效，`taskRegistered` 覆盖尚未启动的任务。
+- **总控台失联**：设备快照先校验再替换，格式错误和超时都保留上一次的设备、选择、任务代次与停止目标。超过 8 秒的快照不可用于提交或确认。列表读取和停止请求各自限时 5 秒，涵盖响应正文。请求中止只结束等待，不代表后端已撤回操作。每台设备按会话、帧版本和 `frameETag` 合并画面下载，旧请求取消后不能覆盖新画面。`frame.jpg` 在同一把缓存锁内校验 `If-Match` 和读取内容，版本变化返回 412，不请求新截图。
 - **群控停止**：网关在调度前为每台目标设备登记任务，登记随启动请求或后台执行循环结束而释放。`POST /api/fleet/stop-all` 推进提交代次，直接通知所有已登记的网关模型任务，不依赖页面卡片、任务状态锁或磁盘。返回 202 只表示已发出停止请求，不表示已撤销发往设备的输入。旧网关未返回 `taskEpoch` 时，控制台仅能按快照中的任务 ID 逐个停止。
 - **帧绑定**：单设备精简预览返回 `frameETag`，浏览器用 `If-Match` 获取对应画面。帧变更则丢弃旧元数据并改取一次完整预览，避免旋转前的坐标关联旋转后的图片。
 - 手动命令在读取请求体前、MCP 调用在选定设备后记录当前控制权和任务序号。设备一旦被模型任务接手，旧请求就不能在该任务结束后恢复输入。只读查询和已存回执仍可按原规则读取。
@@ -161,7 +165,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 - **毫秒级热插拔与容错**：守护进程后台维护一条 `usbmuxd` `Listen` 长连接（`platforms/ios-device/src/watch.rs` + `apps/daemon/src/watch.rs`），收到 USB 接入/断开事件立即唤醒巡检（`Daemon::wake`），发现延迟从最多 10 秒降至毫秒级；用上限 1024 的有界集合滤除 Wi-Fi 等非 USB 噪音，断连按 1s → 30s 指数退避（稳定存活满 10 秒重置）静默重连，停机时立即取消并释放 socket。同时保留 10 秒定时巡检兜底；列设备连续 3 轮失败才判离线。`doctor` 另核对 sysfs（Linux）或 IORegistry（macOS）的 Apple USB 设备（`05ac`），区分「线没接好」与「usbmuxd 异常」。
 - **用户态隧道（无 root）**：基于 CoreDeviceProxy + `jktcp` 用户态 TCP 栈，不创建 TUN 网卡。重启后首次解锁（BFU）前建隧道报 `PasswordProtected` → `NeedsUnlock`（每 20 秒重试）。WDA 掉线或 usbmuxd 重启时一并丢弃旧隧道，避免复用失效句柄白白退避。
 - **HID 会话与残留清理**：HID 会话归 `Tunnel` 所有，空闲 30 秒关闭，重开约 0.5 秒。关闭时必须先停媒体流再断隧道，否则手机灵动岛常驻「正在被查看」且不自动锁屏。若上次守护进程异常退出遗留 `hid-open/<UDID>` 标记，新进程就绪后自动开关一次 HID 清理手机状态（`hidmark.rs`）。
-- **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `ICTL_DDI_DIR` 则不下载也不删除用户目录。
+- **开发者镜像（DDI）**：每次就绪前先 `installed_ddi()`（已挂载约 1 秒），未挂载再执行个性化 + TSS 挂载；iOS 17–18 经 lockdown `mobile_image_mounter` 挂经典个性化镜像（`ddi/personalized/`）。默认缓存连续 3 次**挂载**失败才清缓存重下（隧道失败不计入）；设了 `PHONE_USE_DDI_DIR` 则不下载也不删除用户目录。
 - **后台 WDA 接管与卡死恢复（[D18](decisions.md#d18守护进程总在后台启动-wda去掉-ictl_wda_detached2026-11-15)）**：守护进程总在后台启动 WDA（DVT processcontrol，`USE_IP=127.0.0.1`），不持有 XCTest 会话，并在 `state.json` 记录各设备的后台 WDA PID（`detached_wdas` / `loopback_wdas`）。守护进程重启或切换设备切回时优先 15 秒内接管原进程（秒级恢复）；`service stop` / `uninstall` 时主动结束它。运行时除检查 `/status`（连续 3 次失败算掉线）外，还会通过 `xctest_stalled` 探测 XCTest 卡死并自动重启。
 - **UI 自动化密码框识别**：重启后首次启用 UI 自动化若弹出「为 XCTest 输入 iPhone 密码」，通过手机系统日志流（`os_trace_relay`）识别 `testmanagerd` 关键字进入 `NeedsAutomationPin` 并推送一次通知；之后每 5 秒重试一次（每次等 25 秒），恢复后推送 `WdaRecovered`。
 
@@ -200,7 +204,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 | 路径 | 内容 | 权限 | 进 git / 发布包 |
 |---|---|---|---|
 | `account/` | Apple ID 会话令牌、开发签名私钥与证书（仅 WDA 路线） | 0700（私钥 0600） | 否 |
-| `ddi/` | 开发者镜像缓存（iOS 17–18 为 `ddi/personalized/`）；设了 `ICTL_DDI_DIR` 时不用此处 | 默认 | **否，不得分发** |
+| `ddi/` | 开发者镜像缓存（iOS 17–18 为 `ddi/personalized/`）；设了 `PHONE_USE_DDI_DIR` 时不用此处 | 默认 | **否，不得分发** |
 | `wda/` | 签好名的 `WDA-signed.ipa` 与未签名包 `WDA-unsigned.ipa`（首次签名前从 Appium 官方 Release 下载并校验 sha256） | 默认 | 否 |
 | `secrets/passcodes/<UDID>` | 各设备独立存放的锁屏密码（仅开启自动解锁时，原子写入；旧版单文件 `secrets/passcode` 在仅连一台设备时认领：先改名为只属于这台的 `.legacy-for-<UDID>`，再硬链接发布，中断后只由这台做完；`secrets/passcodes.lock` 让认领和 `passcode clear --all` 串行） | 0600 | 否 |
 | `logs/` | 事件日志 `daemon.log`（超 5 MB 轮转 `.1`）；`UNLOCK-DISABLED`：给 0.3.2 及更早版本看的影子，有任何停用记录时都在 | 默认 | 否 |
@@ -232,7 +236,7 @@ iOS 27 及以上默认走 `tools/native/`（详见 [ios27-native.md](dev/ios27-n
 
 下列变量作用于本机守护进程。WebUSB 路线在浏览器内运行设备协议栈，独立网关经会话 WebSocket 转发请求和结果。node 路线由用户单独运行守护进程，网关经 node 间接调用。帧格式见[中继协议](v2-browser-stack.md#executor-protocol-all-platforms)。
 
-这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`ICTL_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`ICTL_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`ICTL_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`ICTL_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
+这几个实验开关仍对本机运行的原生守护进程（命令行 `phone-use daemon`）有效：`PHONE_USE_CAPTURE_POLICY=bounded-remote` 只取 WDA 的 MJPEG 单帧、失败不回退（iOS 27 原生驱动的手机不受限）；`PHONE_USE_LOW_LATENCY=1` 启用低流量 MJPEG 配置；`PHONE_USE_AX_REQUEST_TIMEOUT_MS` 放宽 remoteAXService 单个请求的超时（默认 2 秒，范围 0.5–30 秒）；`PHONE_USE_XCTEST_REPORT_ACTIVITIES=0` 关闭持有 XCTest 会话时的 activity 报告。
 
 <a id="m1-tool-contract-rollout"></a>
 

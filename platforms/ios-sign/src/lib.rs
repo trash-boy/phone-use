@@ -333,7 +333,7 @@ impl AccountDir {
     }
 
     /// 本机签名私钥（`keys/<团队>/key.pem`）的公钥，PKCS#1 DER，可以和 [`certificate_public_key`] 比。还没签过名时为空
-    /// With a shared signing root (`ICTL_SIGNING_ROOT`) new keys are written there, so it is read too.
+    /// With a shared signing root (`PHONE_USE_SIGNING_ROOT`) new keys are written there, so it is read too.
     pub fn local_public_keys(&self) -> Vec<Vec<u8>> {
         let mut roots = vec![self.dir.join("keys")];
         // the shared root is per account: the selected one's (its ADSID in accounts.json)

@@ -13,8 +13,9 @@ pub(super) struct Cache {
 }
 impl Cache {
     pub fn from_env(account: &Path, account_id: &str, team: &str) -> Result<Self> {
-        let root = std::env::var_os(phone_use_protocol::env::SIGNING_ROOT).map(PathBuf::from);
-        let legacy = std::env::var_os(phone_use_protocol::env::SIGNING_LEGACY_DATA_ROOT).map(PathBuf::from);
+        let root = phone_use_protocol::env::get_os(phone_use_protocol::env::SIGNING_ROOT).map(PathBuf::from);
+        let legacy =
+            phone_use_protocol::env::get_os(phone_use_protocol::env::SIGNING_LEGACY_DATA_ROOT).map(PathBuf::from);
         Self::resolve(account, account_id, team, root.as_deref(), legacy.as_deref())
     }
     fn resolve(
@@ -66,7 +67,7 @@ impl Cache {
 }
 /// Where [`Cache::from_env`] puts this account's signing material when a shared root is set (nothing is created)
 pub(super) fn shared_root(account_id: &str) -> Option<PathBuf> {
-    let shared = std::env::var_os(phone_use_protocol::env::SIGNING_ROOT).map(PathBuf::from)?;
+    let shared = phone_use_protocol::env::get_os(phone_use_protocol::env::SIGNING_ROOT).map(PathBuf::from)?;
     Some(shared.join(hex::encode(Sha256::digest(account_id.as_bytes()))))
 }
 fn reject_symlinks(path: &Path) -> std::io::Result<()> {

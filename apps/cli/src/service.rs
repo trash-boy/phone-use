@@ -20,7 +20,10 @@ use anyhow::{Context, bail, ensure};
 
 use crate::envfile::home;
 
+pub(crate) mod migration;
+
 pub const LABEL: &str = "io.github.trash-boy.phone-use";
+const LEGACY_LABEL: &str = "io.github.derrors.phone-use";
 const UNIT: &str = "phone-use";
 pub const VIEWER_LABEL: &str = "io.github.trash-boy.phone-use.viewer";
 const VIEWER_UNIT: &str = "phone-use-viewer";
@@ -71,14 +74,12 @@ fn launch_agents() -> PathBuf {
 }
 
 /// New agents use our own namespace. An existing definition owns its original
-/// label until explicitly uninstalled. Resolve each daemon/viewer separately so
-/// upgrading one instance never creates a second agent for it.
+/// label until explicitly migrated or uninstalled. Resolve each daemon/viewer separately.
 fn launch_agent_in(dir: &Path, current: &str) -> (PathBuf, Service) {
-    const LEGACY: &str = "io.github.derrors.phone-use";
     let mut label = current.to_owned();
     let mut plist = dir.join(format!("{label}.plist"));
     if matches!(plist.try_exists(), Ok(false)) {
-        let legacy = current.replacen(LABEL, LEGACY, 1);
+        let legacy = current.replacen(LABEL, LEGACY_LABEL, 1);
         let previous = dir.join(format!("{legacy}.plist"));
         if !matches!(previous.try_exists(), Ok(false)) {
             label = legacy;
@@ -90,6 +91,50 @@ fn launch_agent_in(dir: &Path, current: &str) -> (PathBuf, Service) {
 
 fn launch_agent(label: &str) -> (PathBuf, Service) {
     launch_agent_in(&launch_agents(), label)
+}
+
+fn launchd_print(label: &str) -> anyhow::Result<Option<String>> {
+    let out =
+        Command::new("launchctl").args(["print", &format!("gui/{}/{label}", uid())]).env("LC_ALL", "C").output()?;
+    if !out.status.success() {
+        ensure!(
+            String::from_utf8_lossy(&out.stderr).contains("Could not find service"),
+            "cannot query launchd {label}"
+        );
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8(out.stdout)?))
+}
+
+/// Discovery is best effort for display. Before making changes, reject ambiguities,
+/// including a job still loaded after its plist was deleted or moved.
+fn check_agent(s: &Service) -> anyhow::Result<bool> {
+    let Service::Launchd { label, plist, ours } = s else { return Ok(false) };
+    if !ours {
+        return Ok(launchd_print(label)?.is_some());
+    }
+    let peer = if let Some(suffix) = label.strip_prefix(LEGACY_LABEL) {
+        format!("{LABEL}{suffix}")
+    } else {
+        label.replacen(LABEL, LEGACY_LABEL, 1)
+    };
+    migration::require_absent(&plist.with_file_name(migration::BACKUP))?;
+    migration::require_absent(&plist.with_file_name(format!("{peer}.plist")))?;
+    ensure!(launchd_print(&peer)?.is_none(), "conflicting launchd job {peer}");
+    let exists = match plist.symlink_metadata() {
+        Ok(meta) => {
+            ensure!(meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 == 0, "untrusted agent {label}");
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(info) = launchd_print(label)? {
+        ensure!(exists, "launchd job {label} is loaded without its plist");
+        launchd_pid(&info, plist, false)?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn our_unit() -> PathBuf {
@@ -149,6 +194,7 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
             phone_use_l10n::tr!("需要由安装脚本管理的用户服务", "a script-managed user service is required")
         ),
     };
+    check_agent(&service)?;
     let meta = file.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.uid() == uid() && meta.mode() & 0o022 == 0,
@@ -159,26 +205,10 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
     match &service {
         Service::Launchd { label, .. } => {
             let plist = plist::Value::from_file(&file)?;
-            let dict =
-                plist.as_dictionary().context(phone_use_l10n::tr!("后台服务的 plist 不对", "invalid service plist"))?;
-            let args = dict
-                .get("ProgramArguments")
-                .and_then(|v| v.as_array())
-                .context(phone_use_l10n::tr!("后台服务缺少启动参数", "missing service arguments"))?;
-            let script = format!(
-                r#"set -a; f="$HOME/.config/phone-use/env"; [ -f "$f" ] && . "$f"; set +a; exec "{exe}" daemon"#
-            );
-            ensure!(
-                dict.get("Label").and_then(|v| v.as_string()) == Some(label.as_str())
-                    && !dict.contains_key("Program")
-                    && (args.iter().map(|v| v.as_string()).eq([Some(exe), Some("daemon")])
-                        || args.iter().map(|v| v.as_string()).eq([Some("/bin/sh"), Some("-c"), Some(script.as_str())])),
-                "{}",
-                phone_use_l10n::tr!(
-                    "launchd 服务启动的不是记录里的程序",
-                    "the launch agent does not start the recorded binary"
-                )
-            );
+            migration::validate(&plist, label, exe).context(phone_use_l10n::tr!(
+                "launchd 服务启动的不是记录里的程序",
+                "the launch agent does not start the recorded binary"
+            ))?;
         }
         Service::Systemd { .. } => {
             let unit = std::fs::read_to_string(&file)?;
@@ -204,19 +234,8 @@ pub fn managed(exe: &Path, method: &str) -> anyhow::Result<Service> {
 pub fn managed_pid(service: &Service, stopping: bool) -> anyhow::Result<Option<u32>> {
     match service {
         Service::Launchd { label, plist, .. } => {
-            let out = Command::new("launchctl")
-                .args(["print", &format!("gui/{}/{label}", uid())])
-                .env("LC_ALL", "C")
-                .output()?;
-            if !out.status.success() {
-                ensure!(
-                    String::from_utf8_lossy(&out.stderr).contains("Could not find service"),
-                    "{}",
-                    phone_use_l10n::tr!("查不了 launchd", "cannot query launchd")
-                );
-                return Ok(None);
-            }
-            launchd_pid(std::str::from_utf8(&out.stdout)?, plist, stopping)
+            let Some(info) = launchd_print(label)? else { return Ok(None) };
+            launchd_pid(&info, plist, stopping)
         }
         Service::Systemd { unit, .. } => {
             let out = Command::new("systemctl")
@@ -294,14 +313,10 @@ pub fn start_managed(s: &Service) -> anyhow::Result<()> {
     }
 }
 
-fn launchd_loaded(label: &str) -> bool {
-    run(Command::new("launchctl").arg("print").arg(format!("gui/{}/{label}", uid())))
-}
-
 pub fn start(s: &Service) -> anyhow::Result<()> {
     let ok = match s {
         Service::Launchd { label, plist, .. } => {
-            if launchd_loaded(label) {
+            if check_agent(s)? {
                 run(Command::new("launchctl").arg("kickstart").arg(format!("gui/{}/{label}", uid())))
             } else {
                 run(Command::new("launchctl").arg("bootstrap").arg(format!("gui/{}", uid())).arg(plist))
@@ -318,8 +333,7 @@ pub fn start(s: &Service) -> anyhow::Result<()> {
 pub fn stop(s: &Service) -> anyhow::Result<()> {
     let ok = match s {
         Service::Launchd { label, .. } => {
-            !launchd_loaded(label)
-                || run(Command::new("launchctl").arg("bootout").arg(format!("gui/{}/{label}", uid())))
+            !check_agent(s)? || run(Command::new("launchctl").arg("bootout").arg(format!("gui/{}/{label}", uid())))
         }
         Service::Systemd { unit, .. } => systemctl(&["stop", unit]),
     };
@@ -332,7 +346,7 @@ pub fn stop(s: &Service) -> anyhow::Result<()> {
 /// Restarts it so it reads the settings again (or starts it if it isn't running)
 pub fn restart(s: &Service) -> anyhow::Result<()> {
     let ok = match s {
-        Service::Launchd { label, .. } if launchd_loaded(label) => {
+        Service::Launchd { label, .. } if check_agent(s)? => {
             run(Command::new("launchctl").arg("kickstart").arg("-k").arg(format!("gui/{}/{label}", uid())))
         }
         Service::Launchd { .. } => return start(s),
@@ -359,6 +373,7 @@ pub fn install() -> anyhow::Result<Service> {
         std::fs::create_dir_all(launch_agents())?;
         let log = logs.join("daemon.log");
         let (file, s) = launch_agent(LABEL);
+        check_agent(&s)?;
         let Service::Launchd { label, .. } = &s else { unreachable!() };
         let plist = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -463,6 +478,7 @@ pub fn find_checked() -> Result<Option<Service>, String> {
     };
     if cfg!(target_os = "macos") {
         let (plist, service) = launch_agent(LABEL);
+        check_agent(&service).map_err(|e| e.to_string())?;
         if file(&plist)? {
             return Ok(Some(service));
         }
@@ -517,6 +533,7 @@ pub fn viewer_find_checked() -> Result<Option<Service>, String> {
     } else {
         (viewer_unit_file(), Service::Systemd { unit: VIEWER_UNIT.into(), ours: true })
     };
+    check_agent(&s).map_err(|e| e.to_string())?;
     match std::fs::metadata(&file) {
         Ok(m) => Ok(m.is_file().then_some(s)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -570,6 +587,7 @@ pub fn state(s: &Service) -> Option<bool> {
             systemd_state(String::from_utf8_lossy(&out.stdout).trim())
         }
         Service::Launchd { label, .. } => {
+            check_agent(s).ok()?;
             let out = Command::new("launchctl")
                 .arg("print")
                 .arg(format!("gui/{}/{label}", uid()))
@@ -712,13 +730,17 @@ pub fn viewer_install() -> anyhow::Result<Service> {
     let path = std::env::var("PATH").unwrap_or_default();
     if let Some(s) = viewer_find() {
         // rewritten below with the current PATH and program; stop the old one first
-        let _ = stop(&s);
+        let result = stop(&s);
+        if cfg!(target_os = "macos") {
+            result?;
+        }
     }
     if cfg!(target_os = "macos") {
         let logs = home().join("Library/Logs/phone-use");
         std::fs::create_dir_all(&logs)?;
         std::fs::create_dir_all(launch_agents())?;
         let (file, s) = launch_agent(VIEWER_LABEL);
+        check_agent(&s)?;
         let Service::Launchd { label, .. } = &s else { unreachable!() };
         std::fs::write(file, viewer_plist_text(label, &exe, &path, &logs.join("viewer.log"))?)?;
         start(&s)?;
@@ -856,14 +878,18 @@ fn instance_plist_text(
 /// that program, and goes through only the services that run it
 pub fn instance_runs(name: &str, exe: &Path) -> bool {
     let exe = exe.to_string_lossy();
-    let file = if cfg!(target_os = "macos") {
-        match instance_services(name).0 {
-            Service::Launchd { plist, .. } => plist,
-            Service::Systemd { .. } => return false,
-        }
-    } else {
-        our_unit().parent().unwrap_or(Path::new("/")).join(format!("{INSTANCE_UNIT}.service"))
-    };
+    if cfg!(target_os = "macos") {
+        let (daemon, viewer) = instance_services(name);
+        return [(daemon, false), (viewer, true)].into_iter().all(|(s, is_viewer)| {
+            let Service::Launchd { label, plist, .. } = s else { return false };
+            // Fleet inventory separately rejects a loaded service with a missing file.
+            if is_viewer && matches!(plist.try_exists(), Ok(false)) {
+                return true;
+            }
+            plist::Value::from_file(plist).is_ok_and(|value| migration::validate(&value, &label, &exe).is_ok())
+        });
+    }
+    let file = our_unit().parent().unwrap_or(Path::new("/")).join(format!("{INSTANCE_UNIT}.service"));
     std::fs::read_to_string(file).is_ok_and(|text| runs_in(&text, &exe))
 }
 
@@ -886,6 +912,8 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
         let logs = home().join("Library/Logs/phone-use");
         std::fs::create_dir_all(&logs)?;
         std::fs::create_dir_all(launch_agents())?;
+        check_agent(&daemon)?;
+        check_agent(&viewer)?;
         for (s, what, p) in [(&daemon, "daemon", None), (&viewer, "viewer", Some(path.as_str()))] {
             let Service::Launchd { label, plist, .. } = s else { unreachable!("launchd") };
             let log = logs.join(format!("{name}-{what}.log"));
@@ -915,13 +943,18 @@ pub fn instance_install(name: &str) -> anyhow::Result<(Service, Service)> {
 /// plists, not the templates) are removed only then
 pub fn instance_stop(name: &str) -> bool {
     let (daemon, viewer) = instance_services(name);
+    if check_agent(&daemon).is_err() || check_agent(&viewer).is_err() {
+        return false;
+    }
     for s in [&viewer, &daemon] {
         match s {
             Service::Systemd { unit, .. } => {
                 systemctl(&["disable", "--now", unit]);
             }
             Service::Launchd { .. } => {
-                let _ = stop(s);
+                if stop(s).is_err() {
+                    return false;
+                }
             }
         }
     }
@@ -939,6 +972,8 @@ pub fn instance_stop(name: &str) -> bool {
 pub fn instance_remove_files(name: &str, others_left: bool) -> anyhow::Result<()> {
     if cfg!(target_os = "macos") {
         let (daemon, viewer) = instance_services(name);
+        check_agent(&daemon)?;
+        check_agent(&viewer)?;
         for s in [daemon, viewer] {
             if let Service::Launchd { plist, .. } = s {
                 match std::fs::remove_file(&plist) {
@@ -961,7 +996,7 @@ pub fn instance_remove_files(name: &str, others_left: bool) -> anyhow::Result<()
 /// client lease, so the update would wait for it forever) and waits until it is gone. `Some` to start it again
 /// with [`resume_viewer`]
 pub fn pause_viewer() -> anyhow::Result<Option<Service>> {
-    let Some(s) = viewer_find().filter(running) else { return Ok(None) };
+    let Some(s) = viewer_find_checked().map_err(anyhow::Error::msg)?.filter(running) else { return Ok(None) };
     stop(&s)?;
     for _ in 0..50 {
         if !running(&s) {

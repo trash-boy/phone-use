@@ -1291,13 +1291,7 @@ mod ocr_tests {
     #[tokio::test]
     async fn initial_and_correction_payloads_contain_only_ocr_for_phone_and_reference() {
         let directory = tempfile::tempdir().unwrap();
-        let worker = directory.path().join("worker.py");
-        std::fs::write(&worker, r#"import sys,json,pathlib
-for line in sys.stdin:
-    request=json.loads(line)
-    with open(pathlib.Path(__file__).with_suffix('.calls'),'a') as calls: calls.write('request\n')
-    print(json.dumps({'id':request['id'],'width':20,'height':10,'lines':[{'text':'OCR recognized only','confidence':0.95,'polygon':[[1,2],[10,2],[10,8],[1,8]]}],'truncated':False}),flush=True)
-"#).unwrap();
+        let worker = crate::ocr::fixture_worker(directory.path(), "OCR recognized only");
         let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
         async fn completion(State(requests): State<Arc<Mutex<Vec<Value>>>>, Json(payload): Json<Value>) -> Json<Value> {
             let mut requests = requests.lock().await;
@@ -1375,16 +1369,8 @@ for line in sys.stdin:
     #[tokio::test]
     async fn ocr_failure_stops_before_model_http_without_image_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = dir.path().join("worker.py");
-        std::fs::write(
-            &worker,
-            r#"import sys,json
-for line in sys.stdin:
-    request=json.loads(line)
-    print(json.dumps({'id':request['id'],'error':'PRIVATE WORKER DETAIL'}),flush=True)
-"#,
-        )
-        .unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "");
+        std::fs::write(dir.path().join("error"), "").unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let model = Model::new(&HashMap::from([
             ("LLM_BACKEND".into(), "openai".into()),
@@ -1425,7 +1411,7 @@ for line in sys.stdin:
             ("LLM_BASE_URL".into(), format!("http://{endpoint}")),
             ("LLM_MODEL".into(), "fixture".into()),
             ("LLM_API_KEY".into(), "secret".into()),
-            ("OCR_PYTHON".into(), "/missing-ocr-interpreter".into()),
+            ("OCR_WORKER".into(), "/missing-ocr-worker".into()),
         ]))
         .unwrap();
         let result = model
@@ -1472,12 +1458,6 @@ for line in sys.stdin:
             content: json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{}", png())}}),
         }
     }
-    const OK_WORKER: &str = r#"import sys,json
-for line in sys.stdin:
-    request=json.loads(line)
-    print(json.dumps({'id':request['id'],'width':20,'height':10,'lines':[{'text':'OCR line','confidence':0.9,'polygon':[[1,2],[10,2],[10,8],[1,8]]}],'truncated':False}),flush=True)
-"#;
-
     #[test]
     fn observation_mode_defaults_to_image_and_rejects_unknown_values() {
         assert_eq!(ObservationMode::parse("").unwrap(), ObservationMode::Image);
@@ -1505,8 +1485,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn hybrid_sends_image_elements_reference_url_and_ocr() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = dir.path().join("worker.py");
-        std::fs::write(&worker, OK_WORKER).unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
         let (endpoint, requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "hybrid", &worker);
         assert!(model.wants_elements());
@@ -1525,7 +1504,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn hybrid_ocr_failure_degrades_to_the_image_step() {
         let (endpoint, requests, server) = capture_server().await;
-        let model = mode_model(&endpoint, "hybrid", std::path::Path::new("/missing-ocr-worker.py"));
+        let model = mode_model(&endpoint, "hybrid", std::path::Path::new("/missing-ocr-worker"));
         model
             .generate("Inspect", json!({"imageBase64":png(),"caption":"20x10"}), vec![], &[], CancellationToken::new())
             .await
@@ -1542,8 +1521,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn image_mode_never_starts_the_ocr_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = dir.path().join("worker.py");
-        std::fs::write(&worker, "open(__file__ + '.started', 'w').close()\n").unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
         let (endpoint, requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "image", &worker);
         model.warm_ocr();
@@ -1551,7 +1529,7 @@ for line in sys.stdin:
             .generate("Inspect", json!({"imageBase64":png(),"caption":"20x10"}), vec![], &[], CancellationToken::new())
             .await
             .unwrap();
-        assert!(!dir.path().join("worker.py.started").exists());
+        assert!(!worker.with_extension("started").exists());
         let request = requests.lock().await[0].clone();
         assert!(!request.to_string().contains("\"ocr\""));
         server.abort();
@@ -1560,12 +1538,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn ocr_mode_omits_elements_and_warmup_loads_the_worker() {
         let dir = tempfile::tempdir().unwrap();
-        let worker = dir.path().join("worker.py");
-        std::fs::write(
-            &worker,
-            format!("import pathlib\npathlib.Path(__file__).with_suffix('.started').touch()\n{OK_WORKER}"),
-        )
-        .unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
         let (endpoint, _requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "ocr", &worker);
         assert!(!model.wants_elements());

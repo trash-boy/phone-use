@@ -6,6 +6,8 @@ import { chromium } from "playwright";
 import { createServer, preview } from "vite";
 import { toPhonePoint, pointerCommand } from "../web/interaction.mjs";
 
+import { fleetFaultCases } from './fixtures/fleet-fault-cases.mjs';
+
 let browser, dev, built, base, builtBase;
 let streamFixtureBytes;
 const root = new URL("..", import.meta.url).pathname;
@@ -1174,6 +1176,8 @@ test('U1 continuity: reading anchor survives prepends, height changes and refres
   assert.equal(await page.locator('.sheet-handle').evaluate(n => getComputedStyle(n).animationDuration), '0s');
 });
 
+fleetFaultCases(() => ({browser,base}));
+
 test('fleet isolates a stale card and clears the receipt warning when storage recovers', async t => {
   const page = await browser.newPage();
   t.after(() => page.close());
@@ -1195,6 +1199,30 @@ test('fleet isolates a stale card and clears the receipt warning when storage re
   delayed = false;
   await warning.waitFor({ state: 'hidden' });
   assert.equal(await slow.getByRole('checkbox').isEnabled(), true);
+});
+
+test('fleet keeps polling across repeated frame-age ticks without waiting for garbage collection', async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await page.clock.install();
+  await page.addInitScript(() => {
+    localStorage.setItem('phone-use.access-token', JSON.stringify({token:'fixture-controller', expiresAt:Date.now()+86400000}));
+    const fetch = window.fetch.bind(window);
+    window.fleetPolls = 0;
+    window.fetch = (url, init) => {
+      if (new URL(url, location.href).pathname !== '/api/fleet') return fetch(url, init);
+      const id = `session-${++window.fleetPolls}`;
+      return Promise.resolve(Response.json({devices:[{id, deviceId:'d1', platform:'ios', ready:true}]}));
+    };
+  });
+  await page.goto(base + '/console');
+  await page.locator('.fleet-card').waitFor();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
+  const before = await page.evaluate(() => window.fleetPolls);
+  await page.clock.runFor(20_000);
+  const after = await page.evaluate(() => window.fleetPolls);
+  assert.ok(after - before >= 9, `only ${after - before} fleet polls in 20 seconds`);
+  assert.equal(await page.locator('.fleet-card').getAttribute('data-session-id'), `session-${after}`);
 });
 
 test('U1 continuity: fleet reorder and a new session preserve card identity and selection survives reconnect', async t => {

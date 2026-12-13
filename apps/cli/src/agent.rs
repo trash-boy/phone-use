@@ -444,13 +444,11 @@ impl Agents {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             // the agent's tool calls can wait for the user (a pause, a confirmation): no MCP timeout in practice
-            .env("MCP_TOOL_TIMEOUT", "86400000")
-            .process_group(0)
-            .kill_on_drop(true);
+            .env("MCP_TOOL_TIMEOUT", "86400000");
         // the agent and what it starts may not control its task (answer its own confirmations, resume itself);
         // said before it starts, so nothing it does comes first
         self.as_task(token, Request::TaskAgent).await;
-        let mut child = cmd.spawn()?;
+        let mut child = crate::procgroup::spawn_group(&mut cmd)?;
         let pid = child.id();
         if let Some(pid) = pid {
             self.running.lock().unwrap_or_else(|p| p.into_inner()).insert(pid);
