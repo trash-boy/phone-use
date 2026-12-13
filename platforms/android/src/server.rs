@@ -13,6 +13,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+#[path = "window_reader.rs"]
+mod window_reader;
+use window_reader::WindowReader;
+
 /// The adb server's port unless `ANDROID_ADB_SERVER_PORT` says otherwise
 pub const DEFAULT_PORT: u16 = 5037;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -75,7 +79,7 @@ impl AdbServer {
 
     /// The shell of the device `serial`
     pub fn shell(&self, serial: impl Into<String>) -> AdbShell {
-        AdbShell { server: self.clone(), serial: serial.into() }
+        AdbShell { server: self.clone(), serial: serial.into(), reader: WindowReader::configured() }
     }
 }
 
@@ -131,6 +135,7 @@ fn parse_devices(list: &str) -> Vec<DeviceEntry> {
 pub struct AdbShell {
     server: AdbServer,
     serial: String,
+    reader: Option<std::sync::Arc<WindowReader>>,
 }
 
 impl AdbShell {
@@ -140,6 +145,10 @@ impl AdbShell {
 }
 
 impl crate::Shell for AdbShell {
+    async fn read_windows(&self, timeout: Duration) -> Option<String> {
+        self.reader.as_ref()?.read(self, timeout).await
+    }
+
     fn text_paste_available(&self) -> Option<bool> {
         Some(false)
     }

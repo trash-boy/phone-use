@@ -198,7 +198,9 @@ impl<T: Transport> WdaClient<T> {
     /// 启动并等到前台、界面稳定（冷启动后立即点击会被吞），最多等 8 秒。
     /// 等待期间查前台出错不算失败（启动命令已经成功了）
     pub async fn launch_app(&mut self, bundle_id: &str) -> Result<Launch> {
-        let started = phone_use_runtime::time::Instant::now();
+        use phone_use_runtime::time::{Instant as Clock, timeout_at};
+        self.wait_for_launch_input().await;
+        let started = Clock::now();
         // 不经 XCTest 启动（LSApplicationWorkspace），发出就返回，到没到前台由下面自己查。`/wda/apps/launch` 要等 XCTest
         // 看到 App 在前台：系统 App 第一次打开时隐私说明页盖在上面，它就一直等到 60 秒超时，WDA 也被判卡死重启
         // （iPhone 12 mini，iOS 26.4.1，「备忘录」「提醒事项」都是 65 秒）。这时它回「failed to launch」，说明页已经出来了
@@ -212,19 +214,21 @@ impl<T: Transport> WdaClient<T> {
             }
             Err(e) => return Err(e),
         }
-        let t0 = phone_use_runtime::time::Instant::now();
+        self.input_after_launch = Some(started + LAUNCH_MIN);
+        let t0 = Clock::now();
         let deadline = t0 + Duration::from_secs(8);
-        let mut foreground = false;
-        while phone_use_runtime::time::Instant::now() < deadline {
-            // The launch itself keeps upstream's semantics; only these read-only checks are short.
-            let budget =
-                Duration::from_secs(5).min(deadline.saturating_duration_since(phone_use_runtime::time::Instant::now()));
-            match self.active_app_within(budget).await {
-                Ok(a) if a == bundle_id => {
-                    foreground = true;
-                    break;
+        let budget = || Duration::from_secs(5).min(deadline.saturating_duration_since(Clock::now()));
+        let mut delay = Duration::from_millis(60);
+        while Clock::now() < deadline {
+            match timeout_at(deadline, self.active_app_within(budget())).await {
+                Ok(Ok(a)) if a == bundle_id => {
+                    if self.settle_launch(started, Some(bundle_id)).await {
+                        return Ok(Launch::Foreground);
+                    }
+                    // A transition or overlay took focus during the snapshots.
+                    // Resume readback without issuing another launch.
                 }
-                Ok(a) if a == PRIVACY_SHEET => {
+                Ok(Ok(a)) if a == PRIVACY_SHEET => {
                     return Ok(Launch::Blocked(
                         phone_use_l10n::tr!(
                             "第一次打开时的隐私说明页(点「继续」或「接受并继续」后才进入 App)",
@@ -235,45 +239,25 @@ impl<T: Transport> WdaClient<T> {
                 }
                 // 系统弹窗（权限请求）挡着时前台一直是 SpringBoard，原来要白等满 8 秒。
                 // 刚启动的一瞬间前台也还是 SpringBoard，过 1 秒还是才去查弹窗（查一次约 0.4 秒）
-                Ok(a) if a == SPRINGBOARD && bundle_id != SPRINGBOARD && t0.elapsed() >= Duration::from_secs(1) => {
-                    match self.alert_text_within(Duration::from_secs(5)).await {
+                Ok(Ok(a)) if a == SPRINGBOARD && bundle_id != SPRINGBOARD && t0.elapsed() >= Duration::from_secs(1) => {
+                    match self.alert_text_within(budget()).await {
                         Ok(Some(text)) => return Ok(Launch::Blocked(text)),
                         Err(_) => return Ok(Launch::Slow),
                         Ok(None) => {}
                     }
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(_) => break,
                 _ => {}
             }
-            phone_use_runtime::time::sleep(Duration::from_millis(500)).await;
+            navigation::next_probe(deadline, &mut delay, Duration::from_millis(500)).await;
         }
-        if !foreground {
-            return Ok(match self.alert_text_within(Duration::from_secs(5)).await {
-                Ok(Some(text)) => Launch::Blocked(text),
-                _ => Launch::Slow,
-            });
+        let left = budget();
+        if !left.is_zero()
+            && let Ok(Some(text)) = self.alert_text_within(left).await
+        {
+            return Ok(Launch::Blocked(text));
         }
-        self.settle_launched(started).await;
-        Ok(Launch::Foreground)
-    }
-
-    /// App 到了前台之后再等它画出来。`started`：发出启动请求的时刻
-    pub(super) async fn settle_launched(&mut self, started: phone_use_runtime::time::Instant) {
-        // 冷启动后立即点击会被吞（回归用例 #13）。原来固定再等 1 秒；改为等界面稳定：连续两次元素树一样
-        // （读元素树时 WDA 本身也等界面空闲），最多仍是 1 秒
-        let deadline = phone_use_runtime::time::Instant::now() + Duration::from_secs(1);
-        let mut prev = None;
-        while phone_use_runtime::time::Instant::now() < deadline {
-            let cur = self.source_xml().await.ok();
-            if cur.is_some() && cur == prev {
-                break;
-            }
-            prev = cur;
-        }
-        // 切回已在后台的 App 时元素树马上就稳定了（约 0.4 秒），放大进场的动画还没完，这时点击会被吞（真机：小红书、高德各一次）
-        if let Some(left) = LAUNCH_MIN.checked_sub(started.elapsed()) {
-            phone_use_runtime::time::sleep(left).await;
-        }
+        Ok(Launch::Slow)
     }
 
     pub async fn terminate_app(&mut self, bundle_id: &str) -> Result<()> {
@@ -300,11 +284,11 @@ impl<T: Transport> WdaClient<T> {
             }
             match now {
                 Ok(a) if a != before && a != SPRINGBOARD && steady => {
-                    self.settle_launched(started).await;
+                    self.settle_launch(started, None).await;
                     return Ok((Launch::Foreground, a));
                 }
                 Ok(a) if a == before && a != SPRINGBOARD && waited => {
-                    self.settle_launched(started).await;
+                    self.settle_launch(started, None).await;
                     return Ok((Launch::Foreground, a));
                 }
                 // 「要在某 App 中打开吗」之类的系统弹窗挡着时前台一直是 SpringBoard

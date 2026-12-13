@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use phone_use_ios_device::{AppInfo, Button, apps};
-use phone_use_ios_wda::client::SPRINGBOARD;
+use phone_use_ios_wda::client::Home;
 use phone_use_ios_wda::http::Transport;
 use phone_use_ios_wda::{Launch, WdaError};
 use phone_use_perception::settle::HOME_SETTLE;
@@ -249,34 +249,19 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 true,
             ));
         }
-        let order = if self.home_via_xctest { [false, true, false] } else { [true, false, true] };
-        let mut app = String::new();
-        for (i, via_hid) in order.into_iter().enumerate() {
-            let last = i == order.len() - 1;
-            let sent =
-                if via_hid { self.client.press_home_hid().await } else { self.client.press_button("home").await };
-            match sent {
-                Ok(()) => {}
-                Err(e @ WdaError::Unavailable(_)) => return Err(wda_input(e)),
-                Err(e @ WdaError::BeforeInput(_)) if !last => {
-                    tracing::info!("pressing Home via {} failed: {e}", if via_hid { "IOHID" } else { "XCTest" });
-                    continue;
-                }
-                Err(e) => return Err(wda_input(e)),
+        let app = match self.client.home_confirmed(self.home_via_xctest, HOME_SETTLE).await.map_err(wda_input)? {
+            Home::Confirmed { via_xctest } => {
+                self.home_via_xctest = via_xctest;
+                return Ok((phone_use_l10n::tr!("已按 home", "Pressed home").into(), false));
             }
-            let deadline = Instant::now() + HOME_SETTLE;
-            loop {
-                app = self.client.active_app().await.unwrap_or_default();
-                if app == SPRINGBOARD {
-                    self.home_via_xctest = !via_hid;
-                    return Ok((phone_use_l10n::tr!("已按 home", "Pressed home").into(), false));
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                phone_use_runtime::time::sleep(Duration::from_millis(150)).await;
+            Home::StillIn(app) => app,
+            Home::Unconfirmed => {
+                return Err(Error::readback(phone_use_l10n::tr!(
+                    "已按 Home，但未能确认前台，未再按键，请先截图确认",
+                    "Home was sent but the foreground could not be confirmed. Check the screen before retrying."
+                )));
             }
-        }
+        };
         // not looked for before: an alert is the likely reason Home didn't get to the home screen
         if watched && let Ok(Some(text)) = self.client.alert_text().await {
             return Ok((

@@ -211,7 +211,7 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         }
     }
     async fn read_window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
-        let out = self.ex.core_read("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", DISPLAY, cx).await?;
+        let out = self.ex.core_read(FOCUS, DISPLAY, cx).await?;
         if let Some(line) = out.lines().find(|line| text::foreground_package(line).is_some()) {
             return Ok(line.trim().to_owned());
         }
@@ -244,14 +244,26 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         cx.checkpoint()
     }
     async fn coordinates(&mut self, cx: &ExecutionContext<'_>) -> std::result::Result<View, ExecutionError> {
-        let view = self.ex.core_view(cx).await.map_err(|_| unavailable())?;
+        // Once the display is mapped, its live viewport and the current
+        // window are independent reads. Await both before any input. Keep
+        // first-use discovery sequential when it might need a screenshot.
+        let (view, window) = if self.ex.view.is_some() && self.window.is_none() {
+            let (geometry, focus) = futures_util::future::join(self.ex.core_view(cx), self.read_window(cx)).await;
+            cx.checkpoint()?;
+            (geometry.map_err(|_| unavailable())?, Some(focus?))
+        } else {
+            (self.ex.core_view(cx).await.map_err(|_| unavailable())?, None)
+        };
         if self.ex.view.is_some_and(|old| !old.shows(&view.display())) {
             return Err(ExecutionError::ContextChanged);
         }
         self.ex.view = Some(view);
         self.frozen = Some(view.display());
         if self.window.is_none() {
-            self.window = Some(self.read_window(cx).await?);
+            self.window = Some(match window {
+                Some(w) => w,
+                None => self.read_window(cx).await?,
+            });
         }
         self.coordinates_fresh = true;
         Ok(view)

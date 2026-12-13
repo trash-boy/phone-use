@@ -41,13 +41,19 @@ fn render(decoded: &DynamicImage, crop: Rect, width: u32, height: u32) -> anyhow
     let y = (crop.y.max(0.0).round() as u32).min(h.saturating_sub(1));
     let cw = (crop.width.round() as u32).clamp(1, (w - x).max(1));
     let ch = (crop.height.round() as u32).clamp(1, (h - y).max(1));
-    let cropped = decoded.crop_imm(x, y, cw, ch);
-    let scaled = if (cw, ch) == (width, height) {
-        cropped
+    // Avoid copying the entire native tablet framebuffer before scaling it.
+    let cropped;
+    let source = if (x, y, cw, ch) == (0, 0, w, h) {
+        decoded
     } else {
-        cropped.resize_exact(width.max(1), height.max(1), image::imageops::FilterType::Triangle)
+        cropped = decoded.crop_imm(x, y, cw, ch);
+        &cropped
     };
-    let rgb = scaled.to_rgb8();
+    let rgb = if (cw, ch) == (width, height) {
+        source.to_rgb8()
+    } else {
+        source.resize_exact(width.max(1), height.max(1), image::imageops::FilterType::Triangle).into_rgb8()
+    };
     for quality in QUALITIES {
         let mut out = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality).encode_image(&rgb)?;
@@ -56,4 +62,30 @@ fn render(decoded: &DynamicImage, crop: Rect, width: u32, height: u32) -> anyhow
         }
     }
     bail!("the Android screenshot is over {} KB even at the lowest quality", MAX_JPEG_BYTES / 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jpeg_matches_explicit_crop_for_full_frames_and_regions() {
+        let image = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(47, 31, |x, y| {
+            image::Rgba([(x * 5) as u8, (y * 8) as u8, (x ^ y) as u8, 255])
+        }));
+        for (x, y, w, h) in [(0, 0, 47, 31), (5, 7, 32, 21)] {
+            let rect = Rect { x: x.into(), y: y.into(), width: w.into(), height: h.into() };
+            for (width, height) in [(w, h), (23, 15)] {
+                let mut reference = image.crop_imm(x, y, w, h);
+                if (w, h) != (width, height) {
+                    reference = reference.resize_exact(width, height, image::imageops::FilterType::Triangle);
+                }
+                let mut expected = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut expected, 80)
+                    .encode_image(&reference.to_rgb8())
+                    .unwrap();
+                assert_eq!(render(&image, rect, width, height).unwrap(), expected);
+            }
+        }
+    }
 }

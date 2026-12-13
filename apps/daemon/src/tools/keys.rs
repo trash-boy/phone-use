@@ -41,10 +41,24 @@ impl Daemon {
             }
             let mut home_worked = None;
             let r = if hid_button == Button::Home {
-                press_home(w, xctest_first).await.map(|(text, worked)| {
-                    home_worked = worked;
-                    text
-                })
+                use phone_use_ios_wda::client::Home;
+                match w.home_confirmed(xctest_first, HOME_SETTLE).await {
+                    Ok(Home::Confirmed { via_xctest }) => {
+                        home_worked = Some(via_xctest);
+                        Ok(phone_use_l10n::tr!("已按 home", "Pressed home").into())
+                    }
+                    Ok(Home::StillIn(app)) => Ok(phone_use_l10n::trf!(
+                        "已按 home,但前台还是 {app},先截图看看",
+                        "Pressed home, but the foreground is still {app}; take a screenshot"
+                    )),
+                    Ok(Home::Unconfirmed) => {
+                        return Err(Error::readback(phone_use_l10n::tr!(
+                            "已按 Home，但未能确认前台，未再按键，请先截图确认",
+                            "Home was sent but the foreground could not be confirmed. Check the screen before retrying."
+                        )));
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 w.press_button(wda_name).await.map(|()| phone_use_l10n::trf!("已按 {button}", "Pressed {button}"))
             };
@@ -169,68 +183,6 @@ impl Daemon {
 /// What is known of the current device's buttons ([`crate::core::Persisted::ways_for`])
 fn ways(g: &Inner) -> crate::core::ButtonWays {
     g.persisted.ways_for(g.ios.device.as_ref().map(|d| d.udid.as_str()))
-}
-
-/// 按 Home，等主屏真的到前台再说「已按」（紧接着查状态时前台不再是旧 App）。
-/// 两种按法各有设备不认：XCTest 的 home 在 iPhone 12 mini / iOS 26.4.1 上不起作用却报成功；IOHID 的 AC Home
-/// 在 iPhone 18 Pro Max / iOS 27.2.1 上基本不起作用（按住 0.05～0.5 秒都一样）。所以默认先 IOHID，
-/// `xctest_first` 时先 XCTest；[`HOME_SETTLE`] 内没回到主屏（或这一下报错）再换另一种补一次。
-/// 同时返回回到主屏的是不是 XCTest 那一下（都没回到为 `None`），调用方记下来，这台设备下次先用它。
-/// 两种都没回到主屏时，再用第一种补按一次：App 刚到前台、转场动画没走完时 iPadOS 会把两下都忽略
-/// （iPad mini 5 / iPadOS 26.6.1：启动 App 后马上按 Home，约三次有一次这样），转场完了再按就行
-pub(super) async fn press_home(
-    w: &mut WdaClient<DeviceTransport>,
-    xctest_first: bool,
-) -> Result<(String, Option<bool>), WdaError> {
-    let mut app = String::new();
-    let order = if xctest_first { [false, true, false] } else { [true, false, true] };
-    for (i, via_hid) in order.into_iter().enumerate() {
-        let last = i == order.len() - 1;
-        let sent = if via_hid { w.press_home_hid().await } else { w.press_button("home").await };
-        let (way, other) = if via_hid { ("IOHID", "XCTest") } else { ("XCTest", "IOHID") };
-        match sent {
-            Ok(()) => {}
-            Err(e @ WdaError::Unavailable(_)) => return Err(e),
-            Err(e @ WdaError::BeforeInput(_)) if !last => {
-                tracing::info!(
-                    "{}",
-                    phone_use_l10n::log_trf!(
-                        "经 {way} 按 Home 报错,改用 {other}：{e}",
-                        "Pressing Home via {way} failed, using {other}: {e}"
-                    )
-                );
-                continue;
-            }
-            Err(e) => return Err(e),
-        }
-        let deadline = Instant::now() + HOME_SETTLE;
-        loop {
-            app = w.active_app().await.unwrap_or_default();
-            if app == SPRINGBOARD {
-                return Ok((phone_use_l10n::tr!("已按 home", "Pressed home").into(), Some(!via_hid)));
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(150)).await;
-        }
-        if !last {
-            tracing::info!(
-                "{}",
-                phone_use_l10n::log_trf!(
-                    "经 {way} 按 Home 后前台还是 {app},改用 {other} 再按一次",
-                    "After pressing Home via {way} the foreground is still {app}, pressing again via {other}"
-                )
-            );
-        }
-    }
-    Ok((
-        phone_use_l10n::trf!(
-            "已按 home,但前台还是 {app},先截图看看",
-            "Pressed home, but the foreground is still {app}; take a screenshot"
-        ),
-        None,
-    ))
 }
 
 /// 经 WDA 锁屏的两种办法

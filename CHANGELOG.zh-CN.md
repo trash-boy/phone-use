@@ -6,14 +6,21 @@
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### 升级注意事项
 
+- 可选的 Android 窗口读取通道已在 Android 15 模拟器上验证，iOS WDA 切换逻辑已通过模拟测试。这两项改动的真机性能仍待验证。
 - 网关的宿主机模型桥接和 OCR 已迁移到 Rust。更新服务命令以运行 `phone-use-agent-bridge`。本地启用 OCR 时移除 `OCR_PYTHON`，将 `OCR_WORKER` 指向 `phone-use-ocr` 可执行文件，`OCR_MODEL_DIR` 指向已校验的 PP-OCRv5 模型目录。默认 `image` 模式无需配置 OCR。
 - 新配置和构建参数使用 `PHONE_USE_*`。仍可读取受支持的 `ICTL_*` 旧设置。同一来源下新名称优先，显式空值也不会回退。请先升级程序，再按需调整已有配置文件。
 - macOS 运行 `phone-use service migrate-launchd` 可预览服务名称迁移。只有加 `--apply` 才会修改服务，请在没有活动任务的维护窗口执行。
 
 ### 改进
 
+- iOS WDA 确认应用界面稳定后可提前开始读取，下一次输入仍会等待启动保护期结束。本机 USB 和 WebUSB 统一通过前台窗口确认 Home 操作，无法确认时不会再次按键。
+- Android 14 及以上版本可在本机守护进程中[启用短时窗口读取进程](https://github.com/trash-boy/phone-use/blob/v0.8.0/platforms/android/ui/README.md)，加速元素列表和任务观察，无需安装 APK。加速读取与系统命令回退共用一次观察的超时额度。
+- Android 会复用设备型号和系统版本。屏幕坐标映射建立后，每次点击前会并行检查前台窗口和屏幕几何信息。原生截图减少了一次整帧复制。
+- 本地 OCR 最多使用 4 个 CPU 线程，减少图像预处理和文字解码的计算量。模型和检测分辨率保持不变。
 - Debian 软件包同时标注 Phone Use 贡献者和继承代码的 MIT 版权。新增[模块来源审计](https://github.com/trash-boy/phone-use/blob/main/docs/provenance.md)。
 - MCP 默认使用 `phone_*`。已发布的输入别名保留相同的操作和回执语义，包括出错时的送达状态。新增 [NAS 命名迁移工具](https://github.com/trash-boy/phone-use/blob/main/deploy/nas-migration.md)，可在不升级运行版本的情况下预览变更。
 
@@ -719,7 +726,8 @@ chmod 600 ~/.config/phone-use/env
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/trash-boy/phone-use/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0

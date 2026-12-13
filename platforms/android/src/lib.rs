@@ -36,6 +36,11 @@ use std::time::Duration;
 pub trait Shell {
     fn exec(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>>;
 
+    /// Optional fresh multi-window observation for list/observe only. None uses the stock CLI.
+    fn read_windows(&self, _timeout: Duration) -> impl Future<Output = Option<String>> {
+        async { None }
+    }
+
     /// Finite gesture transport: wait for the atomic OS command independently of business abort.
     fn gesture(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
         self.exec(command, timeout)

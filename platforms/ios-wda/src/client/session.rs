@@ -7,6 +7,7 @@ impl<T: Transport> WdaClient<T> {
         Self {
             session_generation: 0,
             input_generation: None,
+            input_after_launch: None,
             transport,
             bounded_capture: false,
             low_latency: false,
@@ -81,6 +82,22 @@ impl<T: Transport> WdaClient<T> {
         let started = Instant::now();
         let r = self.send(method, path, body, timeout).await;
         self.time(request_kind(method, path), started);
+        // Restrict latency diagnostics to fixed labels. Never log a session path or a payload.
+        if tracing::enabled!(target: "phone_use_wda_timing", tracing::Level::DEBUG) {
+            let stage = match path.split('?').next().unwrap_or_default().rsplit('/').next() {
+                Some("locked") => "lock_state",
+                Some("activeAppInfo") => "foreground",
+                Some("launchUnattached" | "launch") => "launch",
+                Some("source") => "tree",
+                Some("screenshot") => "screenshot",
+                Some("text") if path.ends_with("/alert/text") => "alert",
+                Some("performIoHidEvent") => "hid",
+                Some("pressButton") => "button",
+                Some("settings") => "settings",
+                _ => "other",
+            };
+            tracing::debug!(target: "phone_use_wda_timing", "stage={stage} ms={}", started.elapsed().as_millis());
+        }
         match &r {
             Err(e) if e.no_answer() => {
                 if let Some(sid) = abandon {
@@ -129,6 +146,9 @@ impl<T: Transport> WdaClient<T> {
     pub(super) async fn send(&self, method: &str, path: &str, body: Option<Value>, timeout: Duration) -> Result<Value> {
         let route = path.strip_prefix("/session/").and_then(|p| p.find('/').map(|i| &p[i..])).unwrap_or(path);
         if method == "POST" && route != "/session" && route != "/appium/settings" && acts(method, route) {
+            // Hosts wait before resolving targets. Also cover direct WDA callers and
+            // re-check the live input lease after any wait, immediately before sending.
+            self.wait_for_launch_input().await;
             phone_use_execution::control::input_boundary().map_err(|e| WdaError::Unavailable(e.to_string().into()))?;
         }
         let body = body.map(|b| b.to_string().into_bytes());

@@ -69,7 +69,9 @@ impl Paddle {
         let mut labels = vec![String::new()]; // CTC blank at index zero
         labels.extend(dictionary.lines().map(str::to_owned));
         labels.push(" ".into());
-        let options = RunOptions::default().with_thread_pool(Some(Arc::new(ThreadPool::with_num_threads(2))));
+        // Share one bounded pool across detection and recognition, respecting CPU quotas.
+        let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
+        let options = RunOptions::default().with_thread_pool(Some(Arc::new(ThreadPool::with_num_threads(threads))));
         Some(Self { det, rec, labels, options })
     }
 
@@ -78,18 +80,18 @@ impl Paddle {
         let scale = (DET_SIDE as f32 / w.max(h) as f32).min(1.0);
         let align = |n: u32| ((n as f32 * scale / 32.).round() as u32).max(1) * 32;
         let (width, height) = (align(w), align(h));
-        let resized = imageops::resize(image, width, height, imageops::FilterType::Triangle);
-        let shape = [1, 3, height as usize, width as usize];
-        let input = NdTensor::from_fn(shape, |[_, c, y, x]| {
-            let bgr = resized.get_pixel(x as u32, y as u32)[2 - c];
-            (bgr as f32 / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c]
-        });
+        let input = if (width, height) == (w, h) {
+            detector_input(image)
+        } else {
+            detector_input(&imageops::resize(image, width, height, imageops::FilterType::Triangle))
+        };
         let result = self.det.run_one(input.into(), Some(self.options.clone())).ok()?;
         let map: NdTensor<f32, 4> = result.try_into().ok()?;
         if map.shape() != [1, 1, height as usize, width as usize] {
             return None;
         }
-        let mask = NdTensor::from_fn([height as usize, width as usize], |[y, x]| map[[0, 0, y, x]] > 0.3);
+        let pixels: Vec<_> = map.iter().map(|&p| p > 0.3).collect();
+        let mask = NdTensor::from_data([height as usize, width as usize], pixels);
         let contours = find_contours(mask.view(), RetrievalMode::List);
         let mut regions = vec![];
         for contour in contours.iter().take(1000) {
@@ -113,6 +115,17 @@ impl Paddle {
         }
         Some(regions)
     }
+}
+
+fn detector_input(image: &RgbImage) -> NdTensor<f32, 4> {
+    let (width, height) = image.dimensions();
+    let mut data = Vec::with_capacity(3 * height as usize * width as usize);
+    // Write contiguous BGR planes, normalizing each possible byte just once.
+    for (channel, mean, std) in [(2, 0.485, 0.229), (1, 0.456, 0.224), (0, 0.406, 0.225)] {
+        let normalized: [f32; 256] = std::array::from_fn(|v| (v as f32 / 255. - mean) / std);
+        data.extend(image.pixels().map(|pixel| normalized[pixel[channel] as usize]));
+    }
+    NdTensor::from_data([1, 3, height as usize, width as usize], data)
 }
 
 fn box_score(map: &NdTensor<f32, 4>, rect: RotatedRect) -> f32 {
@@ -183,7 +196,7 @@ impl Recognize for Paddle {
         let mut remaining = regions.as_slice();
         while let Some(first) = remaining.first() {
             // Keep the 18,385-class output bounded even for very long lines.
-            // The widest crop determines padding for every item in this batch.
+            // Reducing the 320-pixel padding floor changes predictions for short symbols.
             let width = first.width.max(320);
             let count = REC_BATCH.min(remaining.len()).min(REC_MAX_WIDTH / width);
             let (batch, tail) = remaining.split_at(count);
@@ -209,11 +222,26 @@ impl Recognize for Paddle {
     }
 }
 
+fn best_class(step: &[f32]) -> Option<(usize, f32)> {
+    // Reduce each block to a single integer maximum so LLVM can vectorize
+    // the scan over 18,385 classes. Use the same signed key as f32::total_cmp
+    // (reverse the magnitude bits for negatives), including NaNs and -0.
+    const BLOCK: usize = 128;
+    let key = |value: &f32| {
+        let bits = value.to_bits() as i32;
+        bits ^ ((bits >> 31) & i32::MAX)
+    };
+    let (block, scores) = step.chunks(BLOCK).enumerate().max_by_key(|(_, scores)| scores.iter().map(key).max())?;
+    // Both maxima choose the last equal element, as in a single max_by.
+    let (offset, &score) = scores.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+    Some((block * BLOCK + offset, score))
+}
+
 fn decode_ctc(scores: &[f32], labels: &[String]) -> Option<(String, f32)> {
     let mut text = String::new();
     let (mut previous, mut total, mut count) = (0, 0., 0);
     for step in scores.chunks_exact(labels.len()) {
-        let (index, &score) = step.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let (index, score) = best_class(step)?;
         if !(0.0..=1.0).contains(&score) {
             return None;
         }
@@ -230,6 +258,44 @@ fn decode_ctc(scores: &[f32], labels: &[String]) -> Option<(String, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detector_planes_match_pixel_normalization_for_every_byte() {
+        let image = RgbImage::from_fn(32, 8, |x, y| {
+            let value = (y * 32 + x) as u8;
+            image::Rgb([value, value.reverse_bits(), !value])
+        });
+        let input = detector_input(&image);
+        assert_eq!(input.shape(), [1, 3, 8, 32]);
+        for (x, y, pixel) in image.enumerate_pixels() {
+            for c in 0..3 {
+                let expected = (pixel[2 - c] as f32 / 255. - [0.485, 0.456, 0.406][c]) / [0.229, 0.224, 0.225][c];
+                assert_eq!(input[[0, c, y as usize, x as usize]].to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn ctc_argmax_matches_total_order_and_last_tie_across_blocks() {
+        let check = |scores: &[f32]| {
+            let reference = scores.iter().enumerate().max_by(|(_, a), (_, b)| a.total_cmp(b));
+            assert_eq!(best_class(scores).map(|(i, v)| (i, v.to_bits())), reference.map(|(i, v)| (i, v.to_bits())));
+        };
+        check(&[]);
+        check(&[-0., 0., -0.]);
+        check(&[-f32::NAN, -2., -1., f32::NEG_INFINITY]);
+        let mut step = vec![0.; 18_385];
+        check(&step);
+        for i in [0, 1, 127, 128, 255, 256, 18_383, 18_384] {
+            step[i] = 0.75;
+            check(&step);
+        }
+        step[128] = f32::INFINITY;
+        check(&step);
+        step[127] = f32::NAN;
+        step[256] = f32::from_bits(0x7fc0_0001);
+        check(&step);
+    }
 
     #[test]
     fn ctc_collapses_repeats_except_across_blank_and_averages_kept_scores() {

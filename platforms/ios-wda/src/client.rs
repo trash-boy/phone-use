@@ -274,7 +274,7 @@ const HID_POWER: u32 = 0x30;
 const POWER_PRESS_SECS: f64 = 0.15;
 /// 消费者页里的 AC Home
 const HID_AC_HOME: u32 = 0x223;
-/// 启动 App 后至少过这么久才返回：App 切到前台的放大动画约 0.5 秒，期间的点击会被吞
+/// Minimum interval between starting an app and the next input. The zoom animation can swallow taps.
 const LAUNCH_MIN: Duration = Duration::from_millis(800);
 
 /// [`WdaClient::launch_app`] 的结果
@@ -308,6 +308,8 @@ pub struct LockCheck {
 pub struct WdaClient<T> {
     session_generation: u64,
     input_generation: Option<u64>,
+    /// Device animation time survives session replacement, but confers no permission to act.
+    input_after_launch: Option<phone_use_runtime::time::Instant>,
     bounded_capture: bool,
     low_latency: bool,
     transport: T,
@@ -350,9 +352,13 @@ pub struct WdaClient<T> {
 // WdaClient's methods, by what they do: session (transport, XCTest session, stalls), screen (what is on it),
 // actions (gestures, buttons, apps), typing (the focused field)
 mod actions;
+mod navigation;
+pub use navigation::Home;
 mod screen;
 mod session;
 mod typing;
 
+#[cfg(test)]
+mod navigation_tests;
 #[cfg(test)]
 mod tests;

@@ -6,14 +6,21 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### Upgrade notes
 
+- The optional Android window reader was tested on an Android 15 emulator. The new iOS WDA transition logic passed simulated tests. Physical-device performance for both changes remains unverified.
 - The gateway now uses the Rust `phone-use-agent-bridge` and `phone-use-ocr` executables. Update host service commands, remove `OCR_PYTHON`, and set `OCR_WORKER` to the executable and `OCR_MODEL_DIR` to the verified PP-OCRv5 assets for local OCR. The default `image` mode needs no OCR setup.
 - New settings and build arguments use `PHONE_USE_*`. Supported `ICTL_*` settings remain readable. Within the same source the new name takes precedence, even if explicitly empty. Upgrade the software before changing existing configuration files.
 - On macOS, preview the optional service label migration with `phone-use service migrate-launchd`. Only `--apply` changes the installed services. Run it during an idle maintenance window.
 
 ### Changes
 
+- iOS WDA can return a stable app view for reading while the launch animation finishes. Input still waits for the full launch guard. Local USB and WebUSB now confirm Home through the same foreground checks and stop if the result cannot be verified.
+- On Android 14+, the native daemon can [reuse a short-lived window reader](https://github.com/trash-boy/phone-use/blob/v0.8.0/platforms/android/ui/README.md) for element lists and observations. The optional adapter needs no APK installation. Both it and the standard CLI share one observation timeout.
+- Android reuses the device model and OS version and checks the foreground window and display geometry in parallel before taps on a mapped screen. Native screenshots avoid an extra full-frame copy.
+- Local OCR uses up to four CPU threads and reduces work during image preparation and text decoding. The model and detection resolution are unchanged.
 - Debian packages identify Phone Use contributors alongside the inherited MIT attribution. See the [module provenance audit](https://github.com/trash-boy/phone-use/blob/main/docs/provenance.md).
 - MCP uses `phone_*` names by default. Existing input aliases preserve the same operation and delivery semantics, including errors. A [NAS migration tool](https://github.com/trash-boy/phone-use/blob/main/deploy/nas-migration.md) previews name changes without changing the running version.
 
@@ -719,7 +726,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/trash-boy/phone-use/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/trash-boy/phone-use/compare/v0.5.0...v0.6.0

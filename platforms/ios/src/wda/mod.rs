@@ -671,6 +671,12 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             let message = phone_use_l10n::trf!("WDA 还没准备好:{e}", "WDA isn't ready: {e}");
             return Response::error(message).with_failure(Delivery::NotSent, FailureStage::Connect);
         }
+        if req.is_device_action() {
+            self.client.wait_for_launch_input().await;
+            if let Err(e) = self.input.check() {
+                return e.response();
+            }
+        }
         let observation = self.fence.observation();
         let observes = matches!(
             req,

@@ -29,6 +29,12 @@ const CAPTURE: Duration = Duration::from_secs(20);
 const DISPLAY: Duration = Duration::from_secs(3);
 const LAYOUT: Duration = Duration::from_secs(10);
 const LAUNCH: Duration = Duration::from_secs(20);
+// Only take the fast path for a focused window with a component. Some builds
+// expose just mFocusedApp in the display section, which can miss a dialog.
+const FOCUS: &str = concat!(
+    "dumpsys window displays | grep -E '^[[:space:]]*mCurrentFocus[[:space:]]*=[[:space:]]*Window[{].*/'",
+    " || dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
+);
 /// Where `uiautomator dump` writes, one file per shell (`$$`): a dump left running by a cancelled request can't
 /// delete or half-write the next one's
 const UI_DUMP: &str = "/data/local/tmp/ictl-ui-$$.xml";
@@ -132,6 +138,9 @@ pub struct AndroidExecutor<S, I> {
     shell: S,
     images: I,
     serial: String,
+    /// Read-only build properties belong to this executor, never to another
+    /// attachment. Foreground, lock state and display geometry stay live.
+    build_info: Option<(String, String)>,
     pub(crate) view: Option<View>,
     /// Try all windows until this device demonstrates that it only supports the plain dump.
     windows_dump: AtomicBool,
@@ -158,6 +167,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             shell,
             images,
             serial,
+            build_info: None,
             view: None,
             windows_dump: AtomicBool::new(true),
             timings: Default::default(),
@@ -176,6 +186,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// Call only after human reconciliation or confirmation that the old injection channel was destroyed.
     pub fn reconcile_input(&mut self) {
+        self.build_info = None;
         self.core_input_unknown = false;
         self.core_epoch = core::next_device_epoch();
         self.core_geometry = None;
@@ -220,7 +231,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     /// Foreground package for status and app-scope checks; empty when Android reports none.
     pub async fn foreground_package(&self) -> Result<String> {
-        let window = self.exec_text("dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'", SHELL).await;
+        let window = self.exec_text(FOCUS, SHELL).await;
         if let Ok(output) = &window
             && let Some(package) = text::foreground_package(output)
         {
@@ -500,9 +511,22 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn status(&mut self) -> Result<Response> {
-        let model = self.prop("ro.product.model").await;
-        let release = self.prop("ro.build.version.release").await;
-        let foreground = self.foreground_package().await.unwrap_or_default();
+        let (model, release, foreground) = match &self.build_info {
+            Some((model, release)) => (model.clone(), release.clone(), self.foreground_package().await),
+            None => {
+                let info = futures_util::future::join3(
+                    self.prop("ro.product.model"),
+                    self.prop("ro.build.version.release"),
+                    self.foreground_package(),
+                )
+                .await;
+                if !info.0.is_empty() && !info.1.is_empty() {
+                    self.build_info = Some((info.0.clone(), info.1.clone()));
+                }
+                info
+            }
+        };
+        let foreground = foreground.unwrap_or_default();
         let screen = match self.view {
             Some(v) => format!("{}x{} ({}x{} px)", v.width, v.height, v.native_width, v.native_height),
             None => phone_use_l10n::tr!("未知（截图后获取）", "unknown (known after a screenshot)").into(),
@@ -619,32 +643,48 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     // -------------------------------------------------------------------------------------------- the elements
 
-    /// `uiautomator dump`'s XML
-    async fn dump(&self, timeout: Duration) -> Result<String> {
-        let path = UI_DUMP;
-        if self.windows_dump.load(Ordering::Relaxed) {
-            let result = self
-                .exec_text(
-                    &format!("uiautomator dump --windows --compressed {path} 2>&1 && cat {path}; rm -f {path}"),
-                    timeout,
-                )
-                .await;
-            if let Ok(xml) = &result
-                && let Some((diagnostics, _)) = xml.split_once("<displays>")
-                && !text::reports_error(diagnostics)
-                && !diagnostics.to_ascii_lowercase().contains("usage")
-            {
-                return Ok(xml.clone());
+    /// Observation only. Gesture, wait and text evidence keep their own fenced reads.
+    async fn dump(&self, budget: Duration) -> Result<String> {
+        use phone_use_runtime::time::{Instant, timeout_at};
+        let deadline = Instant::now() + budget;
+        let remaining = || {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                bail!("Android observation timed out");
             }
-            if result.as_ref().is_ok_and(|output| text::windows_dump_unsupported(output)) {
-                self.windows_dump.store(false, Ordering::Relaxed);
+            Ok(left)
+        };
+        let path = UI_DUMP;
+        let started = phone_use_runtime::Instant::now();
+        if let Some(xml) = timeout_at(deadline, self.shell.read_windows(remaining()?)).await? {
+            self.time("windows", started);
+            let (nodes, quality) = core::raw_evidence(&xml);
+            if nodes > 0
+                && quality == phone_use_execution::model::SnapshotQuality::Complete
+                && xml.contains("<displays>")
+                && xml.trim_end().ends_with("</displays>")
+                && text::ui_nodes(&xml).is_some_and(|(visible, _)| !visible.is_empty())
+            {
+                return Ok(xml);
             }
         }
-        self.exec_text(
-            &format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}"),
-            timeout,
-        )
-        .await
+        if self.windows_dump.load(Ordering::Relaxed) {
+            let cmd = format!("uiautomator dump --windows --compressed {path} 2>&1 && cat {path}; rm -f {path}");
+            let result = timeout_at(deadline, self.exec_text(&cmd, remaining()?)).await?;
+            if let Ok(xml) = result {
+                if let Some((diagnostics, _)) = xml.split_once("<displays>")
+                    && !text::reports_error(diagnostics)
+                    && !diagnostics.to_ascii_lowercase().contains("usage")
+                {
+                    return Ok(xml);
+                }
+                if text::windows_dump_unsupported(&xml) {
+                    self.windows_dump.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        let cmd = format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}");
+        timeout_at(deadline, self.exec_text(&cmd, remaining()?)).await?
     }
 
     /// The visible nodes in display pixels and the view they map through: the latest screenshot's, otherwise

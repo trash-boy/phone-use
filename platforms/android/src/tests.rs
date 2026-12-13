@@ -314,6 +314,153 @@ fn foreground_executor_shares_status_parser_and_activity_fallback() {
 }
 
 #[test]
+fn android_status_reuses_only_successful_build_properties_and_refreshes_foreground() {
+    use std::cell::Cell;
+    #[derive(Default)]
+    struct StatusShell {
+        reads: Cell<usize>,
+        focus: Cell<usize>,
+    }
+    impl Shell for StatusShell {
+        async fn exec(&self, cmd: &str, _: Duration) -> Result<Vec<u8>> {
+            if cmd.starts_with("getprop ") {
+                self.reads.set(self.reads.get() + 1);
+                if self.reads.get() == 1 {
+                    anyhow::bail!("first probe unavailable");
+                }
+                return Ok(if cmd.contains("ro.product.model") { b"Tablet".to_vec() } else { b"14".to_vec() });
+            }
+            assert!(cmd.starts_with("dumpsys window"));
+            self.focus.set(self.focus.get() + 1);
+            Ok(format!("mCurrentFocus=Window{{42 u0 com.example.app{}/.Main}}", self.focus.get()).into_bytes())
+        }
+    }
+    run(async {
+        let mut ex = AndroidExecutor::new("tablet", StatusShell::default(), FakeImages::default());
+        for i in 1..=3 {
+            let status = ex.handle(Request::Status).await;
+            let text = text_of(&status);
+            assert!(text.contains(&format!("com.example.app{i}")), "{text}");
+            if i >= 2 {
+                assert!(text.contains("Tablet") && text.contains("Android 14"));
+            }
+        }
+        assert_eq!(ex.shell().reads.get(), 4);
+        ex.reconcile_input();
+        ex.handle(Request::Status).await;
+        assert_eq!(ex.shell().reads.get(), 6);
+        assert_eq!(ex.shell().focus.get(), 4);
+    });
+}
+
+#[test]
+fn android_coordinate_probes_overlap_but_input_waits_for_both() {
+    use std::cell::Cell;
+    struct ProbeShell {
+        finished: Cell<u8>,
+        failed: bool,
+        sent: Cell<bool>,
+    }
+    impl Shell for ProbeShell {
+        async fn exec(&self, cmd: &str, _: Duration) -> Result<Vec<u8>> {
+            if cmd.starts_with("dumpsys input") {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                self.finished.set(self.finished.get() | 1);
+                return Ok(PORTRAIT.as_bytes().to_vec());
+            }
+            if cmd.starts_with("dumpsys window") {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                self.finished.set(self.finished.get() | 2);
+                if self.failed {
+                    anyhow::bail!("no window");
+                }
+                return Ok(b"mCurrentFocus=Window{42 u0 com.example/.Main}".to_vec());
+            }
+            assert!(cmd.starts_with("input tap"), "{cmd}");
+            assert_eq!(self.finished.get(), 3);
+            self.sent.set(true);
+            Ok(Vec::new())
+        }
+    }
+    for failed in [false, true] {
+        run(async {
+            let shell = ProbeShell { finished: Cell::new(0), failed, sent: Cell::new(false) };
+            let mut ex = AndroidExecutor::new("tablet", shell, FakeImages::default());
+            ex.view = Some(View::for_native(1080., 2400.));
+            let t = tokio::time::Instant::now();
+            let result = ex.handle(Request::Tap { x: 20., y: 20., count: 1 }).await;
+            assert_eq!(ex.shell().sent.get(), !failed, "{result:?}");
+            assert_eq!(ex.shell().finished.get(), 3);
+            assert!(t.elapsed() < Duration::from_millis(110), "independent probes ran serially");
+            if failed {
+                assert_eq!(serde_json::to_value(result).unwrap()["failure"]["delivery"], "not_sent");
+            }
+        });
+    }
+}
+
+#[test]
+fn window_reader_refreshes_and_rejects_incomplete_or_empty_frames() {
+    struct Reader(FakeShell, RefCell<std::collections::VecDeque<String>>);
+    impl Shell for Reader {
+        async fn read_windows(&self, _: Duration) -> Option<String> {
+            self.1.borrow_mut().pop_front()
+        }
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            self.0.exec(command, timeout).await
+        }
+    }
+    run(async {
+        let samples = [
+            MULTI_WINDOW.to_owned(),
+            MULTI_WINDOW.replace("WLAN", "Changed"),
+            MULTI_WINDOW.replace("</window>", ""),
+            "<displays></displays>".to_owned(),
+        ];
+        let shell = Reader(phone(), RefCell::new(samples.into()));
+        let mut ex = AndroidExecutor::new("pad", shell, FakeImages::default());
+        for (index, expected) in ["WLAN", "Changed", "Search settings", "Search settings"].iter().enumerate() {
+            let response = ex.handle_json(json!({"op":"list_elements","filter":"","limit":10})).await;
+            assert!(text_of(&response).contains(expected));
+            assert_eq!(ex.take_timing().contains("uiautomator="), index >= 2);
+        }
+    });
+}
+
+#[test]
+fn observation_spends_one_budget_across_reader_and_stock_fallback() {
+    struct Slow(FakeShell, Duration);
+    impl Shell for Slow {
+        async fn read_windows(&self, _: Duration) -> Option<String> {
+            tokio::time::sleep(self.1).await;
+            None
+        }
+        async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
+            if command.contains("uiautomator") {
+                assert!(timeout <= Duration::from_millis(30));
+                self.0.ran.borrow_mut().push(command.into());
+                return std::future::pending().await;
+            }
+            self.0.exec(command, timeout).await
+        }
+    }
+    for delay in [70, 200] {
+        run(async {
+            let shell = Slow(phone(), Duration::from_millis(delay));
+            let mut ex = AndroidExecutor::new("pad", shell, FakeImages::default());
+            let start = tokio::time::Instant::now();
+            let r = ex.handle_json(json!({"op":"observe","limit":80,"snapshot_timeout_ms":100})).await;
+            let result: Value = serde_json::from_str(text_of(&r)).unwrap();
+            assert!(result["elementsError"].is_string());
+            assert!(result["imageBase64"].is_string());
+            assert!(start.elapsed() <= Duration::from_millis(101));
+            let calls = ex.shell().0.ran.borrow();
+            assert_eq!(calls.iter().filter(|s| s.contains("uiautomator")).count(), usize::from(delay < 100));
+        });
+    }
+}
+
+#[test]
 fn unsupported_windows_dump_falls_back_once_per_executor() {
     run(async {
         for output in [

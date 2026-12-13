@@ -42,6 +42,10 @@ impl<'a> IosDriver<'a> {
             .with_failure(Delivery::NotSent, FailureStage::Connect));
         }
         if let Some(wda) = g.ios.wda.as_mut() {
+            if req.is_device_action() {
+                // Resolve targets and geometry only after the launch animation.
+                wda.wait_for_launch_input().await;
+            }
             wda.guard_input_generation(req.is_device_action());
         }
         self.session_generation = g.ios.wda.as_ref().map(|w| w.session_generation());
