@@ -29,13 +29,16 @@ where
 {
     tokio::pin!(shutdown);
     let mut connections = JoinSet::new();
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
+            _ = &mut shutdown => break Ok(()),
             _ = connections.join_next(), if !connections.is_empty() => {},
             accepted = accept() => {
-                let (socket, _) = accepted?;
+                let (socket, _) = match accepted {
+                    Ok(connection) => connection,
+                    Err(error) => break Err(error.into()),
+                };
                 let router = gateway.router();
                 let cancel = gateway.cancel.clone();
                 connections.spawn(async move {
@@ -56,7 +59,7 @@ where
                 });
             }
         }
-    }
+    };
     gateway.close().await;
     if tokio::time::timeout(Duration::from_secs(6), async { while connections.join_next().await.is_some() {} })
         .await
@@ -64,5 +67,5 @@ where
     {
         connections.abort_all();
     }
-    Ok(())
+    result
 }

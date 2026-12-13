@@ -206,7 +206,7 @@ impl Session {
             }
             (entry.result.subscribe(), entry.trace.clone(), None)
         } else {
-            let key = commands.used.prepare(request_id, &self.socket_dir, self.limits.command_ids).await?;
+            let key = commands.used.prepare(request_id, self.limits.command_ids).await?;
             // Reserve a candidate while holding the command lock, but only
             // evict it when this command has actually been accepted.
             let eviction = if commands.cached.len() >= self.limits.replies {

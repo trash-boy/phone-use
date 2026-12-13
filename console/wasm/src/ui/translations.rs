@@ -24,6 +24,13 @@ pub(super) fn english(s: &str) -> &str {
         "Claude Code、Codex 等通过 MCP 操作手机时，每次调用会出现在这里，屏幕上会用红点标出触点。" => {
             "Calls from Claude Code, Codex and other MCP clients appear here, with touch points marked on the screen."
         }
+        "文字识别正在启动，请稍候。" => "OCR is starting. Please wait.",
+        "文字识别不可用，请检查网关的 OCR 程序和模型文件。" => {
+            "OCR is unavailable. Check the gateway's OCR worker and model files."
+        }
+        "文字识别暂不可用，混合模式将继续使用图片。" => {
+            "OCR is unavailable. Hybrid mode will continue with images."
+        }
         "Claude 暂不可用，请检查 CC 桥接服务" => "Claude unavailable; check the CC bridge service",
         "Codex 暂不可用，请检查 Codex 桥接服务" => "Codex unavailable; check the Codex bridge service",
         "Firefox 不支持 WebUSB。请改用 Chrome 或 Edge 打开此页面。" => {

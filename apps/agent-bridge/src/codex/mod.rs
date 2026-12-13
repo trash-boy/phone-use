@@ -3,6 +3,7 @@ mod app;
 mod exec;
 mod rpc;
 
+use crate::work::RequestDir as TempDir;
 use crate::{
     Args, CodexMode, Error, Result,
     bridge::{Client, Idle, Session, exchange},
@@ -11,15 +12,12 @@ use crate::{
 use app::{Pool, Server};
 use serde_json::Value;
 use std::{
-    fs::OpenOptions,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
     path::PathBuf,
     process::Stdio,
     rc::{Rc, Weak},
     time::Duration,
 };
-use tempfile::TempDir;
 use tokio::process::Command;
 
 const ROLE: &str = "ROLE: You are the planning brain of an external phone controller. You have NO tools: never call any tool, function, shell, exec, search or sub-agent. Read the attached phone screenshot and the text, then reply with exactly one JSON object describing the next step. The phone tools named in the rules below (phone_*) are executed by the controller, not by you, so they are always available.";
@@ -81,7 +79,7 @@ struct Prompt<'a> {
 }
 impl<'a> Prompt<'a> {
     fn new(args: &'a Args, plan: &'a Plan, resumed: bool) -> Result<Self> {
-        let dir = tempfile::Builder::new().prefix(".request-").tempdir_in(args.work()).map_err(|_| START)?;
+        let dir = args.request_dir().map_err(|_| START)?;
         let mut texts = Vec::new();
         let mut images = Vec::new();
         for (i, block) in plan.blocks(resumed).iter().enumerate() {
@@ -90,8 +88,7 @@ impl<'a> Prompt<'a> {
                 Block::Image { data, suffix, .. } => {
                     let prefix = if resumed { "f" } else { "c" };
                     let path = dir.path().join(format!("{prefix}{i}.{suffix}"));
-                    let mut file =
-                        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).map_err(|_| START)?;
+                    let mut file = dir.create_file(&path).map_err(|_| START)?;
                     file.write_all(data).map_err(|_| START)?;
                     images.push(path);
                 }
@@ -119,11 +116,10 @@ struct Thread {
     // Pointer identity is the server generation. Never send a stale thread ID
     // to a replacement process, even if it happens to reuse the same string.
     server: Option<Weak<Server>>,
-    settled: bool,
 }
 impl Thread {
     fn new(id: String, server: Option<&Rc<Server>>) -> Self {
-        Self { id, turns: 0, server: server.map(Rc::downgrade), settled: true }
+        Self { id, turns: 0, server: server.map(Rc::downgrade) }
     }
     fn current(&self, server: Option<&Rc<Server>>) -> bool {
         match (&self.server, server) {
@@ -171,7 +167,7 @@ impl Codex {
         client: &mut Client,
         session: &Session<'_>,
     ) -> Result<Value> {
-        let lease = match &self.app {
+        let mut lease = match &self.app {
             Some(pool) => Some(
                 exchange(client, budget.remaining()?.min(Duration::from_secs(30)), TIMEOUT, pool.acquire(args)).await?,
             ),
@@ -184,8 +180,8 @@ impl Codex {
             .filter(|t| t.turns < args.thread_max_turns && t.current(server));
         if let Some(mut thread) = cached {
             let prompt = Prompt::new(args, plan, true)?;
-            let result = match server {
-                Some(s) => s.turn(args, &mut thread, &prompt, client, budget).await,
+            let result = match &mut lease {
+                Some(lease) => lease.turn(args, &mut thread, &prompt, client, budget).await,
                 None => exec::run(args, Some(&thread.id), &prompt, client, budget).await.map(|(_, v)| v),
             };
             match result {
@@ -194,10 +190,10 @@ impl Codex {
                     self.remember(session, thread, args.max_threads);
                     return Ok(reply);
                 }
+                // An ambiguous start must not trigger a retry on the same process.
+                Err(e) if lease.as_ref().is_some_and(|l| !l.settled) => return Err(e),
                 Err(e) if e.0 != 502 => {
-                    if thread.settled {
-                        self.remember(session, thread, args.max_threads);
-                    }
+                    self.remember(session, thread, args.max_threads);
                     return Err(e);
                 }
                 Err(e) if !budget.fallback() => return Err(e),
@@ -205,7 +201,7 @@ impl Codex {
             }
         }
         let prompt = Prompt::new(args, plan, false)?;
-        let (started, reply) = match &lease {
+        let (started, reply) = match &mut lease {
             Some(lease) => {
                 let mut thread = exchange(
                     client,
@@ -219,7 +215,7 @@ impl Codex {
                         lease.retire();
                     }
                 })?;
-                let reply = lease.server.turn(args, &mut thread, &prompt, client, budget).await?;
+                let reply = lease.turn(args, &mut thread, &prompt, client, budget).await?;
                 (Some(thread), reply)
             }
             None => {

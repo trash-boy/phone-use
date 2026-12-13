@@ -42,7 +42,15 @@ export async function harness(t, env = {}, fileEnv = {}) {
   let output = '', errors = '', startupError;
   child.on('error', error => { startupError = error; });
   child.stdout.on('data', chunk => { output += chunk; }); child.stderr.on('data', chunk => { errors += chunk; });
-  t.after(async () => { child.kill('SIGTERM'); await Promise.race([once(child, 'exit'), pause(5000)]); if (child.exitCode === null) child.kill('SIGKILL'); await rm(dir, { recursive: true, force: true }); });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exit = once(child, 'exit');
+      child.kill('SIGTERM');
+      const timer = setTimeout(() => child.kill('SIGKILL'), 6000);
+      try { await exit; } finally { clearTimeout(timer); }
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
   await until(() => { if (startupError) throw startupError; if (child.exitCode !== null) throw new Error(errors); return /Gateway listening http:\/\/[^\s]+/.test(output); });
   const base = output.match(/Gateway listening (http:\/\/[^\s]+)/)[1];
   const api = (route, key = token, body, headers = {}, method = body === undefined ? 'GET' : 'POST') => fetch(base + route, {

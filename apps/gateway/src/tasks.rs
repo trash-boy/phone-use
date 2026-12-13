@@ -5,6 +5,7 @@ use crate::{
     identity::Platform,
     model::{FollowUp, Model, Observation, PlanRequest, validate_reply},
 };
+use phone_use_protocol::planner::{MAX_REFERENCES, MAX_TOTAL_REFERENCE_BYTES};
 #[cfg(test)]
 use phone_use_tasks::SNAPSHOT_STEPS;
 use phone_use_tasks::{ConfirmationView, InstructionUpdate, PlanView, Receipt, Recovery, StepView, TaskState, now};
@@ -340,6 +341,9 @@ impl TaskManager {
                     return Err(ApiError::new(409, "Session already has an active task"));
                 }
                 session.ready().await?;
+                // The assignment may have waited for a fleet window or relay.
+                // Check again before acquiring local or remote device control.
+                model.check_task_readiness().await?;
                 let lease = session.claim_task().await?;
                 let state = TaskState::new(
                     id.clone(), instruction, model.name.clone(),
@@ -550,7 +554,9 @@ impl TaskManager {
         let metadata = image_metadata(&images);
         let new_images: Vec<_> = images.into_iter().filter(|image| !task.image_urls.contains(&image.url)).collect();
         let added_bytes: usize = new_images.iter().map(reference_bytes).sum();
-        if task.image_urls.len() + new_images.len() > 6 || task.image_bytes + added_bytes > 20 * 1024 * 1024 {
+        if task.image_urls.len() + new_images.len() > MAX_REFERENCES
+            || task.image_bytes + added_bytes > MAX_TOTAL_REFERENCE_BYTES
+        {
             return Err(ApiError::new(413, "每个任务最多使用 6 张图片，总计不能超过 20 MiB"));
         }
         // Acquire both locks before changing the attachment budget or the goal.
@@ -914,6 +920,10 @@ pub(crate) trait TaskDevice {
 }
 /// The planning side of a task.
 pub(crate) trait TaskPlanner {
+    // In-memory planners have no external service dependency.
+    async fn check_direct(&self) -> Result<()> {
+        Ok(())
+    }
     fn wants_elements(&self) -> bool;
     async fn recognize(&self, observation: &Observation, cancel: CancellationToken) -> Option<Result<Value>>;
     async fn plan(&self, request: PlanRequest<'_>, cancel: CancellationToken) -> Result<Value>;
@@ -970,6 +980,9 @@ impl TaskDevice for SessionDevice {
     }
 }
 impl TaskPlanner for Model {
+    async fn check_direct(&self) -> Result<()> {
+        self.check_task_readiness().await
+    }
     fn wants_elements(&self) -> bool {
         Model::wants_elements(self)
     }
@@ -1620,6 +1633,12 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             if !confirmed {
                 return self.superseded(&action, GOAL_CHANGED_BEFORE_CONFIRMATION).await;
             }
+        }
+        // Direct commands bypass the first planning call. A lease or checkpoint
+        // may have waited while the host planner went away. Fail while pending,
+        // before recording Executing or submitting anything to the device.
+        if timings["direct"] == true {
+            self.planner.check_direct().await?;
         }
         let dispatch = self.tasks.submit_gate.step(&self.cancel);
         let interruptible = action["tool"] == "phone_wait_for";

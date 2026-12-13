@@ -122,17 +122,7 @@ impl BrowserClient {
     }
     pub fn config(&self, api_base: Option<String>) -> Promise {
         let this = self.clone();
-        future_to_promise(async move {
-            this.request(
-                api_base.unwrap_or_default().trim_end_matches('/'),
-                "/api/config",
-                "",
-                "GET",
-                JsValue::UNDEFINED,
-                JsValue::UNDEFINED,
-            )
-            .await
-        })
+        future_to_promise(async move { this.load_config(&api_base.unwrap_or_default()).await })
     }
     /// The embedded viewer authenticates this legacy endpoint with its same-origin cookie.
     pub(crate) async fn viewer_login_role(&self) -> Option<String> {
@@ -818,6 +808,14 @@ impl BrowserClient {
     }
 }
 impl BrowserClient {
+    pub(crate) async fn load_config(&self, base: &str) -> Result<JsValue, JsValue> {
+        // Allow for the gateway's five-second model catalog probe plus transit.
+        bounded_fetch(8_000.0, async |signal| {
+            self.request(base.trim_end_matches('/'), "/api/config", "", "GET", JsValue::UNDEFINED, signal).await
+        })
+        .await
+        .ok_or_else(|| error("请求超时，请检查网络连接。"))?
+    }
     fn current(&self, a: &Rc<RefCell<Attempt>>) -> bool {
         !a.borrow().cancelled && self.inner.borrow().attempt.as_ref().is_some_and(|b| Rc::ptr_eq(a, b))
     }

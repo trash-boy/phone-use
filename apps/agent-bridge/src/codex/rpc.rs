@@ -122,10 +122,30 @@ impl Connection {
     }
 }
 
-struct Pending<'a>(&'a Routes, u64);
+pub(super) const REJECTED: Error = Error(502, "Codex request failed");
+
+/// Once queued, the writer owns the frame. A caller can keep the reply route
+/// alive across a cancelled wait without ever sending the request twice.
+pub(super) struct Pending<'a> {
+    routes: &'a Routes,
+    id: u64,
+    rx: oneshot::Receiver<Value>,
+}
+impl Pending<'_> {
+    pub async fn response(&mut self) -> Result<Value> {
+        let mut message = (&mut self.rx).await.map_err(|_| EXITED)?;
+        if message["error"].is_object() && message.get("result").is_none() {
+            return Err(REJECTED);
+        }
+        if !message["error"].is_null() || !message["result"].is_object() {
+            return Err(super::INVALID);
+        }
+        Ok(message["result"].take())
+    }
+}
 impl Drop for Pending<'_> {
     fn drop(&mut self) {
-        self.0.pending.borrow_mut().remove(&self.1);
+        self.routes.pending.borrow_mut().remove(&self.id);
     }
 }
 
@@ -153,17 +173,16 @@ impl Rpc {
         self.tx.send(message).await.map_err(|_| EXITED)
     }
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.request(method, params).await?.response().await
+    }
+    pub async fn request(&self, method: &str, params: Value) -> Result<Pending<'_>> {
         let id = self.routes.next_id.get() + 1;
         self.routes.next_id.set(id);
         let (tx, rx) = oneshot::channel();
         self.routes.pending.borrow_mut().insert(id, tx);
-        let _pending = Pending(&self.routes, id);
+        let pending = Pending { routes: &self.routes, id, rx };
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
-        let mut message = rx.await.map_err(|_| EXITED)?;
-        if message.get("error").is_some() || !message["result"].is_object() {
-            return Err(Error(502, "Codex request failed"));
-        }
-        Ok(message["result"].take())
+        Ok(pending)
     }
     pub fn subscribe(&self, thread: &str) -> Result<Notifications<'_>> {
         let (tx, rx) = mpsc::channel(128);

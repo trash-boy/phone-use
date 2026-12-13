@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { fixtureImageBase64 } from './fixtures/screen-image.mjs';
 import http from 'node:http';
+import { mkdir, symlink } from 'node:fs/promises';
+import path from 'node:path';
 import {
   contract, device, pause, until, harness, peer, ready, modelReplyTask, modelCompletion, nativeCounts, fixtureApiHandler,
+  fixturePath, modelReplyHandler, token,
 } from './helpers/rust-gateway.mjs';
 
 // Model provider protocol: reply decoding and correction, schema fallback, catalog and observation modes.
@@ -232,8 +235,16 @@ contract('provider model catalog is cached and each task keeps its own validated
   await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve));
   t.after(() => { provider.closeAllConnections(); provider.close(); });
   const app = await harness(t, { LLM_BASE_URL: `http://127.0.0.1:${provider.address().port}/v1`, LLM_MODEL: 'codex/default', LLM_API_KEY: 'fixture-catalog-key' });
-  const configs = await Promise.all(Array.from({ length: 6 }, async () => (await app.api('/api/config')).json()));
-  for (const config of configs) assert.deepEqual(config, { backend: 'openai', aiReady: true, model: 'codex/default', models: ['codex/default', 'other/text', 'other/vision'], build: 'dev' });
+  const configs = await Promise.all(Array.from({ length: 6 }, async () => {
+    let config;
+    await until(async () => { config = await (await app.api('/api/config')).json(); return config.ocrStatus !== 'checking'; });
+    return config;
+  }));
+  for (const config of configs) assert.deepEqual(config, {
+    backend: 'openai', aiReady: true, model: 'codex/default', models: ['codex/default', 'other/text', 'other/vision'], build: 'dev',
+    modelReady: true, bridgeRequired: false, bridgeReady: null,
+    observationMode: 'ocr', ocrRequired: true, ocrReady: true, ocrStatus: 'ready',
+  });
   assert.equal(catalogCalls, 1); assert.ok(!JSON.stringify(configs).includes('fixture-catalog-key'));
   const first = await app.session(); await peer(t, first); await ready(app, first);
   const second = await app.session({ device: { ...device, serialNumber: '00008110-001234567890001F' } });
@@ -293,9 +304,76 @@ contract('OCR-only planning skips automatic WDA elements and retains text geomet
   assert.ok(!JSON.stringify(payload).includes('image_url'));
 });
 
-contract('OCR failure stops the task before the model receives any request', async t => {
+contract('OCR readiness rejects single and fleet tasks before admission and recovers without a restart', async t => {
+  for (const [fault, env, repair] of [
+    ['missing worker', { OCR_WORKER: './worker' }, dir => symlink(fixturePath('ocr-worker.mjs'), path.join(dir, 'worker'))],
+    ['failed inference', { FIXTURE_OCR_ERROR: 'models', OCR_MODEL_DIR: './models' }, dir => mkdir(path.join(dir, 'models'))],
+  ]) {
+    await t.test(fault, async t => {
+      const requests = [];
+      const base = await provider(t, modelReplyHandler(requests, () => modelCompletion(JSON.stringify({
+        type: 'done', message: 'OCR recovered',
+      }))), ['GET /v1/models', 'POST /v1/chat/completions']);
+      const app = await harness(t, {
+        LLM_BASE_URL: `${base}/v1`, LLM_MODEL: 'fixture-replies', LLM_API_KEY: 'fixture-secret', ...env,
+      });
+      const first = await app.session();
+      const second = await app.session({ device: { ...device, serialNumber: '00008110-001234567890001F' } });
+      const phones = [];
+      for (const session of [first, second]) {
+        phones.push(await peer(t, session, { ...device, serialNumber: session.deviceId }));
+        await ready(app, session);
+      }
+      const config = async () => (await app.api('/api/config')).json();
+      const single = () => app.api(`/api/sessions/${first.id}/tasks`, first.token, { instruction: 'Inspect one' });
+      const fleet = () => app.api('/api/fleet/tasks', token, {
+        sessions: [first.id, second.id], model: 'fixture-replies', instruction: 'Inspect both',
+      });
+      const devices = async () => (await (await app.api('/api/fleet')).json()).devices;
+      let failed;
+      await until(async () => { failed = await config(); return failed.ocrStatus !== 'checking'; });
+      assert.equal(failed.modelReady, true);
+      assert.equal(failed.ocrStatus, 'unavailable');
+      assert.equal(failed.ocrRequired, true);
+      assert.equal(failed.ocrReady, false);
+      assert.equal(failed.aiReady, false);
+      assert.match(failed.aiError, /OCR unavailable/);
+      assert.doesNotMatch(JSON.stringify(failed), /fixture-secret|OCR fixture unavailable/);
+      for (const response of await Promise.all([single(), fleet()])) {
+        assert.equal(response.status, 503);
+        const rejection = await response.json();
+        assert.equal(rejection.error, failed.aiError);
+        assert.equal(rejection.code, 'CAPABILITY_UNAVAILABLE');
+        assert.equal(rejection.executionError.stage, 'preflight');
+        assert.equal(rejection.executionError.delivery, 'not_sent');
+      }
+      assert.deepEqual((await devices()).map(d => d.task), [null, null]);
+      assert.equal(requests.length, 0);
+      for (const phone of phones) assert.equal(phone.executor.snapshot().counts.screenshot, 0);
+
+      await repair(app.dir);
+      let recovered;
+      await until(async () => { recovered = await config(); return recovered.aiReady; });
+      assert.equal(recovered.ocrReady, true);
+      assert.equal(recovered.ocrStatus, 'ready');
+      assert.equal(recovered.aiError, undefined);
+      assert.equal(recovered.ocrError, undefined);
+      assert.equal((await single()).status, 201);
+      await until(async () => (await devices()).find(d => d.id === first.id).task?.state === 'completed');
+      const batch = await fleet();
+      assert.equal(batch.status, 200);
+      assert.deepEqual((await batch.json()).results.map(entry => entry.ok), [true, true]);
+      await until(async () => (await devices()).every(d => d.task?.instruction === 'Inspect both' && d.task.state === 'completed'));
+      assert.equal(requests.length, 3);
+      assert.ok(!JSON.stringify(requests).includes(fixtureImageBase64));
+      assert.ok(!JSON.stringify(requests).includes('image_url'));
+    });
+  }
+});
+
+contract('OCR inference failure after a successful probe stops the task before the model receives any request', async t => {
   const fixture = await modelReplyTask(t, () => modelCompletion(JSON.stringify({ type: 'done', message: 'Unexpected' })), {
-    FIXTURE_OCR_ERROR: '1',
+    FIXTURE_OCR_ERROR: 'screen',
   });
   let state;
   await until(async () => { state = await fixture.snapshot(); return ['completed', 'failed'].includes(state.task?.state); });

@@ -101,6 +101,19 @@ impl Agent {
             None => self.arg("--system-prompt").unwrap().to_owned(),
         };
         for (turn, message) in messages().enumerate() {
+            if model == "contract[1m]" {
+                // Count the actual wire bytes, never log the large fixture.
+                let bytes: usize = message["message"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v["source"]["data"].as_str())
+                    .map(str::len)
+                    .sum();
+                let reply = json!({"type":"done", "message":bytes.to_string()});
+                self.send(json!({"type":"result","result":reply.to_string()}));
+                continue;
+            }
             self.record("message", message.clone());
             self.simulate_failure(&model);
             if message["message"]["content"].as_array().unwrap().iter().any(|item| item["text"] == "BLOCK") {
@@ -178,6 +191,7 @@ impl Agent {
     fn app_server(&mut self) {
         let mut threads = HashMap::new();
         let mut pending = HashMap::<String, String>::new();
+        let mut uncooperative = HashMap::<String, Option<String>>::new();
         let mut turns = 0;
         for msg in messages() {
             let id = &msg["id"];
@@ -186,7 +200,12 @@ impl Agent {
             self.record(method, params.clone());
             match method {
                 "initialize" if fs::remove_file(self.path.with_file_name("hang-once")).is_ok() => continue,
-                "initialize" | "thread/unsubscribe" | "thread/archive" => self.send(json!({"id":id,"result":{}})),
+                "thread/archive" => match uncooperative.get(params["threadId"].as_str().unwrap()) {
+                    Some(Some(_)) => continue, // Hang both interrupt and archive.
+                    Some(None) => self.send(json!({"id":id,"error":{"code":-32000,"message":"Turn still running"}})),
+                    None => self.send(json!({"id":id,"result":{}})),
+                },
+                "initialize" | "thread/unsubscribe" => self.send(json!({"id":id,"result":{}})),
                 "initialized" => (),
                 "thread/start" => {
                     let thread = format!("thread-{}-{}", process::id(), threads.len() + 1);
@@ -194,8 +213,12 @@ impl Agent {
                     self.send(json!({"id":id,"result":{"thread":{"id":thread}}}));
                 }
                 "turn/interrupt" => {
-                    self.send(json!({"id":id,"result":{}}));
                     let thread = params["threadId"].as_str().unwrap();
+                    if let Some(turn) = uncooperative.get(thread) {
+                        assert_eq!(params["turnId"], turn.as_ref().unwrap().as_str());
+                        continue;
+                    }
+                    self.send(json!({"id":id,"result":{}}));
                     if let Some(turn) = pending.remove(thread) {
                         assert_eq!(params["turnId"], turn);
                         self.complete(thread, &turn, "interrupted", None);
@@ -211,7 +234,28 @@ impl Agent {
                     }
                     turns += 1;
                     let turn = format!("turn-{turns}");
-                    self.send(json!({"id":id,"result":{"turn":{"id":turn}}}));
+                    if text.contains("MISSING_ID") {
+                        self.send(json!({"id":id,"result":{"turn":{}}}));
+                        continue;
+                    }
+                    let ack = json!({"id":id,"result":{"turn":{"id":turn}}});
+                    if text.contains("NO_ACK") || text.contains("HANG_INTERRUPT") {
+                        let acknowledged = text.contains("HANG_INTERRUPT");
+                        if acknowledged {
+                            self.send(ack);
+                        }
+                        uncooperative.insert(thread.to_owned(), acknowledged.then(|| turn.clone()));
+                        self.record("blocked", json!({"threadId":thread,"turnId":turn}));
+                        continue;
+                    }
+                    if text.contains("LATE_ACK") {
+                        pending.insert(thread.to_owned(), turn.clone());
+                        self.record("blocked", json!({"threadId":thread,"turnId":turn}));
+                        super::wait_for("ack release", || self.path.with_file_name("ack").exists());
+                        self.send(ack);
+                        continue;
+                    }
+                    self.send(ack);
                     if text.contains("SLOW") || text.contains("STUCK") {
                         if text.contains("SLOW") {
                             pending.insert(thread.to_owned(), turn.clone());
@@ -238,7 +282,18 @@ impl Agent {
                     } else {
                         reply
                     };
-                    self.complete(thread, &turn, status, (!text.contains("EMPTY")).then_some(reply));
+                    if text.contains("HOLD") {
+                        let mut writer =
+                            Agent { path: self.path.clone(), args: vec![], out: self.out.try_clone().unwrap() };
+                        let thread_id = thread.to_owned();
+                        self.record("held", json!({"threadId":thread,"turnId":turn}));
+                        thread::spawn(move || {
+                            super::wait_for("turn release", || writer.path.with_file_name("release").exists());
+                            writer.complete(&thread_id, &turn, "completed", Some(reply));
+                        });
+                    } else {
+                        self.complete(thread, &turn, status, (!text.contains("EMPTY")).then_some(reply));
+                    }
                 }
                 _ => panic!("unexpected RPC {method}"),
             }

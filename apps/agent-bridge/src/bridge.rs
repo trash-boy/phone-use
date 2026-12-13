@@ -125,7 +125,7 @@ enum Backend {
 pub struct Bridge {
     args: Args,
     backend: Backend,
-    active: Semaphore,
+    pub(super) active: Semaphore,
     locks: Locks,
 }
 
@@ -167,7 +167,6 @@ impl Bridge {
     pub async fn plan(&self, body: Vec<u8>, client: &mut Client) -> Result<Value> {
         let plan = Plan::parse(&body)?;
         drop(body);
-        let _permit = self.active.try_acquire().map_err(|_| Error(503, "Bridge is busy"))?;
         let budget = plan.budget(self.args.timeout)?;
         let session = Session::new(plan.session.as_deref(), &self.locks);
         let _guard = exchange(client, budget.remaining()?, Error(504, "Planning deadline exceeded"), async {

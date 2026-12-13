@@ -327,3 +327,12 @@
 | 319 | 总控台重复下载同一画面，或把下一帧当作快照中的帧 | 同一设备合并下载，换帧、重连、离线或退出时取消。网关和浏览器双向核对标签 | `fleet_frame_rejects_superseded_or_invalidated_tags_without_capture` 和 Chromium 画面异常回归 |
 | 320 | 迁移后替换同名容器导致回退误改其他容器 | 变更前记录全部容器身份，逐步落盘，回退前核验，包括尚未改名和已恢复的服务 | `test_rollback_refuses_replacement_with_matching_labels_and_image`、`test_crash_between_rename_and_checkpoint_recovers_in_both_directions` |
 | 321 | launchd 报告进程存活，但新服务无法应答或实例不匹配 | 启动和回滚后验证守护进程与 Viewer 的实际应答，无法证明恢复时保留原件 | `wrong_daemon_pid_or_viewer_id_with_stable_jobs_rolls_back_the_batch`、`rollback_retains_originals_when_restored_job_is_running_but_unready`、`viewer_as_an_instance_name_keeps_distinct_daemon_and_viewer_roles` |
+| 322 | 合法图片编码后超过宿主机桥接请求上限 | 统一原始大小、Base64 和续谈正文预算，覆盖满额参考图与两份手机画面 | `complete_bridge_envelope_fits_encoded_references_and_both_screens`、`full_reference_budget_and_repeated_screen_reach_the_planner` |
+| 323 | Codex 启动回执迟到时漏发中断 | 等待迟到的轮次 ID，无法确认结束则停用原进程，其他会话仍能完成 | `late_start_ack_after_disconnect_interrupts_the_original_turn`、`disconnect_before_start_ack_retires_only_the_cancelled_generation` |
+| 324 | 桥接崩溃后遗留文件阻止重启 | 独占目录，验证归属再清理，保留不能确认的旧文件 | `process_lock_precedes_recovery_and_crashed_prompt_sessions_are_not_reused`、`interrupted_screenshot_request_is_recovered_before_accepting_requests` |
+| 325 | 网关接受桥接无法解析的模型名 | 两端共用名称规则，在配置加载时检查所有候选模型 | `invalid_bridge_model_names_fail_before_server_startup`、`bridge_model_contract_covers_the_complete_cli_argument` |
+| 326 | 纯 OCR 模式在识别进程不可用时仍接收新任务 | 共享真实协议探测，在登记前拒绝，恢复后重新检查。混合模式保留图像能力 | `readiness_checks_cached_worker_liveness_and_invalidates_on_inference_failure`、`slow_ocr_startup_does_not_block_config_or_cache_a_pending_result`、`hybrid_does_not_queue_screen_behind_an_unavailable_ocr_worker` |
+| 327 | 桥接离线但网关仍执行直接指令 | 新任务不沿用展示缓存。登记前、取得租约前和直接指令执行前核验，迟到的探测不能恢复已被停止的提交 | `admission_refreshes_both_positive_and_negative_bridge_health` 和 `rust-gateway-resilience.test.mjs` 双后端回归 |
+| 328 | 回执短期重试耗尽后，正常重启把已完成任务标为中断 | 空闲时持续补写，退出前等待已登记的终态并尝试保存 | `idle_store_recovers_after_the_initial_retries_and_another_failed_interval`、`failed_flush_keeps_dirty_receipts_and_shutdown_flush_repairs_before_restart`、`flush_waits_for_a_detached_writer_even_if_it_gets_the_lock_first` |
+| 329 | 网关强制退出后参考图残留 | 匿名文件只由描述符持有，正常退出和强制终止都不留下有名附件，保留不属于本次会话的文件 | `concurrent_reads_are_session_owned_and_ignore_legacy_paths` 和 `rust-gateway-session.test.mjs` 进程重启验证 |
+| 330 | 配置请求或响应正文挂起导致 OCR 状态永久停在启动中 | 8 秒期限包含正文，过期请求取消，恢复时保留草稿和所选模型，旧响应不能覆盖新服务器 | `browser-ui.test.mjs` 的 `config refresh` 虚拟时钟回归 |

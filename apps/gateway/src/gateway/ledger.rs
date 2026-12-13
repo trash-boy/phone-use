@@ -1,6 +1,6 @@
 //! The result cache can evict replies, but forgetting an ID would allow an old tap
 //! to run twice. Keep only a small hot page per hash bucket, spilling immutable
-//! pages to the private session directory. No command arguments or IDs on disk.
+//! pages to an anonymous session file. No command arguments or IDs on disk.
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -31,7 +31,7 @@ pub(super) struct Ledger {
 impl Ledger {
     // Called under the session's commands lock. Check and make room before enqueue;
     // only record the new ID synchronously once the job has actually been accepted.
-    pub(super) async fn prepare(&mut self, id: &str, dir: &std::path::Path, limit: usize) -> Result<Key> {
+    pub(super) async fn prepare(&mut self, id: &str, limit: usize) -> Result<Key> {
         let key: Key = Sha256::digest(id.as_bytes())[..DIGEST].try_into().unwrap();
         let bucket = self.buckets.entry(key[0]).or_default();
         let expired = || ApiError::new(409, "requestId result expired; command cannot be replayed");
@@ -41,16 +41,7 @@ impl Ledger {
         }
         if bucket.hot.len() == PAGE || !bucket.pages.is_empty() {
             if self.file.is_none() {
-                self.file = Some(
-                    tokio::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(dir.join("command-ids"))
-                        .await
-                        .map_err(storage)?,
-                );
+                self.file = Some(tokio::fs::File::from_std(anonymous_file(Vec::new()).await.map_err(storage)?));
             }
             let file = self.file.as_mut().unwrap();
             let mut buf = [0; PAGE * DIGEST];
@@ -90,16 +81,16 @@ mod tests {
     #[tokio::test]
     async fn cold_ids_cannot_replay_even_after_ten_thousand_commands() {
         let mut ids = Ledger::default();
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::MetadataExt;
         let limit = 20_000;
         for n in 0..limit {
-            let key = ids.prepare(&format!("id-{n}"), dir.path(), limit).await.unwrap();
+            let key = ids.prepare(&format!("id-{n}"), limit).await.unwrap();
             ids.record(key);
         }
-        assert!(ids.file.is_some());
+        assert_eq!(ids.file.as_ref().unwrap().metadata().await.unwrap().nlink(), 0);
         for n in [0, 100, 1_000, 19_999] {
-            assert_eq!(ids.prepare(&format!("id-{n}"), dir.path(), limit).await.unwrap_err().status, 409);
+            assert_eq!(ids.prepare(&format!("id-{n}"), limit).await.unwrap_err().status, 409);
         }
-        assert_eq!(ids.prepare("new", dir.path(), limit).await.unwrap_err().status, 429);
+        assert_eq!(ids.prepare("new", limit).await.unwrap_err().status, 429);
     }
 }

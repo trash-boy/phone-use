@@ -23,6 +23,9 @@ const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 512;
 const MAX_CACHED_REFERENCES: usize = 6;
 const MAX_REFERENCE_CACHE_BYTES: usize = 512 * 1024;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const READY_TTL: Duration = Duration::from_secs(30);
+const RETRY_AFTER: Duration = Duration::from_secs(2);
 
 pub struct Ocr {
     worker: std::path::PathBuf,
@@ -30,6 +33,9 @@ pub struct Ocr {
     // Owned by a spawned exchange while a request is in flight, so a caller's
     // cancellation never kills a worker that is mid-recognition.
     process: Arc<Mutex<Option<Worker>>>,
+    // Held by the probe itself, not the HTTP caller. Short waits and cancelled
+    // requests never start duplicate inference or leave an abandoned probe.
+    readiness: Arc<Mutex<Option<(Instant, bool)>>>,
     references: Mutex<ReferenceCache>,
     timeout: Duration,
 }
@@ -107,6 +113,7 @@ impl Ocr {
             worker: path("OCR_WORKER").unwrap_or_else(|| default_worker(std::env::current_exe().ok().as_deref())),
             model_dir: path("OCR_MODEL_DIR"),
             process: Arc::new(Mutex::new(None)),
+            readiness: Arc::default(),
             references: Mutex::new(ReferenceCache::default()),
             // Includes queueing and cold model loading. Model HTTP retains its own deadline.
             timeout: Duration::from_secs(90),
@@ -143,20 +150,48 @@ impl Ocr {
         }
     }
 
-    /// Loads the OCR model before the first task step. Failures only log.
-    pub async fn warm(&self) {
-        let mut bytes = Cursor::new(Vec::new());
-        if image::RgbImage::new(32, 32).write_to(&mut bytes, image::ImageFormat::Png).is_err() {
-            return;
+    /// A running process is insufficient: the worker loads its models lazily on
+    /// the first prediction. Exercise the normal protocol with synthetic pixels.
+    pub async fn ready(self: &Arc<Self>) -> bool {
+        let mut cached = self.readiness.clone().lock_owned().await;
+        if let Some((at, ready)) = *cached {
+            if !ready && at.elapsed() < RETRY_AFTER {
+                return false;
+            }
+            if ready && at.elapsed() < READY_TTL {
+                // Don't queue behind a live recognition just to check liveness.
+                let Ok(mut slot) = self.process.try_lock() else { return true };
+                if slot.as_mut().is_some_and(|w| matches!(w.child.try_wait(), Ok(None))) {
+                    return true;
+                }
+                *slot = None;
+            }
         }
-        let image = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
-        let started = Instant::now();
-        let result = self.recognize(&image, None, None, CancellationToken::new()).await;
-        eprintln!(
-            "event=ocr_warmup elapsed_ms={} status={}",
-            started.elapsed().as_millis(),
-            if result.is_ok() { "ok" } else { "error" }
-        );
+        let ocr = self.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let ready = ocr.probe().await.is_ok();
+            *cached = Some((Instant::now(), ready));
+            eprintln!(
+                "event=ocr_warmup elapsed_ms={} status={}",
+                started.elapsed().as_millis(),
+                if ready { "ok" } else { "error" }
+            );
+            ready
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    async fn probe(&self) -> Result<()> {
+        let image = image::RgbImage::new(20, 10);
+        let mut bytes = Cursor::new(Vec::new());
+        image
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .map_err(|_| ApiError::unavailable("OCR probe image unavailable"))?;
+        let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+        self.exchange(data, image.dimensions(), CancellationToken::new(), self.timeout.min(PROBE_TIMEOUT)).await?;
+        Ok(())
     }
 
     /// `decoded` is the already decoded `image`, so a phone frame is not decoded again here.
@@ -172,18 +207,36 @@ impl Ocr {
         if cancel.is_cancelled() {
             return Err(ApiError::unavailable("OCR request cancelled"));
         }
-        let (process, spawner, timeout) = (self.process.clone(), self.spawner(), self.timeout);
-        let (image, queued) = (image.to_owned(), cancel.clone());
+        let result = self.exchange(image.to_owned(), dimensions, cancel, self.timeout).await;
+        eprintln!(
+            "event=ocr_recognition elapsed_ms={} status={}",
+            started.elapsed().as_millis(),
+            if result.is_ok() { "ok" } else { "error" }
+        );
+        observation_text(result?, observation)
+    }
+
+    async fn exchange(
+        &self,
+        image: String,
+        dimensions: (u32, u32),
+        cancel: CancellationToken,
+        timeout: Duration,
+    ) -> Result<Response> {
+        let (process, spawner, readiness) = (self.process.clone(), self.spawner(), self.readiness.clone());
+        let queued = cancel.clone();
         // The exchange runs detached from the caller. A cancelled caller stops
         // waiting immediately; the worker finishes its current reply, which is
         // matched by id and discarded, and stays warm for the next request.
         // Only a timeout or protocol failure drops (and so kills) the worker.
         let exchange = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let timed_out = |_| ApiError::unavailable("OCR request timed out");
+            let mut slot = tokio::time::timeout_at(deadline, process.lock()).await.map_err(timed_out)?;
+            if queued.is_cancelled() {
+                return Err(ApiError::unavailable("OCR request cancelled"));
+            }
             let operation = async {
-                let mut slot = process.lock_owned().await;
-                if queued.is_cancelled() {
-                    return Err(ApiError::unavailable("OCR request cancelled"));
-                }
                 let mut worker = match slot.take() {
                     Some(worker) => worker,
                     None => spawner.spawn()?,
@@ -206,21 +259,19 @@ impl Ocr {
                     }
                 }
             };
-            tokio::time::timeout(timeout, operation)
-                .await
-                .unwrap_or_else(|_| Err(ApiError::unavailable("OCR request timed out")))
+            let result = tokio::time::timeout_at(deadline, operation).await.map_err(timed_out).and_then(|r| r);
+            // Real predictions refresh health and invalidate a positive probe on
+            // failure. Never wait for a probe that is queued behind this worker.
+            if let Ok(mut cached) = readiness.try_lock() {
+                *cached = Some((Instant::now(), result.is_ok()));
+            }
+            result
         });
-        let result = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(ApiError::unavailable("OCR request cancelled")),
             result = exchange => result.unwrap_or_else(|_| Err(ApiError::unavailable("OCR worker task failed"))),
-        };
-        eprintln!(
-            "event=ocr_recognition elapsed_ms={} status={}",
-            started.elapsed().as_millis(),
-            if result.is_ok() { "ok" } else { "error" }
-        );
-        observation_text(result?, observation)
+        }
     }
 
     fn spawner(&self) -> Spawner {
@@ -518,6 +569,42 @@ mod tests {
         let bounded = observation_text(parse(large).unwrap(), None).unwrap();
         assert_eq!(bounded["truncated"], true);
         assert!(bounded.to_string().len() < 100 * 1024);
+    }
+
+    #[tokio::test]
+    async fn readiness_shares_a_bounded_probe_even_if_the_first_caller_leaves() {
+        let (dir, ocr) = fixture(Duration::from_secs(1));
+        let ocr = Arc::new(ocr);
+        std::fs::write(dir.path().join("delay"), "").unwrap();
+        let caller = {
+            let ocr = ocr.clone();
+            tokio::spawn(async move { ocr.ready().await })
+        };
+        wait_for_requests(dir.path(), 1).await;
+        caller.abort();
+        let (a, b) = tokio::join!(ocr.ready(), ocr.ready());
+        assert!(!a && !b, "a timeout is not readiness");
+        std::fs::remove_file(dir.path().join("delay")).unwrap();
+        assert!(!ocr.ready().await, "cache failures until the retry interval");
+        ocr.readiness.lock().await.as_mut().unwrap().0 -= RETRY_AFTER;
+        let (a, b) = tokio::join!(ocr.ready(), ocr.ready());
+        assert!(a && b && ocr.ready().await);
+        assert_eq!(std::fs::read_to_string(ocr.worker.with_extension("calls")).unwrap().lines().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn readiness_checks_cached_worker_liveness_and_invalidates_on_inference_failure() {
+        let (dir, ocr) = fixture(Duration::from_secs(3));
+        let ocr = Arc::new(ocr);
+        assert!(ocr.ready().await);
+        ocr.process.lock().await.as_mut().unwrap().child.kill().await.unwrap();
+        assert!(ocr.ready().await, "replace the dead worker before admitting another task");
+        std::fs::write(dir.path().join("error"), "").unwrap();
+        assert!(ocr.recognize(&png(), None, None, CancellationToken::new()).await.is_err());
+        assert!(!ocr.ready().await, "do not retain a cached success after a real worker error");
+        let events = std::fs::read_to_string(dir.path().join("events")).unwrap();
+        assert_eq!(events.lines().filter(|line| line.ends_with(" start")).count(), 2);
+        assert_eq!(events.lines().filter(|line| line.ends_with(" request")).count(), 3);
     }
 
     #[tokio::test]

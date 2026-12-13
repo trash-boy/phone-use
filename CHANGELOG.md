@@ -19,6 +19,14 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ### Fixes
 
+- New single-device and fleet tasks check live host bridge health before registration and before claiming a device. Direct commands check again before input. Offline starts return an explicit preflight refusal.
+- Pending task receipts continue retrying while the gateway is idle. Shutdown makes a final bounded write attempt before releasing the runtime.
+- Gateway uploads and command-ID spill files now have no directory entry when written. Forced termination releases the files without scanning or deleting old directories.
+- Browser configuration requests time out after eight seconds, including body reads. Automatic retries preserve the current draft and model selection on the same server.
+- The gateway and host bridge share model-name validation and an encoded request budget covering 20 MiB of references plus the screenshot in both full and follow-up content. Upgrade the bridge before relying on larger requests.
+- A late Codex turn ID is used to interrupt the original turn. A process that cannot confirm termination stops receiving new work and exits when its other active requests finish.
+- Each host bridge locks its dedicated work directory and recovers verified temporary inputs after an interruption. Legacy inputs remain untouched.
+- Pure OCR tasks now require a successful local inference probe before admission. The console reports OCR startup, failure and recovery. Hybrid mode can continue with images.
 - Fleet requests now time out even when only the response body stalls. The console retains the last valid cards and stop controls, blocks submissions and approvals while stale, and lets you retry a stop without replaying a task.
 - Fleet cards share one pending download per device. The gateway checks the requested frame tag against the cached image, and the console discards superseded downloads.
 - NAS rollback checks the original container identities and deployment configuration against a private migration record. Keep that record until rollback completes.

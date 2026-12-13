@@ -114,6 +114,10 @@ The proxy must preserve the public Host and must not log Authorization, cookies,
 
 Build the binary on the host with Cargo. Both service templates use the same executable with different socket paths and provider flags. For an existing installation, stop the old bridge before starting its replacement on that socket. Update the unit and its executable together. Keep the existing work directory, service account, and socket mount. `phone-use-agent-bridge --check --socket /absolute/path/to/bridge.sock` probes the service without calling a model.
 
+Give each bridge its own absolute `--work-dir`, initially empty. It remains the CLI working directory. Use a trusted parent and a local filesystem supporting exclusive directory locks; the work directory must be owned by the service account, not a symlink or writable by other users (recommended `0700`). The bridge holds the lock through shutdown. After a crash it removes only verified inputs from its private `0700` request directories, checking the ownership record, file identities and permissions. Do not share the account or directory with untrusted writers.
+
+**Upgrading an existing work directory:** Stop the old bridge and its children first; older versions do not take this lock. The previous Rust bridge left no ownership records. A restart tolerates its `.system-XXXXXX.txt` and `.request-XXXXXX/` layout (six alphanumeric characters, same owner, single-link `0600` files, only expected image names in non-writable-by-others request directories) but never reuses or deletes those inputs. They may contain private data. Empty remnants from interrupted setup can also remain. Unexpected entries, links or damaged records can prevent startup. Inspect leftovers while stopped and move them to a protected location for manual review, or configure a new empty directory; do not delete files by prefix.
+
 ### Claude Code
 
 The gateway uses the host Claude Code CLI by default. Magpie/OpenAI-compatible endpoints require explicit `LLM_BACKEND=openai`. CC plans one action from the current screenshot and bounded task history. The Rust task loop still owns the phone lease, command validation, confirmation, cancellation, and execution. CC has no built-in tools or native phone socket access. Model errors never fall back to another provider.
@@ -147,6 +151,12 @@ A session's thread is rotated (a fresh thread with the full rules and content) a
 #### Bridge HTTP contract
 
 All requests are HTTP/1.1 over the Unix socket, one request per connection, JSON bodies.
+
+Upgrade the host bridge before enabling large gateway image requests or using `[1m]` model aliases. Both sides validate the complete bridge model name at up to 200 ASCII characters. Names start with a letter or digit and support letters, digits, `._:/-` and an optional trailing `[1m]`. This check cannot verify provider support.
+
+The `/plan` body limit is 48 MiB of serialized JSON, including Base64 padding, up to six references totaling 20 MiB before encoding and up to two copies of the 6 MiB phone image for full and follow-up content. The gateway checks the serialized size before sending. The bridge reserves capacity before buffering a plan. Health and session close use separate small request limits.
+
+On a cancelled or timed-out `turn/start`, the Codex bridge keeps the response route open for the interrupt grace period (3 seconds by default). A late turn ID allows a targeted interrupt. Only the matching completion or a rejected start confirms that work ended. Otherwise the bridge retires the process, lets already active leases finish, and starts a fresh process for subsequent plans.
 
 - `GET /health` → `200 {"ok":true}`.
 - `POST /plan` with `{"model","system","content":[blocks],"session":<id or null>}` → `200 {"reply":{...}}`. Optional fields, ignored when absent:

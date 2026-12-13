@@ -862,6 +862,119 @@ test('an answer is sent through the same composer and keeps the original task go
   assert.equal(await page.evaluate(() => fixture.state.task.state),'thinking');
 });
 
+test('OCR readiness disables new messages, recovers without reload and keeps hybrid usable', async t => {
+  const page = await pageFor(t, true, {clock:true});
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()+60000));
+  const configure = values => page.evaluate(values => {
+    fixture.ai = {...fixture.ai, backend:'codex', modelReady:true, bridgeReady:true, ...values};
+  }, values);
+  await configure({observationMode:'ocr',ocrRequired:true,ocrStatus:'checking',ocrReady:false,aiReady:false});
+  await openTab(page,'设备');
+  await page.locator('#server-url').fill('http://127.0.0.1:9999');
+  await openTab(page,'任务');
+  await page.clock.runFor(450);
+  const editor = page.locator('#task-instruction');
+  assert.ok(await editor.isDisabled());
+  assert.ok(await page.getByText(/文字识别正在启动|OCR is starting/).isVisible());
+  await configure({ocrStatus:'unavailable'});
+  await page.clock.runFor(1600);
+  assert.ok(await page.getByText(/检查网关的 OCR 程序|OCR worker and model files/).isVisible());
+  assert.equal(await page.getByText(/Codex 暂不可用|Codex unavailable/).count(),0);
+  await configure({ocrStatus:'ready',ocrReady:true,aiReady:true});
+  await page.clock.runFor(10100);
+  assert.ok(await editor.isEnabled());
+  await editor.fill('keep my draft');
+  await configure({observationMode:'hybrid',ocrRequired:false,ocrStatus:'unavailable',ocrReady:false});
+  await page.clock.fastForward(61000);
+  assert.ok(await editor.isEnabled());
+  assert.equal(await editor.inputValue(),'keep my draft');
+  assert.ok(await page.getByText(/混合模式将继续使用图片|Hybrid mode will continue/).isVisible());
+});
+
+for (const phase of ['fetch', 'body']) {
+  test(`config refresh: stalled ${phase} cannot strand OCR checking or discard a draft`, async t => {
+    const page = await pageFor(t, true, {clock:true, reducedMotion:true});
+    if (phase === 'fetch') await connect(page);
+    const editor = page.locator('#task-instruction');
+    await editor.fill('unsent draft');
+    await page.locator('#task-model').selectOption('fixture/other');
+    await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
+    await page.evaluate(phase => {
+      const checking = {...fixture.ai, aiReady:false, ocrRequired:true, ocrReady:false, ocrStatus:'checking'};
+      fixture.signals = [];
+      fixture.fetchConfig = (_, {signal}) => {
+        const attempt = fixture.signals.push(signal);
+        if (attempt === 1) return {ok:true, json:async () => checking};
+        if (attempt === 2) {
+          // Deliberately ignore abort, and allow a stale result to arrive after recovery.
+          const stall = () => new Promise(resolve => {
+            fixture.releaseConfig = () => resolve(phase === 'fetch' ? Response.json(checking) : checking);
+          });
+          return phase === 'fetch' ? stall() : {ok:true, json:stall};
+        }
+        return {ok:true, json:async () => ({...fixture.ai, ocrStatus:'ready', ocrReady:true})};
+      };
+    }, phase);
+    await page.clock.fastForward(61_000);
+    assert.ok(await page.getByText(/文字识别正在启动|OCR is starting/).isVisible());
+    assert.ok(await editor.isDisabled());
+    await page.clock.runFor(1_600);
+    assert.ok(await page.evaluate(() => !!fixture.releaseConfig));
+    if (phase === 'fetch') {
+      await page.evaluate(() => { fixture.state.task = {id:'active', instruction:'current', state:'thinking', steps:[]}; });
+    }
+    await page.clock.fastForward(8_000);
+    const aborted = () => page.evaluate(() => fixture.signals.map(signal => signal.aborted));
+    assert.deepEqual(await aborted(), [false, true]);
+    const error = page.locator('.composer .inline-error');
+    assert.match(await error.textContent(), /无法读取服务器配置|server configuration/i);
+    if (phase === 'fetch') {
+      await page.getByRole('button', {name:'停止任务', exact:true}).click();
+      assert.equal(await page.evaluate(() => fixture.state.task.state), 'stopped');
+    } else {
+      assert.ok(await editor.isDisabled());
+    }
+    await page.clock.runFor(2_100);
+    await page.evaluate(() => fixture.releaseConfig());
+    await page.clock.runFor(100);
+    assert.deepEqual(await aborted(), [false, true, false]);
+    assert.equal(await error.count(), 0);
+    assert.ok(await editor.isEnabled());
+    assert.equal(await editor.inputValue(), 'unsent draft');
+    assert.equal(await page.locator('#task-model').inputValue(), 'fixture/other');
+  });
+}
+
+test('config refresh: a new server or manual refresh supersedes pending results', async t => {
+  const page = await pageFor(t, true, {clock:true, reducedMotion:true});
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 60_000));
+  await page.evaluate(() => {
+    fixture.pending = [];
+    fixture.fetchConfig = (url, {signal}) => new Promise(resolve => {
+      fixture.pending.push({url, signal, finish: backend => resolve(Response.json({...fixture.ai, backend}))});
+    });
+  });
+  await page.clock.fastForward(61_000);
+  await openTab(page, '设备');
+  await page.locator('#server-url').fill('http://127.0.0.1:9999');
+  await openTab(page, '任务');
+  await page.clock.runFor(400);
+  await page.evaluate(() => fixture.pending[1].finish('openai'));
+  await page.locator('.task-options summary').click();
+  const refresh = page.getByRole('button', {name:'刷新列表', exact:true});
+  for (let i = 0; i < 2; i++) {
+    await refresh.click();
+    await page.clock.runFor(400);
+  }
+  assert.deepEqual(await page.evaluate(() => fixture.pending.map(p => p.signal.aborted)), [true, false, true, false]);
+  assert.equal(await page.evaluate(() => fixture.pending[3].url), 'http://127.0.0.1:9999/api/config');
+  await page.evaluate(() => fixture.pending[3].finish('codex'));
+  await page.locator('.ai-notice').filter({hasText:'Codex'}).waitFor();
+  await page.evaluate(() => { fixture.pending[0].finish('cc'); fixture.pending[2].finish('cc'); });
+  await page.clock.runFor(500);
+  assert.match(await page.locator('.ai-notice').textContent(), /^Codex/);
+});
+
 test('CC unavailable disables the input and hides provider catalog controls', async t => {
   const page = await pageFor(t);
   await page.evaluate(() => { fixture.ai = {backend:'cc',aiReady:false,model:'sonnet',models:['opus','sonnet','haiku']}; });
@@ -2439,6 +2552,18 @@ test('a rejected fleet submission preserves the unsent instruction', async t => 
   await alert.filter({hasText:/Fleet changed after stop all/}).waitFor();
   assert.equal(await editor.inputValue(), 'unsent draft');
 });
+
+for (const confirmed of [false,true]) {
+  test(`fleet OCR refusal restores a draft only with a preflight receipt (${confirmed})`, async t => {
+    const code = 'CAPABILITY_UNAVAILABLE';
+    const {editor,alert} = await fleetDraft(t, route => route.fulfill({status:503,json:{
+      error:'OCR unavailable', code, ...(confirmed ? {executionError:{code,stage:'preflight',delivery:'not_sent'}} : {}),
+    }}));
+    await alert.waitFor();
+    assert.match(await alert.innerText(), confirmed ? /OCR unavailable/ : /群控结果未知|outcome unknown/);
+    assert.equal(await editor.inputValue(),confirmed ? 'unsent draft' : '');
+  });
+}
 
 for (const draft of ['new text', '']) {
   test(`a delayed fleet rejection cannot replace a newer draft (${JSON.stringify(draft)})`, async t => {

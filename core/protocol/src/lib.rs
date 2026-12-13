@@ -9,6 +9,7 @@ mod execution;
 pub use execution::*;
 #[cfg(not(target_arch = "wasm32"))]
 mod paths;
+pub mod planner;
 pub mod relay;
 mod request;
 mod response;

@@ -12,8 +12,11 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify, oneshot};
 
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY_DELAYS_MS: [u64; 3] = [250, 1000, 4000];
+const RETRY_INTERVAL_MS: u64 = 15_000;
 const FINISHED: usize = 128;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const FILE: &str = "task-history-v1.json";
@@ -50,7 +53,11 @@ struct History {
     // Newest change first. Only terminal receipts can be evicted.
     rows: Vec<Receipt>,
     pending: Pending,
-    retrying: bool,
+    dequeued: Arc<Notify>,
+    // Dropping the sender wakes the single sleeping worker on success or shutdown.
+    retrying: Option<oneshot::Sender<()>>,
+    #[cfg(test)]
+    retry_attempts: usize,
 }
 
 impl History {
@@ -74,7 +81,16 @@ impl History {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e.into()),
         };
-        let mut history = Self { path, _lock: lock, rows: Vec::new(), pending: Pending::default(), retrying: false };
+        let mut history = Self {
+            path,
+            _lock: lock,
+            rows: Vec::new(),
+            pending: Pending::default(),
+            dequeued: Arc::default(),
+            retrying: None,
+            #[cfg(test)]
+            retry_attempts: 0,
+        };
         // An interrupted atomic replacement never supersedes the committed file.
         match fs::remove_file(history.path.with_extension("tmp")) {
             Ok(()) => {}
@@ -141,10 +157,24 @@ impl History {
         for row in &self.rows {
             pending.dirty.remove(&row.id);
         }
+        self.retrying = None;
         Ok(())
     }
 
-    fn record(&mut self, mut row: Receipt, owner: Weak<Mutex<Self>>) -> Result<()> {
+    fn record(&mut self, row: Receipt, owner: Weak<Mutex<Self>>) -> Result<()> {
+        let result = self.record_inner(row);
+        if result.is_err()
+            && self.retrying.as_ref().is_none_or(oneshot::Sender::is_closed)
+            && !self.pending.lock().unwrap().dirty.is_empty()
+        {
+            let (cancel, cancelled) = oneshot::channel();
+            self.retrying = Some(cancel);
+            tokio::spawn(Self::retry(owner, cancelled));
+        }
+        result
+    }
+
+    fn record_inner(&mut self, mut row: Receipt) -> Result<()> {
         let mut rows = self.rows.clone();
         let existing = rows.iter().position(|r| r.id == row.id);
         let terminal = row.state.terminal();
@@ -155,6 +185,7 @@ impl History {
                 // owner's original receipt, never a synthetic replacement.
                 if let Some(first) = pending.queued.remove(&row.id) {
                     row = first;
+                    self.dequeued.notify_waiters();
                 }
                 if !existing.is_some_and(|i| rows[i].state.terminal()) {
                     pending.dirty.insert(row.id.clone());
@@ -180,38 +211,44 @@ impl History {
         // A stop is irreversible even when storage is full. Keep it in the
         // live projection so the next successful write includes it as well.
         self.rows = rows;
-        let result = self.commit(self.rows.clone());
-        if result.is_err() && !self.retrying {
-            self.retrying = true;
-            tokio::spawn(Self::retry(owner));
-        }
-        result
+        self.checkpoint()
     }
 
-    /// One bounded flush loop for all sessions. Always write the latest rows
-    /// under the store lock, never a captured snapshot from a failed write.
-    async fn retry(owner: Weak<Mutex<Self>>) {
-        const DELAYS_MS: [u64; 3] = [250, 1000, 4000];
-        for (attempt, delay) in DELAYS_MS.into_iter().enumerate() {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+    fn checkpoint(&mut self) -> Result<()> {
+        self.commit(self.rows.clone())
+    }
+
+    /// Always retry the latest rows under the writer lock. A successful checkpoint
+    /// cancels this worker, so a later outage starts with the short delays again.
+    async fn retry(owner: Weak<Mutex<Self>>, mut cancelled: oneshot::Receiver<()>) {
+        let delays = RETRY_DELAYS_MS.into_iter().chain(std::iter::repeat(RETRY_INTERVAL_MS));
+        for (attempt, delay) in delays.enumerate() {
+            let wait = Duration::from_millis(delay);
+            // Exercise multiple long intervals without requiring Tokio's test clock.
+            #[cfg(test)]
+            let wait = wait / 50;
+            tokio::select! {
+                _ = &mut cancelled => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
             let Some(store) = owner.upgrade() else { return };
             let mut history = store.lock_owned().await;
-            let flush = tokio::task::spawn_blocking(move || {
-                let clean = history.pending.lock().unwrap().dirty.is_empty();
-                let saved = clean || {
-                    let rows = history.rows.clone();
-                    history.commit(rows).is_ok()
-                };
-                if saved || attempt + 1 == DELAYS_MS.len() {
-                    history.retrying = false;
-                    if !saved {
-                        eprintln!("event=task_receipt_retry_exhausted");
-                    }
-                }
-                saved
-            });
-            if !matches!(flush.await, Ok(false)) {
+            // A different writer may have settled this outage while we waited.
+            if !matches!(cancelled.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
                 return;
+            }
+            let flush = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                {
+                    history.retry_attempts += 1;
+                }
+                history.checkpoint()
+            });
+            if matches!(flush.await, Ok(Ok(()))) {
+                return;
+            }
+            if attempt + 1 == RETRY_DELAYS_MS.len() {
+                eprintln!("event=task_receipt_retry_deferred delay_ms={RETRY_INTERVAL_MS}");
             }
         }
     }
@@ -222,6 +259,36 @@ impl TaskStore {
         let dir = runtime.to_owned();
         let history = tokio::task::spawn_blocking(move || History::open(&dir)).await??;
         Ok(Self { pending: history.pending.clone(), history: Arc::new(Mutex::new(history)) })
+    }
+
+    /// Wait for registered terminal writers and immediately checkpoint any dirty
+    /// receipts. The deadline includes lock contention and disk I/O. A timed-out
+    /// blocking write retains the writer lock until it finishes.
+    pub async fn flush(&self) -> Result<()> {
+        tokio::time::timeout(FLUSH_TIMEOUT, self.flush_pending()).await.context("Task history flush timed out")?
+    }
+
+    async fn flush_pending(&self) -> Result<()> {
+        loop {
+            let mut history = self.history.clone().lock_owned().await;
+            let queued = {
+                let pending = self.pending.lock().unwrap();
+                if pending.queued.is_empty() && pending.dirty.is_empty() {
+                    return Ok(());
+                }
+                !pending.queued.is_empty()
+            };
+            if queued {
+                // Only a writer holding this lock can dequeue a receipt. Subscribe
+                // before releasing it, including when the writer hasn't run yet.
+                let changed = history.dequeued.clone().notified_owned();
+                drop(history);
+                changed.await;
+                continue;
+            }
+            tokio::task::spawn_blocking(move || history.checkpoint()).await??;
+            // A terminal save may have registered during the file replacement.
+        }
     }
 
     /// Volatile status goes on API responses only, never in the disk schema.

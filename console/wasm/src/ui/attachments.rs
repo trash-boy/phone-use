@@ -1,5 +1,6 @@
 use super::*;
 use base64::Engine;
+use phone_use_protocol::planner::{MAX_REFERENCE_BYTES, MAX_REFERENCES, MAX_TOTAL_REFERENCE_BYTES};
 use web_sys::{FileList, HtmlInputElement};
 
 #[derive(Clone)]
@@ -67,10 +68,11 @@ impl TaskImages {
                     }
                     let size = file.size();
                     let entries = self.entries.get_untracked();
-                    if size <= 0.0 || size > 5.0 * 1024.0 * 1024.0 {
+                    if size <= 0.0 || size > MAX_REFERENCE_BYTES as f64 {
                         return Err(UiText::Key("单张图片不能超过 5 MiB"));
                     }
-                    if entries.len() >= 6 || entries.iter().map(|i| i.size).sum::<f64>() + size > 20.0 * 1024.0 * 1024.0
+                    if entries.len() >= MAX_REFERENCES
+                        || entries.iter().map(|i| i.size).sum::<f64>() + size > MAX_TOTAL_REFERENCE_BYTES as f64
                     {
                         return Err(UiText::Key("最多添加 6 张图片，总计不能超过 20 MiB"));
                     }

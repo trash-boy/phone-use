@@ -307,7 +307,7 @@ impl Fleet {
                     };
                     self.notice.set(Some((has_failures, text)));
                 }
-                Err((400 | 401 | 403 | 404 | 409 | 413 | 422 | 429, error)) => {
+                Err((phone_use_protocol::Delivery::NotSent, error)) => {
                     rejected(instruction);
                     self.notice.set(Some((true, error.clone())));
                 }

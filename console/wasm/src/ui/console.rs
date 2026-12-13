@@ -94,7 +94,6 @@ impl Console {
         };
         watch_principal(console.token, Some(console));
         console.watch_config();
-        console.watch_build();
         console
     }
 
@@ -213,59 +212,68 @@ impl Console {
     /// Load `/api/config` whenever the server address changes (debounced) or a
     /// refresh is requested.
     fn watch_config(self) {
-        let epoch = StoredValue::new_local(0u64);
-        Effect::new(move |_| {
+        Effect::new(move |previous: Option<String>| {
             let base = self.base.get();
-            let _ = self.config_revision.get();
-            epoch.update_value(|e| *e += 1);
-            let current = epoch.get_value();
-            self.ai.set(Value::Null);
-            self.config_error.set(UiText::Empty);
-            spawn_local(async move {
-                let _ = resolved(timeout(350.0).into()).await;
-                if epoch.get_value() != current {
-                    return;
-                }
-                let result = resolved(self.device.client().config(Some(base)).into()).await;
-                if epoch.get_value() != current {
-                    return;
-                }
-                match result {
-                    Ok(value) => {
-                        let value = value_from_js(value);
-                        if let Some(build) = value["build"].as_str() {
-                            self.server_build.set(build.to_owned());
-                        }
-                        self.ai.set(value)
+            let revision = self.config_revision.get();
+            // Keep the last good selection on a same-server refresh only.
+            if previous.as_ref() != Some(&base) {
+                self.ai.set(Value::Null);
+                self.server_build.set(String::new());
+                self.config_error.set(UiText::Empty);
+            }
+            let watched_base = base.clone();
+            // Dropping the Rust future on a new generation aborts its fetch.
+            // Also check the inputs before publishing, even before the effect reruns.
+            leptos::task::spawn_local_scoped_with_cancellation(async move {
+                let current = || {
+                    self.config_revision.get_untracked() == revision && self.base.with_untracked(|b| b == &watched_base)
+                };
+                let mut delay = 350.0;
+                let mut retry = 2_000.0_f64;
+                loop {
+                    let _ = resolved(timeout(delay).into()).await;
+                    if !current() {
+                        return;
                     }
-                    Err(_) => self.config_error.set("无法读取服务器配置，请检查地址和服务状态。".into()),
+                    let result = self.device.client().load_config(&watched_base).await;
+                    if !current() {
+                        return;
+                    }
+                    match result {
+                        Ok(value) => {
+                            retry = 2_000.0;
+                            let value = value_from_js(value);
+                            if let Some(build) = value["build"].as_str()
+                                && self.server_build.get_untracked() != build
+                            {
+                                self.server_build.set(build.to_owned());
+                            }
+                            delay = match value["ocrStatus"].as_str() {
+                                Some("checking") => 1_500.0,
+                                Some("unavailable") => 10_000.0,
+                                _ => 60_000.0,
+                            };
+                            self.config_error.set(UiText::Empty);
+                            if self.ai.with_untracked(|old| old != &value) {
+                                self.ai.set(value);
+                            }
+                        }
+                        Err(_) => {
+                            self.config_error.set("无法读取服务器配置，请检查地址和服务状态。".into());
+                            delay = retry;
+                            retry = (retry * 2.0).min(10_000.0);
+                        }
+                    }
                 }
             });
+            base
         });
     }
-}
 
-impl Console {
     /// Whether the server runs another build than this page (an open tab across a deploy): the page should be
     /// reloaded, its device code is the old one
     pub fn stale(self) -> bool {
         self.server_build.with(|b| !b.is_empty() && b != crate::BUILD && crate::BUILD != "dev")
-    }
-
-    /// Reads the server's build every minute (a tab stays open for hours; deploys happen meanwhile)
-    fn watch_build(self) {
-        spawn_local(async move {
-            loop {
-                let _ = resolved(timeout(60_000.0).into()).await;
-                let base = self.base.get_untracked();
-                if let Ok(value) = resolved(self.device.client().config(Some(base)).into()).await
-                    && let Some(build) = value_from_js(value)["build"].as_str()
-                    && self.server_build.get_untracked() != build
-                {
-                    self.server_build.set(build.to_owned());
-                }
-            }
-        });
     }
 }
 

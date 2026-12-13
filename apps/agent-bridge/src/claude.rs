@@ -1,7 +1,6 @@
 use phone_use_agent_runtime::ProcessGroup;
 use serde_json::{Value, json};
 use std::{cell::Cell, io::Write, process::Stdio, rc::Rc, sync::Arc, time::Duration};
-use tempfile::NamedTempFile;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout, Command},
@@ -14,6 +13,7 @@ use crate::{
     Args, Error, Result,
     bridge::{Client, Idle, MAX_OUTPUT, exchange, read_line},
     plan::{Budget, FOLLOW_UP, Plan, json_reply},
+    work::RequestDir,
 };
 
 const START: Error = Error(502, "Could not start Claude");
@@ -97,7 +97,7 @@ struct Conversation {
     stdout: BufReader<ChildStdout>,
     stderr: JoinHandle<Error>,
     stderr_bytes: Rc<Cell<usize>>,
-    _prompt: Option<NamedTempFile>,
+    _prompt: Option<RequestDir>,
     _slot: OwnedSemaphorePermit,
     model: String,
     system: String,
@@ -147,14 +147,12 @@ impl Conversation {
             "dontAsk",
         ]);
         let prompt = if plan.system.len() > 32 * 1024 {
-            let mut file = tempfile::Builder::new()
-                .prefix(".system-")
-                .suffix(".txt")
-                .tempfile_in(args.work())
-                .map_err(|_| START)?;
+            let dir = args.request_dir().map_err(|_| START)?;
+            let path = dir.path().join("system.txt");
+            let mut file = dir.create_file(&path).map_err(|_| START)?;
             file.write_all(plan.system.as_bytes()).map_err(|_| START)?;
-            cmd.arg("--system-prompt-file").arg(file.path());
-            Some(file)
+            cmd.arg("--system-prompt-file").arg(path);
+            Some(dir)
         } else {
             cmd.arg("--system-prompt").arg(&plan.system);
             None

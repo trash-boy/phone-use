@@ -102,8 +102,8 @@ fn explicit_cc_ignores_legacy_llm_configuration_without_a_bridge() {
 
 #[tokio::test]
 async fn configured_allowlist_and_task_selection_are_isolated() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut env = cc_env(&directory.path().join("missing.sock"));
+    let bridge = Bridge::new();
+    let mut env = cc_env(&bridge._directory.path().join("bridge.sock"));
     env.insert("CC_MODELS".into(), " sonnet, opus,sonnet, custom-model ".into());
     env.insert("CC_MODEL".into(), " sonnet ".into());
     let model = Model::new(&env).unwrap();
@@ -112,9 +112,20 @@ async fn configured_allowlist_and_task_selection_are_isolated() {
         (vec![String::from("sonnet"), String::from("opus"), String::from("custom-model")], false)
     );
 
-    let opus = model.select(Some(&json!("opus"))).await.unwrap();
-    let custom = model.select(Some(&json!("custom-model"))).await.unwrap();
-    let default = model.select(None).await.unwrap();
+    let (selection, ()) = tokio::join!(
+        bounded(async {
+            let opus = model.select(Some(&json!("opus"))).await.unwrap();
+            let custom = model.select(Some(&json!("custom-model"))).await.unwrap();
+            let default = model.select(None).await.unwrap();
+            (opus, custom, default)
+        }),
+        bounded(async {
+            for _ in 0..3 {
+                assert!(bridge.respond(json!({"ok":true})).await.0.starts_with("GET /health"));
+            }
+        })
+    );
+    let (opus, custom, default) = selection;
     assert_eq!(model.name.as_deref(), Some("sonnet"));
     assert_eq!(default.name, model.name);
     assert_eq!(opus.name.as_deref(), Some("opus"));
@@ -160,11 +171,15 @@ async fn configuration_reports_missing_bridge_without_losing_configured_models()
         config,
         json!({
             "backend":"cc", "aiReady":false, "model":"sonnet", "models":["opus","sonnet","haiku"],
+            "modelReady":true, "bridgeRequired":true, "bridgeReady":false,
+            "observationMode":"image", "ocrRequired":false, "ocrReady":null, "ocrStatus":"disabled",
             "aiError":"Claude Code 暂不可用，请检查 CC 桥接服务"
         })
     );
     assert!(model.ready(), "health must not erase configured backend state");
-    assert!(model.select(Some(&json!("sonnet"))).await.unwrap().cc);
+    let refusal = model.select(Some(&json!("sonnet"))).await.err().expect("offline bridge admitted");
+    assert_eq!(refusal.status, 503);
+    assert_eq!(refusal.execution.unwrap().delivery, phone_use_protocol::Delivery::NotSent);
 }
 
 #[tokio::test]
@@ -174,13 +189,23 @@ async fn configuration_uses_unix_bridge_health() {
         tokio::join!(bounded(bridge.model.configuration()), bounded(bridge.respond(json!({"ok":true}))));
     assert!(headers.starts_with("GET /health HTTP/1.1\r\n"));
     assert_eq!(body, Value::Null);
-    assert_eq!(config, json!({"backend":"cc","aiReady":true,"model":"sonnet","models":["opus","sonnet","haiku"]}));
+    assert_eq!(
+        config,
+        json!({
+            "backend":"cc", "aiReady":true, "model":"sonnet", "models":["opus","sonnet","haiku"],
+            "modelReady":true, "bridgeRequired":true, "bridgeReady":true,
+            "observationMode":"image", "ocrRequired":false, "ocrReady":null, "ocrStatus":"disabled"
+        })
+    );
 }
 
 #[tokio::test]
 async fn screenshot_plan_sends_selected_model_evidence_and_schema_over_unix_http() {
     let bridge = Bridge::new();
-    let selected = bridge.model.select(Some(&json!("opus"))).await.unwrap();
+    let choice = json!("opus");
+    let (selected, _) =
+        tokio::join!(bounded(bridge.model.select(Some(&choice))), bounded(bridge.respond(json!({"ok":true}))));
+    let selected = selected.unwrap();
     let mut jpeg = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(2, 3).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
     let screenshot = base64::engine::general_purpose::STANDARD.encode(jpeg.into_inner());
@@ -351,6 +376,55 @@ async fn configuration_probes_are_cached_for_concurrent_and_repeated_callers() {
     assert!(headers.starts_with("GET /health"));
     assert_eq!(first, second);
     assert_eq!(bounded(bridge.model.configuration()).await["aiReady"], true, "no second probe within the TTL");
+}
+
+#[tokio::test]
+async fn admission_refreshes_both_positive_and_negative_bridge_health() {
+    for backend in ["cc", "codex"] {
+        let bridge = Bridge::new();
+        let socket = bridge._directory.path().join("bridge.sock");
+        let mut env = cc_env(&socket);
+        env.insert("LLM_BACKEND".into(), backend.into());
+        env.insert("CODEX_SOCKET".into(), socket.display().to_string());
+        let model = Model::new(&env).unwrap();
+        let (config, _) = tokio::join!(bounded(model.configuration()), bounded(bridge.respond(json!({"ok":true}))));
+        assert_eq!(config["aiReady"], true);
+        for bad in [json!({"ok":false}), json!({"ok":"true"}), json!({})] {
+            let (result, (header, _)) = tokio::join!(bounded(model.select(None)), bounded(bridge.respond(bad)));
+            assert!(header.starts_with("GET /health"));
+            let rejection = result.err().expect("bad bridge accepted");
+            assert_eq!(rejection.status, 503);
+            assert_eq!(rejection.execution.unwrap().delivery, phone_use_protocol::Delivery::NotSent);
+            assert_eq!(model.configuration().await["aiReady"], false);
+        }
+        let (result, _) = tokio::join!(bounded(model.select(None)), bounded(bridge.respond(json!({"ok":true}))));
+        assert!(result.is_ok());
+        assert_eq!(model.configuration().await["aiReady"], true);
+    }
+}
+
+#[tokio::test]
+async fn configuration_healthy_bridge_does_not_mask_required_ocr_failure() {
+    for backend in ["cc", "codex"] {
+        let bridge = Bridge::new();
+        let dir = bridge._directory.path();
+        let mut env = cc_env(&dir.join("bridge.sock"));
+        env.insert("LLM_BACKEND".into(), backend.into());
+        env.insert("CODEX_SOCKET".into(), dir.join("bridge.sock").display().to_string());
+        env.insert("AI_OBSERVATION".into(), "ocr".into());
+        env.insert("OCR_WORKER".into(), dir.join("missing-worker").display().to_string());
+        let model = Model::new(&env).unwrap();
+        let (config, _) = tokio::join!(bounded(model.configuration()), bounded(bridge.respond(json!({"ok":true}))));
+        assert_eq!(config["backend"], backend);
+        assert_eq!(config["modelReady"], true);
+        assert_eq!(config["bridgeReady"], true);
+        assert_eq!(config["ocrRequired"], true);
+        assert_eq!(config["ocrReady"], false);
+        assert_eq!(config["aiReady"], false);
+        let error = model.select(None).await.err().expect("required OCR missing");
+        assert_eq!(error.status, 503);
+        assert_eq!(config["aiError"], error.message);
+    }
 }
 
 #[test]

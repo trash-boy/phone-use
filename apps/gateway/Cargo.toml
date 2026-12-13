@@ -51,9 +51,9 @@ percent-encoding = "=2.3.2"
 dotenvy = "=0.15.7"
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 libc.workspace = true
+tempfile = "=3.27.0"
 
 [dev-dependencies]
 phone-use-relay.workspace = true
-tempfile = "=3.27.0"
 tokio = { workspace = true, features = ["test-util"] }
 tower = { version = "=0.5.3", features = ["util"] }

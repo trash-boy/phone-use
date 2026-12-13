@@ -134,11 +134,15 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
         let chosen = model.get();
         if models().iter().any(|m| m == &chosen) { chosen } else { c.ai.with(|ai| string(ai, "model")) }
     };
+    // The OCR gate applies to new tasks. Existing tasks can still need a
+    // reply or a stop while the next observation is unavailable.
+    let composer_ready =
+        move || c.ai_ready() || (c.running() && c.ai.with(|ai| ai["ocrRequired"] == true && ai["ocrReady"] == false));
     let can_send = move || {
         (c.running() || d.ready())
             && d.view.with(|v| v["phase"] == "connected")
             && !d.recovery_review.get()
-            && c.ai_ready()
+            && composer_ready()
             && !d.busy.get()
             && !images.uploading.get()
             && !instruction.with(|i| i.trim().is_empty())
@@ -169,10 +173,21 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             })
         }));
     };
-    let unavailable = move || match c.ai.with(|ai| ai["backend"].as_str().map(str::to_owned)).as_deref() {
-        Some("cc") => tr("Claude 暂不可用，请检查 CC 桥接服务"),
-        Some("codex") => tr("Codex 暂不可用，请检查 Codex 桥接服务"),
-        _ => tr("AI 尚未配置"),
+    let unavailable = move || {
+        c.ai.with(|ai| {
+            if ai["ocrRequired"] == true && ai["ocrReady"] == false && ai["bridgeReady"] != false {
+                return if ai["ocrStatus"] == "checking" {
+                    tr("文字识别正在启动，请稍候。")
+                } else {
+                    tr("文字识别不可用，请检查网关的 OCR 程序和模型文件。")
+                };
+            }
+            match ai["backend"].as_str() {
+                Some("cc") => tr("Claude 暂不可用，请检查 CC 桥接服务"),
+                Some("codex") => tr("Codex 暂不可用，请检查 Codex 桥接服务"),
+                _ => tr("AI 尚未配置"),
+            }
+        })
     };
     view! {
         <section class="chat-panel" aria-labelledby="chat-heading">
@@ -246,6 +261,9 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         {move || if c.config_error.with(UiText::is_empty) { unavailable().to_string() } else { c.config_error.with(UiText::render) }}
                     </p>
                 </Show>
+                <Show when=move || c.ai.with(|ai| ai["aiReady"] == true && ai["observationMode"] == "hybrid" && ai["ocrReady"] == false)>
+                    <p class="hint" role="status">{move || tr("文字识别暂不可用，混合模式将继续使用图片。")}</p>
+                </Show>
                 <attachments::Thumbnails c images />
                 <label class="sr-only" for="task-instruction">{move || tr("消息")}</label>
                 <textarea
@@ -254,7 +272,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                     rows="2"
                     placeholder=move || trf("告诉 {}，你想做什么…", &[(c.backend_name()).to_string()])
                     prop:value=move || instruction.get()
-                    disabled=move || !c.ai_ready()
+                    disabled=move || !composer_ready()
                     on:compositionstart=move |_| composing.set(true)
                     on:compositionend=move |_| composing.set(false)
                     on:keydown=move |e| {

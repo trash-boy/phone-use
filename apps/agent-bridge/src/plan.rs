@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use phone_use_protocol::planner::valid_bridge_model;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -20,15 +21,15 @@ pub struct Plan {
 #[derive(Debug)]
 pub enum Block {
     Text(String),
-    Image { media: String, suffix: &'static str, encoded: String, data: Vec<u8> },
+    Image { media: String, suffix: &'static str, data: Vec<u8> },
 }
 
 impl Block {
     pub fn claude(&self) -> Value {
         match self {
             Self::Text(text) => json!({"type":"text", "text":text}),
-            Self::Image { media, encoded, .. } => json!({"type":"image", "source":{
-                "type":"base64", "media_type":media, "data":encoded
+            Self::Image { media, data, .. } => json!({"type":"image", "source":{
+                "type":"base64", "media_type":media, "data":STANDARD.encode(data)
             }}),
         }
     }
@@ -57,7 +58,7 @@ impl Block {
                 if data.is_empty() {
                     return Err(Error(400, "Empty image"));
                 }
-                Ok(Self::Image { media: media.into(), suffix, encoded: encoded.into(), data })
+                Ok(Self::Image { media: media.into(), suffix, data })
             }
             _ => Err(Error(400, "Unsupported content block")),
         }
@@ -72,12 +73,6 @@ fn blocks(content: &Value) -> Result<Vec<Block>> {
         .iter()
         .map(Block::parse)
         .collect()
-}
-
-pub fn valid_model(s: &str, max: usize) -> bool {
-    s.len() <= max
-        && s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:/-".contains(&b))
 }
 
 fn session(value: &Value) -> Result<String> {
@@ -104,7 +99,7 @@ impl Plan {
         if !p.is_object() {
             return Err(Error(400, "Expected a plan object"));
         }
-        let model = p["model"].as_str().filter(|s| valid_model(s, 200)).ok_or(Error(400, "Invalid model"))?;
+        let model = p["model"].as_str().filter(|s| valid_bridge_model(s)).ok_or(Error(400, "Invalid model"))?;
         let system = p["system"].as_str().filter(|s| !s.contains('\0')).ok_or(Error(400, "Invalid system prompt"))?;
         let content = blocks(&p["content"])?;
         let deadline_ms = match &p["deadlineMs"] {
@@ -208,7 +203,7 @@ mod tests {
             p[key] = bad;
             assert!(matches!(Plan::parse(p.to_string().as_bytes()), Err(Error(400, _))), "{p}");
         }
-        assert!(valid_model("agent:lab/model-1.0", 100));
+        assert!(valid_bridge_model("agent:lab/model-1.0"));
         assert!(closing_session(br#"{"session":null}"#).is_err());
         assert_eq!(closing_session(br#"{"session":"t:2_3-x"}"#).unwrap(), "t:2_3-x");
     }

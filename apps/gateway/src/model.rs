@@ -3,6 +3,7 @@ use crate::{
     error::{ApiError, Result},
 };
 use base64::Engine;
+use phone_use_protocol::planner::{MAX_BRIDGE_BODY, MAX_SCREEN_BYTES, base64_bytes, valid_bridge_model};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,7 +16,8 @@ use tokio_util::sync::CancellationToken;
 
 /// What the planner sees for each phone observation (`AI_OBSERVATION`, default `image`).
 /// Measured on the 2-core VPS, image steps were faster than OCR steps (8.8 s vs 10.4 s).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ObservationMode {
     /// Screenshot, UI element text and reference images, without OCR.
     Image,
@@ -46,6 +48,25 @@ impl ObservationMode {
     }
 }
 
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum OcrStatus {
+    Disabled,
+    NotConfigured,
+    Checking,
+    Unavailable,
+    Ready,
+}
+impl OcrStatus {
+    fn error(self) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some("OCR is starting; retry shortly"),
+            Self::Unavailable => Some("OCR unavailable; check the worker and model files"),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Model {
     client: reqwest::Client,
@@ -65,7 +86,8 @@ pub struct Model {
     reasoning_refused: Arc<Mutex<HashSet<String>>>,
     ocr: Arc<crate::ocr::Ocr>,
     observation_mode: ObservationMode,
-    /// `/api/config` answer, shared by concurrent callers (single flight) for `CONFIG_TTL`.
+    /// Only the backend portion of `/api/config` is cached. A new admission
+    /// can join an ongoing bridge probe but cannot use an older result.
     config: Arc<Mutex<Option<(Instant, Value)>>>,
 }
 /// `/api/config` is public (the page reads it before connecting), so a burst of
@@ -134,26 +156,26 @@ impl Model {
             // `default` lets the Codex CLI use its own configured model and provider.
             for name in env.get("CODEX_MODELS").map(String::as_str).unwrap_or("default").split(',') {
                 let name = name.trim();
-                anyhow::ensure!(valid_model_id(name), "Invalid CODEX_MODELS configuration");
+                anyhow::ensure!(valid_bridge_model(name), "Invalid CODEX_MODELS configuration");
                 if !cc_models.iter().any(|existing| existing == name) {
                     cc_models.push(name.to_owned());
                 }
             }
             let name =
                 env.get("CODEX_MODEL").map(|name| name.trim().to_owned()).unwrap_or_else(|| cc_models[0].clone());
-            anyhow::ensure!(valid_model_id(&name) && cc_models.contains(&name), "CODEX_MODEL must be in CODEX_MODELS");
+            anyhow::ensure!(cc_models.contains(&name), "CODEX_MODEL must be in CODEX_MODELS");
             (name, String::new(), String::new())
         } else if cc {
             for name in env.get("CC_MODELS").map(String::as_str).unwrap_or("opus,sonnet,haiku").split(',') {
                 let name = name.trim();
-                anyhow::ensure!(valid_model_id(name), "Invalid CC_MODELS configuration");
+                anyhow::ensure!(valid_bridge_model(name), "Invalid CC_MODELS configuration");
                 if !cc_models.iter().any(|existing| existing == name) {
                     cc_models.push(name.to_owned());
                 }
             }
             // One action per step: a faster default model shortens every step of a task.
             let name = env.get("CC_MODEL").map(|name| name.trim()).unwrap_or("sonnet").to_owned();
-            anyhow::ensure!(valid_model_id(&name) && cc_models.contains(&name), "CC_MODEL must be in CC_MODELS");
+            anyhow::ensure!(cc_models.contains(&name), "CC_MODEL must be in CC_MODELS");
             (name, String::new(), String::new())
         } else {
             (get("LLM_MODEL"), get("LLM_API_KEY"), get("LLM_BASE_URL"))
@@ -217,9 +239,24 @@ impl Model {
     pub fn warm_ocr(&self) {
         if self.ready() && self.observation_mode != ObservationMode::Image {
             let ocr = self.ocr.clone();
-            tokio::spawn(async move { ocr.warm().await });
+            tokio::spawn(async move { ocr.ready().await });
         }
     }
+    async fn ocr_status(&self, wait: Duration) -> OcrStatus {
+        if self.observation_mode == ObservationMode::Image {
+            return OcrStatus::Disabled;
+        }
+        if !self.ready() {
+            return OcrStatus::NotConfigured;
+        }
+        match tokio::time::timeout(wait, self.ocr.ready()).await {
+            Ok(true) => OcrStatus::Ready,
+            Ok(false) => OcrStatus::Unavailable,
+            Err(_) => OcrStatus::Checking,
+        }
+    }
+    /// Local model configuration only. Neither discovery nor bridge health
+    /// certifies external credentials or permission to use a specific model.
     pub fn ready(&self) -> bool {
         self.endpoint.is_some()
     }
@@ -279,10 +316,41 @@ impl Model {
         (names, catalog.failed)
     }
     pub async fn configuration(&self) -> Value {
-        // Holding the lock while probing makes concurrent callers wait for one probe.
+        // Keep cold inference off the public endpoint's critical path. A slow
+        // probe continues in the background and is shared with task admission.
+        let (mut config, ocr) =
+            tokio::join!(self.backend_configuration(false), self.ocr_status(Duration::from_millis(500)));
+        let required = self.observation_mode == ObservationMode::Ocr;
+        // A task-local model selection shares the health cache with the default.
+        config["model"] = json!(self.name);
+        config["modelReady"] = json!(self.ready());
+        config["bridgeRequired"] = json!(self.cc);
+        config["observationMode"] = json!(self.observation_mode);
+        config["ocrRequired"] = json!(required);
+        config["ocrStatus"] = json!(ocr);
+        config["ocrReady"] = match ocr {
+            OcrStatus::Disabled | OcrStatus::NotConfigured => Value::Null,
+            OcrStatus::Ready => json!(true),
+            OcrStatus::Checking | OcrStatus::Unavailable => json!(false),
+        };
+        config["aiReady"] = json!(
+            self.ready() && (!self.cc || config["bridgeReady"] == true) && (!required || config["ocrReady"] == true)
+        );
+        if let Some(error) = ocr.error() {
+            config["ocrError"] = json!(error);
+            if required && config.get("aiError").is_none() {
+                config["aiError"] = json!(error);
+            }
+        }
+        config
+    }
+    async fn backend_configuration(&self, fresh: bool) -> Value {
+        // Requests that arrived before a probe finished can share it. Do not
+        // let the UI cache authorize a task after the bridge disappeared.
+        let entered = Instant::now();
         let mut cached = self.config.lock().await;
         if let Some((at, config)) = cached.as_ref()
-            && at.elapsed() < CONFIG_TTL
+            && (*at >= entered || (!fresh && at.elapsed() < CONFIG_TTL))
         {
             return config.clone();
         }
@@ -299,48 +367,73 @@ impl Model {
                     .send()
                     .await
                     .map_err(|_| ApiError::unavailable("Claude Code 暂不可用，请检查 CC 桥接服务"))?;
+                if response.status() != reqwest::StatusCode::OK {
+                    return Ok(false);
+                }
                 let bytes = bounded_cc_body(response, 4096).await?;
                 let value: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| ApiError::unavailable("CC bridge returned invalid health"))?;
                 Ok::<_, ApiError>(value["ok"] == true)
             };
             let ready = matches!(tokio::time::timeout(Duration::from_secs(2), health).await, Ok(Ok(true)));
-            let mut config = json!({"backend":self.bridge,"aiReady":ready,"model":self.name,"models":self.cc_models});
+            let mut config =
+                json!({"backend":self.bridge,"bridgeReady":ready,"model":self.name,"models":self.cc_models});
             if !ready {
-                config["aiError"] = json!(if self.bridge == "codex" {
-                    "Codex bridge is unavailable"
-                } else {
-                    "Claude Code 暂不可用，请检查 CC 桥接服务"
-                });
+                config["aiError"] = json!(self.bridge_unavailable());
             }
             return config;
         }
         if !self.ready() {
-            return json!({"backend":"openai","aiReady":false,"model":null});
+            return json!({"backend":"openai","bridgeReady":null,"model":null});
         }
         let (models, failed) = self.model_names().await;
-        let mut config = json!({"backend":"openai","aiReady":true,"model":self.name,"models":models});
+        let mut config = json!({"backend":"openai","bridgeReady":null,"model":self.name,"models":models});
         if failed {
             config["modelsError"] = json!("模型列表暂时无法更新，显示默认模型或上次列表。");
         }
         config
     }
-    pub async fn select(&self, requested: Option<&Value>) -> Result<Self> {
+    /// Device-independent preflight. A failure is a definite refusal, including
+    /// for a whole fleet. Never fall back from a host bridge to another provider.
+    pub(crate) async fn check_task_readiness(&self) -> Result<()> {
+        let unavailable =
+            |reason| ApiError::unavailable(reason).preflight(phone_use_protocol::ErrorCode::CapabilityUnavailable);
         if !self.ready() {
-            return Err(ApiError::unavailable("AI is not configured"));
+            return Err(unavailable("AI is not configured"));
         }
-        let Some(requested) = requested else {
-            return Ok(self.clone());
-        };
-        let name = requested
-            .as_str()
-            .filter(|s| valid_model_id(s))
-            .ok_or_else(|| ApiError::new(400, "Invalid model selection"))?;
-        if self.name.as_deref() != Some(name) && !self.model_names().await.0.iter().any(|s| s == name) {
-            return Err(ApiError::new(400, "Model is unavailable; refresh the model list"));
+        if self.observation_mode == ObservationMode::Ocr
+            && let Some(error) = self.ocr_status(Duration::from_secs(3)).await.error()
+        {
+            return Err(unavailable(error));
         }
+        if self.cc && self.backend_configuration(true).await["bridgeReady"] != true {
+            return Err(unavailable(self.bridge_unavailable()));
+        }
+        Ok(())
+    }
+
+    fn bridge_unavailable(&self) -> &'static str {
+        if self.bridge == "codex" {
+            "Codex bridge is unavailable"
+        } else {
+            "Claude Code 暂不可用，请检查 CC 桥接服务"
+        }
+    }
+
+    pub async fn select(&self, requested: Option<&Value>) -> Result<Self> {
         let mut selected = self.clone();
-        selected.name = Some(name.to_owned());
+        if let Some(requested) = requested {
+            let name = requested
+                .as_str()
+                .filter(|s| valid_model_id(s))
+                .ok_or_else(|| ApiError::new(400, "Invalid model selection"))?;
+            if self.name.as_deref() != Some(name) && !self.model_names().await.0.iter().any(|s| s == name) {
+                return Err(ApiError::new(400, "Model is unavailable; refresh the model list"));
+            }
+            selected.name = Some(name.to_owned());
+        }
+        // Both single and fleet submissions select before acquiring any ticket.
+        self.check_task_readiness().await?;
         Ok(selected)
     }
     /// Convenience entry point that plans from an undecoded observation with no
@@ -367,6 +460,18 @@ impl Model {
             return None;
         }
         let image = observation.value["imageBase64"].as_str()?;
+        if self.observation_mode == ObservationMode::Hybrid {
+            // Do not put a real screenshot behind a failed or stuck startup
+            // probe. Hybrid planning can proceed with the original image.
+            let status = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Some(Err(ApiError::unavailable("OCR request cancelled"))),
+                status = self.ocr_status(Duration::from_millis(500)) => status,
+            };
+            if let Some(error) = status.error() {
+                return Some(Err(ApiError::unavailable(error)));
+            }
+        }
         Some(self.ocr.recognize(image, observation.jpeg.as_deref(), Some(&observation.value), cancel).await)
     }
 
@@ -450,7 +555,10 @@ impl Model {
         );
         with_correction(observation_id, |correction| {
             let (endpoint, system) = (endpoint.clone(), &system);
-            let (mut content, mut follow_up) = (content.clone(), follow_up.clone());
+            // Only a correction changes the input. Keep the ordinary request
+            // borrowed instead of cloning all base64 attachments for each call.
+            let mut content = std::borrow::Cow::Borrowed(content.as_slice());
+            let mut follow_up = follow_up.as_deref().map(std::borrow::Cow::Borrowed);
             async move {
                 if let Some(correction) = correction {
                     // A fresh thread needs the whole step plus the rejected reply; an
@@ -460,21 +568,26 @@ impl Model {
                         blocks.push(json!({"type":"text","text":format!("Your previous reply was:\n{previous}")}));
                     }
                     blocks.push(json!({"type":"text","text":correction.message}));
-                    content.extend(blocks.iter().cloned());
-                    follow_up = follow_up.map(|_| blocks);
+                    content.to_mut().extend(blocks.iter().cloned());
+                    follow_up = follow_up.map(|_| std::borrow::Cow::Owned(blocks));
                 }
-                let mut body = json!({"model":self.name,"system":system,"content":content,"session":session,
-                    "deadlineMs":deadline.saturating_duration_since(Instant::now()).as_millis() as u64});
-                if let Some(follow_up) = follow_up {
-                    body["followUp"] = json!(follow_up);
-                }
-                let response = self.client.post(endpoint).json(&body).send().await.map_err(|_| {
-                    ApiError::unavailable(if self.bridge == "codex" {
-                        "Codex bridge is unavailable"
-                    } else {
-                        "Claude Code 暂不可用，请检查 CC 桥接服务"
-                    })
-                })?;
+                let request = BridgeRequest {
+                    model: self.name.as_deref().ok_or_else(|| ApiError::unavailable("AI is not configured"))?,
+                    system,
+                    content: &content,
+                    session,
+                    deadline_ms: deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
+                    follow_up: follow_up.as_deref(),
+                };
+                let body = request.encode()?;
+                let response = self
+                    .client
+                    .post(endpoint)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .send()
+                    .await
+                    .map_err(|_| ApiError::unavailable(self.bridge_unavailable()))?;
                 let bytes = bounded_cc_body(response, 1024 * 1024).await?;
                 let envelope: Value = serde_json::from_slice(&bytes)
                     .map_err(|_| ApiError::unavailable("CC bridge returned an invalid JSON envelope"))?;
@@ -823,7 +936,7 @@ fn image_part(image: &str, decoded: Option<usize>) -> Result<Value> {
     let decoded = decoded.unwrap_or_else(|| {
         if base64::engine::general_purpose::STANDARD.decode(image).is_ok() { decoded_len(image) } else { usize::MAX }
     });
-    if image.len() > 8 * 1024 * 1024 || decoded > 6 * 1024 * 1024 {
+    if image.len() > base64_bytes(MAX_SCREEN_BYTES) || decoded > MAX_SCREEN_BYTES {
         return Err(ApiError::unavailable("Phone image exceeds model limit"));
     }
     Ok(json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{image}")}}))
@@ -928,6 +1041,29 @@ pub struct PlanRequest<'a> {
     /// Bridge thread key (the gateway session id).
     pub session: Option<&'a str>,
 }
+/// Serialize once and check the exact bytes (including JSON escapes and the
+/// optional second copy of the phone frame) before opening the bridge socket.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BridgeRequest<'a> {
+    model: &'a str,
+    system: &'a str,
+    content: &'a [Value],
+    session: Option<&'a str>,
+    deadline_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow_up: Option<&'a [Value]>,
+}
+impl BridgeRequest<'_> {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self).map_err(|_| ApiError::unavailable("Cannot encode bridge request"))?;
+        if bytes.len() > MAX_BRIDGE_BODY {
+            return Err(ApiError::new(413, "Planning request exceeds bridge limit"));
+        }
+        Ok(bytes)
+    }
+}
+
 struct Evidence {
     observation: Value,
     image: Option<Value>,
@@ -1489,6 +1625,7 @@ mod ocr_tests {
         let (endpoint, requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "hybrid", &worker);
         assert!(model.wants_elements());
+        assert!(model.ocr.ready().await);
         let observation = json!({"imageBase64":png(),"caption":"20x10 points","elementsText":"Button: Send"});
         model.generate("Inspect", observation, vec![], &[reference()], CancellationToken::new()).await.unwrap();
         let request = requests.lock().await[0].clone();
@@ -1502,9 +1639,36 @@ mod ocr_tests {
     }
 
     #[tokio::test]
+    async fn hybrid_does_not_queue_screen_behind_an_unavailable_ocr_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
+        std::fs::write(dir.path().join("error"), "").unwrap();
+        let (endpoint, requests, server) = capture_server().await;
+        let model = mode_model(&endpoint, "hybrid", &worker);
+        assert!(!model.ocr.ready().await);
+        assert_eq!(model.configuration().await["ocrStatus"], "unavailable");
+        let observation = json!({"imageBase64":png(),"caption":"20x10 points"});
+        model.generate("Inspect", observation, vec![], &[], CancellationToken::new()).await.unwrap();
+        assert_eq!(std::fs::read_to_string(worker.with_extension("calls")).unwrap().lines().count(), 1);
+        let requests = requests.lock().await;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0]["messages"][1]["content"][1]["type"], "image_url");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn hybrid_ocr_failure_degrades_to_the_image_step() {
         let (endpoint, requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "hybrid", std::path::Path::new("/missing-ocr-worker"));
+        let config = model.configuration().await;
+        assert_eq!(config["observationMode"], "hybrid");
+        assert_eq!(config["ocrRequired"], false);
+        assert_eq!(config["ocrReady"], false);
+        assert_eq!(config["ocrStatus"], "unavailable");
+        assert!(config["ocrError"].as_str().unwrap().contains("OCR unavailable"));
+        assert!(config.get("aiError").is_none());
+        assert_eq!(config["aiReady"], true);
+        let model = model.select(None).await.unwrap();
         model
             .generate("Inspect", json!({"imageBase64":png(),"caption":"20x10"}), vec![], &[], CancellationToken::new())
             .await
@@ -1525,6 +1689,12 @@ mod ocr_tests {
         let (endpoint, requests, server) = capture_server().await;
         let model = mode_model(&endpoint, "image", &worker);
         model.warm_ocr();
+        let config = model.configuration().await;
+        assert_eq!(config["ocrReady"], Value::Null);
+        assert_eq!(config["ocrRequired"], false);
+        assert_eq!(config["ocrStatus"], "disabled");
+        assert_eq!(config["aiReady"], true);
+        let model = model.select(None).await.unwrap();
         model
             .generate("Inspect", json!({"imageBase64":png(),"caption":"20x10"}), vec![], &[], CancellationToken::new())
             .await
@@ -1550,6 +1720,64 @@ mod ocr_tests {
         })
         .await
         .expect("warm-up starts the OCR worker");
+        let (selected, config) = tokio::join!(model.select(None), model.configuration());
+        assert!(selected.is_ok());
+        assert_eq!(config["ocrReady"], true);
+        assert_eq!(config["aiReady"], true);
+        assert_eq!(std::fs::read_to_string(worker.with_extension("calls")).unwrap().lines().count(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn embedded_ocr_selection_lazily_probes_and_redacts_worker_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
+        std::fs::write(dir.path().join("error"), "").unwrap();
+        let (endpoint, requests, server) = capture_server().await;
+        let model = mode_model(&endpoint, "ocr", &worker);
+        assert!(!worker.with_extension("started").exists());
+        for requested in [None, Some(&json!("fixture"))] {
+            let error = model.select(requested).await.err().expect("failed OCR inference admitted");
+            assert_eq!(error.status, 503);
+            assert!(error.message.contains("OCR unavailable"));
+            assert!(!error.message.contains("PRIVATE"));
+        }
+        let config = model.configuration().await;
+        assert_eq!(config["ocrStatus"], "unavailable");
+        assert_eq!(config["aiReady"], false);
+        assert_eq!(config["ocrError"], config["aiError"]);
+        assert!(!config.to_string().contains("PRIVATE"));
+        assert!(requests.lock().await.is_empty());
+        assert_eq!(std::fs::read_to_string(worker.with_extension("calls")).unwrap().lines().count(), 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_ocr_startup_does_not_block_config_or_cache_a_pending_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = crate::ocr::fixture_worker(dir.path(), "OCR line");
+        std::fs::write(dir.path().join("hold"), "").unwrap();
+        let (endpoint, _requests, server) = capture_server().await;
+        let model = mode_model(&endpoint, "ocr", &worker);
+        model.warm_ocr();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !worker.with_extension("calls").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("worker received probe");
+        let pending = tokio::time::timeout(Duration::from_millis(1500), model.configuration()).await.unwrap();
+        assert_eq!(pending["ocrStatus"], "checking");
+        assert_eq!(pending["ocrReady"], false);
+        assert_eq!(pending["aiReady"], false);
+        std::fs::remove_file(dir.path().join("hold")).unwrap();
+        assert!(model.select(None).await.is_ok());
+        let config = model.configuration().await;
+        assert_eq!(config["aiReady"], true);
+        assert_eq!(config["ocrStatus"], "ready");
+        assert!(config.get("aiError").is_none());
+        assert_eq!(std::fs::read_to_string(worker.with_extension("calls")).unwrap().lines().count(), 1);
         server.abort();
     }
 

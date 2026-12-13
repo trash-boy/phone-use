@@ -16,9 +16,11 @@ use std::{env, thread};
 use tempfile::TempDir;
 
 mod app_server;
+mod budgets;
 mod claude;
 mod exec;
 mod fake;
+mod work;
 
 const BIN: &str = env!("CARGO_BIN_EXE_phone-use-agent-bridge");
 const RULES: &str = "Return a JSON object";
@@ -117,6 +119,7 @@ impl Runtime {
         fs::write(&agent, launcher()).unwrap();
         fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
         fs::create_dir(root.path("work")).unwrap();
+        fs::set_permissions(root.path("work"), fs::Permissions::from_mode(0o700)).unwrap();
         root
     }
 
@@ -125,6 +128,10 @@ impl Runtime {
     }
 
     fn command(&self, backend: Backend) -> Command {
+        self.command_at(backend, "bridge.sock")
+    }
+
+    fn command_at(&self, backend: Backend, socket: &str) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.env_clear()
             .env("PATH", self.0.path())
@@ -132,7 +139,7 @@ impl Runtime {
             .env("CLAUDE_CODE_ENTRYPOINT", "sdk")
             .env("BRIDGE_TEST_AUTH", "preserved")
             .arg("--socket")
-            .arg(self.path("bridge.sock"))
+            .arg(self.path(socket))
             .arg("--work-dir")
             .arg(self.path("work"))
             .stdin(Stdio::null())
@@ -154,12 +161,7 @@ impl Runtime {
     fn start(self, backend: Backend, args: &[&str]) -> Bridge {
         let child = self.command(backend).args(args).spawn().unwrap();
         let mut bridge = Bridge { root: self, child };
-        wait_for("bridge startup", || {
-            if let Some(status) = bridge.child.try_wait().unwrap() {
-                panic!("bridge exited with {status}: {}", bridge.logs());
-            }
-            UnixStream::connect(bridge.root.path("bridge.sock")).is_ok()
-        });
+        bridge.wait_ready();
         bridge
     }
 }
@@ -172,6 +174,15 @@ struct Bridge {
 impl Bridge {
     fn new(backend: Backend, args: &[&str]) -> Self {
         Runtime::new().start(backend, args)
+    }
+
+    fn wait_ready(&mut self) {
+        wait_for("bridge startup", || {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!("bridge exited with {status}: {}", self.logs());
+            }
+            UnixStream::connect(self.root.path("bridge.sock")).is_ok()
+        });
     }
 
     fn logs(&self) -> String {
@@ -353,23 +364,36 @@ fn socket_health_check_mode_and_shutdown() {
     assert_gone(&active["pid"]);
 }
 
+fn assert_start_rejected(mut cmd: Command) {
+    let mut child = cmd.spawn().unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed() > WAIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("accepted invalid path");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!child.wait().unwrap().success());
+}
+
+#[test]
+fn extended_context_suffix_is_valid_for_models_but_not_reasoning_effort() {
+    let bridge = Bridge::new(Backend::Exec, &["--codex-model", "vendor/model[1m]"]);
+    assert_arg(&bridge.reply(json!({}))["args"], "-m", "vendor/model[1m]");
+    for (flag, value) in [("--reasoning-effort", "low[1m]"), ("--codex-model", "vendor/model[other]")] {
+        let mut cmd = bridge.root.command(Backend::Exec);
+        cmd.args([flag, value]);
+        assert_eq!(cmd.status().unwrap().code(), Some(2));
+    }
+}
+
 #[test]
 fn socket_path_guards_and_stale_socket_recovery() {
     let root = Runtime::new();
     let socket = root.path("bridge.sock");
-    let rejected = || {
-        let mut child = root.command(Backend::Claude).spawn().unwrap();
-        let start = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if start.elapsed() > WAIT {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("accepted invalid path");
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!child.wait().unwrap().success());
-    };
+    let rejected = || assert_start_rejected(root.command(Backend::Claude));
     fs::write(&socket, "keep").unwrap();
     rejected();
     assert_eq!(fs::read_to_string(&socket).unwrap(), "keep");
@@ -392,9 +416,10 @@ fn socket_path_guards_and_stale_socket_recovery() {
 #[test]
 fn rejects_invalid_http_framing_and_enforces_limits() {
     let bridge = Bridge::new(Backend::Claude, &[]);
+    let oversize = format!("Content-Length: {}\r\n", phone_use_protocol::planner::MAX_BRIDGE_BODY + 1);
     for (headers, status) in [
         ("", 411),
-        ("Content-Length: 16777217\r\n", 413),
+        (oversize.as_str(), 413),
         ("Content-Length: 2\r\ncontent-length: 2\r\n", 400),
         ("Transfer-Encoding: chunked\r\n", 400),
         ("Expect: 100-continue\r\n", 400),

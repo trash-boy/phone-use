@@ -32,7 +32,15 @@ async fn fixture_with_input(
             ddi_url: None,
             apple: Default::default(),
         },
-        Model::new(&HashMap::new()).unwrap(),
+        // Scheduling fixtures require a configured planner but no host CLI.
+        // No external provider is used. Tests drive the relay in memory.
+        Model::new(&HashMap::from([
+            ("LLM_BACKEND".into(), "openai".into()),
+            ("LLM_BASE_URL".into(), "http://127.0.0.1:0/v1".into()),
+            ("LLM_MODEL".into(), "fixture".into()),
+            ("LLM_API_KEY".into(), "fixture".into()),
+        ]))
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -590,6 +598,12 @@ async fn fleet_frame_rejects_superseded_or_invalidated_tags_without_capture() {
 #[tokio::test]
 async fn shutdown_waits_until_gateway_close_finishes() {
     let (gateway, session, _, _dir) = fixture().await;
+    let upload = json!({"name":"fixture.jpg","mimeType":"image/jpeg","dataBase64":test_jpeg()});
+    let attachment = session.attachments.add(upload.clone()).await.unwrap();
+    let ids = json!([attachment["id"]]);
+    let images = session.attachments.references(Some(&ids), "http://localhost", &session.id).await.unwrap();
+    let key = images[0].url.rsplit('/').next().unwrap();
+    assert!(session.attachments.serve(key).await.is_ok());
     let closing = session.close_lock.lock().await;
     let serving = tokio::spawn(crate::server::serve_with_shutdown(std::future::pending, gateway.clone(), async {}));
     tokio::time::timeout(Duration::from_secs(5), gateway.cancel.cancelled()).await.unwrap();
@@ -598,7 +612,8 @@ async fn shutdown_waits_until_gateway_close_finishes() {
     drop(closing);
     serving.await.unwrap().unwrap();
     assert!(gateway.registry.lock().await.sessions.is_empty());
-    assert!(!session.socket_dir.exists());
+    assert_eq!(session.attachments.serve(key).await.unwrap_err().status, 404);
+    assert_eq!(session.attachments.add(upload).await.unwrap_err().status, 410);
     assert!(*session.close_lock.lock().await);
 }
 

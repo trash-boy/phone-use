@@ -130,10 +130,86 @@ fn unacknowledged_interruption_abandons_the_thread() {
     bridge.error(turn("STUCK"), 504);
     assert_eq!(bridge.event("turn/interrupt", 0)["data"], bridge.event("blocked", 0)["data"]);
     assert_unloaded(&bridge, &first["thread"]);
+    assert_gone(&first["pid"]);
     let after = bridge.reply(json!({"followUp":[text("delta")]}));
+    assert_ne!(after["pid"], first["pid"]);
     assert_ne!(after["thread"], first["thread"]);
     assert_eq!(after["text"], "full");
     assert!(after["start"].is_object());
+}
+
+#[test]
+fn timeout_before_start_ack_retires_the_server_even_if_archive_fails() {
+    let bridge = Bridge::new(Backend::App, &["--timeout", "0.8", "--interrupt-grace", "0.2"]);
+    let first = bridge.reply(json!({}));
+    bridge.error(turn("NO_ACK"), 504);
+    let blocked = bridge.event("blocked", 0);
+    assert_eq!(blocked["data"]["threadId"], first["thread"]);
+    assert_unloaded(&bridge, &first["thread"]);
+    assert_gone(&first["pid"]);
+    assert!(bridge.events("turn/interrupt").is_empty());
+    let after = bridge.reply(json!({"followUp":[text("delta")]}));
+    assert_ne!(after["pid"], first["pid"]);
+    assert_eq!(after["text"], "full");
+}
+
+#[test]
+fn start_ack_without_id_cannot_retry_on_the_same_server() {
+    let bridge = Bridge::new(Backend::App, &[]);
+    let first = bridge.reply(json!({}));
+    bridge.error(turn("MISSING_ID"), 502);
+    assert_gone(&first["pid"]);
+    assert_eq!(bridge.events("turn/start").len(), 2);
+    assert_ne!(bridge.reply(json!({}))["pid"], first["pid"]);
+}
+
+#[test]
+fn late_start_ack_after_disconnect_interrupts_the_original_turn() {
+    let bridge = Bridge::new(Backend::App, &["--timeout", "15", "--interrupt-grace", "2"]);
+    let first = bridge.reply(json!({}));
+    let cancelled = bridge.begin(turn("LATE_ACK"));
+    let blocked = bridge.event("blocked", 0);
+    drop(cancelled);
+    File::create(bridge.root.path("ack")).unwrap();
+    assert_eq!(bridge.event("turn/interrupt", 0)["data"], blocked["data"]);
+    let after = bridge.reply(json!({}));
+    assert_eq!(after["pid"], first["pid"]);
+    assert_eq!(after["thread"], first["thread"]);
+    assert_eq!(bridge.events("turn/start").len(), 3);
+}
+
+#[test]
+fn disconnect_before_start_ack_retires_only_the_cancelled_generation() {
+    let bridge = Bridge::new(Backend::App, &["--timeout", "15", "--interrupt-grace", "0.2"]);
+    let active = bridge.begin(json!({"session":"other","content":[text("HOLD")]}));
+    let held = bridge.event("held", 0);
+    let cancelled = bridge.begin(turn("NO_ACK"));
+    let blocked = bridge.event("blocked", 0);
+    assert_eq!(blocked["pid"], held["pid"]);
+    drop(cancelled);
+    assert_unloaded(&bridge, &blocked["data"]["threadId"]);
+    let replacement = bridge.reply(json!({}));
+    assert_ne!(replacement["pid"], held["pid"]);
+    File::create(bridge.root.path("release")).unwrap();
+    let completed = response(active, 200);
+    assert_eq!(completed["reply"]["pid"], held["pid"]);
+    assert_eq!(completed["reply"]["text"], "HOLD");
+    assert_gone(&held["pid"]);
+    let next = bridge.reply(json!({"session":"other","followUp":[text("delta")]}));
+    assert_eq!(next["pid"], replacement["pid"]);
+    assert_eq!(next["text"], "full");
+}
+
+#[test]
+fn disconnect_with_a_hung_interrupt_terminates_the_process() {
+    let bridge = Bridge::new(Backend::App, &["--timeout", "15", "--interrupt-grace", "0.2"]);
+    let cancelled = bridge.begin(turn("HANG_INTERRUPT"));
+    let blocked = bridge.event("blocked", 0);
+    drop(cancelled);
+    assert_eq!(bridge.event("turn/interrupt", 0)["data"], blocked["data"]);
+    assert_unloaded(&bridge, &blocked["data"]["threadId"]);
+    assert_gone(&blocked["pid"]);
+    assert_ne!(bridge.reply(json!({}))["pid"], blocked["pid"]);
 }
 
 #[test]

@@ -222,7 +222,7 @@ const fetchImpl = async (url, options = {}) => {
     }
     return reply({kind:'text',text:'fixture',data});
   }
-  if (url.endsWith("/api/config")) return reply(fixture.ai);
+  if (url.endsWith("/api/config")) return fixture.fetchConfig?.(url, options) ?? reply(fixture.ai);
   if (url.endsWith("/api/sessions") && (options.method ?? "GET") === "GET") {
     fixture.tokens = [...(fixture.tokens || []), options.headers?.Authorization];
     if (fixture.rejectToken) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });

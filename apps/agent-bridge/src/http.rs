@@ -5,26 +5,28 @@ use crate::{
     bridge::{Bridge, Client, read_line},
     plan::closing_session,
 };
+use phone_use_protocol::planner::MAX_BRIDGE_BODY;
 use serde_json::{Value, json};
 use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::{
     io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    sync::{Semaphore, SemaphorePermit},
     time::timeout,
 };
 
 const MAX_HEADERS: usize = 16 * 1024;
-const MAX_REQUEST: usize = 16 * 1024 * 1024;
 const INVALID: Error = Error(400, "Invalid HTTP request");
 
 #[derive(Debug)]
-struct Request {
+struct Request<'a> {
+    _permit: Option<SemaphorePermit<'a>>,
     method: String,
     path: String,
     body: Vec<u8>,
 }
 
-async fn request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
+async fn request<'a>(reader: &mut (impl AsyncBufRead + Unpin), slots: &'a Semaphore) -> Result<Request<'a>> {
     let mut left = MAX_HEADERS;
     let mut headers = HashSet::new();
     let mut length = None;
@@ -75,20 +77,26 @@ async fn request(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Request> {
         return Err(Error(411, "Content-Length required"));
     }
     let length = length.unwrap_or_default();
-    if length > MAX_REQUEST as u64 {
+    let plan = method == "POST" && path == "/plan";
+    let limit = if plan { MAX_BRIDGE_BODY } else { MAX_HEADERS };
+    if length > limit as u64 {
         return Err(Error(413, "Request body too large"));
     }
+    // Bound large body buffers by backend concurrency, not by the much
+    // larger connection limit. Keep health and close outside that budget.
+    let permit = if plan { Some(slots.try_acquire().map_err(|_| Error(503, "Bridge is busy"))?) } else { None };
     let mut body = Vec::new();
     reader.take(length).read_to_end(&mut body).await.map_err(|_| Error(400, "Incomplete request body"))?;
     if body.len() != length as usize {
         return Err(Error(400, "Incomplete request body"));
     }
-    Ok(Request { method, path, body })
+    Ok(Request { method, path, body, _permit: permit })
 }
 
 async fn dispatch(bridge: &Bridge, client: &mut Client) -> Result<Value> {
-    let req =
-        timeout(Duration::from_secs(15), request(client)).await.map_err(|_| Error(408, "Request timed out"))??;
+    let req = timeout(Duration::from_secs(15), request(client, &bridge.active))
+        .await
+        .map_err(|_| Error(408, "Request timed out"))??;
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => Ok(json!({"ok":true})),
         ("POST", "/plan") => Ok(json!({"reply":bridge.plan(req.body,client).await?})),
@@ -134,9 +142,11 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn request_framing_and_limits() {
+        let slots = Semaphore::new(1);
+        let oversize = format!("Content-Length: {}\r\n", MAX_BRIDGE_BODY + 1);
         for (header, status) in [
             ("", 411),
-            ("Content-Length: 16777217\r\n", 413),
+            (oversize.as_str(), 413),
             ("Content-Length: 2\r\nCONTENT-length: 2\r\n", 400),
             ("Expect: 100-continue\r\n", 400),
             ("Transfer-Encoding: chunked\r\n", 400),
@@ -145,10 +155,17 @@ mod tests {
             (&format!("X: {}", "x".repeat(MAX_HEADERS)), 431),
         ] {
             let s = format!("POST /plan HTTP/1.1\r\n{header}\r\n{{}}");
-            assert_eq!(request(&mut s.as_bytes()).await.unwrap_err().0, status);
+            assert_eq!(request(&mut s.as_bytes(), &slots).await.unwrap_err().0, status);
         }
         let mut bytes = &b"POST /plan HTTP/1.0\r\nContent-Length: 2\r\n\r\n{}more"[..];
-        assert_eq!(request(&mut bytes).await.unwrap().body, b"{}");
+        assert_eq!(request(&mut bytes, &slots).await.unwrap().body, b"{}");
         assert_eq!(bytes, b"more");
+        let held = slots.try_acquire().unwrap();
+        let mut plan = &b"POST /plan HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}"[..];
+        assert_eq!(request(&mut plan, &slots).await.unwrap_err().0, 503);
+        assert_eq!(plan, b"{}", "busy requests must be rejected before reading the body");
+        let mut health = &b"GET /health HTTP/1.1\r\n\r\n"[..];
+        assert!(request(&mut health, &slots).await.is_ok());
+        drop(held);
     }
 }

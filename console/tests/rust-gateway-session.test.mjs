@@ -13,6 +13,11 @@ import {
 } from './helpers/rust-gateway.mjs';
 
 // Session lifecycle: authentication, identities, browser-reported setup, manual commands, pair records and static files.
+const unconfigured = {
+  backend: 'openai', aiReady: false, model: null, build: 'dev',
+  modelReady: false, bridgeRequired: false, bridgeReady: null,
+  observationMode: 'ocr', ocrRequired: true, ocrReady: null, ocrStatus: 'notConfigured',
+};
 
 contract('device degradation reaches HTTP summary and fleet while safe observations remain dispatchable', async t => {
   const app = await harness(t), s = await app.session();
@@ -46,7 +51,7 @@ contract('preview avoids accessibility snapshots and observation bounds slow ele
 
 contract('Rust entry point preserves auth, normalized identities, setup, screenshots and command deduplication', async t => {
   const app = await harness(t);
-  assert.deepEqual(await (await app.api('/api/config')).json(), { backend: 'openai', aiReady: false, model: null, build: 'dev' });
+  assert.deepEqual(await (await app.api('/api/config')).json(), unconfigured);
   assert.equal((await app.api('/api/sessions', 'bad', { device })).status, 401);
   assert.equal((await app.api('/api/config', token, undefined, { Origin: 'https://evil.test' })).status, 403);
   const s = await app.session({ device: { ...device, serialNumber: device.serialNumber.replace('-', '').toLowerCase() + '\0\0' } });
@@ -229,7 +234,7 @@ contract('gateway refuses to start without a controller secret and never prints 
   const [code] = await once(missing, 'exit');
   assert.notEqual(code, 0); assert.match(stderr, /CONTROL_ACCESS_TOKEN required/);
   const app = await harness(t);
-  assert.deepEqual(await (await fetch(app.base + '/api/config')).json(), { backend: 'openai', aiReady: false, model: null, build: 'dev' });
+  assert.deepEqual(await (await fetch(app.base + '/api/config')).json(), unconfigured);
   assert.ok(!app.output().includes(token) && !app.logs().includes(token));
 });
 
@@ -304,19 +309,39 @@ contract('relay accepts the session token from an Authorization header or a subp
   assert.equal(response.statusCode, 401);
 });
 
-contract('SIGTERM waits for every session directory to be removed before the gateway exits', async t => {
-  const temp = await mkdtemp(path.join(tmpdir(), 'rust-gateway-shutdown-'));
-  t.after(() => rm(temp, { recursive: true, force: true }));
-  const app = await harness(t, { TMPDIR: temp });
-  for (let i = 0; i < 8; i++) {
-    await app.session({ device: { ...device, serialNumber: `00008110-${i.toString(16).padStart(16, '0')}` } });
-  }
-  const directories = (await readdir(temp)).filter(name => name.startsWith('ictl-'));
-  assert.equal(directories.length, 8);
-  const exited = once(app.process, 'close', { signal: AbortSignal.timeout(10000) });
-  app.process.kill('SIGTERM');
-  const [code, signal] = await exited;
-  assert.equal(code, 0, app.logs());
-  assert.equal(signal, null);
-  assert.deepEqual((await readdir(temp)).filter(name => name.startsWith('ictl-')), []);
-});
+for (const signal of ['SIGTERM', 'SIGKILL']) {
+  contract(`${signal} leaves no named session uploads, even after restarting the same gateway`, async t => {
+    const temp = await mkdtemp(path.join(tmpdir(), 'rust-gateway-shutdown-'));
+    t.after(() => rm(temp, { recursive: true, force: true }));
+    const runtime = path.join(temp, 'runtime');
+    const uploads = path.join(temp, 'uploads');
+    await mkdir(uploads);
+    const old = path.join(uploads, 'ictl-legacy');
+    await mkdir(old);
+    await writeFile(path.join(old, 'unrelated'), 'keep');
+    const env = {TMPDIR:uploads, RUNTIME_DIR:runtime};
+    const app = await harness(t, env);
+    const check = async () => {
+      assert.deepEqual(await readdir(uploads), ['ictl-legacy']);
+      assert.deepEqual(await readdir(old), ['unrelated']);
+      assert.equal(await readFile(path.join(old, 'unrelated'), 'utf8'), 'keep');
+    };
+    for (let i = 0; i < 8; i++) {
+      const s = await app.session({ device: { ...device, serialNumber: `00008110-${i.toString(16).padStart(16, '0')}` } });
+      const response = await app.api(`/api/sessions/${s.id}/attachments`, s.token, {
+        name:'synthetic.png', mimeType:'image/png', dataBase64:fixtureImageBase64,
+      });
+      assert.equal(response.status, 201);
+      assert.equal((await response.json()).size, Buffer.from(fixtureImageBase64,'base64').length);
+    }
+    assert.equal((await (await app.api('/api/sessions')).json()).sessions.length,8);
+    await check();
+    const exited = once(app.process, 'close', { signal: AbortSignal.timeout(10000) });
+    app.process.kill(signal);
+    assert.deepEqual(await exited, signal === 'SIGTERM' ? [0,null] : [null,'SIGKILL']);
+    await check();
+    const second = await harness(t,env);
+    assert.deepEqual((await (await second.api('/api/sessions')).json()).sessions, []);
+    await check();
+  });
+}

@@ -22,6 +22,11 @@ fn main() {
         let id = input.split_once("\"id\":\"").unwrap().1.split_once('"').unwrap().0;
         record("request");
         writeln!(calls, "request").unwrap();
+        // A deterministic gate for the slow-start test. The parent removes
+        // the marker once it has observed the in-progress readiness state.
+        while dir.join("hold").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if dir.join("delay").exists() {
             std::thread::sleep(Duration::from_secs(2));
         }

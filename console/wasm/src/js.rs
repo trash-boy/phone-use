@@ -1,7 +1,9 @@
+use futures_util::future::{Either, select};
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use serde::Serialize;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
+use web_sys::AbortController;
 pub fn get(value: &JsValue, key: &str) -> JsValue {
     Reflect::get(value, &JsValue::from_str(key)).unwrap_or(JsValue::UNDEFINED)
 }
@@ -92,4 +94,39 @@ pub fn timeout(ms: f64) -> Promise {
     Promise::new(&mut |resolve, _| {
         let _ = global_call("setTimeout", &[resolve.into(), ms.into()]);
     })
+}
+
+struct FetchDeadline {
+    controller: Option<AbortController>,
+    timer: JsValue,
+}
+
+impl Drop for FetchDeadline {
+    fn drop(&mut self) {
+        clear_timer(&self.timer);
+        if let Some(controller) = self.controller.take() {
+            controller.abort();
+        }
+    }
+}
+
+/// Race the complete operation against an independent browser timer. Even a
+/// fetch adapter which ignores AbortSignal cannot block the next poll.
+pub async fn bounded_fetch<T>(ms: f64, work: impl AsyncFnOnce(JsValue) -> T) -> Option<T> {
+    let controller = AbortController::new().ok()?;
+    let signal = controller.signal().into();
+    let mut timer = None;
+    let deadline = Promise::new(&mut |resolve, _| {
+        timer = global_call("setTimeout", &[resolve.into(), ms.into()]).ok();
+    });
+    let mut pending = FetchDeadline { controller: Some(controller), timer: timer? };
+    match select(std::pin::pin!(work(signal)), std::pin::pin!(resolved(deadline.into()))).await {
+        Either::Left((value, _)) => {
+            // The body is consumed. Disarm the timer without reporting a
+            // successful request to observers as a cancellation.
+            pending.controller = None;
+            Some(value)
+        }
+        Either::Right(_) => None,
+    }
 }

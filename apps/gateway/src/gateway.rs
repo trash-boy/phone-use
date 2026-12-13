@@ -231,7 +231,6 @@ pub struct Session {
     node_lease: AtomicBool,
     local_attached: bool,
     pub controller: OnceCell<BrowserController>,
-    socket_dir: PathBuf,
     commands: Mutex<Commands>,
     limits: limits::Limits,
     pub(crate) control: crate::control::Control,
@@ -272,6 +271,21 @@ async fn private_dir(path: &std::path::Path) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(path).await?;
     tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
     Ok(())
+}
+/// Only the session's open descriptors own this data. The portable tempfile
+/// fallback can unlink on a best-effort basis: verify before writing even one
+/// byte, so an interrupted gateway never needs to find or reap old directories.
+pub(crate) async fn anonymous_file(contents: Vec<u8>) -> std::io::Result<std::fs::File> {
+    use std::{io::Write, os::unix::fs::MetadataExt};
+    tokio::task::spawn_blocking(move || {
+        let mut file = tempfile::tempfile()?;
+        if file.metadata()?.nlink() != 0 {
+            return Err(std::io::Error::other("Temporary file is not anonymous"));
+        }
+        file.write_all(&contents)?;
+        Ok(file)
+    })
+    .await?
 }
 fn reply(status: u16, value: Value) -> Response {
     let mut response = (StatusCode::from_u16(status).unwrap(), Json(value)).into_response();
@@ -453,11 +467,6 @@ impl Gateway {
         let approval_token =
             phone_use_auth::new_token().map_err(|_| ApiError::unavailable("Could not issue credentials"))?;
         let sid = id();
-        let socket_dir = std::env::temp_dir().join(format!("ictl-{}", &Uuid::new_v4().simple().to_string()[..12]));
-        tokio::fs::create_dir(&socket_dir)
-            .await
-            .map_err(|_| ApiError::unavailable("Could not create control directory"))?;
-        private_dir(&socket_dir).await.map_err(|_| ApiError::unavailable("Could not secure control directory"))?;
         let (jobs, receiver) = mpsc::channel(self.limits.queue);
         let session_cancel = self.cancel.child_token();
         let control = crate::control::Control::default();
@@ -475,8 +484,7 @@ impl Gateway {
             node_lease: AtomicBool::new(false),
             local_attached,
             controller: OnceCell::new(),
-            attachments: crate::attachments::Attachments::new(socket_dir.clone()),
-            socket_dir,
+            attachments: Default::default(),
             commands: Mutex::new(Commands::default()),
             limits: self.limits,
             control: control.clone(),
@@ -555,6 +563,11 @@ impl Gateway {
         }
         self.cancel.cancel();
         futures_util::future::join_all(sessions.iter().map(|s| s.close_with_reason("server_shutdown"))).await;
+        // Session disconnects may have registered terminal receipts. Drain them
+        // before dropping the runtime, even during the long storage retry delay.
+        if self.task_store.flush().await.is_err() {
+            eprintln!("event=task_history_shutdown_flush_failed pending=true");
+        }
     }
 }
 impl Session {
@@ -585,14 +598,14 @@ impl Session {
         if let Some(controller) = self.controller.get() {
             controller.close().await;
         }
-        let _ = tokio::fs::remove_dir_all(&self.socket_dir).await;
+        self.attachments.close().await;
         if let Some(g) = self.gateway.upgrade() {
             g.model.close_session(&self.id);
             let mut registry = g.registry.lock().await;
             registry.sessions.remove(&self.id);
             registry.owners.remove(&self.namespace);
         }
-        self.commands.lock().await.cached.clear();
+        *self.commands.lock().await = Commands::default();
         *self.latest_screen.lock().await = None;
         *done = true;
     }

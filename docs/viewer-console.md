@@ -88,7 +88,7 @@ its mount prefix. `attach(identity)` returns byte channels and a session ID; run
 them, retaining the attachment handle until it ends. `detach().await` releases the device namespace and
 waits for cleanup; dropping the handle cancels it. `close().await` closes all sessions. The standalone
 binary still builds its configuration from environment variables and uses the same gateway internals.
-The library does not depend on `phone-use`. The embedded viewer reads model settings from the host environment and never preloads OCR. The default `image` mode needs no worker. For `hybrid` or `ocr`, [prepare the Rust worker and its models](../console/README.md) and set `OCR_WORKER` and `OCR_MODEL_DIR` in the viewer environment. The first task that needs OCR starts the worker.
+The library does not depend on `phone-use`. The embedded viewer reads model settings from the host environment. Starting the embedded router does not start OCR. The default `image` mode needs no worker. For `hybrid` or `ocr`, [prepare the Rust worker and its models](../console/README.md) and set `OCR_WORKER` and `OCR_MODEL_DIR` in the viewer environment. A configuration query can start a local probe with synthetic pixels. New tasks in `ocr` mode require this probe to succeed before admission. `hybrid` can continue with images if the probe is pending or unavailable.
 
 The default-on `console` Cargo feature includes this gateway. Build with
 `--no-default-features --features ios-signing` to omit the console while retaining signing, or
