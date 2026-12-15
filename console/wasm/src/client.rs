@@ -660,7 +660,7 @@ impl BrowserClient {
         attachments: JsValue,
         auto_confirm: Option<bool>,
     ) -> Promise {
-        self.send_message_bound(instruction, model, attachments, auto_confirm, self.message_context())
+        self.send_message_bound(instruction, model, attachments, auto_confirm, false, self.message_context())
     }
     /// Capture the intended task at the user's click, before the UI queue can yield.
     pub(crate) fn message_context(&self) -> JsValue {
@@ -673,6 +673,7 @@ impl BrowserClient {
         model: Option<String>,
         attachments: JsValue,
         auto_confirm: Option<bool>,
+        frame_guard: bool,
         context: JsValue,
     ) -> Promise {
         let session = get(&self.snapshot(), "session");
@@ -695,6 +696,9 @@ impl BrowserClient {
         }
         if let Some(auto) = auto_confirm {
             set(&data, "autoConfirm", &auto.into());
+        }
+        if frame_guard {
+            set(&data, "frameGuard", &JsValue::TRUE);
         }
         self.session_promise("/messages", "POST", data)
     }

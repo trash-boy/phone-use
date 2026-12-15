@@ -222,3 +222,26 @@ fn completed_scroll_readback_failure_keeps_control_but_unknown_release_blocks() 
         );
     }
 }
+
+#[tokio::test]
+async fn frame_guard_runs_at_first_write_only_and_never_overrides_revocation() {
+    let valid = std::rc::Rc::new(std::cell::Cell::new(true));
+    let cancel = CancelHandle::default();
+    for first in [false, true] {
+        let current = valid.clone();
+        let grant = InputScope::remote(cancel.clone(), true);
+        grant
+            .run(with_input_preflight(move || current.get(), async {
+                valid.set(first);
+                assert_eq!(input_boundary().is_ok(), first);
+                valid.set(!first);
+                assert_eq!(input_boundary().is_ok(), first, "do not rearm or interrupt an accepted gesture");
+                if first {
+                    cancel.cancel();
+                    assert!(input_boundary().is_err());
+                }
+            }))
+            .await;
+    }
+    InputScope::read_only().run(with_input_preflight(|| true, async { assert!(input_boundary().is_err()) })).await;
+}

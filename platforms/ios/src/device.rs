@@ -230,6 +230,15 @@ impl IosExecutor {
         }
     }
 
+    /// Identity for a browser-side guarded read. Never reuse an earlier settle frame.
+    pub async fn frame_guard_context(&mut self) -> Option<String> {
+        self.look.settled_frame = None;
+        let pid = self.frontmost_pid(AX_WAIT).await.ok()?;
+        let rotation = self.device.interface_rotation().await.ok()??;
+        self.rotation = Some((Instant::now(), rotation));
+        (pid > 0).then(|| format!("{pid}:{rotation:?}"))
+    }
+
     /// The frontmost app's bundle ID
     pub(crate) async fn foreground(&mut self) -> Result<String> {
         let pid = self.frontmost_pid(AX_WAIT).await?;

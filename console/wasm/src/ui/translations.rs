@@ -376,6 +376,14 @@ pub(super) fn english(s: &str) -> &str {
         "检查中…" => "Checking…",
         "检查更新" => "Check for updates",
         "模型" => "Model",
+        "本次任务操作前复核（实验）" => "Recheck before coordinate input (experimental)",
+        "在浏览器重新截图比对后再按坐标操作。复核截图不上传。" => {
+            "Check a fresh screenshot in this browser before acting on coordinates. Verification images stay local."
+        }
+        "本次任务持续观察（实验）" => "Watch the screen for this task (experimental)",
+        "在浏览器比对实时画面，拦截过期坐标。仅按原设置发送任务截图。" => {
+            "Compare live frames in this browser to block stale coordinates. Task screenshots follow your existing settings."
+        }
         "模型需要支持图片输入" => "The model must support image input",
         "正在下达…" => "Sending…",
         "正在准备 Android 控制通道" => "Preparing Android control channel",

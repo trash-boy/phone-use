@@ -186,6 +186,16 @@ pub fn loose_package(value: &str) -> bool {
     !value.is_empty() && value.chars().all(|c| word(c) || c == '.')
 }
 
+/// Require one actual focused window. A resumed activity can be covered by a dialog.
+pub fn focused_window(output: &str) -> Option<&str> {
+    let mut windows = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.split_once('=').is_some_and(|(field, _)| field.trim() == "mCurrentFocus"));
+    let window = windows.next()?;
+    (windows.next().is_none() && foreground_package(window).is_some()).then_some(window)
+}
+
 /// Foreground package from `dumpsys window` or `dumpsys activity activities`.
 /// Match exact field names: HyperOS also prints `mCurrentFocusedWindow`, without a component.
 pub fn foreground_package(output: &str) -> Option<&str> {

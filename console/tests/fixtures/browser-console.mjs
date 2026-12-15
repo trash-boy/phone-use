@@ -379,6 +379,13 @@ if (window.__PHONE_USE_CONSOLE__ && location.pathname === '/console/session/fixt
 }
 mount({
   sdk,
+  harmonySdk: {
+    ...sdk,
+    async requestUSBAccess() {
+      return {device: {}, hello: {platform: 'harmony', serialNumber: 'harmony:fixture-hdc',
+        vendorId: 4817, productId: 1, productName: 'Explicit HarmonyOS fixture'}};
+    },
+  },
   androidSdk: {
     ...sdk,
     requestUSBAccess() {

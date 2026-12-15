@@ -484,6 +484,20 @@ pub async fn cleanup_scope<T>(
     let command = Some(format!("input motionevent UP {:.0} {:.0} 2>&1", point.0, point.1));
     Ok(CLEANUP_SCOPE.scope(command, work).await)
 }
+// A WebUSB task can lose visual evidence while an executor prepares its first
+// write. Check at that boundary, then latch the decision for the whole gesture.
+// A screen change caused by Down must not interrupt its matching Up.
+#[cfg(any(target_arch = "wasm32", test))]
+tokio::task_local! {
+    static FIRST_INPUT: (std::cell::OnceCell<bool>, Box<dyn Fn() -> bool>);
+}
+#[cfg(any(target_arch = "wasm32", test))]
+pub async fn with_input_preflight<T>(
+    check: impl Fn() -> bool + 'static,
+    work: impl std::future::Future<Output = T>,
+) -> T {
+    FIRST_INPUT.scope((Default::default(), Box::new(check)), work).await
+}
 /// Check after connection preparation and immediately before ordinary raw input.
 pub fn input_boundary() -> std::io::Result<()> {
     if CLEANUP_SCOPE.try_with(|_| ()).is_ok() {
@@ -495,7 +509,12 @@ pub fn input_boundary() -> std::io::Result<()> {
     INPUT_SCOPE
         .try_with(InputScope::check)
         .unwrap_or(Ok(()))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
+    #[cfg(any(target_arch = "wasm32", test))]
+    if !FIRST_INPUT.try_with(|(decision, check)| *decision.get_or_init(check)).unwrap_or(true) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, ExecutionError::ContextChanged));
+    }
+    Ok(())
 }
 /// Only the canonical Up for the consumed permit may cross a revoked ordinary shell boundary.
 pub fn shell_input_boundary(command: &str) -> std::io::Result<()> {

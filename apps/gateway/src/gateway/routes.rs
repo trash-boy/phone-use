@@ -464,7 +464,7 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             let deadline = control_deadline
                 .expect("control route captured admission")
                 .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-            Ok(reply(200, s.screen_admitted(s.cancel.clone(), None, entered, deadline, true).await?.value))
+            Ok(reply(200, s.screen_admitted(s.cancel.clone(), None, entered, deadline, true, None).await?.value))
         }
         (Method::GET, ["frame.jpg" | "screen.jpg"]) => {
             let expected = request
@@ -515,10 +515,16 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
             });
             let input = body(request).await?;
             if input.as_object().unwrap().keys().any(|k| {
-                !["instruction", "model", "attachments", "autoConfirm", "messageContext"].contains(&k.as_str())
+                !["instruction", "model", "attachments", "autoConfirm", "messageContext", "frameGuard"]
+                    .contains(&k.as_str())
             }) || input.get("autoConfirm").is_some_and(|v| !v.is_boolean())
+                || input.get("frameGuard").is_some_and(|v| !v.is_boolean())
             {
                 return Err(ApiError::new(400, "Invalid task request"));
+            }
+            let frame_guard = input["frameGuard"] == true;
+            if frame_guard && target.as_ref().is_some_and(|t| !t.starts_task()) {
+                return Err(ApiError::new(400, "Frame guard requires a new WebUSB task"));
             }
             if let Some(context) = input.get("messageContext") {
                 let target = target.as_ref().ok_or_else(|| ApiError::new(400, "Unexpected message context"))?;
@@ -557,6 +563,7 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
                         model,
                         images,
                         input["autoConfirm"] == true,
+                        frame_guard,
                     )
                     .await?,
             ))

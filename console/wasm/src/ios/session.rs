@@ -4,9 +4,12 @@
 //!
 //! Before iOS 27 the phone has no services to do that natively: the session is then driven through a
 //! WebDriverAgent the phone already runs (`phone_use_ios::WdaExecutor`, HTTP over the same usbmux), opened with
-//! [`IosSession::open_wda`]. Requests, status and close are the same for both; the live video is native-only.
+//! [`IosSession::open_wda`]. Requests, status and close are the same for both; the live view uses HEVC or WDA MJPEG.
 use super::pairing::MuxProvider;
-use crate::js;
+use crate::{
+    frame_guard::{self, ScreenWatch},
+    js,
+};
 use js_sys::{Promise, Uint8Array, Uint8ClampedArray};
 use phone_use_ios::{Bitmap, Crop, ImageCodec, IosExecutor, LocalFuture, WdaExecutor, WdaOptions};
 use std::{
@@ -172,6 +175,19 @@ enum Executor {
     Wda(WdaExecutor),
 }
 
+struct GuardedIos<'a>(&'a mut Executor, phone_use_ios::Abort);
+impl frame_guard::Device for GuardedIos<'_> {
+    async fn context(&mut self) -> Option<String> {
+        match self.0 {
+            Executor::Native(e) => e.frame_guard_context().await,
+            Executor::Wda(e) => e.frame_guard_context().await,
+        }
+    }
+    async fn request(&mut self, request: serde_json::Value) -> JsValue {
+        self.0.handle_json(request, self.1.clone()).await
+    }
+}
+
 impl Executor {
     /// The request's `Response`, as a JS value
     async fn handle_json(&mut self, value: serde_json::Value, abort: phone_use_ios::Abort) -> JsValue {
@@ -260,6 +276,7 @@ const MJPEG_STALL: Duration = Duration::from_secs(5);
 /// behind the phone. iPhone frames stay portrait when the interface turns (`fast_stream`): then the live view ends
 /// and the page goes back to screenshots, which are turned upright
 struct WdaLive {
+    watch: ScreenWatch,
     canvas: JsValue,
     on_size: JsValue,
     on_end: JsValue,
@@ -291,6 +308,7 @@ impl WdaLive {
                 }
                 // stalled or broken: one new stream, then give up (back to screenshots)
                 _ if !reopened && self.current() => {
+                    self.watch.reset();
                     reopened = true;
                     match transport.mjpeg_stream().await {
                         Ok(s) => {
@@ -311,6 +329,7 @@ impl WdaLive {
             drawing.set(true);
             let (canvas, ctx, size, drawing, turned) =
                 (self.canvas.clone(), ctx.clone(), size.clone(), drawing.clone(), turned.clone());
+            let watch = self.watch.clone();
             let (on_size, points, live, generation) =
                 (self.on_size.clone(), self.points.clone(), self.live.clone(), self.generation);
             wasm_bindgen_futures::spawn_local(async move {
@@ -326,6 +345,9 @@ impl WdaLive {
                     // Device points are authoritative: fall back to an upright screenshot, never rewrite
                     // them from the MJPEG dimensions (the phone picture can be sideways inside the frame).
                     if super::live::wda_frame_turned(points.get(), (w, h)) {
+                        if live.get() == generation {
+                            watch.reset();
+                        }
                         turned.set(true);
                     } else if live.get() == generation {
                         if size.get() != (w, h) {
@@ -340,6 +362,7 @@ impl WdaLive {
                             .is_ok()
                         {
                             js::set(&canvas, "__ictlFrameAt", &js::now().into());
+                            watch.publish(&canvas);
                         }
                     }
                     let _ = js::call(&bitmap, "close", &[]);
@@ -353,6 +376,7 @@ impl WdaLive {
             });
         }
         if self.live.get() == self.generation {
+            self.watch.reset();
             if let Some(e) = self.executor.lock().await.as_mut() {
                 e.set_live_viewers(0);
             }
@@ -366,6 +390,7 @@ impl WdaLive {
 /// One phone under control in this page: answers the gateway's requests
 #[wasm_bindgen]
 pub struct IosSession {
+    watch: ScreenWatch,
     executor: Shared,
     health: Rc<RefCell<JsValue>>,
     alive: Rc<Cell<bool>>,
@@ -433,6 +458,7 @@ impl IosSession {
     fn start(executor: Executor) -> IosSession {
         let points = screen_points(&executor);
         let session = IosSession {
+            watch: ScreenWatch::default(),
             executor: Rc::new(tokio::sync::Mutex::new(Some(executor))),
             health: Rc::new(RefCell::new(JsValue::UNDEFINED)),
             alive: Rc::new(Cell::new(true)),
@@ -486,6 +512,7 @@ impl IosSession {
     /// `phone_use_protocol::Response` JSON. Requests run one at a time, in order. An aborted `signal` before the start
     /// skips it; a running one stops before the next input (sent actions cannot be undone)
     pub fn execute(&self, request: JsValue, signal: JsValue) -> Promise {
+        let watch = self.watch.clone();
         let (executor, points, health) = (self.executor.clone(), self.points.clone(), self.health.clone());
         future_to_promise(async move {
             js::abort_check(&signal)?;
@@ -504,7 +531,7 @@ impl IosSession {
                 abort.core_cancel(),
                 !js::truth(&js::get(&signal, "inputBlocked")),
             );
-            let response = scope.run(e.handle_json(value, abort)).await;
+            let response = scope.run(watch.run(&mut GuardedIos(e, abort), value, &signal)).await;
             if js::truth(&signal) {
                 let _ = js::call(&signal, "removeEventListener", &["abort".into(), listener.as_ref().clone()]);
             }
@@ -634,6 +661,8 @@ impl IosSession {
     pub fn start_live(&self, canvas: JsValue, on_size: JsValue, on_end: JsValue) -> Promise {
         let (executor, alive, live) = (self.executor.clone(), self.alive.clone(), self.live.clone());
         let points = self.points.clone();
+        let watch = self.watch.clone();
+        watch.reset();
         let generation = live.get().wrapping_add(1);
         live.set(generation);
         future_to_promise(async move {
@@ -660,7 +689,7 @@ impl IosSession {
                         return Err(js::error(format!("WDA 视频流打不开：{e}")));
                     }
                 };
-                let live = WdaLive { canvas, on_size, on_end, executor, alive, live, generation, points };
+                let live = WdaLive { watch, canvas, on_size, on_end, executor, alive, live, generation, points };
                 wasm_bindgen_futures::spawn_local(live.run(transport, stream));
                 return Ok(JsValue::UNDEFINED);
             }
@@ -680,8 +709,13 @@ impl IosSession {
             let ctx = js::call(&canvas, "getContext", &["2d".into()])?;
             let size = Rc::new(Cell::new((0u32, 0u32)));
             let output = {
+                let (watch, live) = (watch.clone(), live.clone());
                 let (canvas, ctx, size, on_size) = (canvas.clone(), ctx.clone(), size.clone(), on_size.clone());
                 js::callback(move |frame: JsValue| {
+                    if live.get() != generation {
+                        let _ = js::call(&frame, "close", &[]);
+                        return JsValue::UNDEFINED;
+                    }
                     let (w, h) =
                         (js::number(&frame, "displayWidth") as u32, js::number(&frame, "displayHeight") as u32);
                     if size.get() != (w, h) {
@@ -694,6 +728,9 @@ impl IosSession {
                     }
                     if js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]).is_ok() {
                         js::set(&canvas, "__ictlFrameAt", &js::now().into());
+                        watch.publish(&canvas);
+                    } else {
+                        watch.reset();
                     }
                     let _ = js::call(&frame, "close", &[]);
                     JsValue::UNDEFINED
@@ -702,7 +739,11 @@ impl IosSession {
             let failed = Rc::new(Cell::new(false));
             let error = {
                 let failed = failed.clone();
+                let (watch, live) = (watch.clone(), live.clone());
                 js::callback(move |e| {
+                    if live.get() == generation {
+                        watch.reset();
+                    }
                     web_sys::console::warn_2(&"iOS live video decoder error".into(), &e);
                     failed.set(true);
                     JsValue::UNDEFINED
@@ -780,6 +821,7 @@ impl IosSession {
                 }
                 let _ = js::call(&decoder, "close", &[]);
                 if live_loop.get() == generation {
+                    watch.reset();
                     if let Some(e) = executor_loop.lock().await.as_mut() {
                         e.set_live_viewers(0);
                     }
@@ -796,6 +838,7 @@ impl IosSession {
     /// Stops the live view; the HID session (and its video) then closes after its idle time
     #[wasm_bindgen(js_name = stopLive)]
     pub fn stop_live(&self) -> Promise {
+        self.watch.reset();
         let (executor, live) = (self.executor.clone(), self.live.clone());
         live.set(live.get().wrapping_add(1));
         future_to_promise(async move {
@@ -807,6 +850,7 @@ impl IosSession {
     }
 
     pub fn close(&self) -> Promise {
+        self.watch.reset();
         let (executor, alive) = (self.executor.clone(), self.alive.clone());
         self.live.set(self.live.get().wrapping_add(1));
         future_to_promise(async move {

@@ -35,6 +35,7 @@ struct Script {
     observation_grants: Vec<bool>,
     foreign_after_action: bool,
     hold_recovery: bool,
+    guard_refs: Vec<(String, String)>,
 }
 struct LiveFixture {
     gateway: Arc<Gateway>,
@@ -97,7 +98,7 @@ impl LiveFixture {
                 }
                 let envelope: Value = serde_json::from_slice(&frame.payload).unwrap();
                 let op = envelope["request"]["op"].as_str().unwrap();
-                let result = {
+                let mut result = {
                     let mut state = state.lock().unwrap();
                     if op == "observe" {
                         state.observation_grants.push(envelope["control"]["inputBlocked"] == true);
@@ -114,6 +115,10 @@ impl LiveFixture {
                         state.actions.pop_front().unwrap_or_else(ok)
                     }
                 };
+                if let Some(id) = envelope["control"]["frameGuard"].as_str() {
+                    state.lock().unwrap().guard_refs.push((op.to_owned(), id.to_owned()));
+                    if matches!(op,"observe"|"screenshot") {result["frameGuard"] = json!(id);}
+                }
                 if state.lock().unwrap().hold_recovery && op == "tap" {
                     controller
                         .handle_event(&Frame::json(
@@ -833,7 +838,7 @@ async fn stop_waiting_on_task_lock_preserves_an_already_received_success() {
         fn platform(&self) -> Platform {
             Platform::Android
         }
-        async fn observe(&self, _: bool, _: CancellationToken) -> Result<Observation> {
+        async fn observe(&self, _: bool, _: Option<uuid::Uuid>, _: CancellationToken) -> Result<Observation> {
             unreachable!()
         }
         async fn ready(&self, _: CancellationToken) -> Result<bool> {
@@ -915,4 +920,26 @@ async fn morecheck_mcp_handoff_while_task_awaits_reply() {
     assert_eq!(f.script.lock().unwrap().observation_grants, [true, true]);
     assert!(f.input_ops().is_empty());
     f.close().await;
+}
+
+#[tokio::test]
+async fn frame_guard_rebinds_after_apple_recovery_and_harmony_context_loss() {
+    for platform in [Platform::Ios, Platform::Harmony] {
+        let mut script = Script::default();
+        script.actions.push_back(if platform == Platform::Ios { unknown() } else {
+            serde_json::to_value(phone_use_protocol::Response::execution_error(phone_use_protocol::ExecutionError::new(
+                phone_use_protocol::ErrorCode::ContextChanged,phone_use_protocol::Delivery::NotSent,
+                phone_use_protocol::FailureStage::Preflight,Default::default()))).unwrap()
+        });
+        let f = LiveFixture::new_on(platform, vec![tap(),tap(),done()], script).await;
+        let mut task = f.task(); task.guard_enabled = true;
+        assert_eq!(task.run().await.unwrap(), "verified");
+        let refs = f.script.lock().unwrap().guard_refs.clone();
+        assert_eq!(refs.iter().map(|r|r.0.as_str()).collect::<Vec<_>>(),["observe","tap","observe","tap","observe"]);
+        assert_eq!(refs[0].1,refs[1].1);
+        assert_eq!(refs[2].1,refs[3].1);
+        assert_ne!(refs[1].1,refs[2].1);
+        assert_ne!(refs[3].1,refs[4].1);
+        f.close().await;
+    }
 }

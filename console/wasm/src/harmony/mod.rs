@@ -11,6 +11,7 @@ mod host;
 mod live;
 mod usb;
 
+use crate::frame_guard::{self, ScreenWatch};
 use crate::js::*;
 use host::{BrowserHost, load_or_create_key};
 use js_sys::Promise;
@@ -84,6 +85,11 @@ type Device = HdcDevice<WebUsb, BrowserHost>;
 #[wasm_bindgen]
 #[derive(Clone)]
 pub struct HarmonyDevice {
+    watch: ScreenWatch,
+    requests: Rc<futures_util::lock::Mutex<()>>,
+    // Serialize channel creation and retirement so a stop followed by USB
+    // close cannot strand a capture loop that was waiting for its next frame.
+    live_channel: Rc<futures_util::lock::Mutex<Option<u32>>>,
     device: Device,
     usb: WebUsb,
     /// The page's `onClose`, armed once the handshake succeeded: a pipe that breaks during the handshake is
@@ -91,6 +97,16 @@ pub struct HarmonyDevice {
     on_close: Rc<RefCell<JsValue>>,
     /// The live screen's generation: a loop draws while it is the current one
     live: Rc<Cell<u32>>,
+}
+
+struct GuardedHdc<'a>(&'a Device, &'a Abort);
+impl frame_guard::Device for GuardedHdc<'_> {
+    async fn context(&mut self) -> Option<String> {
+        self.0.frame_guard_context(self.1).await
+    }
+    async fn request(&mut self, request: serde_json::Value) -> JsValue {
+        json(self.0.execute(request, self.1).await)
+    }
 }
 
 /// An `Abort` that follows a JS `AbortSignal`; returns the listener to remove afterwards.
@@ -180,6 +196,9 @@ impl HarmonyDevice {
                             host.clone(),
                         );
                         let this = HarmonyDevice {
+                            watch: ScreenWatch::default(),
+                            requests: Default::default(),
+                            live_channel: Default::default(),
                             device,
                             usb,
                             on_close: Rc::new(RefCell::new(JsValue::UNDEFINED)),
@@ -258,6 +277,9 @@ impl HarmonyDevice {
         let this = self.clone();
         future_to_promise(async move {
             abort_check(&signal)?;
+            // Keep the local recheck and the following action under the same permit.
+            let _permit = this.requests.lock().await;
+            abort_check(&signal)?;
             let text = js_sys::JSON::stringify(&request)?.as_string().unwrap_or_default();
             let request: serde_json::Value =
                 serde_json::from_str(&text).map_err(|e| error(format!("Invalid HarmonyOS request: {e}")))?;
@@ -273,12 +295,12 @@ impl HarmonyDevice {
                 cancel,
                 !truth(&get(&signal, "inputBlocked")),
             );
-            let response = scope.run(this.device.execute(request, &abort)).await;
+            let response = scope.run(this.watch.run(&mut GuardedHdc(&this.device, &abort), request, &signal)).await;
             if truth(&signal) {
                 let _ = call(&signal, "removeEventListener", &["abort".into(), control_listener.as_ref().clone()]);
             }
             unfollow(&signal, listener);
-            Ok(json(response))
+            Ok(response)
         })
     }
 
@@ -307,6 +329,7 @@ impl HarmonyDevice {
     pub fn start_live(&self, canvas: JsValue, on_size: JsValue, on_end: JsValue, on_stats: JsValue) -> Promise {
         let this = self.clone();
         let generation = this.live.get().wrapping_add(1);
+        this.watch.reset();
         this.live.set(generation);
         future_to_promise(async move {
             live::start(this, generation, canvas, on_size, on_end, on_stats).await.map_err(error)?;
@@ -316,15 +339,24 @@ impl HarmonyDevice {
 
     #[wasm_bindgen(js_name = stopLive)]
     pub fn stop_live(&self) -> Promise {
-        self.live.set(self.live.get().wrapping_add(1));
-        Promise::resolve(&JsValue::UNDEFINED)
+        self.watch.reset();
+        let generation = self.live.get().wrapping_add(1);
+        self.live.set(generation);
+        let this = self.clone();
+        future_to_promise(async move {
+            this.retire_live(generation).await?;
+            Ok(JsValue::UNDEFINED)
+        })
     }
 
     /// Fail pending commands, release the interface and close the `USBDevice`.
     pub fn close(&self) -> Promise {
+        self.watch.reset();
         let this = self.clone();
-        this.live.set(this.live.get().wrapping_add(1));
+        let generation = this.live.get().wrapping_add(1);
+        this.live.set(generation);
         future_to_promise(async move {
+            let _ = this.retire_live(generation).await;
             this.shutdown("HarmonyOS session closed").await;
             Ok(JsValue::UNDEFINED)
         })

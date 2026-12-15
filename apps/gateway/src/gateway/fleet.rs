@@ -86,7 +86,7 @@ impl Gateway {
                 let started = async {
                     let ticket = ticket?;
                     let session = ticket.session.clone();
-                    session.tasks.start_registered(ticket, &instruction, model, Vec::new(), auto_confirm).await
+                    session.tasks.start_registered(ticket, &instruction, model, Vec::new(), auto_confirm, false).await
                 }
                 .await;
                 eprintln!(

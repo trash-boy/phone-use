@@ -41,6 +41,22 @@ pub trait Shell {
         async { None }
     }
 
+    /// A guarded coordinate input may not use a cached viewport or resumed-app fallback.
+    fn requires_live_geometry(&self) -> bool {
+        false
+    }
+    /// Independent of video capture, so a browser can start both probes together.
+    fn focused_window(&self) -> impl Future<Output = Option<String>> {
+        async {
+            let out = self.exec(executor::FOCUS, Duration::from_secs(3)).await.ok()?;
+            text::focused_window(std::str::from_utf8(&out).ok()?).map(str::to_owned)
+        }
+    }
+    /// The host can bind an observation to the live focused window and video.
+    /// Called synchronously after geometry and focus probes, before any contact.
+    fn gesture_current(&self, _window: Option<&str>) -> bool {
+        true
+    }
     /// Finite gesture transport: wait for the atomic OS command independently of business abort.
     fn gesture(&self, command: &str, timeout: Duration) -> impl Future<Output = anyhow::Result<Vec<u8>>> {
         self.exec(command, timeout)

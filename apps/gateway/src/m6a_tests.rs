@@ -368,7 +368,7 @@ async fn cancelled_task_screen_releases_waiter_admission_without_cancelling_shar
         let s = s.clone();
         let task = task.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { s.task_screen(cancel, &task, true).await })
+        tokio::spawn(async move { s.task_screen(cancel, &task, true, None).await })
     };
     let frame = frames.recv().await.unwrap();
     task.cancel();
@@ -380,7 +380,7 @@ async fn cancelled_task_screen_releases_waiter_admission_without_cancelling_shar
     let second = {
         let s = s.clone();
         let task = next.clone();
-        tokio::spawn(async move { s.task_screen(s.cancel.clone(), &task, true).await })
+        tokio::spawn(async move { s.task_screen(s.cancel.clone(), &task, true, None).await })
     };
     wait_for_shared_observation_waiters(&s, 2).await;
     reply_to_shared_observation(&s, frame.request_id).await;
@@ -401,7 +401,7 @@ async fn revoked_admission_cannot_join_an_existing_shared_observation() {
         let s = s.clone();
         let task = task.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { s.task_screen(cancel, &task, true).await })
+        tokio::spawn(async move { s.task_screen(cancel, &task, true, None).await })
     };
     let _frame = frames.recv().await.unwrap();
     let admission = s.control.task_read(&task).unwrap();
@@ -410,7 +410,7 @@ async fn revoked_admission_cannot_join_an_existing_shared_observation() {
         .enqueue(Job {
             links: Default::default(),
             trace: crate::mcp::CallTrace::capture(),
-            request: JobRequest::Observe { include_elements: true },
+            request: JobRequest::Observe { include_elements: true, frame_guard: None },
             result: watch::channel(None).0,
             cancel: cancel.clone(),
             queued_at: Instant::now(),

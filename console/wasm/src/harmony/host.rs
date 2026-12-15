@@ -19,13 +19,13 @@ const KEY_STORAGE: &str = "ictl.harmony.hdcKey.v1";
 
 /// `setTimeout` as a future that clears its timer when dropped, so a finished command leaves no pending timeout
 /// behind (each shell command races one).
-struct Sleep {
+pub(super) struct Sleep {
     fut: JsFuture,
     timer: JsValue,
 }
 
 impl Sleep {
-    fn new(ms: f64) -> Self {
+    pub(super) fn new(ms: f64) -> Self {
         let mut timer = JsValue::UNDEFINED;
         let promise = Promise::new(&mut |resolve, _| {
             timer = global_call("setTimeout", &[resolve.into(), ms.into()]).unwrap_or_default();

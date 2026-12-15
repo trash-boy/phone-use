@@ -79,7 +79,7 @@ fn ChatMessage(c: Console, id: String) -> impl IntoView {
                         let task = entry.get_untracked()["task"].clone();
                         let context = c.device.client().message_context();
                         spawn_local(c.device.run(move |client| {
-                            client.send_message_bound(continue_instruction(&task), Some(string(&task, "model")), JsValue::NULL, Some(task["autoConfirm"] == true), context)
+                            client.send_message_bound(continue_instruction(&task), Some(string(&task, "model")), JsValue::NULL, Some(task["autoConfirm"] == true), false, context)
                         }));
                     }
                 >
@@ -121,6 +121,19 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
         instruction.set(text);
     };
     let auto_confirm = RwSignal::new(false);
+    // Per submission, tied to the current WebUSB connection. Never persist it.
+    let guarded_session = RwSignal::new(None::<String>);
+    let live_guard = move || d.live() && d.stream_is_local() && !d.viewer_attached();
+    let can_guard = move || {
+        d.ready()
+            && !d.viewer_attached()
+            && !d.local_session().is_null()
+            && match d.platform.get() {
+                Some(session::Platform::Android) => live_guard(),
+                Some(session::Platform::Ios | session::Platform::Harmony) => true,
+                None => false,
+            }
+    };
     let images = attachments::TaskImages::new(c);
     let model = RwSignal::new(String::new());
     let list = NodeRef::<leptos::html::Div>::new();
@@ -159,8 +172,9 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
         let session = d.session_id();
         let context = d.client().message_context();
         let auto = auto_confirm.get_untracked();
+        let guard = !c.running() && guarded_session.get_untracked().as_ref() == Some(&session);
         spawn_local(d.run(move |client| {
-            let pending = client.send_message_bound(text, Some(chosen), attachments, Some(auto), context);
+            let pending = client.send_message_bound(text, Some(chosen), attachments, Some(auto), guard, context);
             future_to_promise(async move {
                 let result = resolved(pending.into()).await?;
                 if d.is_current(&session) {
@@ -168,6 +182,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         instruction.set(String::new());
                     }
                     images.acknowledge(&submitted);
+                    guarded_session.set(None);
                 }
                 Ok(result)
             })
@@ -303,6 +318,15 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                                 />
                                 {move || tr("本次任务自动确认（付款、购买仍会询问）")}
                             </label>
+                            <Show when=move || can_guard() && !c.running()>
+                                <label class="check">
+                                    <input type="checkbox" data-testid="frame-guard"
+                                        prop:checked=move || guarded_session.get().as_ref() == Some(&d.session_id())
+                                        on:change=move |e| guarded_session.set(event_target_checked(&e).then(|| d.session_id())) />
+                                    {move || if live_guard() { tr("本次任务持续观察（实验）") } else { tr("本次任务操作前复核（实验）") }}
+                                </label>
+                                <p class="hint">{move || if live_guard() { tr("在浏览器比对实时画面，拦截过期坐标。仅按原设置发送任务截图。") } else { tr("在浏览器重新截图比对后再按坐标操作。复核截图不上传。") }}</p>
+                            </Show>
                             <Show when=move || c.ai.with(|ai| ai["backend"] == "openai")>
                                 <button type="button" class="button secondary small" on:click=move |_| c.config_revision.update(|v| *v += 1)>
                                     {move || tr("刷新列表")}

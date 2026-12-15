@@ -219,6 +219,9 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             }));
         }
         cx.checkpoint()?;
+        if self.shell.requires_live_geometry() {
+            anyhow::bail!("Android live viewport unavailable");
+        }
         if let Some(view) = self.view {
             return Ok(view);
         }

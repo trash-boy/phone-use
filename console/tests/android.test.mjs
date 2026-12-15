@@ -46,7 +46,8 @@ const draws = [];
 globalThis.OffscreenCanvas = class {
   constructor(width, height) { this.size = [width, height]; }
   getContext() { return { drawImage: (...args) => { this.sample = args[0]; draws.push(args); },
-    getImageData: () => ({data:new Uint8ClampedArray(64*64*4).fill(this.sample?.pixel ?? 0)}) }; }
+    clearRect: () => { this.sample = null; },
+    getImageData: () => ({data:new Uint8ClampedArray(this.size[0]*this.size[1]*4).fill(this.sample?.pixel ?? 0)}) }; }
   async convertToBlob() { return { size: 3, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer }; }
 };
 const video = (frames = { n: 0 }) => ({ mailbox: {}, snapshot: async () => {
@@ -518,6 +519,11 @@ test('a still screen snapshots its latest video frame at once, and the live view
   assert.equal(still.bitmap.height, 200);
   assert.ok(Date.now() - started < 1000, 'no wait for a frame a still screen never sends');
 
+  const epochBefore = capture.mailbox.epoch;
+  const refreshed = await capture.snapshot(guardedSignal());
+  assert.equal(refreshed.epoch, epochBefore + 1, 'guarded static screens require fresh decoder output');
+  assert.ok(capture.mailbox.epochFrames >= 2);
+  refreshed.bitmap.close();
   const drawn = []; const sizes = [];
   const canvas = {width: 0, height: 0, getContext: () => ({drawImage: source => drawn.push(source)})};
   capture.startLive(canvas, (width, height) => { sizes.push([width, height]); canvas.__ictlFrameAt = -1e12; });
@@ -913,3 +919,103 @@ for (const fault of ['before-input', 'release-timeout']) test(`P0B WASM relay re
   else assert.equal(commands.some(c => c.startsWith('input ')), false);
   f.relay.close();
 });
+
+const guardedSignal = (id = 'a', generation = 1) => Object.assign(signal(), {frameGuard: id, controlGeneration: generation});
+async function guardFixture() {
+  const { FrameMailbox } = await import('../web/android/video.mjs');
+  const mailbox = new FrameMailbox();
+  const canvas = {width: 576, height: 1280, pixel: 1};
+  mailbox.configure(); mailbox.publish(canvas);
+  const state = {focus: 'mCurrentFocus=Window{42 u0 com.example/.Main}', viewport: viewport()};
+  const inputs = [];
+  const {adapter} = fixture({
+    video: {mailbox, snapshot: async () => ({bitmap: {...canvas, close() {}}, epoch: mailbox.epoch,
+      viewport: {width: 1080, height: 2400, orientation: 0}, sourceFormat:'h264-stream'})},
+    shell: async cmd => {
+      if (cmd.startsWith('dumpsys input')) { state.onProbe?.(); return state.viewport; }
+      if (cmd.startsWith('dumpsys window')) return state.focus;
+      if (cmd.startsWith('input ')) inputs.push(cmd);
+      return '';
+    },
+  });
+  const read = (s = guardedSignal()) => adapter.execute({op:'observe', limit:0, snapshot_timeout_ms:0}, s, 'en');
+  const tap = (s = guardedSignal()) => adapter.execute({op:'tap', x:10, y:20}, s, 'en');
+  return {read, tap, state, canvas, inputs, mailbox, adapter};
+}
+test('frame guard accepts one unchanged task frame, consumes its reference and leaves manual touches available', async () => {
+  const {read, tap, inputs, mailbox, canvas} = await guardFixture();
+  assert.equal((await read()).frameGuard, 'a');
+  mailbox.publish(canvas);
+  assert.equal((await tap()).kind, 'text');
+  assert.equal((await tap()).failure.delivery, 'not_sent');
+  assert.equal((await tap(signal())).kind, 'text');
+  assert.equal(inputs.length, 2);
+});
+for (const fault of ['pixels', 'duringProbe', 'decoderReset', 'streamFailure', 'reference', 'generation', 'rotation', 'viewportLost', 'focus', 'ambiguousFocus', 'abortedRead']) {
+  test(`frame guard blocks ${fault} before touch`, async () => {
+    const {read,tap,state,canvas,mailbox,inputs} = await guardFixture();
+    const abort = new AbortController();
+    assert.equal((await read(Object.assign(abort.signal, {frameGuard:'a',controlGeneration:1}))).frameGuard, 'a');
+    if (fault === 'pixels') { canvas.pixel = 2; mailbox.publish(canvas); }
+    if (fault === 'duringProbe') state.onProbe = () => {canvas.pixel = 3; mailbox.publish(canvas);};
+    if (fault === 'decoderReset') {mailbox.configure(); mailbox.publish(canvas);}
+    if (fault === 'streamFailure') mailbox.fail(new Error('disconnected'));
+    if (fault === 'rotation') state.viewport = viewport(2);
+    if (fault === 'viewportLost') state.viewport = '';
+    if (fault === 'focus') state.focus = 'mCurrentFocus=Window{53 u0 com.example/.Dialog}';
+    if (fault === 'ambiguousFocus') state.focus += '\nmCurrentFocus=Window{53 u0 com.example/.Dialog}';
+    if (fault === 'abortedRead') abort.abort();
+    const result = await tap(guardedSignal(fault === 'reference' ? 'b' : 'a', fault === 'generation' ? 2 : 1));
+    assert.equal(result.kind, 'error');
+    assert.equal(result.failure.delivery, 'not_sent');
+    assert.equal(result.failure.stage, 'preflight');
+    assert.deepEqual(inputs, []);
+  });
+}
+test('frame guard remembers a sampled popup after it disappears', async t => {
+  const {read,tap,canvas,mailbox,inputs} = await guardFixture();
+  let time = 100;
+  t.mock.method(performance, 'now', () => time);
+  await read(); time += 150; canvas.pixel = 5; mailbox.publish(canvas);
+  time += 150; canvas.pixel = 1; mailbox.publish(canvas);
+  assert.equal((await tap()).error.code, 'CONTEXT_CHANGED');
+  await read(); time += 30_001;
+  assert.equal((await tap()).failure.delivery, 'not_sent');
+  assert.deepEqual(inputs, []);
+});
+
+test('frame guard overlaps focus and video and rejects an unguarded screenshot fallback', async () => {
+  const {FrameMailbox} = await import('../web/android/video.mjs');
+  const mailbox = new FrameMailbox(), bitmap = {width:576,height:1280,close(){}};
+  mailbox.configure(); mailbox.publish(bitmap);
+  let focused = false, active = false, missing = false;
+  const {adapter} = fixture({video:{mailbox,snapshot: async () => {
+    if (missing) throw new Error('disconnected');
+    active = true; await turn(); active = false;
+    return {bitmap, epoch:mailbox.epoch, viewport:{width:1080,height:2400,orientation:0}};
+  }}, shell: async cmd => {
+    if (cmd.startsWith('dumpsys window')) { focused = active; return 'mCurrentFocus=Window{42 u0 com.example/.Main}'; }
+    throw new Error('unexpected fallback');
+  }});
+  const shot = () => adapter.execute({op:'screenshot',region:null},guardedSignal());
+  assert.equal((await shot()).frameGuard,'a');
+  assert.ok(focused, 'focus probe must run during capture');
+  missing = true;
+  const error = await shot(); assert.equal(error.kind,'error'); assert.equal(error.frameGuard,undefined);
+});
+
+for (const request of [{op:'swipe',from:[20,50],to:[20,100],seconds:0.3,hold:0}, {op:'long_press',x:30,y:40,seconds:1}]) {
+  test(`guarded ${request.op} cannot use an obsolete crop or swipe after an overlay`, async () => {
+    const {read,adapter,inputs,canvas,mailbox} = await guardFixture();
+    await read();
+    const crop = () => adapter.execute({op:'screenshot',region:[0,0,100,110]},guardedSignal('crop'));
+    assert.equal((await crop()).frameGuard,'crop');
+    assert.equal((await adapter.execute(request,guardedSignal('a'))).error.code,'CONTEXT_CHANGED');
+    await crop(); canvas.pixel++; mailbox.publish(canvas);
+    assert.equal((await adapter.execute(request,guardedSignal('crop'))).error.code,'CONTEXT_CHANGED');
+    assert.deepEqual(inputs,[]);
+    await crop();
+    assert.equal((await adapter.execute(request,guardedSignal('crop'))).kind,'text');
+    assert.equal(inputs.length,1);
+  });
+}

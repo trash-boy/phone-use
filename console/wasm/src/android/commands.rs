@@ -149,6 +149,22 @@ impl Shell for BrowserHost {
         })
     }
 
+    fn requires_live_geometry(&self) -> bool {
+        !get(&self.signal(), "frameGuard").is_undefined()
+    }
+    fn gesture_current(&self, window: Option<&str>) -> bool {
+        if !self.requires_live_geometry() {
+            return true;
+        }
+        let video = self.option("video");
+        !truth(&get(&video, "closed"))
+            && window.is_some_and(|window| {
+                call(&get(&video, "mailbox"), "consumeGuard", &[self.signal(), window.into()])
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            })
+    }
     async fn gesture(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
         self.check_input()?;
         self.isolated_shell(command, timeout).await
@@ -330,25 +346,48 @@ impl Images for BrowserHost {
     /// The latest frame of scrcpy's video, when it plays
     async fn frame(&self) -> anyhow::Result<Option<Frame<Bitmap>>> {
         let video = self.option("video");
-        if !truth(&video) || truth(&get(&video, "closed")) || truth(&get(&get(&video, "mailbox"), "error")) {
-            return Ok(None);
-        }
-        let frame = match invoke(&video, "snapshot", &[self.signal()]).await {
-            Ok(frame) => frame,
-            Err(_) => {
-                // a stalled video falls back to screencap; a cancel doesn't
-                self.check_cancelled()?;
-                return Ok(None);
+        let guarded = self.requires_live_geometry();
+        let snapshot = async {
+            if !truth(&video) || truth(&get(&video, "closed")) || truth(&get(&get(&video, "mailbox"), "error")) {
+                return None;
             }
+            invoke(&video, "snapshot", &[self.signal()]).await.ok()
         };
+        let (frame, window) = if guarded {
+            futures_util::future::join(snapshot, self.focused_window()).await
+        } else {
+            (snapshot.await, None)
+        };
+        let Some(frame) = frame else {
+            self.check_cancelled()?;
+            // Ordinary reads can fall back to screencap. It cannot attest to live video.
+            anyhow::ensure!(!guarded, "Android live observation unavailable");
+            return Ok(None);
+        };
+        let bitmap = Bitmap(get(&frame, "bitmap"));
+        self.check_cancelled()?;
         let viewport = get(&frame, "viewport");
+        if guarded {
+            let window = window.ok_or_else(|| anyhow!("Android live focus unavailable"))?;
+            let armed = call(
+                &get(&video, "mailbox"),
+                "armGuard",
+                &[self.signal(), window.into(), bitmap.0.clone(), get(&frame, "epoch")],
+            );
+            if armed.ok().and_then(|v| v.as_bool()) != Some(true)
+                || !truth(&viewport)
+                || get(&viewport, "orientation").as_f64().is_none()
+            {
+                anyhow::bail!("Android live observation unavailable");
+            }
+        }
         let display = truth(&viewport).then(|| Display {
             width: number(&viewport, "width"),
             height: number(&viewport, "height"),
             orientation: get(&viewport, "orientation").as_f64().map(|o| o as u32),
         });
         Ok(Some(Frame {
-            bitmap: Bitmap(get(&frame, "bitmap")),
+            bitmap,
             display,
             source_bytes: number(&frame, "sourceBytes").max(0.0) as usize,
             source_format: text(&frame, "sourceFormat"),
@@ -414,6 +453,8 @@ impl AndroidCommands {
                 cancel,
                 !truth(&get(&signal, "inputBlocked")),
             );
+            let guarded_read =
+                this.host.requires_live_geometry() && matches!(request["op"].as_str(), Some("observe" | "screenshot"));
             let response = scope.run(executor.handle_json(request)).await;
             if let Some(signal) = signal.dyn_ref::<web_sys::AbortSignal>() {
                 let _ = signal.remove_event_listener_with_callback("abort", listener.as_ref().unchecked_ref());
@@ -422,6 +463,9 @@ impl AndroidCommands {
             this.view.set(executor.view());
             drop(executor);
             let response = json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?);
+            if guarded_read && text(&response, "kind") != "error" {
+                set(&response, "frameGuard", &get(&signal, "frameGuard"));
+            }
             // where the time went, for the gateway's log (stage names and milliseconds only)
             if !timing.is_empty() {
                 set(&response, "timing", &timing.into());

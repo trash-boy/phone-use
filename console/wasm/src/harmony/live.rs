@@ -3,10 +3,10 @@
 //! screenshot after another.
 
 use super::HarmonyDevice;
+use super::host::Sleep;
 use crate::js::*;
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::{FutureExt, StreamExt, future::Either, pin_mut};
-use js_sys::Promise;
 use phone_use_harmony::{
     Abort, View,
     live::{LiveEvent, LiveFrames},
@@ -26,15 +26,11 @@ const POLL_GAP_MS: f64 = 60.0;
 const STATS_MS: f64 = 3_000.0;
 const LOG_MS: f64 = 15_000.0;
 
-pub(super) async fn sleep_ms(ms: f64) {
-    let promise = Promise::new(&mut |resolve, _| {
-        let _ = global_call("setTimeout", &[resolve.into(), ms.into()]);
-    });
-    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-}
-
 /// What the live screen draws on and reports to
 struct Canvas {
+    watch: crate::frame_guard::ScreenWatch,
+    live: std::rc::Rc<std::cell::Cell<u32>>,
+    generation: u32,
     canvas: JsValue,
     ctx: JsValue,
     on_size: JsValue,
@@ -53,6 +49,10 @@ impl Canvas {
         let bitmap = resolved(global_call("createImageBitmap", &[blob]).map_err(|e| message(&e))?)
             .await
             .map_err(|e| message(&e))?;
+        if self.live.get() != self.generation {
+            let _ = call(&bitmap, "close", &[]);
+            return Err("Live view stopped".into());
+        }
         let (w, h) = (view.width as u32, view.height as u32);
         if self.size != (w, h) {
             self.size = (w, h);
@@ -64,6 +64,9 @@ impl Canvas {
         }
         if call(&self.ctx, "drawImage", &[bitmap.clone(), 0.into(), 0.into(), w.into(), h.into()]).is_ok() {
             set(&self.canvas, "__ictlFrameAt", &now().into());
+            self.watch.publish(&self.canvas);
+        } else {
+            self.watch.reset();
         }
         let _ = call(&bitmap, "close", &[]);
         self.frames += 1;
@@ -110,7 +113,7 @@ enum End {
 /// The next chunk of `output`, `None` when it ended, `Err` after `ms` without one.
 async fn next_chunk(output: &mut UnboundedReceiver<Vec<u8>>, ms: f64) -> Result<Option<Vec<u8>>, ()> {
     let chunk = output.next().fuse();
-    let timer = sleep_ms(ms).fuse();
+    let timer = Sleep::new(ms).fuse();
     pin_mut!(chunk, timer);
     match futures_util::future::select(chunk, timer).await {
         Either::Left((chunk, _)) => Ok(chunk),
@@ -123,10 +126,47 @@ impl HarmonyDevice {
         self.live.get() == generation && !self.device.is_closed()
     }
 
+    pub(super) async fn retire_live(&self, generation: u32) -> Result<(), JsValue> {
+        let close = async {
+            let mut active = self.live_channel.lock().await;
+            if self.live.get() == generation
+                && let Some(channel) = active.take()
+            {
+                self.device.close_shell_stream(channel).await;
+            }
+        };
+        // A blocked WebUSB write must not prevent disconnect and interface release.
+        let deadline = Sleep::new(2000.);
+        pin_mut!(close, deadline);
+        match futures_util::future::select(close, deadline).await {
+            Either::Left(_) => Ok(()),
+            Either::Right(_) => {
+                if self.live.get() == generation {
+                    self.device.fail("HDC live channel close timed out");
+                }
+                Err(error("HDC live channel close timed out"))
+            }
+        }
+    }
+
     /// Start the phone's loop and draw its first frame.
     async fn open_stream(&self, canvas: &mut Canvas, abort: &Abort) -> Result<Stream, String> {
         let view = self.device.live_view(abort).await.map_err(|e| format!("{e:#}"))?;
-        let (channel, output) = self.device.open_live_stream(&view).await.map_err(|e| format!("{e:#}"))?;
+        let (channel, output) = {
+            let mut active = self.live_channel.lock().await;
+            if !self.live_current(canvas.generation) {
+                return Err("Live view stopped".into());
+            }
+            if let Some(previous) = active.take() {
+                self.device.close_shell_stream(previous).await;
+            }
+            if !self.live_current(canvas.generation) {
+                return Err("Live view stopped".into());
+            }
+            let opened = self.device.open_live_stream(&view).await.map_err(|e| format!("{e:#}"))?;
+            *active = Some(opened.0);
+            opened
+        };
         let mut stream = Stream { channel, output, frames: LiveFrames::default(), view };
         let deadline = now() + FIRST_FRAME_MS;
         let mut failures = 0;
@@ -167,7 +207,7 @@ impl HarmonyDevice {
         let mut failures = 0;
         loop {
             if !self.live_current(generation) {
-                self.device.close_shell_stream(stream.channel).await;
+                // The channel owner (stop, close, or replacement start) retires it.
                 return End::Stopped;
             }
             // the screen turned (a request read its new size): a loop for the new size
@@ -238,7 +278,7 @@ impl HarmonyDevice {
                 }
             }
             // a short breath between frames: commands share the phone
-            sleep_ms((POLL_MIN_FRAME_MS - (now() - started)).max(POLL_GAP_MS)).await;
+            Sleep::new((POLL_MIN_FRAME_MS - (now() - started)).max(POLL_GAP_MS)).await;
         }
         End::Stopped
     }
@@ -254,13 +294,28 @@ pub(super) async fn start(
 ) -> Result<(), String> {
     let ctx = call(&canvas, "getContext", &["2d".into()]).map_err(|e| message(&e))?;
     let t = now();
-    let mut canvas =
-        Canvas { canvas, ctx, on_size, on_stats, size: (0, 0), mode: "stream", frames: 0, since: t, logged: t };
+    let mut canvas = Canvas {
+        watch: this.watch.clone(),
+        live: this.live.clone(),
+        generation,
+        canvas,
+        ctx,
+        on_size,
+        on_stats,
+        size: (0, 0),
+        mode: "stream",
+        frames: 0,
+        since: t,
+        logged: t,
+    };
     let abort = Abort::new();
     // the first frame decides: an error rejects (the page stays on screenshots)
     let first = match this.open_stream(&mut canvas, &abort).await {
         Ok(stream) => Some(stream),
         Err(e) => {
+            if !this.live_current(generation) {
+                return Err(e);
+            }
             this.device.host().log(&format!("HarmonyOS live stream unavailable, using screenshots: {e}"));
             canvas.mode = "screenshots";
             this.poll_frame(&mut canvas, &abort).await?;
@@ -289,10 +344,19 @@ pub(super) async fn start(
                 },
             };
             match this.pump(&mut current, &mut canvas, generation).await {
-                End::Restart => continue,
+                End::Restart => {
+                    if !this.live_current(generation) {
+                        break End::Stopped;
+                    }
+                    this.watch.reset();
+                    continue;
+                }
                 end => break end,
             }
         };
+        if this.live.get() == generation {
+            this.watch.reset();
+        }
         if let End::Failed(reason) = end {
             this.device.host().log(&format!("HarmonyOS live screen stopped: {reason}"));
             if this.live.get() == generation && on_end.is_function() {

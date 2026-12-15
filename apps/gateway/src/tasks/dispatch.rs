@@ -18,7 +18,7 @@ impl TaskSubmitGate {
     }
 
     pub(super) fn step(&self, parent: &CancellationToken) -> StepDispatch {
-        StepDispatch { cancel: parent.child_token(), gate: self.clone(), progress: Arc::default() }
+        StepDispatch { frame_guard: None, cancel: parent.child_token(), gate: self.clone(), progress: Arc::default() }
     }
 }
 
@@ -98,6 +98,7 @@ enum Progress {
 
 #[derive(Clone)]
 pub(crate) struct StepDispatch {
+    pub(crate) frame_guard: Option<uuid::Uuid>,
     pub(crate) cancel: CancellationToken,
     gate: TaskSubmitGate,
     progress: Arc<Mutex<Progress>>,

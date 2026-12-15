@@ -62,6 +62,7 @@ pub(crate) struct Dispatch {
     pub sent: bool,
     pub step: Option<crate::tasks::StepDispatch>,
     pub read: Option<crate::tasks::ReadReply>,
+    pub frame_guard: Option<uuid::Uuid>,
     pub(super) task_lease: Option<bool>,
 }
 
@@ -78,6 +79,7 @@ struct Inner {
     device_id: String,
     outbound: mpsc::Sender<Frame>,
     next: AtomicU32,
+    guarded_read: AtomicU32,
     pending: Mutex<HashMap<u32, PendingCall>>,
     state: watch::Sender<DeviceState>,
     health: std::sync::Mutex<Option<(phone_use_protocol::HealthSnapshot, std::time::Instant)>>,
@@ -153,6 +155,7 @@ impl BrowserController {
             device_id,
             outbound,
             next: AtomicU32::new(1),
+            guarded_read: AtomicU32::new(0),
             pending: Mutex::new(HashMap::new()),
             state: watch::channel(initial).0,
             health: std::sync::Mutex::new(None),
@@ -160,6 +163,23 @@ impl BrowserController {
             log_session: std::sync::OnceLock::new(),
             control_fence: std::sync::OnceLock::new(),
         }))
+    }
+    /// The user is reviewing an action. Pause ongoing sampling, but keep the
+    /// one-shot fingerprint for the mandatory check if they approve it.
+    pub(crate) fn pause_frame_watch(&self) -> Result<()> {
+        let id = self.0.guarded_read.load(Ordering::Acquire);
+        if id != 0 {
+            let message = json!({"deviceId":self.0.device_id, "pauseFrameGuard": id});
+            self.0.outbound.try_send(Frame::json(relay::EVENT, 0, &message))?;
+        }
+        Ok(())
+    }
+    /// Retire only the completed read's local sampling. Never cancel an input.
+    pub(crate) fn end_frame_watch(&self) {
+        let id = self.0.guarded_read.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+        }
     }
     pub fn platform(&self) -> Platform {
         self.0.platform
@@ -305,6 +325,12 @@ impl BrowserController {
         // `lang` asks for English reply text, which the task loop and agents expect.
         let mut payload = json!({"deviceId":self.0.device_id,"request":request,"cancelReceipt":true,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context,"control":{"generation":lease.as_ref().map(|l|l.generation()),"owner":lease.as_ref().map(|l|format!("{:?}",l.owner())),"inputBlocked":input_blocked}});
         let started = std::time::Instant::now();
+        if let Some(guard) = dispatch.frame_guard {
+            payload["control"]["frameGuard"] = json!(guard.to_string());
+            // A task read has no input lease. Bind the reference to the observed
+            // control generation without granting it any input privileges.
+            payload["control"]["frameGeneration"] = json!(self.0.control_fence.get().map(|f| f.snapshot().generation));
+        }
         // Count dispatch attempts before waiting: a cancelled caller may finish while its queued worker unwinds.
         let _ = crate::mcp::CALL_TRACE.try_with(|trace| trace.requests.fetch_add(1, Ordering::Relaxed));
         let op = typed
@@ -380,6 +406,22 @@ impl BrowserController {
                 result = Ok(received);
             } else {
                 let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+            }
+        }
+        // Negotiate on a read before allowing any guarded touch. Older peers
+        // ignore control extensions, so a missing acknowledgement must fail closed.
+        if let Some(guard) = dispatch.frame_guard
+            && matches!(request["op"].as_str(), Some("observe" | "screenshot"))
+            && let Ok(value) = &mut result
+            && value["kind"] != "error"
+        {
+            if value.as_object_mut().and_then(|o| o.remove("frameGuard")) != Some(json!(guard.to_string())) {
+                let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+                bail!("WebUSB frame guard unavailable");
+            }
+            self.0.guarded_read.store(id, Ordering::Release);
+            if cancel.is_cancelled() {
+                self.end_frame_watch();
             }
         }
         // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the

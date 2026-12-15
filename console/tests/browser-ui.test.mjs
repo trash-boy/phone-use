@@ -2817,3 +2817,57 @@ test('a read-only wait with no input delivery still shows its result without blo
   await page.locator('.toast').filter({ hasText: 'Wait completed' }).waitFor();
   assert.equal(await page.locator('#phone-text').isEnabled(), true);
 });
+
+for (const platform of ['android','ios','harmony']) test(`${platform} WebUSB frame guard is opt-in and scoped to the submitted message`, async t => {
+  const page = await pageFor(t, true);
+  await page.evaluate(() => { fixture.localLive = true; fixture.livePixels = [100, 200]; });
+  await connect(page, platform, false);
+  if (platform==='harmony') {
+    await page.locator('.task-options summary').click();
+    await page.getByText('本次任务操作前复核（实验）',{exact:true}).waitFor();
+    await page.locator('.task-options summary').click();
+    await page.getByRole('button',{name:'实时画面',exact:true}).click();
+  }
+  await page.locator('canvas.phone-screen').waitFor();
+  await page.locator('.task-options summary').click();
+  await page.getByText('本次任务持续观察（实验）',{exact:true}).waitFor();
+  const option = page.getByTestId('frame-guard');
+  await option.waitFor();
+  assert.equal(await option.isChecked(), false);
+  await option.check();
+  await page.locator('.task-options summary').click();
+  await page.locator('#task-instruction').fill('按时间排序');
+  await page.getByRole('button', {name: /^发送$/}).click();
+  await page.waitForFunction(() => fixture.calls.some(c => c.url?.endsWith('/messages')));
+  const body = await page.evaluate(() => fixture.calls.find(c => c.url?.endsWith('/messages')).body);
+  assert.equal(body.frameGuard, true);
+  assert.equal(body.autoConfirm, false);
+});
+
+test('real browser canvas rejects an overlay that arrives during a guarded Android tap', async t => {
+  const page = await pageFor(t, true);
+  const result = await page.evaluate(async () => {
+    const {FrameMailbox} = await import('/web/android/video.mjs');
+    const {AndroidCommands} = await import('/web/android/core.mjs');
+    const mailbox = new FrameMailbox(), canvas = new OffscreenCanvas(100,200);
+    const ctx = canvas.getContext('2d'); ctx.fillStyle = 'white'; ctx.fillRect(0,0,100,200);
+    mailbox.configure(); mailbox.publish(canvas);
+    const inputs = [];
+    const video = {mailbox, snapshot: async () => ({bitmap: await createImageBitmap(canvas), epoch:mailbox.epoch,
+      viewport:{width:100,height:200,orientation:0},sourceFormat:'h264-stream'})};
+    const device = new AndroidCommands({video,deviceId:'android:fixture',shell: async cmd => {
+      if (cmd.startsWith('dumpsys window')) return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+      if (cmd.startsWith('dumpsys input')) {
+        ctx.fillStyle = 'black'; ctx.fillRect(10,10,30,20); mailbox.publish(canvas);
+        return 'Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 100, 200]';
+      }
+      if (cmd.startsWith('input ')) inputs.push(cmd);
+      return '';
+    }});
+    const signal = () => Object.assign(new AbortController().signal, {frameGuard:'test',controlGeneration:1});
+    const obs = await device.execute({op:'observe',limit:0,snapshot_timeout_ms:0},signal());
+    const tap = await device.execute({op:'tap',x:20,y:15}, signal());
+    return [obs.frameGuard,tap.error?.code,tap.failure?.delivery,inputs];
+  });
+  assert.deepEqual(result,['test','CONTEXT_CHANGED','not_sent',[]]);
+});

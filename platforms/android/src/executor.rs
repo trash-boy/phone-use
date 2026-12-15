@@ -31,7 +31,7 @@ const LAYOUT: Duration = Duration::from_secs(10);
 const LAUNCH: Duration = Duration::from_secs(20);
 // Only take the fast path for a focused window with a component. Some builds
 // expose just mFocusedApp in the display section, which can miss a dialog.
-const FOCUS: &str = concat!(
+pub(crate) const FOCUS: &str = concat!(
     "dumpsys window displays | grep -E '^[[:space:]]*mCurrentFocus[[:space:]]*=[[:space:]]*Window[{].*/'",
     " || dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
 );

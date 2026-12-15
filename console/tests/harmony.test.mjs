@@ -45,7 +45,7 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true, onInput = null }) {
+function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true, onInput = null, foreground = () => "com.huawei.hmos.settings" }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
@@ -119,7 +119,7 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
         out = result ?? out;
       }
       if (cmd.includes("dumpLayout")) out = JSON.stringify(layout);
-      else if (cmd === "aa dump -l") out = "Mission ID #1\n  app name [com.huawei.hmos.settings]\n  state #FOREGROUND\n";
+      else if (cmd === "aa dump -l") out = `Mission ID #1\n  app name [${foreground()}]\n  state #FOREGROUND\n`;
       else if (cmd.includes("snapshot_display")) out = "fail";
       push(frame(sessionId, channel, 10, enc.encode(out)));
       push(frame(sessionId, channel, 2, Uint8Array.of(0)));
@@ -149,7 +149,7 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
     async open() { opened = true; if (!haltSurvivesReopen) broken = false; stream = new Uint8Array(0); },
     // a real phone's hdcd resets its USB function when a healthy pipe gets CLEAR_FEATURE(HALT)
     async clearHalt(direction) { if (direction === "out") { cleared++; if (clearHaltResets && !broken) breakPipe(); else if (clearHaltWorks) broken = false; } },
-    async close() { opened = false; for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
+    async close() { opened = false; liveChannels.clear(); for (const w of waiters.splice(0)) w.reject(new DOMException("closed", "NetworkError")); },
     async selectConfiguration(v) { this.configuration = this.configurations.find((c) => c.configurationValue === v); },
     async claimInterface(n) { claimed = n; },
     async releaseInterface() { claimed = null; },
@@ -430,4 +430,69 @@ test('P0B HDC cancellation after dispatch preserves structured terminal receipt'
     assert.equal(r.failure.delivery, 'sent');
     assert.equal(phone.commands.filter(s => s.startsWith('uitest uiInput')).length, 1);
   } finally { await harmony.close(); }
+});
+
+
+test('HarmonyOS frame guard checks active HDC screenshots, app identity, stream history and stale references', { timeout: 30000 }, async t => {
+  let app = 'com.example.one', pixel = 1;
+  const phone = fakeDevice({layout, screen:jpegOf(1260,2720),foreground:()=>app});
+  const harmony = await HarmonyDevice.open(phone.device, {deviceId:'harmony:MATE70PRO'});
+  t.after(async()=>{await harmony.close();});
+  for (const name of ['createImageBitmap','OffscreenCanvas']) {
+    const prior = Object.getOwnPropertyDescriptor(globalThis,name);
+    t.after(()=>{if (prior) Object.defineProperty(globalThis,name,prior); else delete globalThis[name];});
+  }
+  globalThis.createImageBitmap = async () => ({pixel,close(){}});
+  globalThis.OffscreenCanvas = class {
+    getContext() {return {
+      drawImage: source => {this.pixel=source.pixel;}, clearRect:()=>{this.pixel=0;},
+      getImageData: (_x,_y,w,h) => ({data:new Uint8ClampedArray(w*h*4).fill(this.pixel)}),
+    };}
+    async convertToBlob(){return new Blob([Uint8Array.of(255,this.pixel,217)]);}
+  };
+  let reference = 0;
+  const signal = (generation=1) => Object.assign(new AbortController().signal,{frameGuard:`obs-${reference}`,controlGeneration:generation});
+  const inputs = () => phone.commands.filter(cmd=>cmd.startsWith('uitest uiInput'));
+  const read = async (op='observe') => {
+    reference++;
+    const req = op==='observe' ? {op,limit:0,snapshot_timeout_ms:0} : {op,region:[0,0,100,100]};
+    const result = await harmony.execute(req,signal());
+    assert.equal(result.frameGuard,`obs-${reference}`,JSON.stringify(result));
+  };
+  const tap = (s=signal()) => harmony.execute({op:'tap',x:100,y:200},s);
+  const blocked = async s => {
+    const before = inputs().length;
+    const result = await tap(s);
+    assert.equal(result.error?.code,'CONTEXT_CHANGED',JSON.stringify(result));
+    assert.deepEqual(result.failure,{delivery:'not_sent',stage:'preflight'});
+    assert.equal(inputs().length,before);
+  };
+  await read(); pixel++; await blocked();
+  await read(); app='com.example.two'; await blocked();
+  await read(); await blocked(signal(2));
+  await read(); const old = signal(); await read(); await blocked(old);
+  await read('screenshot'); assert.equal((await tap()).kind,'text'); await blocked();
+  assert.equal(inputs().length,1);
+  const canvas = {pixel:0,width:0,height:0,getContext:()=>({drawImage:img=>{canvas.pixel=img.pixel;}})};
+  await harmony.startLive(canvas,()=>{},()=>{});
+  await read();
+  const waitPixel = async value => {
+    const until = performance.now()+3000;
+    while(canvas.pixel!==value && performance.now()<until) await new Promise(r=>setTimeout(r,15));
+    assert.equal(canvas.pixel,value);
+  };
+  const before = pixel;
+  pixel++; await waitPixel(pixel);
+  await new Promise(resolve=>setTimeout(resolve,180));
+  pixel=before; await waitPixel(pixel); await blocked();
+  await read(); assert.equal((await tap()).kind,'text');
+  await read(); await harmony.stopLive();
+  assert.equal(phone.liveLoops(),0, 'stopLive resolves only after closing the channel');
+  assert.equal(phone.stoppedLoops(),1);
+  await blocked();
+  assert.equal(inputs().length,2);
+  assert.equal(phone.commands.filter(c=>c.includes('ICTLFRAME')).length,1);
+  await harmony.startLive(canvas,()=>{},()=>{});
+  await harmony.close();
+  assert.equal(phone.stoppedLoops(),2,'close must also retire an active live channel before releasing USB');
 });

@@ -5,11 +5,14 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 /// How long a snapshot of a still screen waits for a frame already on its way
 const STILL_WAIT_MS: u32 = 250;
+// Prefer a frame already in flight. A guarded static view then needs a decoder refresh.
+const GUARDED_WAIT_MS: u32 = 60;
 struct Mailbox {
     sequence: u32,
     epoch: u32,
     epoch_frames: u32,
     latest: JsValue,
+    guard: Option<crate::frame_guard::Guard>,
     error: JsValue,
     waiters: HashMap<u64, JsValue>,
     next_id: u64,
@@ -29,6 +32,7 @@ impl FrameMailbox {
                 epoch: 0,
                 epoch_frames: 0,
                 latest: JsValue::NULL,
+                guard: None,
                 error: JsValue::NULL,
                 waiters: HashMap::new(),
                 next_id: 0,
@@ -61,14 +65,39 @@ impl FrameMailbox {
     }
     pub fn configure(&self) {
         let mut i = self.inner.borrow_mut();
+        i.guard = None;
         i.epoch += 1;
         i.epoch_frames = 0;
+    }
+    /// Bind exactly the immutable bitmap encoded for the planner. The live
+    /// canvas can already have changed while viewport checks were in flight.
+    #[wasm_bindgen(js_name=armGuard)]
+    pub fn arm_guard(&self, signal: JsValue, window: String, bitmap: JsValue, epoch: f64) -> bool {
+        let mut i = self.inner.borrow_mut();
+        i.guard = None;
+        if truth(&i.error) || epoch != i.epoch as f64 || !truth(&i.latest) || number(&i.latest, "epoch") != epoch {
+            return false;
+        }
+        let Some(mut guard) = crate::frame_guard::Guard::arm(signal, window, &bitmap) else { return false };
+        // A change during capture invalidates the next touch, never rebind it to the newer pixels.
+        if guard.current(&get(&i.latest, "canvas"), true) {
+            i.guard = Some(guard);
+        }
+        true
+    }
+    #[wasm_bindgen(js_name=consumeGuard)]
+    pub fn consume_guard(&self, signal: JsValue, window: String) -> bool {
+        let mut i = self.inner.borrow_mut();
+        i.guard.take().is_some_and(|mut g| g.matches(&signal, &window) && g.current(&get(&i.latest, "canvas"), true))
     }
     pub fn publish(&self, canvas: JsValue) {
         let waiters = {
             let mut i = self.inner.borrow_mut();
             if truth(&i.error) {
                 return;
+            }
+            if i.guard.as_mut().is_some_and(|g| !g.current(&canvas, false)) {
+                i.guard = None;
             }
             i.sequence += 1;
             i.epoch_frames += 1;
@@ -95,6 +124,7 @@ impl FrameMailbox {
             }
             i.error =
                 if get(&value, "message").is_string() { value } else { error("Android video stream unavailable") };
+            i.guard = None;
             i.latest = JsValue::NULL;
             i.waiters.values().cloned().collect::<Vec<_>>()
         };
@@ -491,12 +521,15 @@ impl AndroidVideoCapture {
     async fn snapshot_inner(&self, signal: JsValue) -> Result<JsValue, JsValue> {
         abort_check(&signal)?;
         let options = self.inner.borrow().options.clone();
+        // A guarded request can use a frame decoded during the viewport probe.
+        let guarded = truth(&get(&signal, "frameGuard"));
+        let initial = self.mailbox().sequence();
         let before = invoke(&options, "readViewport", std::slice::from_ref(&signal)).await?;
         if !truth(&before) {
             return Err(error("Android video display geometry unavailable"));
         }
         let mailbox = self.mailbox();
-        let sequence = mailbox.sequence();
+        let sequence = if guarded { initial } else { mailbox.sequence() };
         let mut epoch = mailbox.epoch();
         let changed = !same_viewport(before.clone(), self.inner.borrow().viewport.clone());
         if changed {
@@ -514,7 +547,17 @@ impl AndroidVideoCapture {
                     ("epoch", epoch.into()),
                     ("minFrames", if changed { 2 } else { 1 }.into()),
                     ("signal", signal.clone()),
-                    ("timeoutMs", if still { STILL_WAIT_MS } else { 1800 }.into()),
+                    (
+                        "timeoutMs",
+                        if !still {
+                            1800
+                        } else if guarded {
+                            GUARDED_WAIT_MS
+                        } else {
+                            STILL_WAIT_MS
+                        }
+                        .into(),
+                    ),
                 ]))
                 .into(),
         )
@@ -526,7 +569,26 @@ impl AndroidVideoCapture {
                 if !still || truth(&mailbox.error()) {
                     return Err(e);
                 }
-                latest
+                if guarded {
+                    // Static scrcpy streams may stop publishing. Force fresh decoder
+                    // evidence rather than authorizing a pre-input retained canvas.
+                    let next_epoch = mailbox.epoch() + 1;
+                    invoke(&get(&options, "controller"), "resetVideo", &[]).await?;
+                    resolved(
+                        mailbox
+                            .wait(obj(&[
+                                ("after", sequence.into()),
+                                ("epoch", next_epoch.into()),
+                                ("minFrames", 2.into()),
+                                ("signal", signal.clone()),
+                                ("timeoutMs", 1800.into()),
+                            ]))
+                            .into(),
+                    )
+                    .await?
+                } else {
+                    latest
+                }
             }
         };
         if (number(&frame, "width") / number(&frame, "height") - number(&before, "width") / number(&before, "height"))
@@ -558,6 +620,7 @@ impl AndroidVideoCapture {
             };
             Ok(obj(&[
                 ("bitmap", bitmap.clone()),
+                ("epoch", get(&frame, "epoch")),
                 ("viewport", after),
                 ("sourceBytes", (source_bytes as f64).into()),
                 ("sourceFormat", "h264-stream".into()),

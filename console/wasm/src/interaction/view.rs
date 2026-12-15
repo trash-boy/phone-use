@@ -12,8 +12,8 @@ impl ScreenLoad {
     }
 }
 
-pub fn live_button_available(ios: bool, android: bool, local_session: bool, live: bool) -> bool {
-    ios || (android && (local_session || live))
+pub fn live_button_available(ios: bool, local_capture: bool, local_session: bool, live: bool) -> bool {
+    ios || (local_capture && (local_session || live))
 }
 
 #[cfg(test)]

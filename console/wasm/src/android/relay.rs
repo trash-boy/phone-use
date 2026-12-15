@@ -45,6 +45,7 @@ struct RelayState {
     execute: JsValue,
     options: JsValue,
     pending: HashMap<u32, JsValue>,
+    watched_read: Option<(u32, JsValue)>,
     /// Service calls (frame 19) waiting for their reply (frame 18): resolve, reject
     services: HashMap<u32, (JsValue, JsValue)>,
     last_service: u32,
@@ -81,6 +82,7 @@ impl AndroidRelay {
                 execute,
                 options,
                 pending: HashMap::new(),
+                watched_read: None,
                 services: HashMap::new(),
                 last_service: 0,
                 last_id: 0,
@@ -174,6 +176,19 @@ impl AndroidRelay {
             let _ = apply(&resolve, &JsValue::UNDEFINED, &[]);
             return Ok(());
         }
+        if kind == relay::EVENT as u32
+            && id == 0
+            && text(&value, "deviceId") == device_id
+            && let Some(read_id) = get(&value, "pauseFrameGuard").as_f64()
+        {
+            let i = self.inner.borrow();
+            if let Some((read, controller)) = &i.watched_read
+                && *read as f64 == read_id
+            {
+                set(&get(controller, "signal"), "watchPaused", &JsValue::TRUE);
+            }
+            return Ok(());
+        }
         if kind == relay::ERROR as u32 {
             return Err(error("Android relay rejected the connection"));
         }
@@ -194,7 +209,14 @@ impl AndroidRelay {
             return Ok(());
         }
         if kind == relay::CANCEL as u32 {
-            let abort = self.inner.borrow().pending.get(&id).cloned();
+            let abort = {
+                let mut i = self.inner.borrow_mut();
+                if i.watched_read.as_ref().is_some_and(|(read, _)| *read == id) {
+                    i.watched_read.take().map(|(_, abort)| abort)
+                } else {
+                    i.pending.get(&id).cloned()
+                }
+            };
             if let Some(abort) = abort {
                 let _ = call(&abort, "abort", &[]);
             }
@@ -213,6 +235,14 @@ impl AndroidRelay {
         let abort = ctor("AbortController", &[])?;
         let control = get(&value, "control");
         set(&get(&abort, "signal"), "inputBlocked", &get(&control, "inputBlocked"));
+        if !get(&control, "frameGuard").is_undefined() {
+            let signal = get(&abort, "signal");
+            js_sys::Reflect::set(&signal, &"frameGuard".into(), &get(&control, "frameGuard"))?;
+            js_sys::Reflect::set(&signal, &"controlGeneration".into(), &get(&control, "frameGeneration"))?;
+            if get(&signal, "frameGuard") != get(&control, "frameGuard") {
+                return Err(error("Cannot bind device observation"));
+            }
+        }
         {
             let mut i = self.inner.borrow_mut();
             i.last_id = id;
@@ -286,6 +316,9 @@ impl AndroidRelay {
                 return;
             }
             i.closed = true;
+            if let Some((id, abort)) = i.watched_read.take() {
+                i.pending.insert(id, abort);
+            }
             (
                 i.timer.clone(),
                 i.reject.clone(),
@@ -306,6 +339,12 @@ impl AndroidRelay {
     }
 }
 impl AndroidRelay {
+    fn end_watch(&self) {
+        let previous = self.inner.borrow_mut().watched_read.take();
+        if let Some((_, controller)) = previous {
+            let _ = call(&controller, "abort", &[]);
+        }
+    }
     async fn execute_one(
         &self,
         id: u32,
@@ -320,6 +359,12 @@ impl AndroidRelay {
         let started = js_sys::Date::now();
         let raw = serde_wasm_bindgen::from_value::<serde_json::Value>(request.clone()).unwrap_or_default();
         let redactor = crate::diagnostics::ErrorRedactor::for_request(&raw);
+        let guarded = !get(&signal, "frameGuard").is_undefined();
+        let capture = guarded && matches!(raw["op"].as_str(), Some("observe" | "screenshot"));
+        // A late CANCEL for a completed read must never affect the next gesture.
+        if !guarded || capture {
+            self.end_watch();
+        }
         let expired = budget.is_some_and(|ms| !ms.is_finite() || started < arrived || started - arrived >= ms);
         let mut result =
             if expired || abort_check(&signal).is_err() {
@@ -368,6 +413,14 @@ impl AndroidRelay {
                 ])
             }
         });
+        if capture && text(&result, "kind") != "error" && !truth(&get(&signal, "aborted")) {
+            self.inner.borrow_mut().watched_read = Some((id, abort));
+        } else if guarded {
+            self.end_watch();
+            if capture {
+                let _ = call(&abort, "abort", &[]);
+            }
+        }
         if text(&result, "kind") == "error" {
             set(&result, "message", &redactor.message(&text(&result, "message")).into());
             let envelope = get(&result, "error");

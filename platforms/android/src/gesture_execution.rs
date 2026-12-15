@@ -212,6 +212,9 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
     }
     async fn read_window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
         let out = self.ex.core_read(FOCUS, DISPLAY, cx).await?;
+        if self.ex.shell.requires_live_geometry() {
+            return text::focused_window(&out).map(str::to_owned).ok_or(ExecutionError::ContextChanged);
+        }
         if let Some(line) = out.lines().find(|line| text::foreground_package(line).is_some()) {
             return Ok(line.trim().to_owned());
         }
@@ -422,6 +425,9 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
                     duration.as_millis()
                 ),
             };
+            if !self.ex.shell.gesture_current(self.window.as_deref()) {
+                return Err(ExecutionError::ContextChanged);
+            }
             self.ex.core_stopped = None;
             self.ex.core_text_snapshot = None;
             self.ex.core_settle_cache = None;

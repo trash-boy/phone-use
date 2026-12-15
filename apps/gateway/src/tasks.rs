@@ -318,7 +318,7 @@ impl TaskManager {
         images: Vec<crate::attachments::ReferenceImage>,
         auto_confirm: bool,
     ) -> Result<Value> {
-        self.start_registered(session.task_ticket()?, instruction, model, images, auto_confirm).await
+        self.start_registered(session.task_ticket()?, instruction, model, images, auto_confirm, false).await
     }
     pub(crate) async fn start_registered(
         &self,
@@ -327,6 +327,7 @@ impl TaskManager {
         model: Model,
         images: Vec<crate::attachments::ReferenceImage>,
         auto_confirm: bool,
+        frame_guard: bool,
     ) -> Result<Value> {
         let session = ticket.session.clone();
         let cancel = ticket.cancel.clone();
@@ -358,7 +359,9 @@ impl TaskManager {
         tokio::spawn(async move {
             let _running = ticket;
             let device = SessionDevice { session: session.clone(), lease };
-            let task = TaskLoop::new(&session.tasks, &session.id, &id, device, model, images, previous, cancel.clone());
+            let mut task =
+                TaskLoop::new(&session.tasks, &session.id, &id, device, model, images, previous, cancel.clone());
+            task.guard_enabled = frame_guard;
             tokio::select! {biased;
                 _=session.cancel.cancelled()=>session.tasks.finish(&id,TaskPhase::Stopped,Some("Session disconnected. Already sent actions cannot be undone.".into()),None).await,
                 _=cancel.cancelled()=>session.tasks.finish(&id,TaskPhase::Stopped,Some("Task stopped. Already sent actions cannot be undone.".into()),None).await,
@@ -367,6 +370,9 @@ impl TaskManager {
                     Ok(message)=>session.tasks.finish(&id,TaskPhase::Completed,Some(message),None).await,
                     Err(error)=>session.tasks.finish(&id,TaskPhase::Failed,None,Some(error.message)).await,
                 }
+            }
+            if frame_guard && let Some(controller) = session.controller.get() {
+                controller.end_frame_watch();
             }
         });
         Ok(snapshot)
@@ -913,7 +919,15 @@ fn confirmation_required(action: &Value, request: &Value, context: &GateContext,
 pub(crate) trait TaskDevice {
     fn device_id(&self) -> &str;
     fn platform(&self) -> Platform;
-    async fn observe(&self, elements: bool, cancel: CancellationToken) -> Result<Observation>;
+    async fn observe(
+        &self,
+        elements: bool,
+        guard: Option<uuid::Uuid>,
+        cancel: CancellationToken,
+    ) -> Result<Observation>;
+    fn pause_frame_watch(&self) -> Result<()> {
+        Ok(())
+    }
     /// Whether the native daemon reports WDA ready (recovery polling).
     async fn ready(&self, cancel: CancellationToken) -> Result<bool>;
     async fn execute(&self, command: Value, dispatch: StepDispatch) -> Result<Value>;
@@ -939,9 +953,22 @@ impl TaskDevice for SessionDevice {
     fn platform(&self) -> Platform {
         self.session.device.platform
     }
-    async fn observe(&self, elements: bool, cancel: CancellationToken) -> Result<Observation> {
-        let output = self.session.task_screen(cancel, &self.lease, elements).await?;
+    async fn observe(
+        &self,
+        elements: bool,
+        guard: Option<uuid::Uuid>,
+        cancel: CancellationToken,
+    ) -> Result<Observation> {
+        let output = self.session.task_screen(cancel, &self.lease, elements, guard).await?;
         Ok(Observation::new(output.value, output.jpeg))
+    }
+    fn pause_frame_watch(&self) -> Result<()> {
+        self.session
+            .controller
+            .get()
+            .ok_or_else(|| ApiError::unavailable("Device disconnected"))?
+            .pause_frame_watch()
+            .map_err(|_| ApiError::unavailable("Could not pause live observation"))
     }
     async fn ready(&self, cancel: CancellationToken) -> Result<bool> {
         let controller = self
@@ -1087,6 +1114,9 @@ struct TaskLoop<'a, D, P> {
     /// Every dispatched action, so the model keeps track of the whole task.
     step_log: Vec<Value>,
     next_observation: Option<Observation>,
+    // Opaque references never enter model messages, previews or task history.
+    guard_enabled: bool,
+    frame_guard: Option<uuid::Uuid>,
     counters: Counters,
     /// Set when the goal changes; cleared once an action is dispatched for the new goal.
     steered: bool,
@@ -1131,6 +1161,8 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             history: History::default(),
             step_log: Vec::new(),
             next_observation: None,
+            guard_enabled: false,
+            frame_guard: None,
             counters: Counters::default(),
             steered: false,
             last_screen: None,
@@ -1202,7 +1234,8 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         if let Some(observation) = self.next_observation.take() {
             return Ok(observation);
         }
-        match self.device.observe(self.planner.wants_elements(), self.cancel.clone()).await {
+        self.frame_guard = self.guard_enabled.then(uuid::Uuid::new_v4);
+        match self.device.observe(self.planner.wants_elements(), self.frame_guard, self.cancel.clone()).await {
             Ok(observation) => Ok(observation),
             Err(error) if self.device.platform() == Platform::Ios && recoverable_observation_error(&error.message) => {
                 self.recover().await
@@ -1233,13 +1266,16 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         .await?;
         let started = Instant::now();
         let elements = self.planner.wants_elements();
+        let recovery_cancel = self.cancel.clone();
         let recovering = async {
             loop {
                 let attempt = self.cancel.child_token();
                 // Cancel queued observations too if the recovery deadline drops this future.
                 let _guard = attempt.clone().drop_guard();
                 if self.device.ready(attempt.clone()).await? {
-                    match self.device.observe(elements, attempt).await {
+                    // A recovered WDA session cannot use the pre-recovery frame reference.
+                    self.frame_guard = self.guard_enabled.then(uuid::Uuid::new_v4);
+                    match self.device.observe(elements, self.frame_guard, attempt).await {
                         Ok(observation) => return Ok(observation),
                         Err(error) if recoverable_observation_error(&error.message) => {}
                         Err(error) => return Err(error),
@@ -1256,7 +1292,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         };
         let result = tokio::select! {
             biased;
-            _ = self.cancel.cancelled() => Err(ApiError::new(409,"Task cancelled")),
+            _ = recovery_cancel.cancelled() => Err(ApiError::new(409,"Task cancelled")),
             result = tokio::time::timeout(RECOVERY_WAIT, recovering) => result.unwrap_or_else(|_| {
                 Err(ApiError::unavailable("等待 WDA 恢复已超过 120 秒，任务已停止。请检查手机连接和 WDA 状态。"))
             }),
@@ -1320,7 +1356,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         .await?;
         let observing = Instant::now();
         let observation_stage = TaskStage::start(self.session_id, self.id, &observation_id, "observe");
-        let direct = if self.images.is_empty() && self.history.is_empty() && total_steps == 0 {
+        let direct = if !self.guard_enabled && self.images.is_empty() && self.history.is_empty() && total_steps == 0 {
             direct_command_for(&instruction, self.device.platform())
         } else {
             None
@@ -1400,7 +1436,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             return Err(ApiError::new(409, "Task cancelled"));
         }
         // Kept to re-plan from the same screen when the goal changes during planning.
-        let reusable = (timings["direct"] != true).then_some(observation);
+        let reusable = (timings["direct"] != true && !self.guard_enabled).then_some(observation);
         if self.tasks.state(self.id, |t| t.user_messages.len()).await? != self.seen_updates {
             // Nothing was dispatched for the old goal: plan again for the new one.
             self.next_observation = reusable;
@@ -1412,6 +1448,9 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         self.update(|t| t.state.timings = shown).await?;
         if action["type"] == "ask" {
             let question = action["question"].as_str().unwrap();
+            if self.guard_enabled {
+                self.device.pause_frame_watch()?;
+            }
             self.tasks.ask(self.id, question, &self.cancel, self.seen_updates).await?;
             self.history.push(json!({"role":"assistant","type":"ask","question":question}), None);
             self.next_observation = None;
@@ -1619,6 +1658,9 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             return self.discard_plan().await;
         }
         if needs_confirmation {
+            if self.guard_enabled {
+                self.device.pause_frame_watch()?;
+            }
             let interrupt = self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?;
             let confirmed = tokio::select! {
                 biased;
@@ -1640,7 +1682,23 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         if timings["direct"] == true {
             self.planner.check_direct().await?;
         }
-        let dispatch = self.tasks.submit_gate.step(&self.cancel);
+        let mut dispatch = self.tasks.submit_gate.step(&self.cancel);
+        let coordinates = COORDINATE_TOOLS.contains(&action["tool"].as_str().unwrap_or(""));
+        if self.guard_enabled {
+            // A screenshot query (including a crop) also feeds the next planning round.
+            if action["tool"] == "phone_screenshot" {
+                self.frame_guard = Some(uuid::Uuid::new_v4());
+                dispatch.frame_guard = self.frame_guard;
+            } else if coordinates {
+                dispatch.frame_guard = Some(
+                    self.frame_guard
+                        .take()
+                        .ok_or_else(|| ApiError::new(409, "No guarded observation for coordinate input"))?,
+                );
+            } else {
+                self.frame_guard = None;
+            }
+        }
         let interruptible = action["tool"] == "phone_wait_for";
         // The approval and checkpoint can both yield. Recheck under the task lock
         // and arm the interrupt before releasing that lock to a new instruction.
@@ -1753,6 +1811,20 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         }
         if rejected {
             // Nothing reached the device; observe again and let the model re-plan.
+            return Ok(());
+        }
+        // Only an explicit preflight rejection can trigger a new plan. A sent or
+        // ambiguous receipt must never cause another coordinate input here.
+        if self.guard_enabled
+            && coordinates
+            && failed
+            && not_sent
+            && result["error"]["code"] == "CONTEXT_CHANGED"
+            && result["failure"]["stage"] == "preflight"
+            && phone_use_protocol::DeliveryFacts::reported(&result).side_effect.is_none()
+            && self.counters.reject()
+        {
+            self.next_observation = None;
             return Ok(());
         }
         if failed
@@ -2587,7 +2659,12 @@ mod tests {
         fn platform(&self) -> Platform {
             Platform::Ios
         }
-        async fn observe(&self, _elements: bool, _cancel: CancellationToken) -> Result<Observation> {
+        async fn observe(
+            &self,
+            _elements: bool,
+            _guard: Option<uuid::Uuid>,
+            _cancel: CancellationToken,
+        ) -> Result<Observation> {
             let mut value = json!({"deviceId":"fake-device","caption":"fake 390x844 points"});
             if let Some(elements) = &self.0.elements {
                 value["elementsText"] = json!(elements);
@@ -2963,8 +3040,13 @@ mod tests {
             fn platform(&self) -> Platform {
                 Platform::Ios
             }
-            async fn observe(&self, elements: bool, cancel: CancellationToken) -> Result<Observation> {
-                self.0.observe(elements, cancel).await
+            async fn observe(
+                &self,
+                elements: bool,
+                guard: Option<uuid::Uuid>,
+                cancel: CancellationToken,
+            ) -> Result<Observation> {
+                self.0.observe(elements, guard, cancel).await
             }
             async fn ready(&self, _cancel: CancellationToken) -> Result<bool> {
                 Ok(true)

@@ -16,7 +16,10 @@ const video = counter => ({ mailbox: {}, snapshot: async () => {
 function canvas(t, base64) {
   const previous = globalThis.OffscreenCanvas;
   globalThis.OffscreenCanvas = class {
-    getContext() { return { drawImage() {} }; }
+    getContext() { return {
+      drawImage: source => {this.pixel = source.pixel;}, clearRect() {},
+      getImageData: (_x,_y,w,h) => ({data:new Uint8ClampedArray(w*h*4).fill(this.pixel)}),
+    }; }
     async convertToBlob() { const bytes = Uint8Array.from(Buffer.from(base64, 'base64')); return { size: bytes.length, arrayBuffer: async () => bytes.buffer }; }
   };
   t.after(() => { globalThis.OffscreenCanvas = previous; });
@@ -118,3 +121,84 @@ contract('Android AI tasks observe the Android device and require confirmation b
   assert.deepEqual(providerRequests,['GET /v1/models','POST /v1/chat/completions','POST /v1/chat/completions']);
   assert.equal(state.deviceId,'android:AI_TEST');assert.equal(state.setup.state,'complete');
 });
+
+for (const scenario of ['changed', 'always changed', 'legacy', 'stop', 'confirmation']) {
+  contract(`Android task frame guard: ${scenario}`, async t => {
+    const {AndroidRelay} = await import('../web/android/relay.mjs');
+    const {AndroidCommands} = await import('../web/android/core.mjs');
+    const {FrameMailbox} = await import('../web/android/video.mjs');
+    const mailbox = new FrameMailbox(), screen = {width:576,height:1280,pixel:0};
+    mailbox.configure(); mailbox.publish(screen);
+    const bodies = [], inputs = [], reads = [], touches = [];
+    const provider = http.createServer(fixtureApiHandler(['POST /v1/chat/completions'],async (req,res) => {
+      let body = ''; for await (const part of req) body += part;
+      bodies.push(body);
+      if (scenario === 'stop') return;
+      if ((bodies.length === 1 && scenario !== 'confirmation') || scenario === 'always changed') {
+        screen.pixel++; mailbox.publish(screen);
+      }
+      const action = bodies.length === 3 && scenario !== 'always changed' ? {type:'done',message:'Verified'} :
+        {type:'action',tool:'phone_tap',args:{x:10*bodies.length,y:20},reason:'Select row',requiresConfirmation:scenario === 'confirmation' && bodies.length === 1};
+      res.setHeader('Content-Type','application/json');
+      res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(action)}}]}));
+    }));
+    await new Promise(resolve=>provider.listen(0,'127.0.0.1',resolve));
+    t.after(()=>{provider.closeAllConnections();provider.close();});
+    const app = await harness(t,{LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture-only',AI_OBSERVATION:'image'});
+    const selected = {platform:'android',serialNumber:'GUARD_TEST',vendorId:1256,productId:1234};
+    const s = await app.session({device:selected}); canvas(t,fixtureImageBase64);
+    const commands = new AndroidCommands({deviceId:s.deviceId,
+      video:{mailbox,snapshot:async()=>({bitmap:{...screen,close(){}},epoch:mailbox.epoch,
+        viewport:{width:1080,height:2400,orientation:0},sourceFormat:'h264-stream'})},
+      shell:async cmd=>{
+        if(cmd.startsWith('dumpsys window'))return 'mCurrentFocus=Window{42 u0 com.example/.Main}';
+        if(cmd.startsWith('dumpsys input'))return 'Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 1080, 2400]';
+        if(cmd.startsWith('uiautomator'))return inputLayout('Row','');
+        if(cmd.startsWith('input '))inputs.push(cmd);
+        return '';
+      },
+    });
+    const ws = new WebSocket(s.relayUrl,{origin});
+    const relay = new AndroidRelay(ws,s.deviceId,async(request,signal,lang)=>{
+      if (request.op === 'observe') reads.push(signal);
+      if (request.op === 'tap') touches.push(signal.frameGuard);
+      const result = await commands.execute(request,signal,lang);
+      if (scenario === 'legacy') delete result.frameGuard;
+      return result;
+    });
+    t.after(()=>relay.close()); await once(ws,'open');
+    ws.send(encodeFrame({type:1,payload:jsonPayload(selected)})); await relay.ready; await ready(app,s);
+    const route = `/api/sessions/${s.id}`;
+    const start = guard => app.api(route+'/tasks',s.token,{instruction:'Select a row from the list',frameGuard:guard});
+    assert.equal((await start('yes')).status,400);
+    const created = await start(true); assert.equal(created.status,201,await created.clone().text());
+    if (scenario === 'confirmation') {
+      await until(()=>reads[0]?.watchPaused);
+      const task = (await (await app.api(route,s.token)).json()).task;
+      assert.equal(task.state,'awaiting_confirmation');
+      assert.deepEqual(inputs,[]);
+      screen.pixel++; mailbox.publish(screen);
+      const approved = await app.api(`${route}/tasks/${task.id}/confirm`,s.approvalToken,{actionId:task.confirmation.actionId,approved:true});
+      assert.equal(approved.status,200);
+    }
+    if (scenario === 'stop') {
+      await until(()=>bodies.length === 1);
+      const task = (await (await app.api(route,s.token)).json()).task;
+      assert.equal((await app.api(`${route}/tasks/${task.id}/stop`,s.token,{})).status,200);
+    }
+    let task;
+    await until(async()=>{task=(await (await app.api(route,s.token)).json()).task;return ['stopped','completed','failed'].includes(task?.state);});
+    assert.equal(task.state,['changed','confirmation'].includes(scenario) ? 'completed' : scenario === 'stop' ? 'stopped' : 'failed',JSON.stringify(task));
+    assert.deepEqual(inputs,['changed','confirmation'].includes(scenario) ? ['input tap 38 38 2>&1'] : []);
+    if (scenario === 'legacy') {assert.equal(bodies.length,0); return;}
+    assert.equal(bodies.length,scenario === 'stop' ? 1 : 3);
+    assert.equal(new Set(reads.map(r=>r.frameGuard)).size,reads.length);
+    assert.deepEqual(touches,reads.slice(0,touches.length).map(r=>r.frameGuard));
+    for (const read of reads) {
+      assert.ok(read.frameGuard);
+      assert.ok(!bodies.join('').includes(read.frameGuard));
+      assert.ok(!JSON.stringify(task).includes(read.frameGuard));
+    }
+    await until(()=>reads.every(r=>r.aborted));
+  });
+}

@@ -1770,3 +1770,33 @@ async fn elements_settle_allows_source_reads_longer_than_pixel_probe_budget() {
     assert_eq!(w.count("GET", "/source"), 2);
     assert_eq!(w.count("GET", "/screenshot"), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn frame_guard_binds_the_frontmost_app_and_wda_generation_without_input() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let original = e.frame_guard_context().await.unwrap();
+    let initial = run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }).await;
+    let initial: Value = serde_json::from_str(text(&initial)).unwrap();
+    // A stale settle image must never stand in for a fresh local comparison.
+    let dummy = crate::Bitmap { width: 130, height: 280, rgba: vec![0; 130 * 280 * 4] };
+    e.look.settled_frame = Some((Instant::now(), dummy));
+    assert_eq!(e.frame_guard_context().await.as_deref(), Some(original.as_str()));
+    let before = w.count("GET", "/screenshot");
+    let verified = run(&mut e, Request::Observe { limit: 0, snapshot_timeout_ms: 0 }).await;
+    let verified: Value = serde_json::from_str(text(&verified)).unwrap();
+    assert_eq!(w.count("GET", "/screenshot"), before + 1);
+    assert!(initial["imageBase64"].as_str().is_some_and(|v| !v.is_empty()));
+    for key in ["imageBase64", "geometry", "coordinateMapping", "caption", "deviceId"] {
+        assert!(initial[key] == verified[key], "changed evidence for {key}");
+    }
+    assert_eq!(verified["elementsText"], "");
+    assert_eq!(e.frame_guard_context().await.as_deref(), Some(original.as_str()));
+    w.once("GET", "/rotation", Reply::value(json!({"z":180})));
+    assert_ne!(e.frame_guard_context().await.unwrap(), original);
+    w.once("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.springboard"})));
+    assert_ne!(e.frame_guard_context().await.unwrap(), original);
+    e.client.invalidate_session();
+    assert_ne!(e.frame_guard_context().await.unwrap(), original);
+    assert_eq!(w.count("POST", "/actions"), 0);
+}

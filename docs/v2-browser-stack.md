@@ -82,6 +82,25 @@ holds admission until the release receipt, and closes the relay on ambiguous lea
 releases the lease. Update both gateway and node: older clients without this capability retain session-only
 control. WebUSB and direct Android nodes do not lease a separate daemon.
 
+### WebUSB task frame guard (experimental)
+
+Set `frameGuard` to `true` when creating a single iOS, Android or HarmonyOS NEXT task through `/tasks` or `/messages`.
+Android requires live scrcpy video. On iOS and HarmonyOS NEXT the browser rechecks the foreground and
+captures a fresh screenshot locally before coordinate input. It compares the same region and image
+geometry without forwarding the extra capture. When a local preview is open, a change in its sampled
+frames can independently invalidate the observation. Starting or stopping that source invalidates the old reference.
+
+The gateway sends `control.frameGuard` (an opaque
+reference) and `control.frameGeneration` in frame 14 for an observation or screenshot. A successful
+frame 15 result must echo the reference in `result.frameGuard`. The gateway removes it before
+publishing the observation. Guarded captures cannot join preview or manual requests.
+
+A coordinate tap, swipe or long press carries the reference from the planning observation and the
+current generation. The browser checks the available evidence before dispatch and consumes the reference once.
+A frame 17 event with `deviceId` and `pauseFrameGuard` (the read request ID) pauses sampling during
+human review. Frame 16 with that same read ID retires sampling without cancelling a later input.
+A missing acknowledgement stops the guarded task. Existing clients can continue to use ordinary tasks.
+
 ### Device and frame continuity
 
 Automatic selection on `/mcp` binds the sole session to that MCP conversation. A replacement session is not

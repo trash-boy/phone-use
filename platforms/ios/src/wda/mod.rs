@@ -470,6 +470,19 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             "retryInMs":self.supervisor.due().map(|at|at.saturating_duration_since(phone_use_runtime::time::Instant::now()).as_millis() as u64)})
     }
 
+    /// Include the exact interface direction, even when a half turn preserves dimensions.
+    pub async fn frame_guard_context(&mut self) -> Option<String> {
+        self.look.settled_frame = None;
+        self.client.wait_for_launch_input().await;
+        let app = self.client.active_app().await.ok()?;
+        self.client.forget_orientation();
+        let rotation = match self.client.rotation().await {
+            Ok(r) => r,
+            Err(_) => self.device.as_ref()?.interface_rotation().await.ok()??,
+        };
+        (!app.is_empty()).then(|| format!("{}:{rotation:?}:{app}", self.client.session_generation()))
+    }
+
     pub fn info(&self) -> &DeviceInfo {
         &self.info
     }

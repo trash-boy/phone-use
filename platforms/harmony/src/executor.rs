@@ -226,6 +226,14 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         )
     }
 
+    /// A missing foreground must not be treated as the home screen for input.
+    pub async fn frame_guard_context(&self, abort: &Abort) -> Option<String> {
+        let out = self.exec_shell_text("aa dump -l", 3000, abort).await.ok()?;
+        let app = parse_foreground_bundle(&out)?;
+        let state = self.0.state.borrow();
+        (!app.is_empty()).then(|| format!("{}:{}:{app}", self.session_id(), state.geometry_generation))
+    }
+
     async fn op_status(&self, abort: &Abort) -> Result<Response> {
         let out = match self.exec_shell_text("aa dump -l", SHELL_MS, abort).await {
             Ok(out) => out,

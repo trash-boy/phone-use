@@ -171,7 +171,7 @@ enum CommandSource {
 
 enum JobRequest {
     Command(Value, CommandSource),
-    Observe { include_elements: bool },
+    Observe { include_elements: bool, frame_guard: Option<uuid::Uuid> },
     Preview,
 }
 impl JobRequest {
@@ -181,6 +181,8 @@ impl JobRequest {
     fn shared_key(&self) -> Option<String> {
         match self {
             Self::Command(_, CommandSource::Mcp) => None,
+            Self::Command(_, CommandSource::Task(step)) if step.frame_guard.is_some() => None,
+            Self::Observe { frame_guard: Some(_), .. } => None,
             Self::Command(request, _) => match serde_json::from_value::<phone_use_protocol::Request>(request.clone()) {
                 Ok(
                     phone_use_protocol::Request::Screenshot { .. }
@@ -189,7 +191,7 @@ impl JobRequest {
                 ) => Some(format!("command:{request}")),
                 _ => None,
             },
-            Self::Observe { include_elements } => Some(format!("observe:{include_elements}")),
+            Self::Observe { include_elements, .. } => Some(format!("observe:{include_elements}")),
             Self::Preview => Some("preview".into()),
         }
     }
@@ -777,18 +779,19 @@ impl Session {
         let entered = Instant::now();
         let deadline = phone_use_protocol::ActionDeadline::admit()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        self.screen_admitted(cancel, None, entered, deadline, true).await.map(|output| output.value)
+        self.screen_admitted(cancel, None, entered, deadline, true, None).await.map(|output| output.value)
     }
     pub(crate) async fn task_screen(
         &self,
         cancel: CancellationToken,
         lease: &crate::control::TaskLease,
         include_elements: bool,
+        frame_guard: Option<uuid::Uuid>,
     ) -> Result<Output> {
         let entered = Instant::now();
         let deadline = phone_use_protocol::ActionDeadline::admit()
             .map_err(|_| ApiError::unavailable("Action clock unavailable"))?;
-        self.screen_admitted(cancel, Some(lease), entered, deadline, include_elements).await
+        self.screen_admitted(cancel, Some(lease), entered, deadline, include_elements, frame_guard).await
     }
     async fn screen_admitted(
         &self,
@@ -797,6 +800,7 @@ impl Session {
         queued_at: Instant,
         deadline: phone_use_protocol::ActionDeadline,
         include_elements: bool,
+        frame_guard: Option<uuid::Uuid>,
     ) -> Result<Output> {
         let admission = Some(match task {
             Some(task) => self.control.task_read(task)?,
@@ -806,7 +810,7 @@ impl Session {
             .enqueue(Job {
                 links: Default::default(),
                 trace: crate::mcp::CallTrace::capture(),
-                request: JobRequest::Observe { include_elements },
+                request: JobRequest::Observe { include_elements, frame_guard },
                 result: watch::channel(None).0,
                 cancel: cancel.clone(),
                 queued_at,

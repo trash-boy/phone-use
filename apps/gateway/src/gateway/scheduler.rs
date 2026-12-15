@@ -538,7 +538,7 @@ impl Session {
         let deadline = dispatch.deadline;
         self.check_deadline(deadline, entered, "gateway_queue")?;
         let observe = matches!(request, JobRequest::Observe { .. });
-        let include_elements = matches!(request, JobRequest::Observe { include_elements: true });
+        let include_elements = matches!(request, JobRequest::Observe { include_elements: true, .. });
         if matches!(request, JobRequest::Preview) && self.control.task_owned() {
             return Ok(Output::value(self.cached_preview().await));
         }
@@ -564,6 +564,12 @@ impl Session {
             dispatch.lease = None;
         }
         dispatch.input_blocked = dispatch.lease.is_none();
+        dispatch.frame_guard = match &request {
+            JobRequest::Observe { frame_guard, .. } => *frame_guard,
+            JobRequest::Command(_, CommandSource::Task(step)) => step.frame_guard,
+            _ => None,
+        };
+        let guarded = dispatch.frame_guard.is_some();
         match &request {
             JobRequest::Command(_, CommandSource::Task(step)) if changes => dispatch.step = Some(step.clone()),
             JobRequest::Command(_, CommandSource::Task(step)) => {
@@ -614,12 +620,16 @@ impl Session {
         let mut result = if observe {
             let response = native(json!({"op":"observe","limit":if include_elements { 80 } else { 0 },"snapshot_timeout_ms":if include_elements { 1000 } else { 0 }}))
                 .await
-                .map_err(|_| ApiError::unavailable("WDA observation unavailable"))?;
+                .map_err(|_| ApiError::unavailable(if guarded { "WebUSB frame guard unavailable" } else { "WDA observation unavailable" }))?;
             if response["kind"] != "text" {
                 if crate::error::recoverable_wda_error(response["message"].as_str().unwrap_or("")) {
                     return Err(ApiError::unavailable("WDA observation unavailable"));
                 }
-                return Err(ApiError::unavailable("Observation unavailable"));
+                return Err(ApiError::unavailable(if guarded {
+                    "WebUSB frame guard could not verify the screen or foreground app"
+                } else {
+                    "Observation unavailable"
+                }));
             }
             let value: Value = serde_json::from_str(response["text"].as_str().unwrap_or(""))
                 .map_err(|_| ApiError::unavailable("Invalid native observation"))?;
