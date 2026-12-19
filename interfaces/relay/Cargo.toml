@@ -16,7 +16,7 @@ reqwest = { workspace = true, features = ["json"] }
 rustls.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { version = "=0.29.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
