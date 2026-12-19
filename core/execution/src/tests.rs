@@ -10,6 +10,45 @@ use crate::{
     wait::{WaitEvidence, wait_for},
 };
 
+#[tokio::test(start_paused = true)]
+async fn paired_observation_refreshes_only_the_older_reply_and_fails_closed_on_change() {
+    use crate::context::paired_evidence;
+    use tokio::time::sleep;
+    for (refresh, changed, expected) in [(20, false, true), (20, true, false), (150, false, false)] {
+        let (mut first, mut second) = (0, 0);
+        let pair = paired_evidence(
+            async || {
+                first += 1;
+                if first > 1 {
+                    sleep(Duration::from_millis(refresh)).await;
+                }
+                Ok::<_, ()>(changed && first > 1)
+            },
+            async || {
+                second += 1;
+                sleep(Duration::from_millis(150)).await;
+                Ok(42)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(pair.is_some(), expected);
+        assert_eq!((first, second), (2, 1));
+    }
+    let mut drained = false;
+    let failure = paired_evidence(
+        async || Err::<(), _>("denied"),
+        async || {
+            sleep(Duration::from_millis(180)).await;
+            drained = true;
+            Ok(())
+        },
+    )
+    .await;
+    assert_eq!(failure, Err("denied"));
+    assert!(drained);
+}
+
 #[test]
 fn exact_group_index_structure_and_aliases() {
     let mut tree = snapshot(vec![node("Cancel subscription"), node("Cancel"), node("")]);

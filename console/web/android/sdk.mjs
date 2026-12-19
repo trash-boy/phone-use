@@ -13,7 +13,37 @@ const SERVER_PATH = "/data/local/tmp/ictl-scrcpy-3.3.3.jar";
 // Browser SDK construction remains here; the device's behaviour is the Rust executor's (phone-use-android, via WASM).
 import wasm from "../wasm.mjs";
 export const { readBytes, runShell } = wasm;
-function ensureOpen(target) { if (target.closed) throw new Error("Android connection cancelled"); }
+function ensureOpen(target) {
+  if (target.closed || target.abort.signal.aborted) throw new Error("Android connection cancelled");
+}
+
+// Pairing only. No executor or relay exists yet, so a failed video handshake
+// can be retried without ever replaying device input. The caller constructs
+// a new scid, stream and decoder on each attempt.
+export async function startAndroidControl(target, supportsVideo, open, log) {
+  const attempts = supportsVideo ? [true, true, false] : [false];
+  for (const [index, video] of attempts.entries()) {
+    ensureOpen(target);
+    try {
+      await open(video);
+      ensureOpen(target);
+      return;
+    } catch (error) {
+      const capture = target.video, client = target.scrcpy;
+      target.video = null;
+      target.scrcpy = null;
+      try { capture?.close(); } finally { await client?.close(); }
+      ensureOpen(target);
+      if (!video) throw error;
+      if (index === 0) {
+        log("Android video startup retry");
+        await new Promise(resolve => setTimeout(resolve, 120));
+      } else {
+        log("Android video fallback");
+      }
+    }
+  }
+}
 export async function pairDevice({ registryApiUrl, token, target, log = () => {} }) {
   try {
     ensureOpen(target); log("Claiming usbmux interface");
@@ -27,6 +57,11 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     const version = await target.adb.getProp("ro.build.version.sdk");
     ensureOpen(target);
     if (Number(version) < 26 || !Number.isFinite(Number(version))) throw new Error("当前 Android 控制需要 Android 8 或更高版本");
+    const reader = typeof __ANDROID_WINDOW_READER__ === "string" && Number(version) >= 34 &&
+      window.confirm(navigator.language.startsWith("zh")
+        ? "允许在这台 Android 设备上临时运行 WindowReader 加速读取界面元素吗？它通过 USB 调试执行随此版本附带的 DEX，不安装应用。取消可继续使用系统读屏。"
+        : "Allow the bundled WindowReader DEX to run temporarily over USB debugging for faster UI reads on this device? No app will be installed. Cancel to use Android's standard reader.");
+    ensureOpen(target);
     const response = await fetch(new URL("./vendor/scrcpy-server-v3.3.3.bin", import.meta.url), { signal });
     if (!response.ok) throw new Error("无法读取 Android 控制组件");
     const server = new Uint8Array(await response.arrayBuffer());
@@ -34,36 +69,42 @@ export async function pairDevice({ registryApiUrl, token, target, log = () => {}
     if (hash !== SERVER_HASH) throw new Error("Android 控制组件校验失败");
     ensureOpen(target);
     log("Android control startup");
-    for (const video of AndroidVideoCapture.isSupported ? [true, false] : [false]) {
-      ensureOpen(target);
+    await startAndroidControl(target, AndroidVideoCapture.isSupported, async video => {
       const options = createAndroidScrcpyOptions({ video });
       const path = SERVER_PATH.replace(".jar", `-${options.value.scid}.jar`);
-      try {
-        await AdbScrcpyClient.pushServer(target.adb, new ReadableStream({ start(controller) { controller.enqueue(server); controller.close(); } }), path);
+      await AdbScrcpyClient.pushServer(target.adb, new ReadableStream({ start(controller) { controller.enqueue(server); controller.close(); } }), path);
+      ensureOpen(target);
+      target.scrcpy = await AdbScrcpyClient.start(target.adb, path, options);
+      ensureOpen(target);
+      if (!target.scrcpy.controller) throw new Error("Android 输入控制通道不可用");
+      void target.scrcpy.output.pipeTo(new WritableStream({ write() {} })).catch(() => {});
+      if (video) {
+        const stream = await target.scrcpy.videoStream;
         ensureOpen(target);
-        target.scrcpy = await AdbScrcpyClient.start(target.adb, path, options);
-        ensureOpen(target);
-        if (!target.scrcpy.controller) throw new Error("Android 输入控制通道不可用");
-        void target.scrcpy.output.pipeTo(new WritableStream({ write() {} })).catch(() => {});
-        if (video) {
-          const stream = await target.scrcpy.videoStream;
-          target.video = new AndroidVideoCapture({ video: stream, controller: target.scrcpy.controller,
-            readViewport: async abort => inputViewport(await runShell(target.adb, "dumpsys input", abort, 3000)), signal });
-          await target.video.ready(signal);
-          log("Android video ready");
-        }
-        break;
-      } catch (error) {
-        target.video?.close(); target.video = null;
-        await target.scrcpy?.close(); target.scrcpy = null;
-        ensureOpen(target);
-        if (!video) throw error;
-        console.warn("Android hardware capture fallback:", String(error?.message || "unavailable").slice(0, 240));
-        log("Android video fallback");
+        target.video = new AndroidVideoCapture({ video: stream, controller: target.scrcpy.controller,
+          // Transfer only the geometry needed for pre- and post-capture checks.
+          readViewport: async abort => inputViewport(await runShell(target.adb, "dumpsys input | grep Viewport", abort, 3000)), signal });
+        await target.video.ready(signal);
+        log("Android video ready");
       }
-    }
+    }, log);
     // The shared Android executor (phone-use-android, as a native node runs it) on this page's ADB, video and control
-    const commands = new AndroidCommands({ deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller });
+    const commands = new AndroidCommands({
+      deviceId: target.hello.serialNumber, adb: target.adb, video: target.video, controller: target.scrcpy.controller,
+      ...(reader && {
+        windowReaderDex: __ANDROID_WINDOW_READER__,
+        async openWindowReader(command, abort) {
+          const process = await target.adb.subprocess.shellProtocol.spawn(command, abort);
+          // An aborted ADB stream rejects exited, including a late spawn.
+          process.exited.catch(() => {});
+          if (abort.aborted || target.closed) {
+            await process.kill();
+            throw new Error("WindowReader cancelled");
+          }
+          return process;
+        },
+      }),
+    });
     // The page's live view draws scrcpy's decoded video here, without the gateway; `view` maps its pixels
     if (target.video) {
       const video = target.video;

@@ -211,10 +211,21 @@ impl<'a, S: Shell, I: Images> Backend<'a, S, I> {
         }
     }
     async fn read_window(&self, cx: &ExecutionContext<'_>) -> std::result::Result<String, ExecutionError> {
-        let out = self.ex.core_read(FOCUS, DISPLAY, cx).await?;
         if self.ex.shell.requires_live_geometry() {
-            return text::focused_window(&out).map(str::to_owned).ok_or(ExecutionError::ContextChanged);
+            cx.checkpoint()?;
+            let start = phone_use_runtime::Instant::now();
+            let result = cx
+                .run(async {
+                    guarded_window(&self.ex.shell, DISPLAY.min(cx.remaining()))
+                        .await
+                        .map_err(|e| ExecutionError::Backend(e.to_string()))?
+                        .ok_or(ExecutionError::ContextChanged)
+                })
+                .await;
+            self.ex.time("dumpsys", start);
+            return result;
         }
+        let out = self.ex.core_read(FOCUS, DISPLAY, cx).await?;
         if let Some(line) = out.lines().find(|line| text::foreground_package(line).is_some()) {
             return Ok(line.trim().to_owned());
         }
@@ -425,7 +436,7 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
                     duration.as_millis()
                 ),
             };
-            if !self.ex.shell.gesture_current(self.window.as_deref()) {
+            if !self.ex.shell.gesture_current_at(self.window.as_deref(), intent, self.frozen) {
                 return Err(ExecutionError::ContextChanged);
             }
             self.ex.core_stopped = None;
@@ -436,7 +447,7 @@ impl<S: Shell, I: Images> AtomicGestureBackend for Backend<'_, S, I> {
             self.last_delivery = Delivery::Unknown;
             // Persist possible contact ownership before the send, even if an embedding host wrongly drops us.
             self.ex.core_input_unknown = true;
-            let out = self.ex.shell.gesture(&command, SHELL.min(cx.remaining())).await;
+            let out = self.ex.shell.gesture_at(intent, self.frozen, &command, SHELL.min(cx.remaining())).await;
             if out
                 .as_ref()
                 .err()
@@ -763,7 +774,10 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                     for _ in 0..count {
                         b.input(AtomicGesture::Tap { at: (nx as f64, ny as f64) }, &cx).await?;
                     }
-                    Ok(text(phone_use_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})")))
+                    Ok(Response::text_with(
+                        phone_use_l10n::trf!("已点击 ({x:.0}, {y:.0})", "Tapped ({x:.0}, {y:.0})"),
+                        Outcome { delivery: Some(b.delivery.finish()), ..Default::default() },
+                    ))
                 }
                 Request::TapSequence { points } => {
                     let view = b.coordinates(&cx).await?;

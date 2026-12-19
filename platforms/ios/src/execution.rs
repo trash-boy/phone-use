@@ -91,14 +91,11 @@ pub fn native_page(
     sample: &phone_use_ios_device::ax::AxScreen,
     cover: Knowledge<bool>,
 ) -> Page {
-    let mut tree = Tree::of(source, size);
+    // The caller has already checked cover on the display projection. Both
+    // execution views use the structural projection from this same sample.
+    let mut tree = Tree::of_structural(source, size);
     crate::device::apply_completeness(&mut tree, sample);
-    tree.app_pid = Some(sample.app_pid);
-    let mut page = state.page(tree, cover, Some(format!("pid:{}", sample.app_pid)));
-    page.observation = Tree::of_structural(source, size);
-    crate::device::apply_completeness(&mut page.observation, sample);
-    page.tree = page.observation.clone();
-    page
+    state.page(tree, cover, Some(format!("pid:{}", sample.app_pid)))
 }
 
 /// One WDA source plus foreground/cover evidence, shared by browser and daemon host adapters.
@@ -166,11 +163,7 @@ async fn wda_page<T: phone_use_ios_wda::http::Transport>(
     };
     let mut observation = Tree::of_structural(&source, view);
     observation.incomplete |= tree.incomplete;
-    let mut page =
-        state.page(tree, cover, Some(format!("{foreground}:wda-generation:{}", client.session_generation())));
-    page.tree = observation.clone();
-    page.observation = observation;
-    Ok(page)
+    Ok(state.page(observation, cover, Some(format!("{foreground}:wda-generation:{}", client.session_generation()))))
 }
 
 /// These requests own their preparation/readiness budget; global prepare must not run first.

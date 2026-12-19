@@ -424,6 +424,13 @@ impl Tasks {
                     "A task can't switch devices; keep using the current one"
                 )));
             }
+            // Do not redirect an explicitly device-bound unlock to the task's device.
+            if matches!(req, Request::AndroidUnlock { .. }) && expect_udid.as_deref() != Some(task.udid.as_str()) {
+                return Err(refuse(phone_use_l10n::tr!(
+                    "解锁目标与任务设备不一致",
+                    "Unlock target differs from the task device"
+                )));
+            }
             let waited = task.wait_running(gone).await?;
             if acts(req) && task.needs_reobserve() {
                 return Err(look_first());

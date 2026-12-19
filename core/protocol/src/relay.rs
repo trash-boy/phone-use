@@ -28,6 +28,8 @@ pub const EVENT: u8 = 17;
 pub const SERVICE_REPLY: u8 = 18;
 /// browser → gateway: a service call `{"service": …}`
 pub const SERVICE_CALL: u8 = 19;
+/// Browser → gateway: negotiated image part of a guarded observation, never a final receipt.
+pub const OBSERVATION_IMAGE: u8 = 20;
 
 /// A frame the relay refuses; the texts are the gateway's log categories
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +63,7 @@ pub struct Frame {
 }
 
 fn known(kind: u8) -> bool {
-    matches!(kind, HELLO | ERROR | PING | PONG | REQUEST..=SERVICE_CALL)
+    matches!(kind, HELLO | ERROR | PING | PONG | REQUEST..=OBSERVATION_IMAGE)
 }
 
 impl Frame {
@@ -132,7 +134,9 @@ mod tests {
             bad[index] ^= 1;
             assert_eq!(Frame::decode(&bad), Err(FrameError::Header), "byte {index}");
         }
-        for kind in [0, 2, 4, 6, 10, 13, 20, 255] {
+        let image = Frame::json(OBSERVATION_IMAGE, 17, &json!({"text":"part"}));
+        assert_eq!(Frame::decode(&image.encode().unwrap()).unwrap(), image);
+        for kind in [0, 2, 4, 6, 10, 13, 21, 255] {
             let mut bad = bytes.clone();
             bad[1] = kind;
             assert_eq!(Frame::decode(&bad), Err(FrameError::Header), "kind {kind}");

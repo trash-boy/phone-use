@@ -232,6 +232,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
             async fn exec(&self, command: &str, _: Duration) -> anyhow::Result<Vec<u8>> {
                 self.commands.lock().unwrap().push(command.into());
                 Ok(if command.contains("screencap") { self.png.clone() }
+                    else if command.starts_with("dumpsys power ") { b"mWakefulness=Awake\nshowing=false\ninputRestricted=false\noccluded=false\nsecure=true".to_vec() }
                     else if command.contains("wm size") { b"Physical size: 120x240\n".to_vec() }
                     else if command.contains("mCurrentFocus") { b"mCurrentFocus=Window{a com.example/.Main}".to_vec() }
                     else { Vec::new() })
@@ -292,6 +293,16 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         // App scopes use the actor's foreground package, under the same task gates.
         let task = d.tasks.open("test", "test", Some("android:SERIAL"), vec!["com.example".into()], None).unwrap();
         let ctx = || CallCtx { task: Some(crate::tasks::Tasks::token_of(&task).to_owned()), ..Default::default() };
+        let unlock = Request::AndroidUnlock { check_only: false };
+        let bound = || CallCtx { expect_udid: Some("android:SERIAL".into()), ..ctx() };
+        for denied in [ctx(), CallCtx{expect_udid:Some("android:OTHER".into()),..ctx()},
+            CallCtx{background:true,..bound()}, CallCtx{watched:true,..bound()},
+            CallCtx{relay_input_blocked:Some(false),..bound()}] {
+            assert!(matches!(d.handle(unlock.clone(), Instant::now(), denied).await, Response::Error{..}));
+        }
+        assert_eq!(commands.lock().unwrap().len(), count);
+        assert_eq!(text(d.handle(unlock, Instant::now(), bound()).await), "unlocked");
+        let count = commands.lock().unwrap().len();
         task.control_as_user("pause").unwrap();
         let pending = d.handle(tap.clone(), Instant::now(), ctx());
         tokio::pin!(pending);

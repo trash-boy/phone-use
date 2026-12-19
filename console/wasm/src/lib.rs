@@ -13,6 +13,8 @@ pub use phone_use_android::text as android_text;
 mod client;
 #[cfg(target_arch = "wasm32")]
 mod frame_guard;
+#[cfg(any(target_arch = "wasm32", test))]
+mod guide_text;
 #[cfg(target_arch = "wasm32")]
 pub mod harmony;
 pub mod identity;
@@ -24,6 +26,8 @@ pub mod ios;
 mod js;
 #[cfg(target_arch = "wasm32")]
 mod polling;
+#[cfg(any(target_arch = "wasm32", test))]
+mod video_noise;
 #[cfg(target_arch = "wasm32")]
 pub use interaction::{pointer_command_js, to_phone_point_js};
 #[cfg(target_arch = "wasm32")]

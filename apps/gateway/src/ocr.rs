@@ -71,6 +71,41 @@ impl ReferenceCache {
         self.entries.push_back(CachedReference { hash, evidence, bytes });
     }
 }
+/// One task's last recognizer batches, never a screenshot or coordinate map.
+/// Taken before awaiting the worker, so cancellation cannot publish late hints.
+#[derive(Default)]
+pub(crate) struct LiveBatches {
+    previous: Option<(Instant, (u32, u32), Value)>,
+    pub(crate) reused: u64,
+    // One-shot hint for the local result check. Never cache a cropped batch.
+    calculator_rows: Option<u32>,
+}
+impl LiveBatches {
+    pub(crate) fn calculator_result(rows: u32) -> Self {
+        Self { calculator_rows: Some(rows), ..Self::default() }
+    }
+
+    fn take(&mut self, dimensions: (u32, u32)) -> Value {
+        self.reused = 0;
+        self.previous
+            .take()
+            .filter(|(at, size, _)| *size == dimensions && at.elapsed() < Duration::from_secs(30))
+            .map_or_else(|| json!({}), |(_, _, batches)| batches)
+    }
+    fn store(&mut self, dimensions: (u32, u32), batches: Value) {
+        if batches.is_object() && batches.to_string().len() <= 64 * 1024 {
+            self.reused = batches["reused"].as_u64().unwrap_or(0);
+            self.previous = Some((Instant::now(), dimensions, batches));
+        }
+    }
+}
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+enum WorkerHint {
+    Batches(Value),
+    TopRows(u32),
+}
+
 struct Worker {
     child: Child,
     stdin: ChildStdin,
@@ -84,6 +119,8 @@ struct Response {
     height: u32,
     lines: Vec<Line>,
     truncated: bool,
+    #[serde(default)]
+    batches: Value,
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,7 +227,8 @@ impl Ocr {
             .write_to(&mut bytes, image::ImageFormat::Png)
             .map_err(|_| ApiError::unavailable("OCR probe image unavailable"))?;
         let data = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
-        self.exchange(data, image.dimensions(), CancellationToken::new(), self.timeout.min(PROBE_TIMEOUT)).await?;
+        self.exchange(data, image.dimensions(), CancellationToken::new(), self.timeout.min(PROBE_TIMEOUT), None)
+            .await?;
         Ok(())
     }
 
@@ -202,18 +240,47 @@ impl Ocr {
         observation: Option<&Value>,
         cancel: CancellationToken,
     ) -> Result<Value> {
+        self.recognize_live(image, decoded, observation, cancel, None).await
+    }
+
+    pub(crate) async fn recognize_live(
+        &self,
+        image: &str,
+        decoded: Option<&[u8]>,
+        observation: Option<&Value>,
+        cancel: CancellationToken,
+        live: Option<&mut LiveBatches>,
+    ) -> Result<Value> {
         let started = Instant::now();
         let dimensions = image_dimensions(image, decoded)?;
         if cancel.is_cancelled() {
             return Err(ApiError::unavailable("OCR request cancelled"));
         }
-        let result = self.exchange(image.to_owned(), dimensions, cancel, self.timeout).await;
+        // Keep the legacy JSONL contract for custom executables, probes and
+        // reference images. Previous bundled workers ignore optional fields.
+        let mut live =
+            live.filter(|_| observation.is_some() && self.worker.file_name().is_some_and(|n| n == "phone-use-ocr"));
+        let hint = live.as_deref_mut().map(|b| match b.calculator_rows.take() {
+            Some(rows) if rows > 0 && rows < dimensions.1 => WorkerHint::TopRows(rows),
+            _ => WorkerHint::Batches(b.take(dimensions)),
+        });
+        let result = self.exchange(image.to_owned(), dimensions, cancel, self.timeout, hint).await;
+        let partial = result.as_ref().is_ok_and(|reply| reply.height < dimensions.1);
         eprintln!(
-            "event=ocr_recognition elapsed_ms={} status={}",
+            "event=ocr_recognition elapsed_ms={} status={} partial={partial}",
             started.elapsed().as_millis(),
             if result.is_ok() { "ok" } else { "error" }
         );
-        observation_text(result?, observation)
+        let mut response = result?;
+        let hints = response.batches.take();
+        let evidence = observation_text(response, observation)?;
+        if let Some(live) = live
+            && !partial
+            && evidence["truncated"] == false
+        {
+            live.store(dimensions, hints);
+        }
+        Ok(evidence)
     }
 
     async fn exchange(
@@ -222,6 +289,7 @@ impl Ocr {
         dimensions: (u32, u32),
         cancel: CancellationToken,
         timeout: Duration,
+        hint: Option<WorkerHint>,
     ) -> Result<Response> {
         let (process, spawner, readiness) = (self.process.clone(), self.spawner(), self.readiness.clone());
         let queued = cancel.clone();
@@ -242,10 +310,14 @@ impl Ocr {
                     None => spawner.spawn()?,
                 };
                 let id = uuid::Uuid::new_v4().to_string();
-                let reply = worker.exchange(&id, &image).await;
+                let top_rows = match &hint {
+                    Some(WorkerHint::TopRows(rows)) => Some(*rows),
+                    _ => None,
+                };
+                let reply = worker.exchange(&id, &image, hint).await;
                 match reply {
                     Ok(reply) => {
-                        let parsed = parse_response(&reply, &id, dimensions);
+                        let parsed = parse_response(&reply, &id, dimensions, top_rows);
                         if parsed.is_ok() {
                             *slot = Some(worker);
                         } else {
@@ -307,8 +379,16 @@ impl Spawner {
     }
 }
 impl Worker {
-    async fn exchange(&mut self, id: &str, image: &str) -> Result<Vec<u8>> {
-        let mut input = serde_json::to_vec(&json!({"id":id,"imageBase64":image}))
+    async fn exchange(&mut self, id: &str, image: &str, hint: Option<WorkerHint>) -> Result<Vec<u8>> {
+        #[derive(serde::Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Input<'a> {
+            id: &'a str,
+            image_base64: &'a str,
+            #[serde(flatten)]
+            hint: Option<WorkerHint>,
+        }
+        let mut input = serde_json::to_vec(&Input { id, image_base64: image, hint })
             .map_err(|_| ApiError::unavailable("OCR input invalid"))?;
         input.push(b'\n');
         self.stdin.write_all(&input).await.map_err(|_| ApiError::unavailable("OCR worker input failed"))?;
@@ -333,7 +413,7 @@ impl Worker {
         }
     }
 }
-fn image_dimensions(image: &str, decoded: Option<&[u8]>) -> Result<(u32, u32)> {
+pub(crate) fn image_dimensions(image: &str, decoded: Option<&[u8]>) -> Result<(u32, u32)> {
     if image.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
         return Err(ApiError::unavailable("OCR image exceeds limit"));
     }
@@ -363,7 +443,7 @@ fn image_dimensions(image: &str, decoded: Option<&[u8]>) -> Result<(u32, u32)> {
     }
     Ok((width, height))
 }
-fn parse_response(bytes: &[u8], id: &str, dimensions: (u32, u32)) -> Result<Response> {
+fn parse_response(bytes: &[u8], id: &str, dimensions: (u32, u32), top_rows: Option<u32>) -> Result<Response> {
     let invalid = || ApiError::unavailable("OCR worker response invalid");
     // Error details are intentionally generic, regardless of subprocess output.
     let value: Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
@@ -371,7 +451,14 @@ fn parse_response(bytes: &[u8], id: &str, dimensions: (u32, u32)) -> Result<Resp
         return Err(ApiError::unavailable("OCR recognition failed"));
     }
     let response: Response = serde_json::from_value(value).map_err(|_| invalid())?;
-    if response.id != id || (response.width, response.height) != dimensions || response.lines.len() > MAX_LINES {
+    // Old workers ignore topRows. Only a full image or the exact prefix
+    // requested for this exchange can pass. Polygons use the returned bounds.
+    let prefix = top_rows.is_some_and(|rows| rows > 0 && rows < dimensions.1 && rows == response.height);
+    if response.id != id
+        || response.width != dimensions.0
+        || (response.height != dimensions.1 && !prefix)
+        || response.lines.len() > MAX_LINES
+    {
         return Err(invalid());
     }
     for line in &response.lines {
@@ -490,7 +577,7 @@ mod tests {
         json!({"id":"request","width":20,"height":10,"lines":[{"text":"Settings","confidence":0.9,"polygon":[[1,2],[10,2],[10,8],[1,8]]}],"truncated":false})
     }
     fn parse(value: Value) -> Result<Response> {
-        parse_response(&serde_json::to_vec(&value).unwrap(), "request", (20, 10))
+        parse_response(&serde_json::to_vec(&value).unwrap(), "request", (20, 10), None)
     }
     fn fixture(timeout: Duration) -> (tempfile::TempDir, Ocr) {
         let dir = tempfile::tempdir().unwrap();
@@ -511,6 +598,97 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn live_batches_are_bounded_single_use_and_never_model_evidence() {
+        let hints = json!({"entries":{"private-key":{}},"reused":3});
+        let mut task = LiveBatches::default();
+        let size = (20, 10);
+        task.store(size, hints.clone());
+        assert_eq!(task.reused, 3);
+        assert_eq!(task.take(size), hints);
+        assert_eq!(task.take(size), json!({}));
+        task.store(size, hints.clone());
+        assert_eq!(task.take((10, 20)), json!({}));
+        task.store(size, hints.clone());
+        task.previous.as_mut().unwrap().0 -= Duration::from_secs(31);
+        assert_eq!(task.take(size), json!({}));
+        task.store(size, json!({"large":"x".repeat(65536)}));
+        assert!(task.previous.is_none());
+        let mut raw = response();
+        raw["batches"] = hints;
+        let evidence = observation_text(parse(raw).unwrap(), Some(&json!({}))).unwrap();
+        assert!(!evidence.to_string().contains("private-key"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires OCR_WORKER and OCR_MODEL_DIR with the pinned PP-OCRv5 assets"]
+    async fn live_worker_reuses_text_but_remaps_the_current_crop_and_isolates_tasks() {
+        let worker = Ocr::new(&HashMap::from([
+            ("OCR_WORKER".into(), std::env::var("OCR_WORKER").unwrap()),
+            ("OCR_MODEL_DIR".into(), std::env::var("OCR_MODEL_DIR").unwrap()),
+        ]));
+        let bytes = include_bytes!("../tests/fixtures/ocr-bilingual.png");
+        let image = base64::engine::general_purpose::STANDARD.encode(bytes);
+        let mut a = LiveBatches::default();
+        let mut b = LiveBatches::default();
+        let mut first = None;
+        for (task, x, reused) in [(&mut a, 0, 0), (&mut b, 10, 0)] {
+            let obs = json!({"coordinateMapping":{"offsetX":x,"offsetY":0,"scaleX":1.0,"scaleY":1.0}});
+            let result = worker
+                .recognize_live(&image, Some(bytes), Some(&obs), CancellationToken::new(), Some(task))
+                .await
+                .unwrap();
+            assert_eq!(task.reused, reused);
+            assert!(task.previous.is_some());
+            first.get_or_insert(result);
+        }
+        let obs = json!({"coordinateMapping":{"offsetX":100,"offsetY":0,"scaleX":1.0,"scaleY":1.0}});
+        let current = worker
+            .recognize_live(&image, Some(bytes), Some(&obs), CancellationToken::new(), Some(&mut a))
+            .await
+            .unwrap();
+        assert!(a.reused > 0);
+        let first = first.unwrap();
+        assert_eq!(current["lines"][0]["text"], first["lines"][0]["text"]);
+        assert_eq!(
+            current["lines"][0]["phonePolygon"][0][0].as_f64().unwrap(),
+            100. + first["lines"][0]["phonePolygon"][0][0].as_f64().unwrap()
+        );
+        assert!(current.get("batches").is_none());
+        let plain = worker.recognize(&image, Some(bytes), Some(&obs), CancellationToken::new()).await.unwrap();
+        assert_eq!(current, plain);
+
+        let rows = image_dimensions(&image, Some(bytes)).unwrap().1 / 2;
+        let mut region = LiveBatches::calculator_result(rows);
+        let partial = worker
+            .recognize_live(&image, Some(bytes), Some(&obs), CancellationToken::new(), Some(&mut region))
+            .await
+            .unwrap();
+        assert_eq!(partial["height"], rows);
+        assert_eq!(partial["width"], plain["width"]);
+        assert!(region.previous.is_none() && region.calculator_rows.is_none());
+        let full = worker
+            .recognize_live(&image, Some(bytes), Some(&obs), CancellationToken::new(), Some(&mut region))
+            .await
+            .unwrap();
+        assert_eq!(full, plain);
+    }
+
+    #[test]
+    fn result_band_only_accepts_the_requested_height_or_an_original_full_reply() {
+        let mut row = response();
+        let parse_band = |r: &Value, rows| parse_response(&serde_json::to_vec(r).unwrap(), "request", (20, 40), rows);
+        assert!(parse_band(&row, None).is_err());
+        assert!(parse_band(&row, Some(11)).is_err());
+        assert!(parse_band(&row, Some(10)).is_ok());
+        row["height"] = json!(7);
+        assert!(parse_band(&row, Some(7)).is_err(), "polygon exceeds band");
+        row["height"] = json!(40);
+        assert!(parse_band(&row, Some(10)).is_ok(), "older worker ignored the hint");
+        row["width"] = json!(19);
+        assert!(parse_band(&row, Some(10)).is_err());
     }
 
     #[test]
@@ -542,7 +720,7 @@ mod tests {
             assert!(parse(v).is_err());
         }
         assert_eq!(parse(json!({"id":"request","error":"SECRET"})).unwrap_err().message, "OCR recognition failed");
-        assert!(parse_response(b"not JSON", "request", (20, 10)).is_err());
+        assert!(parse_response(b"not JSON", "request", (20, 10), None).is_err());
     }
 
     #[test]
@@ -775,7 +953,14 @@ mod tests {
     }
     #[test]
     fn legacy_android_crop_requires_explicit_coordinate_mapping() {
-        let response = Response { id: "fixture".into(), width: 20, height: 10, lines: vec![], truncated: false };
+        let response = Response {
+            id: "fixture".into(),
+            width: 20,
+            height: 10,
+            lines: vec![],
+            truncated: false,
+            batches: Value::Null,
+        };
         let observation = json!({"caption":"Android crop at x=100, y=200, width=20, height=10 in full screenshot 390x844. Add this origin to crop pixel coordinates."});
         assert!(observation_text(response, Some(&observation)).is_err());
     }

@@ -3,7 +3,7 @@
 //! Attribute numbers are AccessibilityPlatformTranslation's, as iOS 27 answers them (not public; found in our own
 //! rounds of experiments, `docs/dev/ios27-native.md`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::archive::{Obj, ObjectRef};
 
@@ -196,18 +196,28 @@ const MAX_DEPTH: usize = 60;
 pub fn assemble(root: ObjectRef, attrs: &HashMap<ObjectRef, Obj>) -> Vec<Element> {
     // an element is its process and ID: a reference to it may carry another `is_app` than the one its attributes came
     // under (looked up as it was, its whole subtree was left out without a word); it keeps the attributes' own
-    let by_id: HashMap<(i64, u64), (&ObjectRef, &Obj)> = attrs.iter().map(|(k, v)| ((k.pid, k.id), (k, v))).collect();
+    let mut by_id: HashMap<_, _> = attrs.iter().map(|(k, v)| ((k.pid, k.id), (k, v))).collect();
+    assemble_once(root, |key| {
+        let (o, a) = by_id.remove(&key)?;
+        Some(element(Some(*o), a, None, 0))
+    })
+}
+
+/// Breadth-first discovery and reading order can assign different parents
+/// and depths. Move each decoded item out at its first depth-first visit.
+pub(crate) fn assemble_once(
+    root: ObjectRef,
+    mut take: impl FnMut((i64, u64)) -> Option<(Element, Vec<ObjectRef>)>,
+) -> Vec<Element> {
     let mut out = Vec::new();
-    let mut seen = HashSet::new();
     let mut stack = vec![(root, None, 0usize)];
     while let Some((o, parent, depth)) = stack.pop() {
-        // the same element can be listed under two parents
-        let key = (o.pid, o.id);
-        let Some(&(o, a)) = by_id.get(&key) else { continue };
-        if depth > MAX_DEPTH || !seen.insert(key) {
+        if depth > MAX_DEPTH {
             continue;
         }
-        let (e, kids) = element(Some(*o), a, parent, depth);
+        let Some((mut e, kids)) = take((o.pid, o.id)) else { continue };
+        e.parent = parent;
+        e.depth = depth;
         out.push(e);
         let idx = out.len() - 1;
         for k in kids.into_iter().rev() {

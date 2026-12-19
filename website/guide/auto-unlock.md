@@ -1,6 +1,21 @@
 # 自动解锁
 
-本页仅适用于 iPhone/iPad。安卓和 HarmonyOS NEXT 不支持自动输入锁屏密码，需要时请手动解锁。
+## Android 九宫格（开发版，macOS 本机）
+
+仅用于自己管理的 USB 设备。要求当前用户是设备主用户、已授权 ADB、CLI 和守护进程都已更新。默认关闭。只有显式运行 `android-unlock` 或使用 `task run --android-unlock` 时才会请求解锁。普通读屏、后台刷新和远程节点没有这个入口。
+
+1. 用 `phone-use devices` 核对当前设备，必要时用 `phone-use select android:<serial>` 切换。
+2. 在本机交互终端运行 `phone-use android-pattern set`。按从上到下、每行从左到右的顺序将九个点编号为 1 到 9，再按你的图案顺序输入两次。输入不回显。跨过未选中的正中间点时会按 Android 规则补上该点。不要把图案写进命令行、聊天或脚本。
+3. 运行 `phone-use android-unlock`，或用 `phone-use task run --android-unlock -- <命令>` 在任务开始前验证。默认等待手动验证 30 秒。连续两次确认已解锁才继续。
+4. `phone-use android-pattern status` 查看状态，`phone-use android-pattern clear` 删除当前设备的配置和停用记录。
+
+::: warning 请只在受信任的 Mac 上配置
+图案按 USB 设备序列号存入当前用户的 macOS 钥匙串。能以你的身份运行本机客户端的人可能触发解锁。系统可能提示授权访问钥匙串。执行器会通过本机 ADB 读取锁屏控件并在设备上发送手势，图案不进入任务参数、模型或网关。不要与其他人共用这台主机的登录账户。
+:::
+
+仅支持能明确识别系统九宫格且支持连续触控事件的 Android 系统。识别不出时请手动验证。发送前先将自动解锁标为停用，只有核验成功才解除该标记。图案错误、验证中断或送达不明时不会自动重试。请先在设备上手动解锁并核对图案，再使用 `android-pattern set` 重新配置。此功能不支持 PIN、文字密码或鸿蒙锁屏。
+
+## iPhone / iPad
 
 
 默认关闭。开启后，手机锁屏时，MCP 操作前会先用你保存的锁屏密码解锁手机。截图、读元素、`phone_wait_for` 这些只读工具也一样。原生控制（iOS 27 及以上）和 WDA 用同一套规则；用 WDA 的设备在 WDA 不可用时不会自动解锁。

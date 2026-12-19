@@ -47,7 +47,7 @@ globalThis.OffscreenCanvas = class {
   constructor(width, height) { this.size = [width, height]; }
   getContext() { return { drawImage: (...args) => { this.sample = args[0]; draws.push(args); },
     clearRect: () => { this.sample = null; },
-    getImageData: () => ({data:new Uint8ClampedArray(this.size[0]*this.size[1]*4).fill(this.sample?.pixel ?? 0)}) }; }
+    getImageData: (_x,_y,w,h) => ({data:new Uint8ClampedArray(w*h*4).fill(this.sample?.pixel ?? 0)}) }; }
   async convertToBlob() { return { size: 3, arrayBuffer: async () => Uint8Array.of(1, 2, 3).buffer }; }
 };
 const video = (frames = { n: 0 }) => ({ mailbox: {}, snapshot: async () => {
@@ -88,6 +88,74 @@ test("Android observation runs the shared executor: video frame, Chinese element
   const partial = JSON.parse((await fallback.execute({ op: "observe", limit: 80, snapshot_timeout_ms: 0 }, signal())).text);
   assert.equal(partial.imageBase64, result.imageBase64); assert.match(partial.elementsError, /unavailable/);
 });
+test('Android WebUSB WindowReader reuses the process, never the tree, and drops malformed streams',async()=>{
+  let opened=0,reads=0,closed=0;
+  const {adapter,shell}=fixture({
+    windowReaderDex:Buffer.from('dex\nfixture').toString('base64'),
+    async openWindowReader(command,abort){
+      opened++;
+      assert.match(command,/phoneuse\.WindowReader/);
+      let out;
+      const stdout=new ReadableStream({start(c){out=c;}});
+      abort.addEventListener('abort',()=>{closed++;out.close();});
+      const stdin=new WritableStream({write(request){
+        assert.deepEqual([...request],[87]);reads++;
+        if(reads===3){out.enqueue(Uint8Array.of(255,255,255,255));return;}
+        const body=Buffer.from(`<displays><display id="0"><window type="TYPE_APPLICATION" layer="0" bounds="[0,0][1080,2400]"><hierarchy><node class="android.widget.Button" text="Fresh ${reads}" enabled="true" bounds="[0,0][200,200]"/></hierarchy></window></display></displays>`);
+        const size=Buffer.alloc(4);size.writeUInt32BE(body.length);
+        out.enqueue(size.subarray(0,2));out.enqueue(Buffer.concat([size.subarray(2),body]));
+      }});
+      return {stdin,stdout};
+    }
+  });
+  const observe=async limit=>JSON.parse((await adapter.execute({op:'observe',limit,snapshot_timeout_ms:1000},signal())).text);
+  await observe(0);assert.equal(opened,0);
+  assert.match((await observe(10)).elementsText,/Fresh 1/);
+  assert.match((await observe(10)).elementsText,/Fresh 2/);
+  assert.equal(opened,1);assert.equal(shell().filter(c=>c.startsWith('uiautomator')).length,0);
+  for(let i=0;i<2;i++)assert.match((await observe(10)).elementsText,/搜索 & 设置/);
+  assert.deepEqual([reads,opened,closed],[3,1,1]);
+});
+
+test('Android WindowReader warmup never waits for spawn, reads early or replays a launch', {timeout:10000},async()=>{
+  for(const mode of ['ready','unhinted','other app','blocked','slow','failed spawn','failed launch','cancel']){
+    let opened=0,writes=0,closed=0,launches=0;
+    const pending=Promise.withResolvers(),ac=new AbortController();
+    const app=mode==='other app'?'com.android.settings':'com.miui.calculator';
+    const {adapter}=fixture({
+      windowReaderDex:Buffer.from('dex\nfixture').toString('base64'),
+      async openWindowReader(_command,abort){
+        opened++;
+        abort.addEventListener('abort',()=>closed++);
+        if(mode==='slow')await pending.promise;
+        if(mode==='failed spawn')throw Error('reader unavailable');
+        return {stdout:new ReadableStream(),stdin:new WritableStream({write(){writes++}})};
+      },
+      async shell(cmd){
+        if(cmd.startsWith('cmd package resolve-activity'))return `${app}/.Main`;
+        assert.ok(cmd.startsWith('am start'));
+        launches++;
+        await turn();
+        if(mode==='cancel')ac.abort();
+        return mode==='failed launch'?'Status: failed':'Status: ok';
+      }
+    });
+    const request={op:'launch_app',app};
+    const options={inputBlocked:mode==='blocked',warmWindowReader:mode!=='unhinted'};
+    const answer=await adapter.execute(request,Object.assign(ac.signal,options),'en');
+    pending.resolve();await turn();
+    const active=!['unhinted','other app','blocked'].includes(mode);
+    assert.deepEqual([opened,writes,launches],[Number(active),0,Number(mode!=='blocked')],mode);
+    if(mode!=='cancel')assert.equal(answer.kind,['failed launch','blocked'].includes(mode)?'error':'text',mode);
+    assert.equal(closed,Number(active&&mode!=='ready'),mode);
+    if(mode==='ready'){
+      const second=await adapter.execute(request,Object.assign(signal(),options),'en');
+      assert.equal(second.kind,'text');assert.deepEqual([opened,writes,launches],[1,0,2]);
+    }
+    adapter.free();
+  }
+});
+
 test("zero element limits skip the hierarchy; a region crops the frame with an exact coordinate mapping", async () => {
   const { adapter, shell } = fixture();
   const observation = JSON.parse((await adapter.execute({ op: "observe", limit: 0, snapshot_timeout_ms: 0 }, signal())).text);
@@ -148,6 +216,30 @@ function relayFixture(execute) {
   socket.receive(17, 0, { ready: true, deviceId: "android:ABC" });
   return { socket, relay };
 }
+test('split observation preserves Unicode and numeric metadata, omitting only the original image', async t=>{
+  const deviceId='android:ABC';
+  const early='{"deviceId":"android:ABC","caption":"屏幕📷","coordinateMapping":{"scaleX":1.0},"imageBase64":"AQID"}';
+  const complete=early.slice(0,-1)+',"elementsText":"页面","timings":{"n":12}}';
+  const cases=[complete, complete.replace('"imageBase64":','"imageBase64": '),
+    complete.replace('AQID','BAUG'),complete.replace('"imageBase64":','"nested":{"imageBase64":"AQID"},"imageBase64":')];
+  let index=0;
+  const {socket,relay}=relayFixture(async(_request,s)=>{
+    s.onObservationImage(early);
+    return {kind:'text',text:cases[index++],frameGuard:s.frameGuard};
+  });
+  t.after(()=>relay.close());await relay.ready;
+  for(const [i,source] of cases.entries()){
+    socket.receive(14,i+1,{deviceId,request:{op:'observe',limit:80,snapshot_timeout_ms:1000},control:{frameGuard:'r'+i,frameGeneration:1,inputBlocked:true,earlyImage:true}});
+    await relay.chain;
+    const [part,final]=socket.sent.splice(0);
+    assert.equal(part.type,20);assert.equal(part.value.text,early);assert.equal(final.type,15);
+    const expected=JSON.parse(source);
+    if(expected.imageBase64==='AQID')expected.imageBase64=null;
+    assert.deepEqual(JSON.parse(final.value.result.text),expected);
+    assert.match(final.value.result.text,/"scaleX":1\.0/);
+  }
+});
+
 test("Android relay wire format agrees with Rust/iOS framing and rejects oversized or mismatched frames", () => {
   const frame = encodeFrame(14, 7, { text: "你好" });
   const node = nodeDecode(frame);
@@ -284,6 +376,35 @@ test("BrowserClient routes Android to its SDK without Apple pair records and clo
   await pending; assert.equal(posts[0].device.platform, "android"); assert.equal(posts[0].device.serialNumber, "android:ABC"); assert.equal(posts[0].pairRecord, undefined);
   assert.equal(client.snapshot().session.platform, "android"); assert.equal(client.snapshot().phase, "connected");
   await client.disconnect(); assert.equal(closed, true);
+});
+
+test('Android video startup retries once after closing the previous stream and keeps shell fallback bounded', async () => {
+  const {startAndroidControl}=await import('../web/android/sdk.mjs');
+  for (const failures of [0,1,2,3]) {
+    const target={abort:new AbortController()}, attempts=[], closed=[];
+    const start=startAndroidControl(target,true,async video=>{
+      assert.equal(closed.length,attempts.length*2);
+      attempts.push(video);
+      target.scrcpy={close:async()=>{await Promise.resolve();closed.push('client')}};
+      target.video={close:()=>closed.push('video')};
+      if(attempts.length<=failures)throw Error('handshake failed');
+    },()=>{});
+    if(failures===3)await assert.rejects(start,/handshake failed/);else await start;
+    assert.deepEqual(attempts,[true,true,false].slice(0,failures+1));
+    assert.deepEqual(closed,Array.from({length:failures},()=>['video','client']).flat());
+  }
+});
+
+test('Android video startup never retries after cancellation or a control-only failure',async()=>{
+  const {startAndroidControl}=await import('../web/android/sdk.mjs');
+  for(const supports of [true,false]){
+    const target={abort:new AbortController()},calls=[];
+    const start=startAndroidControl(target,supports,async video=>{
+      calls.push(video);throw Error('unavailable');
+    },()=>target.abort.abort());
+    await assert.rejects(start,supports?/cancelled/:/unavailable/);
+    assert.deepEqual(calls,[supports]);
+  }
 });
 
 test("ADB shell preserves raw screenshot bytes, reports nonzero exits, and closes cancelled streams", async () => {
@@ -486,7 +607,7 @@ test('a still screen snapshots its latest video frame at once, and the live view
     configurable: true,
     value: class {
       constructor(width, height) { this.width = width; this.height = height; }
-      getContext() { return {drawImage() {}}; }
+      getContext() { return {drawImage() {},clearRect() {},getImageData:(_x,_y,w,h)=>({data:new Uint8ClampedArray(w*h*4)})}; }
     },
   });
   Object.defineProperty(globalThis, 'createImageBitmap', {
@@ -921,7 +1042,7 @@ for (const fault of ['before-input', 'release-timeout']) test(`P0B WASM relay re
 });
 
 const guardedSignal = (id = 'a', generation = 1) => Object.assign(signal(), {frameGuard: id, controlGeneration: generation});
-async function guardFixture() {
+async function guardFixture(controller) {
   const { FrameMailbox } = await import('../web/android/video.mjs');
   const mailbox = new FrameMailbox();
   const canvas = {width: 576, height: 1280, pixel: 1};
@@ -929,6 +1050,7 @@ async function guardFixture() {
   const state = {focus: 'mCurrentFocus=Window{42 u0 com.example/.Main}', viewport: viewport()};
   const inputs = [];
   const {adapter} = fixture({
+    ...(controller ? {controller} : {}),
     video: {mailbox, snapshot: async () => ({bitmap: {...canvas, close() {}}, epoch: mailbox.epoch,
       viewport: {width: 1080, height: 2400, orientation: 0}, sourceFormat:'h264-stream'})},
     shell: async cmd => {
@@ -942,6 +1064,33 @@ async function guardFixture() {
   const tap = (s = guardedSignal()) => adapter.execute({op:'tap', x:10, y:20}, s, 'en');
   return {read, tap, state, canvas, inputs, mailbox, adapter};
 }
+test('guarded scrcpy tap uses checked video pixels and never duplicates via shell', async () => {
+  const touches=[];
+  const {read, tap, inputs, mailbox, canvas} = await guardFixture({async injectTouch(touch){ touches.push(touch); }});
+  await read();
+  assert.equal((await tap()).kind,'text');
+  assert.deepEqual(touches.map(t=>[t.action,t.pointerId,t.pointerX,t.pointerY,t.videoWidth,t.videoHeight,t.pressure]),
+    [[0,-2n,10,20,576,1280,1],[1,-2n,10,20,576,1280,0]]);
+  assert.equal((await tap()).failure.delivery,'not_sent');
+  await read(); canvas.pixel=2; mailbox.publish(canvas);
+  assert.equal((await tap()).failure.delivery,'not_sent');
+  assert.equal(touches.length,2); assert.equal(inputs.length,0);
+  assert.equal((await tap(signal())).kind,'text'); assert.equal(inputs.length,1);
+});
+for (const fault of ['down','up','abort']) test(`guarded scrcpy tap releases once after ${fault} without replay`,async()=>{
+  const actions=[]; const abort=new AbortController();
+  const {read,tap,inputs}=await guardFixture({async injectTouch({action}){
+    actions.push(action);
+    if(fault==='abort' && !action)abort.abort();
+    if((fault==='down' && !action)||(fault==='up' && action)) throw Error('detached');
+  }});
+  await read();
+  const result=await tap(Object.assign(abort.signal,{frameGuard:'a',controlGeneration:1}));
+  assert.equal(result.kind,'error');
+  assert.equal(result.failure.delivery,fault==='abort'?'sent':'unknown');
+  assert.deepEqual(actions,[0,1]); assert.equal(inputs.length,0);
+});
+
 test('frame guard accepts one unchanged task frame, consumes its reference and leaves manual touches available', async () => {
   const {read, tap, inputs, mailbox, canvas} = await guardFixture();
   assert.equal((await read()).frameGuard, 'a');
@@ -972,6 +1121,27 @@ for (const fault of ['pixels', 'duringProbe', 'decoderReset', 'streamFailure', '
     assert.deepEqual(inputs, []);
   });
 }
+test('repeated minor frames stay stale, and the next transition still interrupts exactly once', async t=>{
+  const {read,tap,canvas,mailbox,inputs}=await guardFixture();
+  let time=100, changes=0;
+  t.mock.method(performance,'now',()=>time);
+  const publish=pixel=>{time+=100;canvas.pixel=pixel;mailbox.publish(canvas);};
+  const signal=Object.assign(guardedSignal(),{onSceneChanged:()=>changes++});
+  await read(signal);
+  for (let i=0;i<30;i++)publish(3);
+  publish(1);
+  assert.equal(changes,0);
+  assert.equal((await tap()).failure.delivery,'not_sent');
+  await read(signal);
+  for(const pixel of [3,3,3,1,3,220,220,1])publish(pixel);
+  assert.equal(changes,1);
+  assert.equal((await tap()).failure.delivery,'not_sent');
+  await read(signal);
+  canvas.pixel=5; // Within the sampling interval. The forced check cannot use the cached digest.
+  assert.equal((await tap()).failure.delivery,'not_sent');
+  assert.deepEqual(inputs,[]);
+});
+
 test('frame guard remembers a sampled popup after it disappears', async t => {
   const {read,tap,canvas,mailbox,inputs} = await guardFixture();
   let time = 100;

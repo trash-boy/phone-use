@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -48,16 +47,8 @@ impl WindowReader {
         let mut dex = Vec::new();
         tokio::fs::File::open(&self.path).await?.take(MAX_DEX + 1).read_to_end(&mut dex).await?;
         ensure!(dex.starts_with(b"dex\n") && dex.len() as u64 == meta.len());
-        // Only standard base64 enters the fixed command. The host path never crosses ADB.
-        let data = STANDARD.encode(dex);
-        Ok(format!(
-            r#"exec:[ "$(getprop ro.build.version.sdk)" -ge 34 ] || exit 1
-umask 077
-dir=$(mktemp -d /data/local/tmp/phone-use.XXXXXXXX) || exit 1
-trap 'if [ -d "$dir" ]; then rm -f "$dir/ui.dex"; rmdir "$dir"; fi' EXIT HUP INT TERM
-printf %s '{data}' | base64 -d > "$dir/ui.dex" && chmod 400 "$dir/ui.dex" &&
-CLASSPATH=/system/framework/uiautomator.jar:"$dir/ui.dex" app_process / phoneuse.WindowReader "$dir""#
-        ))
+        let command = crate::window_reader_command(&dex).ok_or_else(|| anyhow::anyhow!("Invalid Android reader"))?;
+        Ok(format!("exec:{command}"))
     }
 
     pub(super) async fn read(&self, shell: &AdbShell, budget: Duration) -> Option<String> {
@@ -86,7 +77,7 @@ CLASSPATH=/system/framework/uiautomator.jar:"$dir/ui.dex" app_process / phoneuse
             let mut bytes = vec![0; size];
             socket.read_exact(&mut bytes).await?;
             let xml = String::from_utf8(bytes)?;
-            ensure!(xml.contains("<displays>") && xml.trim_end().ends_with("</displays>"));
+            ensure!(crate::window_reader_envelope(&xml));
             Ok::<_, anyhow::Error>((socket, xml))
         })
         .await;

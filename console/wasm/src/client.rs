@@ -811,7 +811,63 @@ impl BrowserClient {
         ))
     }
 }
+enum SnapshotRoute {
+    Guide,
+    Text,
+    Review,
+}
+
 impl BrowserClient {
+    /// Snapshot advice never falls back to /messages, even on an older gateway.
+    pub(crate) async fn guide(&self, id: &str, input: JsValue, signal: JsValue) -> Result<JsValue, JsValue> {
+        self.snapshot_post(id, input, signal, SnapshotRoute::Guide).await
+    }
+    pub(crate) async fn snapshot_text(&self, id: &str, image: String, signal: JsValue) -> Result<JsValue, JsValue> {
+        self.snapshot_post(id, obj(&[("imageBase64", image.into())]), signal, SnapshotRoute::Text).await
+    }
+    pub(crate) async fn confirmation_preview(
+        &self,
+        id: &str,
+        task: &str,
+        action: &str,
+        signal: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        let input = obj(&[("taskId", task.into()), ("actionId", action.into())]);
+        self.snapshot_post(id, input, signal, SnapshotRoute::Review).await
+    }
+    async fn snapshot_post(
+        &self,
+        id: &str,
+        input: JsValue,
+        signal: JsValue,
+        request: SnapshotRoute,
+    ) -> Result<JsValue, JsValue> {
+        let (route, credential) = match request {
+            SnapshotRoute::Guide => ("guide", "token"),
+            SnapshotRoute::Text => ("guide-text", "token"),
+            SnapshotRoute::Review => ("confirmation-preview", "approvalToken"),
+        };
+        let a = self.inner.borrow().attempt.clone().ok_or_else(|| error("请先连接手机"))?;
+        let (base, token) = {
+            let attempt = a.borrow();
+            if attempt.cancelled || text(&attempt.session, "id") != id || truth(&get(&attempt.session, "localAttached"))
+            {
+                return Err(error("设备已切换"));
+            }
+            (attempt.base.clone(), text(&attempt.session, credential))
+        };
+        if token.is_empty() {
+            return Err(error("设备已切换"));
+        }
+        abort_check(&signal)?;
+        let result =
+            self.request(&base, &format!("/api/sessions/{id}/{route}"), &token, "POST", input, signal.clone()).await?;
+        abort_check(&signal)?;
+        if !self.current(&a) {
+            return Err(error("设备已切换"));
+        }
+        Ok(result)
+    }
     pub(crate) async fn load_config(&self, base: &str) -> Result<JsValue, JsValue> {
         // Allow for the gateway's five-second model catalog probe plus transit.
         bounded_fetch(8_000.0, async |signal| {

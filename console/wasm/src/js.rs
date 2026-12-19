@@ -46,6 +46,14 @@ pub fn to_value(value: &impl Serialize) -> JsValue {
 pub fn json(value: serde_json::Value) -> JsValue {
     to_value(&value)
 }
+/// Parse a string already in the browser without copying the entire JSON
+/// payload (often a base64 image plus a tree) through WASM first.
+pub fn parse_json_string(raw: &JsValue) -> Option<JsValue> {
+    if !raw.is_string() {
+        return None;
+    }
+    call(&get(&global(), "JSON"), "parse", std::slice::from_ref(raw)).ok()
+}
 pub fn copy(value: &JsValue) -> JsValue {
     Object::assign(&Object::new(), &Object::from(value.clone())).into()
 }

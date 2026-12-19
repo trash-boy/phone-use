@@ -8,7 +8,7 @@ use phone_use_perception::settle::SWIPED_TREE_FRESH;
 use phone_use_protocol::{Data, ElementSelector, StatusData};
 use phone_use_runtime::Instant;
 
-use crate::codec::{Bitmap, ImageCodec};
+use crate::codec::{CaptureFrame, ImageCodec};
 use crate::device::lock_text;
 use crate::error::Result;
 use crate::imaging::{self, fmt_g};
@@ -80,8 +80,9 @@ impl IosExecutor {
 
     /// A video frame of the screen's shape as last read: same orientation and about the same aspect (a stream
     /// that stays portrait in landscape, or is padded, leaves the screenshot to the PNG)
-    fn frame_fits(&self, b: &Bitmap) -> bool {
-        imaging::fits_screen(b.width, b.height, self.screen)
+    fn frame_fits(&self, b: &CaptureFrame) -> bool {
+        let (width, height) = b.size();
+        imaging::fits_screen(width, height, self.screen)
     }
 
     pub(crate) async fn list_elements(
@@ -110,6 +111,9 @@ impl IosExecutor {
             return Ok(observe::list_elements(tree, filter, limit, &observe::snapshot_note(None, tree)));
         }
         let tree = self.tree(max_age).await?;
+        if filter.is_empty() && max_age.is_zero() {
+            crate::look::navigation_target(&tree, limit);
+        }
         Ok(observe::list_elements(&tree, filter, limit, &observe::snapshot_note(None, &tree)))
     }
 
@@ -163,8 +167,8 @@ impl Screen for IosExecutor {
         &mut self.timings
     }
 
-    fn images(&self) -> &dyn ImageCodec {
-        &*self.images
+    fn images(&self) -> std::rc::Rc<dyn ImageCodec> {
+        self.images.clone()
     }
 
     fn udid(&self) -> &str {
@@ -176,10 +180,10 @@ impl Screen for IosExecutor {
     }
 
     /// The phone's PNG, decoded
-    async fn png_bitmap(&mut self) -> Result<Bitmap> {
+    async fn png_frame(&mut self) -> Result<CaptureFrame> {
         let png = self.png().await?;
         let t0 = Instant::now();
-        let b = self.images.decode_png(&png).await;
+        let b = self.images.decode_capture(&png).await;
         self.timings.add("decode", t0);
         Ok(b?)
     }
@@ -187,12 +191,12 @@ impl Screen for IosExecutor {
     /// The screen now as pixels: a keyframe of the HID session's live video when the host decodes it (a fraction
     /// of a second), else the screenshot service's PNG (seconds over WebUSB). A video that fails, or whose picture
     /// is turned otherwise than the screen, is left alone for a while
-    async fn frame(&mut self) -> Result<Bitmap> {
+    async fn capture_frame(&mut self) -> Result<CaptureFrame> {
         let video_ok = self.video_off_until.is_none_or(|t| Instant::now() >= t);
         if self.images.decodes_video() && video_ok {
             let t0 = Instant::now();
             let r = match self.screen_feed().await {
-                Ok(feed) => self.images.video_frame(&feed).await,
+                Ok(feed) => self.images.capture_video(&feed).await,
                 Err(e) => Err(e),
             };
             self.timings.add("frame", t0);
@@ -202,7 +206,12 @@ impl Screen for IosExecutor {
                     return Ok(b);
                 }
                 Ok(Some(b)) => {
-                    tracing::debug!("video frame {}x{} doesn't fit the screen {:?}", b.width, b.height, self.screen);
+                    tracing::debug!(
+                        "video frame {}x{} doesn't fit the screen {:?}",
+                        b.size().0,
+                        b.size().1,
+                        self.screen
+                    );
                     self.video_off_until = Some(Instant::now() + VIDEO_RETRY);
                 }
                 Ok(None) => tracing::debug!("no video keyframe in time"),
@@ -212,14 +221,17 @@ impl Screen for IosExecutor {
                 }
             }
         }
-        self.png_bitmap().await
+        self.png_frame().await
     }
 
-    async fn screen_for(&mut self, _picture: &Bitmap) -> Result<ScreenSize> {
+    async fn screen_for(&mut self, _picture: &CaptureFrame) -> Result<ScreenSize> {
         self.screen_now().await
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        if phone_use_execution::context::needs_navigation_target() {
+            return self.list_elements("", limit, Duration::ZERO, false).await;
+        }
         if let Some((at, tree)) = self.core.text_readback.as_ref().filter(|(at, _)| at.elapsed() < SWIPED_TREE_FRESH) {
             self.cache = Some((*at, tree.clone()));
             return self.list_elements("", limit, SWIPED_TREE_FRESH, false).await;

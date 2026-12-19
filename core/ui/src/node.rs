@@ -83,23 +83,42 @@ impl Source {
                 skipped += usize::from(!empty);
                 continue;
             }
-            let mut attr: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-            for a in e.attributes().flatten() {
-                let k = a.key.as_ref().to_owned();
-                let v = a.normalized_value(XmlVersion::Implicit1_0).map(|c| c.into_owned()).unwrap_or_default();
-                attr.insert(k, v);
+            // Project directly out of the XML event. Keep duplicate checks
+            // enabled, including on attributes we don't expose to the model.
+            let mut n = Node::default();
+            let mut typed = false;
+            let kind = |s: &str| s.strip_prefix("XCUIElementType").unwrap_or(s).to_owned();
+            for a in e.attributes() {
+                let Ok(a) = a else {
+                    src.incomplete = true;
+                    continue;
+                };
+                let key = a.key.as_ref();
+                if !matches!(key, "type" | "label" | "name" | "value" | "x" | "y" | "width" | "height") {
+                    continue;
+                }
+                let Ok(v) = a.normalized_value(XmlVersion::Implicit1_0) else {
+                    src.incomplete = true;
+                    continue;
+                };
+                match key {
+                    "type" => {
+                        typed = true;
+                        n.kind = kind(&v);
+                    }
+                    "label" => n.label = v.trim().to_owned(),
+                    "name" => n.name = v.trim().to_owned(),
+                    "value" => n.value = v.trim().to_owned(),
+                    "x" => n.frame.x = v.parse().unwrap_or_default(),
+                    "y" => n.frame.y = v.parse().unwrap_or_default(),
+                    "width" => n.frame.w = v.parse().unwrap_or_default(),
+                    "height" => n.frame.h = v.parse().unwrap_or_default(),
+                    _ => unreachable!(),
+                }
             }
-            let text = |k: &str| attr.get(k).map(|s| s.trim().to_owned()).unwrap_or_default();
-            let num = |k: &str| attr.get(k).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-            let kind = attr.get("type").cloned().unwrap_or_else(|| e.name().as_ref().to_owned());
-            let n = Node {
-                kind: kind.strip_prefix("XCUIElementType").unwrap_or(&kind).to_owned(),
-                label: text("label"),
-                name: text("name"),
-                value: text("value"),
-                frame: Rect { x: num("x"), y: num("y"), w: num("width"), h: num("height") },
-                children: Vec::new(),
-            };
+            if !typed {
+                n.kind = kind(e.name().as_ref());
+            }
             if empty {
                 attach(&mut src, &mut open, n);
             } else {

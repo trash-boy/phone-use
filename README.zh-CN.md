@@ -110,7 +110,9 @@ sudo udevadm control --reload-rules
 
 **USB 占用。** 浏览器连接 Android 前，释放本地 ADB、Android Studio、scrcpy 的占用；连接鸿蒙前，释放 `hdc`、DevEco Studio 或本机 daemon 的占用。本机 Android 路线可共用 ADB server。使用 Android 调试接口的 HarmonyOS 2/3/4 设备请选择 Android 路线。
 
-**平台能力。** 签名、自动解锁、应用安装/卸载、日志、崩溃报告和 Web Inspector 仅支持 iOS。鸿蒙预览使用截图。Android 浏览器输入走 scrcpy 剪贴板粘贴；本机非 ASCII 输入需当前启用 ADBKeyBoard 输入法。
+**Android 本机解锁。** 选中已授权 ADB 的设备后，运行 `phone-use android-unlock`，或用 `phone-use task run --android-unlock -- <命令>` 在任务开始前自动亮屏并请求系统解锁。Android 允许直接解锁时会自动继续。macOS 用户可选用 `phone-use android-pattern set` 在本机钥匙串按设备配置九宫格。需要本人验证时默认最多等 30 秒。详见[自动解锁与停用规则](website/guide/auto-unlock.md)。
+
+**平台能力。** 签名、保存密码自动解锁、应用安装/卸载、日志、崩溃报告和 Web Inspector 仅支持 iOS。鸿蒙预览使用截图。Android 浏览器输入走 scrcpy 剪贴板粘贴。本机非 ASCII 输入需当前启用 ADBKeyBoard 输入法。
 
 密码框、受保护画面和不可访问的控件会限制观察能力。坐标以最近一次观察的截图几何信息为准；旋转后原坐标可能失效。
 
@@ -200,6 +202,7 @@ Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phon
 | `wda-retry --generation <n>` | 对当前代次的 WDA 发起人工重试 |
 | `reconcile --generation <n> --executor-stopped --contact-released` | 确认执行器已停、触点已释放，之后仍需新观察 |
 | `passcode set\|clear` / `unlock-reset [--device <UDID>]` | 设置或重新启用 iOS 自动解锁 |
+| `android-unlock [--wait <秒数>]` | 唤醒本机安卓设备，请求系统解锁并验证结果 |
 | `wda-bridge [--port 8100]` | 显式向本机回环地址开放 WDA |
 | `notify-test [event]` | 测试已配置的通知 |
 | `update` / `update check [--json]` | 检查或安装当前安装方式支持的更新 |

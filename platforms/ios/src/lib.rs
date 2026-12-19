@@ -48,7 +48,7 @@ pub use abort::{Abort, InputContext};
 pub use check::{Plan, check_request, plan};
 #[cfg(any(feature = "native-codec", test))]
 pub use codec::NativeCodec;
-pub use codec::{Bitmap, Crop, ImageCodec, LocalFuture};
+pub use codec::{Bitmap, CaptureFrame, CaptureSurface, Crop, ImageCodec, LocalFuture};
 pub use error::Error as ExecutionFailure;
 pub use idle::{DEFAULT_HID_IDLE, Due, hid_close_due};
 pub use phone_use_ios_wda::{MjpegStream, http::DeviceTransport};
@@ -96,7 +96,7 @@ pub struct IosExecutor {
     device: Device,
     info: DeviceInfo,
     tunnel: Option<Tunnel>,
-    images: Box<dyn ImageCodec>,
+    images: std::rc::Rc<dyn ImageCodec>,
     options: Options,
     state: State,
     /// The screen in points as turned at the last read of it
@@ -151,7 +151,7 @@ impl IosExecutor {
             device,
             info,
             tunnel: None,
-            images,
+            images: images.into(),
             options,
             state: State::Preparing,
             screen: None,
@@ -480,7 +480,9 @@ impl IosExecutor {
                 data = Some(d);
                 t
             }),
-            Request::Tap { x, y, count } => Box::pin(self.tap(x, y, count)).await,
+            Request::Tap { x, y, count } => Box::pin(self.tap(x, y, count)).await.inspect(|_| {
+                outcome.delivery = Some(self.input.delivery());
+            }),
             Request::TapSequence { points } => Box::pin(self.tap_sequence(&points)).await,
             Request::TapElement { ref text, index, scroll, ref selector, .. } => {
                 let target = actions::TapTarget { text, index, scroll, selector };

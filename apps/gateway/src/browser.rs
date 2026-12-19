@@ -53,6 +53,33 @@ impl DeviceState {
     }
 }
 
+/// Check one fresh foreground observation and optionally a Settings row or
+/// calculator panel. The target comes from a local allowlist.
+pub(crate) struct AppCheck {
+    pub expected: String,
+    pub label: Option<&'static str>,
+    pub calculator: bool,
+    pub calculator_preview: bool,
+    pub verified: oneshot::Sender<AppProof>,
+}
+
+pub(crate) struct AppProof {
+    pub matched: bool,
+    pub target: Option<phone_use_protocol::ElementData>,
+    pub calculator: Option<(u64, phone_use_protocol::CalculatorPanel)>,
+}
+
+pub(crate) struct GuardedRead {
+    pub id: uuid::Uuid,
+    pub app_check: Option<AppCheck>,
+    pub image: Option<oneshot::Sender<Arc<crate::model::Observation>>>,
+}
+
+enum ImagePart {
+    Waiting(uuid::Uuid, oneshot::Sender<Arc<crate::model::Observation>>),
+    Received(Arc<crate::model::Observation>),
+}
+
 /// One dispatch attempt. Marked only at the point the frame enters the transport.
 #[derive(Default)]
 pub(crate) struct Dispatch {
@@ -63,23 +90,31 @@ pub(crate) struct Dispatch {
     pub step: Option<crate::tasks::StepDispatch>,
     pub read: Option<crate::tasks::ReadReply>,
     pub frame_guard: Option<uuid::Uuid>,
+    pub app_check: Option<AppCheck>,
+    pub early_image: Option<oneshot::Sender<Arc<crate::model::Observation>>>,
     pub(super) task_lease: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct BrowserController(Arc<Inner>);
 struct PendingCall {
+    image: Option<ImagePart>,
     sender: oneshot::Sender<Value>,
     request: Option<phone_use_protocol::Request>,
     step: Option<crate::tasks::StepDispatch>,
     read: Option<crate::tasks::ReadReply>,
+}
+struct FrameWatch {
+    read: u32,
+    guard: uuid::Uuid,
+    changed: CancellationToken,
 }
 struct Inner {
     platform: Platform,
     device_id: String,
     outbound: mpsc::Sender<Frame>,
     next: AtomicU32,
-    guarded_read: AtomicU32,
+    guarded_read: std::sync::Mutex<Option<FrameWatch>>,
     pending: Mutex<HashMap<u32, PendingCall>>,
     state: watch::Sender<DeviceState>,
     health: std::sync::Mutex<Option<(phone_use_protocol::HealthSnapshot, std::time::Instant)>>,
@@ -155,7 +190,7 @@ impl BrowserController {
             device_id,
             outbound,
             next: AtomicU32::new(1),
-            guarded_read: AtomicU32::new(0),
+            guarded_read: Default::default(),
             pending: Mutex::new(HashMap::new()),
             state: watch::channel(initial).0,
             health: std::sync::Mutex::new(None),
@@ -164,21 +199,29 @@ impl BrowserController {
             control_fence: std::sync::OnceLock::new(),
         }))
     }
+    fn frame_watch(&self) -> std::sync::MutexGuard<'_, Option<FrameWatch>> {
+        self.0.guarded_read.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    pub(crate) fn frame_change(&self, guard: uuid::Uuid) -> Option<CancellationToken> {
+        self.frame_watch().as_ref().filter(|w| w.guard == guard).map(|w| w.changed.clone())
+    }
     /// The user is reviewing an action. Pause ongoing sampling, but keep the
     /// one-shot fingerprint for the mandatory check if they approve it.
     pub(crate) fn pause_frame_watch(&self) -> Result<()> {
-        let id = self.0.guarded_read.load(Ordering::Acquire);
-        if id != 0 {
+        if let Some(id) = self.frame_watch().as_ref().map(|w| w.read) {
             let message = json!({"deviceId":self.0.device_id, "pauseFrameGuard": id});
             self.0.outbound.try_send(Frame::json(relay::EVENT, 0, &message))?;
         }
         Ok(())
     }
+    fn retire_read(&self, id: u32) {
+        self.frame_watch().take_if(|w| w.read == id);
+        let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+    }
     /// Retire only the completed read's local sampling. Never cancel an input.
     pub(crate) fn end_frame_watch(&self) {
-        let id = self.0.guarded_read.swap(0, Ordering::AcqRel);
-        if id != 0 {
-            let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+        if let Some(watch) = self.frame_watch().take() {
+            let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, watch.read, &Value::Null));
         }
     }
     pub fn platform(&self) -> Platform {
@@ -325,12 +368,32 @@ impl BrowserController {
         // `lang` asks for English reply text, which the task loop and agents expect.
         let mut payload = json!({"deviceId":self.0.device_id,"request":request,"cancelReceipt":true,"timeoutMs":timeout.as_millis() as u64,"lang":"en","trace":crate::mcp::CallTrace::capture().context,"control":{"generation":lease.as_ref().map(|l|l.generation()),"owner":lease.as_ref().map(|l|format!("{:?}",l.owner())),"inputBlocked":input_blocked}});
         let started = std::time::Instant::now();
+        if !input_blocked && dispatch.step.as_ref().is_some_and(|step| step.warm_window_reader) {
+            payload["control"]["warmWindowReader"] = json!(true);
+        }
         if let Some(guard) = dispatch.frame_guard {
             payload["control"]["frameGuard"] = json!(guard.to_string());
+            if let Some(check) = &dispatch.app_check
+                && request["op"] == "observe"
+            {
+                payload["control"]["probeForeground"] = json!(true);
+                if let Some(label) = check.label {
+                    payload["control"]["navigationLabel"] = json!(label);
+                } else if check.calculator && input_blocked {
+                    payload["control"]["calculatorPanel"] = json!(true);
+                    if check.calculator_preview {
+                        payload["control"]["calculatorPreview"] = json!(true);
+                    }
+                }
+            }
             // A task read has no input lease. Bind the reference to the observed
             // control generation without granting it any input privileges.
             payload["control"]["frameGeneration"] = json!(self.0.control_fence.get().map(|f| f.snapshot().generation));
         }
+        let image = dispatch.frame_guard.zip(dispatch.early_image.take()).map(|(guard, sender)| {
+            payload["control"]["earlyImage"] = json!(true);
+            ImagePart::Waiting(guard, sender)
+        });
         // Count dispatch attempts before waiting: a cancelled caller may finish while its queued worker unwinds.
         let _ = crate::mcp::CALL_TRACE.try_with(|trace| trace.requests.fetch_add(1, Ordering::Relaxed));
         let op = typed
@@ -367,8 +430,15 @@ impl BrowserController {
             }
             // Register the waiter at the actual send, never while queued for a slot.
             let entry =
-                PendingCall { sender, request: typed, step: dispatch.step.clone(), read: dispatch.read.clone() };
+                PendingCall { image, sender, request: typed, step: dispatch.step.clone(), read: dispatch.read.clone() };
             let send = || {
+                // A scene change can arrive before the read reply (or during OCR).
+                // Latch it at admission, never on an input request or a shared read.
+                if let Some(guard) = dispatch.frame_guard
+                    && matches!(request["op"].as_str(), Some("observe" | "screenshot"))
+                {
+                    *self.frame_watch() = Some(FrameWatch { read: id, guard, changed: CancellationToken::new() });
+                }
                 pending.insert(id, entry);
                 slot.send(frame);
             };
@@ -405,6 +475,7 @@ impl BrowserController {
             if let Ok(received) = receiver.try_recv() {
                 result = Ok(received);
             } else {
+                self.frame_watch().take_if(|w| w.read == id);
                 let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
             }
         }
@@ -416,12 +487,38 @@ impl BrowserController {
             && value["kind"] != "error"
         {
             if value.as_object_mut().and_then(|o| o.remove("frameGuard")) != Some(json!(guard.to_string())) {
-                let _ = self.0.outbound.try_send(Frame::json(relay::CANCEL, id, &Value::Null));
+                self.retire_read(id);
                 bail!("WebUSB frame guard unavailable");
             }
-            self.0.guarded_read.store(id, Ordering::Release);
+            let app = value.as_object_mut().and_then(|o| o.remove("observedApp"));
+            let row = value.as_object_mut().and_then(|o| o.remove("observedTarget"));
+            let panel = value.as_object_mut().and_then(|o| o.remove("observedCalculator"));
             if cancel.is_cancelled() {
-                self.end_frame_watch();
+                self.retire_read(id);
+            } else if let Some(check) = dispatch.app_check.take()
+                && request["op"] == "observe"
+                && value["kind"] == "text"
+                && let Some(observed) = app.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty())
+                && self.frame_change(guard).is_some_and(|changed| !changed.is_cancelled())
+            {
+                let matched = observed == check.expected;
+                let target = check.label.filter(|_| matched).and_then(|label| {
+                    let element: phone_use_protocol::ElementData = serde_json::from_value(row?).ok()?;
+                    element.label.eq_ignore_ascii_case(label).then_some(element)
+                });
+                let calculator = panel
+                    .filter(|p| {
+                        matched
+                            && check.calculator
+                            && check.label.is_none()
+                            && p["keys"].as_array().is_some_and(|keys| (12..=13).contains(&keys.len()))
+                    })
+                    .and_then(|mut p| {
+                        let context = p.as_object_mut()?.remove("context")?;
+                        let stamp = u64::from_str_radix(context.as_str().filter(|s| s.len() == 16)?, 16).ok()?;
+                        Some((stamp, serde_json::from_value(p).ok()?))
+                    });
+                let _ = check.verified.send(AppProof { matched, target, calculator });
             }
         }
         // Timing per device call, for "why is it slow": the op, how long the browser took, what came back (the
@@ -466,6 +563,45 @@ impl BrowserController {
         );
         result
     }
+    /// Frame 20 is provisional: only a pending, negotiated read may feed the
+    /// task's local image processor. Do not publish a preview or a receipt here.
+    pub(crate) async fn handle_image(&self, frame: Frame) -> Result<()> {
+        let id = frame.request_id;
+        if frame.kind != relay::OBSERVATION_IMAGE
+            || id == 0
+            || id >= self.0.next.load(Ordering::SeqCst)
+            || frame.payload.len() > MAX_PAYLOAD
+        {
+            bail!("Invalid observation part");
+        }
+        let mut pending = self.0.pending.lock().await;
+        let Some(call) = pending.get_mut(&id) else { return Ok(()) };
+        let Some(ImagePart::Waiting(guard, _)) = &call.image else { bail!("Unexpected observation part") };
+        let envelope: Value = serde_json::from_slice(&frame.payload)?;
+        if envelope["deviceId"] != self.0.device_id || envelope["frameGuard"] != guard.to_string() {
+            bail!("Mismatched observation part");
+        }
+        let image: Value = serde_json::from_str(envelope["text"].as_str().unwrap_or_default())
+            .map_err(|_| anyhow!("Invalid observation part"))?;
+        if image["deviceId"] != self.0.device_id
+            || !image["caption"].is_string()
+            || !image["coordinateMapping"].is_object()
+            || !image["imageBase64"].is_string()
+        {
+            bail!("Invalid observation metadata");
+        }
+        let image = Arc::new(crate::model::Observation::from_value(image));
+        let bytes = image.jpeg.as_deref().ok_or_else(|| anyhow!("Invalid observation encoding"))?;
+        crate::ocr::image_dimensions(image.value["imageBase64"].as_str().unwrap_or_default(), Some(bytes))
+            .map_err(|_| anyhow!("Invalid observation dimensions"))?;
+        let Some(ImagePart::Waiting(_, notify)) = call.image.replace(ImagePart::Received(image.clone())) else {
+            unreachable!()
+        };
+        drop(pending);
+        let _ = notify.send(image);
+        Ok(())
+    }
+
     /// A frame 15 result. Results must name this device, answer an issued call and parse
     /// as a native response; late results for retired calls are dropped.
     pub async fn handle_result(&self, frame: Frame) -> Result<()> {
@@ -486,9 +622,28 @@ impl BrowserController {
         let _: phone_use_protocol::Response = serde_json::from_value(value["result"].clone())?;
         let mut result = value["result"].clone();
         result.as_object_mut().unwrap().remove("deliveryInferred");
-        phone_use_protocol::DeliveryFacts::normalize(&mut result);
         let mut pending = self.0.pending.lock().await;
         if let Some(call) = pending.remove(&frame.request_id) {
+            if let Some(step) = &call.step {
+                step.check_wire_receipt(&mut result);
+            }
+            phone_use_protocol::DeliveryFacts::normalize(&mut result);
+            if let Some(ImagePart::Received(image)) = call.image
+                && result["kind"] != "error"
+            {
+                let mut body: Value = serde_json::from_str(result["text"].as_str().unwrap_or_default())
+                    .map_err(|_| anyhow!("Invalid observation completion"))?;
+                if body.get("imageBase64") != Some(&Value::Null)
+                    || ["deviceId", "caption", "geometry", "coordinateMapping"]
+                        .iter()
+                        .any(|&k| body[k] != image.value[k])
+                    || frame.payload.len() + image.value["imageBase64"].as_str().map_or(0, str::len) > MAX_PAYLOAD
+                {
+                    bail!("Mismatched observation completion");
+                }
+                body["imageBase64"] = image.value["imageBase64"].clone();
+                result["text"] = body.to_string().into();
+            }
             let ios = self.0.platform == Platform::Ios;
             if let Some(request) = &call.request {
                 if ios && matches!(request, phone_use_protocol::Request::TypeText { .. }) {
@@ -528,6 +683,18 @@ impl BrowserController {
             _ => Err(anyhow!("Invalid device event")),
         };
         match event["type"].as_str() {
+            Some("scene_changed") => {
+                let read = event["readId"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|&id| id != 0)
+                    .ok_or_else(|| anyhow!("Invalid scene change"))?;
+                // IDs never repeat on this authenticated relay. This is only a
+                // wake-up for read-only work, not a cancellation of the task.
+                if let Some(w) = self.frame_watch().as_ref().filter(|w| w.read == read) {
+                    w.changed.cancel();
+                }
+            }
             Some("health_updated") => {
                 let incoming: phone_use_protocol::HealthSnapshot = serde_json::from_value(event["snapshot"].clone())
                     .map_err(|_| anyhow!("Invalid health snapshot"))?;
@@ -662,6 +829,70 @@ mod tests {
     fn controller(platform: Platform) -> (BrowserController, mpsc::Receiver<Frame>) {
         let (tx, rx) = mpsc::channel(16);
         (BrowserController::new(platform, "android:ABC".into(), tx, CancellationToken::new()), rx)
+    }
+    #[tokio::test]
+    async fn early_image_is_provisional_single_use_and_requires_matching_completion() {
+        let (c, mut outbound) = controller(Platform::Ios);
+        let guard = uuid::Uuid::new_v4();
+        let (tx, mut rx) = oneshot::channel();
+        let mut dispatch = Dispatch { frame_guard: Some(guard), early_image: Some(tx), ..Default::default() };
+        let request = c.request_with_fence(
+            json!({"op":"observe","limit":80,"snapshot_timeout_ms":1000}),
+            Duration::from_secs(3),
+            CancellationToken::new(),
+            &mut dispatch,
+        );
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        let sent = outbound.try_recv().unwrap();
+        assert_eq!(sent.value().unwrap()["control"]["earlyImage"], true);
+        let device = "android:ABC";
+        let mut image = json!({"deviceId":device,"caption":"test", "imageBase64":crate::gateway::boundary_tests::test_jpeg(),
+            "coordinateMapping":{"offsetX":0,"offsetY":0,"scaleX":1,"scaleY":1}});
+        let part = |id: uuid::Uuid, image: &Value| {
+            Frame::json(
+                relay::OBSERVATION_IMAGE,
+                sent.request_id,
+                &json!({"deviceId":device,"frameGuard":id.to_string(),"text":image.to_string()}),
+            )
+        };
+        assert!(c.handle_image(part(uuid::Uuid::new_v4(), &image)).await.is_err());
+        assert!(rx.try_recv().is_err());
+        c.handle_image(part(guard, &image)).await.unwrap();
+        assert!(rx.await.unwrap().jpeg.is_some());
+        assert!(c.handle_image(part(guard, &image)).await.is_err());
+        assert!(futures_util::poll!(&mut request).is_pending());
+        image["imageBase64"] = Value::Null;
+        image["coordinateMapping"]["offsetX"] = json!(9);
+        let result = json!({"kind":"text","frameGuard":guard.to_string(),"text":image.to_string()});
+        assert!(
+            c.handle_result(Frame::json(relay::RESULT, sent.request_id, &json!({"deviceId":device,"result":result})))
+                .await
+                .is_err()
+        );
+        assert!(request.await.is_err());
+        // A delayed image for the retired ID is ignored, not rebound.
+        c.handle_image(part(guard, &image)).await.unwrap();
+    }
+
+    #[test]
+    fn scene_notifications_are_latched_and_bound_to_one_read() {
+        let (c, mut outbound) = controller(Platform::Ios);
+        let guard = uuid::Uuid::new_v4();
+        let changed = |id| event(json!({"type":"scene_changed", "readId":id}));
+        *c.frame_watch() = Some(FrameWatch { read: 3, guard, changed: CancellationToken::new() });
+        assert!(c.handle_event(&changed(0)).is_err());
+        c.handle_event(&changed(2)).unwrap();
+        assert!(!c.frame_change(guard).unwrap().is_cancelled());
+        assert!(c.frame_change(uuid::Uuid::new_v4()).is_none());
+        c.handle_event(&changed(3)).unwrap();
+        c.handle_event(&changed(3)).unwrap();
+        assert!(c.frame_change(guard).unwrap().is_cancelled());
+        assert!(outbound.try_recv().is_err());
+        c.end_frame_watch();
+        assert_eq!(outbound.try_recv().unwrap().request_id, 3);
+        c.handle_event(&changed(3)).unwrap();
+        assert!(c.frame_change(guard).is_none());
     }
     #[tokio::test]
     async fn expired_tap_cannot_enter_a_backpressured_relay() {

@@ -532,6 +532,7 @@ pub fn shell_input_boundary(command: &str) -> std::io::Result<()> {
 pub fn shell_changes_device(command: &str) -> bool {
     [
         "input ",
+        "wm dismiss-keyguard",
         "am start ",
         "am force-stop ",
         "am broadcast ",

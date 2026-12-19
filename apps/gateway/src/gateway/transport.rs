@@ -109,6 +109,13 @@ impl Session {
         outbound: mpsc::Sender<Frame>,
     ) -> anyhow::Result<()> {
         match frame.kind {
+            relay::OBSERVATION_IMAGE => {
+                self.controller
+                    .get()
+                    .ok_or_else(|| anyhow::anyhow!("Image before DeviceHello"))?
+                    .handle_image(frame)
+                    .await
+            }
             relay::RESULT => {
                 self.controller
                     .get()

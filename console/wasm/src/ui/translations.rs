@@ -132,7 +132,73 @@ pub(super) fn english(s: &str) -> &str {
         }
         "信任这台电脑" => "Trust this computer",
         "停止" => "Stop",
+        "框选局部" => "Crop snapshot",
+        "取消框选" => "Cancel crop",
+        "请框选更大的区域" => "Select a larger area",
+        "拖动框选，松开后预览要发送的部分。" => {
+            "Drag to select, then release to preview what will be sent."
+        }
+        "仅发送预览范围" => "Only the area shown will be sent",
+        "查看操作位置" => "Preview target",
+        "收起位置预览" => "Hide target preview",
+        "加载位置预览…" => "Loading target preview…",
+        "位置预览不可用或已过期" => "Target preview unavailable or expired",
+        "待确认的操作位置" => "Target of the proposed gesture",
+        "操作依据 · 静态截图，非实时画面" => "Planning snapshot · Not a live view",
+        "本地导航" => "Local navigation",
+        "本地双重定位" => "Local UI + OCR match",
+        "本地计算器核验" => "Local calculator check",
+        "在设置页可试：在设置中点击「通用」。本地定位后仍需确认。" => {
+            "In Settings, try: In Settings, tap \"General\". Local matches still need confirmation."
+        }
+        "在设置页可试：在设置中点击「关于手机」。本地定位后仍需确认。" => {
+            "In Settings, try: In Settings, tap \"About phone\". Local matches still need confirmation."
+        }
+        "本地前台核验" => "Foreground verified locally",
+        "OCR 复用 {} 行" => "OCR rows reused: {}",
+        "并行 {} 毫秒" => "Overlap: {} ms",
+        "指导方式" => "Guidance mode",
+        "AI 指导" => "Ask AI",
+        "查找文字" => "Find text",
+        "仅将预览图发送给网关 OCR，不调用大模型。关键词留在浏览器，识别后可随时换词。" => {
+            "Only the preview is sent to gateway OCR, not to an AI planner. Search terms stay in your browser. Change them anytime after recognition."
+        }
+        "文字识别不可用，请检查网关 OCR。未调用 AI。" => {
+            "Check the gateway OCR service. No AI planner was called."
+        }
+        "输入关键词继续查找" => "Enter another search term",
+        "未找到匹配的文字行" => "No matching text lines",
+        "匹配行 {} / {}" => "Matching line {} of {}",
+        "部分结果被截断或置信度较低，请核对截图。" => {
+            "Some results were truncated or uncertain. Check the snapshot."
+        }
+        "查找关键词" => "Search term",
+        "输入截图中的文字" => "Enter text from the snapshot",
+        "识别并查找" => "Scan and find",
+        "下一处" => "Next match",
+        "已识别" => "Scanned",
+        "只指导" => "Guide",
+        "只指导，不操作手机" => "Guide only · No phone actions",
+        "请先刷新手机画面" => "Refresh the device screen first",
+        "本次指导截图" => "Snapshot for this question",
+        "这是静态截图。点击获取指导后，截图和问题会发送到网关，模型按当前识别设置接收图像或文字。请先检查隐私内容。" => {
+            "This is a still image. Get guidance sends it and your question to the gateway. Your model receives an image or text according to your settings. Check for private content first."
+        }
+        "未能获取指导，请重试。没有执行手机操作。" => {
+            "Guidance unavailable. Try again. No phone action was taken."
+        }
+        "指导问题" => "Question about the snapshot",
+        "例如：在哪里切换排序？" => "Where can I change the sort order?",
+        "获取指导" => "Get guidance",
+        "分析中…" => "Analyzing…",
+        "点击标记处" => "Tap the marker",
+        "长按标记处" => "Press and hold the marker",
+        "沿箭头滑动" => "Swipe along the arrow",
         "停止任务" => "Stop task",
+        "停止任务（1 秒内按两次 Esc）" => "Stop task (press Esc twice within one second)",
+        "实验模式下，检测到发送、删除或授权等操作仍会询问。" => {
+            "Experimental mode still asks when it detects sending, deletion or permission grants."
+        }
         "停止实时" => "Stop live view",
         "停止本机任务" => "Stop local task",
         "允许" => "Allow",

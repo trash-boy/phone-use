@@ -62,6 +62,81 @@ impl<T: Transport> WdaClient<T> {
         })
     }
 
+    /// Always read the exact direction for a guarded capture. The following
+    /// screen-size and tree reads can use that same measurement instead of
+    /// fetching the less precise /orientation in a second USB round trip.
+    pub async fn capture_rotation(&mut self) -> Result<Rotation> {
+        self.forget_orientation();
+        let rotation = self.rotation().await?;
+        self.orientation = Some((Instant::now(), rotation));
+        Ok(rotation)
+    }
+
+    /// Pin a single XCTest session before overlapping the two guarded GETs.
+    /// A replacement session must provide both answers again. A missing exact
+    /// rotation can still be checked independently through SpringBoard.
+    pub async fn capture_app_rotation(&mut self) -> Option<(String, Option<Rotation>)> {
+        self.forget_orientation();
+        for _ in 0..2 {
+            let sid = self.session_id().await.ok()?;
+            let path = format!("/session/{sid}/rotation");
+            let mut measured = None;
+            let pair = phone_use_execution::context::paired_evidence(
+                async || crate::http::GUARD_FOREGROUND.scope((), self.active_app()).await,
+                async || {
+                    let rotation = match self.call("GET", &path, None, Duration::from_secs(10)).await {
+                        Ok(v) => v["value"]["z"].as_f64().and_then(Rotation::from_degrees),
+                        Err(e) if matches!(&e, WdaError::Remote { kind, .. } if kind == "invalid session id") => {
+                            return Err(e);
+                        }
+                        Err(_) => None,
+                    };
+                    measured = Some(Instant::now());
+                    Ok(rotation)
+                },
+            )
+            .await;
+            match pair {
+                Err(WdaError::Remote { kind, .. }) if kind == "invalid session id" => self.invalidate_session(),
+                Ok(Some((app, rotation))) if !app.is_empty() => {
+                    self.orientation = measured.zip(rotation);
+                    return Some((app, rotation));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Verify the two independent obstructions after capture. Never start
+    /// another session to complete a proof about the previous one.
+    pub async fn guard_unobstructed(&mut self) -> bool {
+        let Some(sid) = &self.session else { return false };
+        let path = format!("/session/{sid}/alert/text");
+        let pair = phone_use_execution::context::paired_evidence(
+            async || {
+                let lock = self.call("GET", "/wda/locked", None, Duration::from_secs(10));
+                crate::http::GUARD_FOREGROUND.scope((), lock).await.map(|v| v["value"] == false)
+            },
+            async || match self.call("GET", &path, None, DEFAULT_TIMEOUT).await {
+                Ok(v) => Ok(v.get("value").is_some_and(|text| text.is_null() || text == "")),
+                Err(WdaError::Remote { kind, .. }) if kind == "no such alert" => Ok(true),
+                Err(e) => Err(e),
+            },
+        )
+        .await;
+        match pair {
+            // A runner started while locked can report false. Keep the
+            // original SpringBoard cross-check until it is trustworthy.
+            Ok(Some((true, true))) => self.check_lock(Some(false), true).await.is_ok_and(|c| !c.locked),
+            Err(WdaError::Remote { kind, .. }) if kind == "invalid session id" => {
+                self.invalidate_session();
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Older WDA versions lack /rotation. Remember an unsupported route for this runner;
     /// the regular /orientation endpoint folds opposite directions into the same string.
     pub(super) async fn interface_rotation(
@@ -347,9 +422,13 @@ impl<T: Transport> WdaClient<T> {
             );
         }
         self.snapshot_level = next;
-        let v = r?;
+        let mut v = r?;
         self.snapshot_read = applied;
-        Ok(v["value"].as_str().unwrap_or_default().to_owned())
+        // Move the (potentially multi-megabyte) XML out of the response.
+        Ok(match v.get_mut("value").map(Value::take) {
+            Some(Value::String(xml)) => xml,
+            _ => String::new(),
+        })
     }
 
     /// 上一次读到的元素树受了快照上限（[`SnapshotLimits`]）的限制时，给人和 agent 看的说明

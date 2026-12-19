@@ -20,6 +20,7 @@ pub use phone_use_protocol::relay;
 pub mod server;
 mod services;
 pub mod static_files;
+mod target;
 pub mod tasks;
 
 mod heartbeat;

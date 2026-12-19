@@ -9,7 +9,10 @@ canvas.getContext("2d").fillRect(0, 0, 100, 200);
 const fixture = (window.fixture = {
   calls: [],
   ai: {
-    aiReady: true,
+    aiReady: !window.fixtureNoPlanner,
+    snapshotGuide: true,
+    snapshotText: true,
+    observationMode: 'hybrid',
     model: "fixture/default",
     models: ["fixture/default", "fixture/other"],
   },
@@ -238,6 +241,7 @@ const fetchImpl = async (url, options = {}) => {
       id: fixture.state.id,
       deviceId: body.device.serialNumber,
       token: "explicit-fixture-token",
+      ...(fixture.enableReview ? {approvalToken:'fixture-human-review'} : {}),
     });
   }
   if (url.endsWith("/preview/stream") && fixture.enableStream) {
@@ -245,6 +249,26 @@ const fetchImpl = async (url, options = {}) => {
   }
   if (fixture.expiredImage && url.includes('/attachments/') && options.method === 'DELETE') {
     return new Response(JSON.stringify({error:'image expired'}),{status:404});
+  }
+  if (url.endsWith('/confirmation-preview')) {
+    fixture.reviewSignal=options.signal;
+    const data={...body,remainingMs:30000,width:100,height:200,mime:'image/jpeg',imageBase64:fixture.image.imageBase64,
+      mark:{kind:'swipe',at:{x:25,y:140},to:{x:30,y:40}},...fixture.reviewResult};
+    if(fixture.holdReview)return new Promise(resolve=>{fixture.releaseReview=()=>resolve(reply(data));});
+    return reply(data);
+  }
+  if (url.endsWith('/guide-text')) {
+    const line=(text,y,confidence=0.95)=>({text,confidence,imagePolygon:[[10,y],[80,y],[80,y+12],[10,y+12]]});
+    const result={width:100,height:200,truncated:false,lines:[line('设置',10),line('更多设置',50),line('Phone 123',100),line('设置',190),line('设置',140,0.21)],...fixture.textResult};
+    fixture.textSignal=options.signal;
+    if(fixture.holdText) return new Promise(resolve=>{fixture.releaseText=()=>resolve(reply(result));});
+    return reply(result);
+  }
+  if (url.endsWith('/guide')) {
+    fixture.guideSignal = options.signal;
+    const result = fixture.guideResult || {width:100,height:200,message:'选择第二行',mark:{kind:'tap',at:{x:25,y:60}}};
+    if (fixture.holdGuide) return new Promise(resolve => {fixture.releaseGuide=()=>resolve(reply(result));});
+    return reply(result);
   }
   if (url.endsWith("/attachments") && options.method === "POST") {
     return reply({ id: `image-${fixture.calls.length}`, name: body.name, mimeType: body.mimeType, size: atob(body.dataBase64).length });

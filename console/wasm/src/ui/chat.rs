@@ -101,6 +101,7 @@ fn Confirmation(c: Console) -> impl IntoView {
                     <p>{move || confirmation.with(|c| string(c, "reason"))}</p>
                     <code>{move || tool_label(&confirmation.with(|c| string(c, "tool")))}</code>
                     <pre>{move || confirmation.with(|c| serde_json::to_string_pretty(&c["args"]).unwrap_or_default())}</pre>
+                    <guide::ConfirmationTarget c />
                     <div class="button-row">
                         <button class="button secondary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(false)>{move || tr("拒绝并停止")}</button>
                         <button class="button primary" disabled=move || c.device.busy.get() || c.device.recovery_review.get() || !c.device.ready() || c.device.session.with(|s| s["canApprove"] == false) on:click=move |_| c.confirm(true)>{move || tr("确认这一步")}</button>
@@ -111,8 +112,45 @@ fn Confirmation(c: Console) -> impl IntoView {
     }
 }
 
+/// Only while the single-device gateway panel is mounted. Do not reinterpret
+/// held keys, IME cancellation or dialog dismissal as a request to stop.
+fn bind_emergency_stop(c: Console) {
+    let previous = std::cell::RefCell::new(None::<(String, String, f64)>);
+    let listener = window_event_listener(leptos::ev::keydown, move |event| {
+        if event.repeat() {
+            return;
+        }
+        let first = previous.take();
+        if event.key() != "Escape"
+            || event.default_prevented()
+            || event.is_composing()
+            || event.alt_key()
+            || event.ctrl_key()
+            || event.meta_key()
+            || event.shift_key()
+            || document().query_selector("dialog[open]").ok().flatten().is_some()
+            || !untrack(|| c.running() && !c.stop_pending() && !c.device.viewer_attached())
+        {
+            return;
+        }
+        let (session, task) = c.device.session.with_untracked(|s| (string(s, "id"), string(&s["task"], "id")));
+        if session.is_empty() || task.is_empty() {
+            return;
+        }
+        let at = now();
+        if first.is_some_and(|(s, t, start)| s == session && t == task && (0.0..=1000.).contains(&(at - start))) {
+            event.prevent_default();
+            c.stop();
+        } else {
+            previous.replace(Some((session, task, at)));
+        }
+    });
+    on_cleanup(move || listener.remove());
+}
+
 #[component]
 pub(super) fn ChatPanel(c: Console) -> impl IntoView {
+    bind_emergency_stop(c);
     let d = c.device;
     let instruction = RwSignal::new(String::new());
     let edits = StoredValue::new(0_u64);
@@ -209,6 +247,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
             <header class="panel-header">
                 <h2 id="chat-heading">{move || tr("与手机对话")}</h2>
                 <span class="ai-notice">{move || format!("{} · {}", c.backend_name(), selected())}</span>
+                <guide::Guide c model=Signal::derive(selected) />
             </header>
             <div
                 class="chat-messages"
@@ -326,6 +365,16 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                                     {move || if live_guard() { tr("本次任务持续观察（实验）") } else { tr("本次任务操作前复核（实验）") }}
                                 </label>
                                 <p class="hint">{move || if live_guard() { tr("在浏览器比对实时画面，拦截过期坐标。仅按原设置发送任务截图。") } else { tr("在浏览器重新截图比对后再按坐标操作。复核截图不上传。") }}</p>
+                                <Show when=move || guarded_session.get().as_ref() == Some(&d.session_id()) && c.ai.with(|a|a["observationMode"]=="hybrid")>
+                                    <p class="hint" data-testid="settings-row-hint">{move || if d.platform.get()==Some(session::Platform::Ios) {
+                                        tr("在设置页可试：在设置中点击「通用」。本地定位后仍需确认。")
+                                    } else {
+                                        tr("在设置页可试：在设置中点击「关于手机」。本地定位后仍需确认。")
+                                    }}</p>
+                                </Show>
+                                <Show when=move || auto_confirm.get() && guarded_session.get().as_ref() == Some(&d.session_id())>
+                                    <p class="hint">{move || tr("实验模式下，检测到发送、删除或授权等操作仍会询问。")}</p>
+                                </Show>
                             </Show>
                             <Show when=move || c.ai.with(|ai| ai["backend"] == "openai")>
                                 <button type="button" class="button secondary small" on:click=move |_| c.config_revision.update(|v| *v += 1)>
@@ -350,7 +399,7 @@ pub(super) fn ChatPanel(c: Console) -> impl IntoView {
                         }).collect_view()}
                     </select>
                     <Show when=move || c.running()>
-                        <button type="button" class="button danger" aria-label=move || tr("停止任务") disabled=move || c.stop_pending() on:click=move |_| c.stop()>
+                        <button type="button" class="button danger" aria-label=move || tr("停止任务") title=move || tr("停止任务（1 秒内按两次 Esc）") disabled=move || c.stop_pending() on:click=move |_| c.stop()>
                             <Icon name="stop" />
                             <span class="hide-narrow">{move || tr("停止")}</span>
                         </button>

@@ -17,6 +17,9 @@ use tokio::net::TcpStream;
 mod window_reader;
 use window_reader::WindowReader;
 
+#[cfg(target_os = "macos")]
+pub mod pattern;
+
 /// The adb server's port unless `ANDROID_ADB_SERVER_PORT` says otherwise
 pub const DEFAULT_PORT: u16 = 5037;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -145,6 +148,10 @@ impl AdbShell {
 }
 
 impl crate::Shell for AdbShell {
+    #[cfg(target_os = "macos")]
+    fn pattern_host(&self) -> Option<&AdbShell> {
+        Some(self)
+    }
     async fn read_windows(&self, timeout: Duration) -> Option<String> {
         self.reader.as_ref()?.read(self, timeout).await
     }

@@ -97,8 +97,12 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
     let path = request.uri().path().to_owned();
     let method = request.method().clone();
     // Fence even requests whose JSON body or model selection is still pending.
-    let task_epoch = (method == Method::POST && (path.ends_with("/tasks") || path.ends_with("/messages")))
-        .then(|| g.task_runs.snapshot().0);
+    let task_epoch = (method == Method::POST
+        && (path.ends_with("/tasks")
+            || path.ends_with("/messages")
+            || path.ends_with("/guide")
+            || path.ends_with("/guide-text")))
+    .then(|| g.task_runs.snapshot().0);
     if path == "/ios/device/ws" || path == "/device/ws" {
         let origin = request.headers().get("origin").and_then(|v| v.to_str().ok()).unwrap_or("");
         if !g.config.origins.contains(origin) {
@@ -144,6 +148,8 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
         let mut config = g.model.configuration().await;
         // the page compares it with its own build: an open tab older than the server says to reload
         config["build"] = json!(BUILD);
+        config["snapshotGuide"] = json!(true);
+        config["snapshotText"] = json!(g.model.observation_mode() != crate::model::ObservationMode::Image);
         return Ok(reply(200, config));
     }
     if path == "/login" && matches!(method, Method::GET | Method::POST) {
@@ -334,8 +340,10 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
         _ => false,
     };
     let global_access = local_access || who.is_some_and(|w| session_role_allowed(w.role, &method, route));
-    let approval_route =
-        matches!((&method, route), (&Method::POST, ["takeover", _, "resume" | "reconcile"] | ["tasks", _, "confirm"]));
+    let approval_route = matches!(
+        (&method, route),
+        (&Method::POST, ["takeover", _, "resume" | "reconcile"] | ["tasks", _, "confirm"] | ["confirmation-preview"])
+    );
     let command_route = matches!((&method, route), (&Method::POST, ["command"]));
     let human_authorized = equal(&token, &s.approval_token);
     let browser_approval = (approval_route || command_route) && equal(&token, &s.approval_token);
@@ -499,6 +507,43 @@ pub(super) async fn dispatch(g: Arc<Gateway>, request: Request<Body>) -> Result<
                 fields.remove("imageBase64");
             }
             Ok(reply(200, preview))
+        }
+        (Method::POST, ["confirmation-preview"]) => {
+            if s.local_attached || !human_authorized || token.is_empty() {
+                return Err(ApiError::new(403, "Browser approval credential required"));
+            }
+            let input = body_with_limit(request, 1024).await?;
+            let (Some(id), Some(action)) = (input["taskId"].as_str(), input["actionId"].as_str()) else {
+                return Err(ApiError::new(400, "Missing confirmation identity"));
+            };
+            if input.as_object().unwrap().len() != 2 {
+                return Err(ApiError::new(400, "Invalid confirmation preview request"));
+            }
+            Ok(reply(200, s.tasks.confirmation_preview(id, action).await?))
+        }
+        (Method::POST, ["guide" | "guide-text"]) => {
+            let text_only = route == ["guide-text"];
+            // Bound concurrency and honor stop-all without claiming device control.
+            if s.local_attached || !equal(&token, &s.token) {
+                return Err(ApiError::new(403, "WebUSB session credentials required"));
+            }
+            let ticket = g.task_runs.register(s.clone(), task_epoch.expect("guide registration"))?;
+            let cancel = ticket.cancel.clone();
+            let _retire = cancel.clone().drop_guard();
+            let work = async {
+                let input = body(request).await?;
+                if text_only {
+                    guide::text(&g.model, input, cancel.clone()).await
+                } else {
+                    guide::explain(&g.model, input, cancel.clone()).await
+                }
+            };
+            let answer = tokio::select! { biased;
+                _ = cancel.cancelled() => return Err(ApiError::new(409, "Guide cancelled")),
+                result = tokio::time::timeout(s.task_timeout(), work) =>
+                    result.map_err(|_| ApiError::unavailable("Guide timed out"))??,
+            };
+            Ok(reply(200, answer))
         }
         (Method::POST, ["tasks"]) | (Method::POST, ["messages"]) => {
             use crate::tasks::MessageTarget;

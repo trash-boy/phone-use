@@ -13,7 +13,10 @@ description = "Android executor: answers phone_use_protocol requests over an ADB
 default = []
 # The client of a local adb server (TCP 5037) and an image codec on the `image` crate: for native hosts. The
 # browser brings its own shell (WebUSB ADB) and images (OffscreenCanvas)
-native = ["dep:tokio", "dep:image"]
+native = ["dep:tokio", "dep:image", "dep:zeroize", "dep:security-framework"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "=3.7.0", optional = true }
 
 [dependencies]
 anyhow.workspace = true
@@ -26,6 +29,7 @@ phone-use-l10n.workspace = true
 phone-use-runtime.workspace = true
 phone-use-execution.workspace = true
 quick-xml.workspace = true
+zeroize = { version = "=1.9.2", optional = true }
 tokio = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 

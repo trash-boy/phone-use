@@ -233,10 +233,60 @@ impl IosExecutor {
     /// Identity for a browser-side guarded read. Never reuse an earlier settle frame.
     pub async fn frame_guard_context(&mut self) -> Option<String> {
         self.look.settled_frame = None;
-        let pid = self.frontmost_pid(AX_WAIT).await.ok()?;
-        let rotation = self.device.interface_rotation().await.ok()??;
-        self.rotation = Some((Instant::now(), rotation));
-        (pid > 0).then(|| format!("{pid}:{rotation:?}"))
+        // AX uses the tunnel, rotation uses a separate SpringBoard service.
+        // Neither read may stand in for the other. A slow AX reconnect must
+        // not leave us with a stale direction sampled before recovery.
+        let device = self.device.clone();
+        self.rotation = None;
+        let mut measured = None;
+        let (pid, rotation) = phone_use_execution::context::paired_evidence(
+            async || self.frontmost_pid(AX_WAIT).await.ok().filter(|pid| *pid > 0).ok_or(()),
+            async || {
+                let rotation = device.interface_rotation().await.ok().flatten().ok_or(())?;
+                measured = Some(Instant::now());
+                Ok(rotation)
+            },
+        )
+        .await
+        .ok()??;
+        self.rotation = Some((measured?, rotation));
+        Some(format!("{pid}:{rotation:?}"))
+    }
+
+    /// Avoid a cached bundle for a recycled PID. Recheck rotation and PID
+    /// after resolving the process, not just when capture started.
+    pub async fn observed_app(&mut self, before: &str) -> Option<String> {
+        // Lockdown uses a separate connection from the AX tunnel. Record the
+        // actual lock reply time so a slow PID lookup cannot extend its lease.
+        let device = self.device.clone();
+        self.unlocked_at = None;
+        let mut unlocked_at = None;
+        let mut lock_ms = 0;
+        let mut lock_reads = 0;
+        let pair = phone_use_execution::context::paired_evidence(
+            async || {
+                let started = Instant::now();
+                let locked = device.passcode_locked().await;
+                lock_ms += started.elapsed().as_millis() as u64;
+                lock_reads += 1;
+                if !matches!(locked, Ok(false)) {
+                    return Err(());
+                }
+                unlocked_at = Some(Instant::now());
+                Ok(())
+            },
+            async || {
+                let pid = self.frontmost_pid(AX_WAIT).await.map_err(|_| ())?;
+                (pid > 0 && before.starts_with(&format!("{pid}:"))).then_some(pid).ok_or(())
+            },
+        )
+        .await;
+        self.timings.merge("lock", lock_reads, lock_ms);
+        let ((), pid) = pair.ok()??;
+        self.unlocked_at = unlocked_at;
+        self.bundles.remove(&pid);
+        let app = self.bundle_of_pid(pid).await.ok()?;
+        (self.frame_guard_context().await? == before).then_some(app)
     }
 
     /// The frontmost app's bundle ID

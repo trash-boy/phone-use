@@ -2,6 +2,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+pub use phone_use_android::server::pattern as android_pattern;
 use phone_use_android::server::{AdbServer, DeviceEntry};
 use phone_use_protocol::Request;
 use serde::{Deserialize, Serialize};
@@ -50,8 +52,9 @@ impl Platform {
 
     pub fn supports(self, capability: Capability) -> bool {
         match self {
-            Self::Ios => true,
+            Self::Ios => capability != Capability::AndroidKeyguard,
             Self::Android | Self::Harmony => match capability {
+                Capability::AndroidKeyguard => self == Self::Android,
                 Capability::Status
                 | Capability::Screenshot
                 | Capability::Elements
@@ -104,6 +107,7 @@ pub enum Capability {
     Touch,
     Signing,
     Unlock,
+    AndroidKeyguard,
     Setup,
     PortForward,
     AppLogs,
@@ -130,6 +134,7 @@ impl Capability {
             Self::Touch => phone_use_l10n::tr!("连续触控", "Continuous touch"),
             Self::Signing => phone_use_l10n::tr!("WDA 签名", "WDA signing"),
             Self::Unlock => phone_use_l10n::tr!("解锁", "Unlock"),
+            Self::AndroidKeyguard => phone_use_l10n::tr!("安卓系统解锁", "Android keyguard"),
             Self::Setup => phone_use_l10n::tr!("设备设置", "Device setup"),
             Self::PortForward => phone_use_l10n::tr!("端口转发", "Port forwarding"),
             Self::AppLogs => phone_use_l10n::tr!("App 日志", "App logs"),
@@ -174,6 +179,7 @@ pub fn capability_of(req: &Request) -> Option<Capability> {
         Request::Touch { .. } => Some(Touch),
         Request::Resign { .. } => Some(Signing),
         Request::UnlockReset | Request::UnlockResetDevice { .. } => Some(Unlock),
+        Request::AndroidUnlock { .. } => Some(AndroidKeyguard),
         Request::SetupStep { .. } => Some(Setup),
         Request::WdaForward { .. } => Some(PortForward),
         Request::AppLogs { .. } => Some(AppLogs),

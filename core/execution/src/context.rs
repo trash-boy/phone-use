@@ -19,6 +19,74 @@ use phone_use_protocol::Delivery;
 use crate::model::ObservationStamp;
 pub use phone_use_protocol::TraceContext;
 
+tokio::task_local! {
+    static ON_IMAGE: Box<dyn Fn(&serde_json::Value)>;
+}
+
+/// Optional, synchronous image hand-off inside a single WebUSB observe future.
+/// Never inherited by another request, even if two devices share a tab.
+pub async fn with_observation_image<T>(
+    send: impl Fn(&serde_json::Value) + 'static,
+    observation: impl Future<Output = T>,
+) -> T {
+    ON_IMAGE.scope(Box::new(send), observation).await
+}
+
+pub fn observation_image_ready(image: &serde_json::Value) {
+    let _ = ON_IMAGE.try_with(|send| send(image));
+}
+
+/// Read two independent pieces of screen context. Both operations finish
+/// before returning, including on error. When the replies are far apart,
+/// refresh only the older one, once. A change or another slow reply vetoes
+/// this observation. Only use with read-only probes, never input operations.
+pub async fn paired_evidence<A: PartialEq, B: PartialEq, E>(
+    mut first: impl AsyncFnMut() -> Result<A, E>,
+    mut second: impl AsyncFnMut() -> Result<B, E>,
+) -> Result<Option<(A, B)>, E> {
+    use phone_use_runtime::time::Instant;
+    const MAX_SKEW: Duration = Duration::from_millis(100);
+    let ((a, ta), (b, tb)) = futures_util::future::join(async { (first().await, Instant::now()) }, async {
+        (second().await, Instant::now())
+    })
+    .await;
+    let (a, b) = (a?, b?);
+    let now = Instant::now();
+    let fresh = match (now - ta > MAX_SKEW, now - tb > MAX_SKEW) {
+        (false, false) => true,
+        (true, false) => first().await? == a && tb.elapsed() <= MAX_SKEW,
+        (false, true) => second().await? == b && ta.elapsed() <= MAX_SKEW,
+        (true, true) => false,
+    };
+    Ok(fresh.then_some((a, b)))
+}
+
+// A semantic target is evidence for one guarded read, never a device command.
+// Keep it separate from elementsText, which can contain arbitrary app text.
+tokio::task_local! {
+    static NAV_TARGET: (String, std::cell::RefCell<Option<phone_use_protocol::ElementData>>);
+}
+
+pub async fn with_navigation_target<T>(
+    label: String,
+    read: impl Future<Output = T>,
+) -> (T, Option<phone_use_protocol::ElementData>) {
+    NAV_TARGET
+        .scope((label, Default::default()), async {
+            let result = read.await;
+            (result, NAV_TARGET.with(|(_, target)| target.take()))
+        })
+        .await
+}
+
+pub fn needs_navigation_target() -> bool {
+    NAV_TARGET.try_with(|_| ()).is_ok() || crate::calculator::requested()
+}
+
+pub fn inspect_navigation_target(find: impl FnOnce(&str) -> Option<phone_use_protocol::ElementData>) {
+    let _ = NAV_TARGET.try_with(|(label, target)| target.replace(find(label)));
+}
+
 pub type LocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Monotonic time and sleeping are injected; no policy depends on a native runtime or threads.

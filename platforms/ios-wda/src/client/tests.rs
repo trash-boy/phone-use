@@ -490,6 +490,29 @@ async fn screen_size_is_cached_and_status_ready() {
 }
 
 #[tokio::test]
+async fn guarded_capture_refreshes_rotation_and_forgets_previous_direction_on_failure() {
+    use phone_use_ios_device::Rotation;
+    let m = Mock::with(&[
+        (200, r#"{"sessionId":"S"}"#),
+        (200, r#"{"value":{"z":90}}"#),
+        (200, r#"{"value":{"z":270}}"#),
+        (200, r#"{"value":{"z":12}}"#),
+        (200, r#"{"value":"PORTRAIT"}"#),
+    ]);
+    let mut c = WdaClient::new(&m);
+    c.cache_orientation(Duration::from_secs(10));
+    for expected in [Rotation::TopToRight, Rotation::TopToLeft] {
+        assert_eq!(c.capture_rotation().await.unwrap(), expected);
+        assert_eq!(c.orientation().await.unwrap(), expected);
+    }
+    assert!(c.capture_rotation().await.is_err());
+    assert_eq!(c.orientation().await.unwrap(), Rotation::Portrait);
+    let calls = m.seen.lock().unwrap();
+    assert_eq!(calls.iter().filter(|c| c.1.ends_with("/rotation")).count(), 3);
+    assert_eq!(calls.iter().filter(|c| c.1.ends_with("/orientation")).count(), 1);
+}
+
+#[tokio::test]
 async fn rotation_reads_z_angle() {
     let m = Mock::with(&[
         (200, r#"{"sessionId":"S"}"#),

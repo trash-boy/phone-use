@@ -228,14 +228,41 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     /// A missing foreground must not be treated as the home screen for input.
     pub async fn frame_guard_context(&self, abort: &Abort) -> Option<String> {
+        self.guard_snapshot(abort).await.map(|(context, _)| context)
+    }
+
+    pub async fn observed_app(&self, before: &str, abort: &Abort) -> Option<String> {
+        // Separate HDC channels. Neither a lock error nor a foreground
+        // mismatch may be erased by refreshing the other, slower probe.
+        let ((after, app), ()) = phone_use_execution::context::paired_evidence(
+            async || self.guard_snapshot(abort).await.filter(|(context, _)| context == before).ok_or(()),
+            async || match self.lock_state(abort).await {
+                Ok(Some(false)) => Ok(()),
+                _ => Err(()),
+            },
+        )
+        .await
+        .ok()??;
+        abort.check().ok()?;
+        (!self.is_closed() && !self.0.state.borrow().turned && after == self.guard_identity(&app)).then_some(app)
+    }
+
+    async fn guard_snapshot(&self, abort: &Abort) -> Option<(String, String)> {
         let out = self.exec_shell_text("aa dump -l", 3000, abort).await.ok()?;
         let app = parse_foreground_bundle(&out)?;
-        let state = self.0.state.borrow();
-        (!app.is_empty()).then(|| format!("{}:{}:{app}", self.session_id(), state.geometry_generation))
+        (!app.is_empty()).then(|| (self.guard_identity(&app), app))
+    }
+
+    fn guard_identity(&self, app: &str) -> String {
+        format!("{}:{}:{app}", self.session_id(), self.0.state.borrow().geometry_generation)
     }
 
     async fn op_status(&self, abort: &Abort) -> Result<Response> {
-        let out = match self.exec_shell_text("aa dump -l", SHELL_MS, abort).await {
+        let (foreground, lock_state) =
+            futures_util::future::join(self.exec_shell_text("aa dump -l", SHELL_MS, abort), self.lock_state(abort))
+                .await;
+        abort.check()?;
+        let out = match foreground {
             Ok(out) => out,
             // a cancel is the caller's; an unreadable foreground app is only missing from the status
             Err(e) => {
@@ -253,7 +280,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .unwrap_or_else(|| "未知（截图后获取）".into());
         let name = self.device_name();
         let name = if name.is_empty() { self.0.connect_key.clone() } else { name };
-        let lock = match self.lock_state(abort).await? {
+        let lock = match lock_state? {
             Some(true) => {
                 "锁屏: 已锁定（鸿蒙不能远程解锁：启动应用、输入前请用户在手机上解锁，可调用 phone_request_human_takeover）\n"
             }
@@ -304,47 +331,69 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     async fn op_observe(&self, limit: usize, budget_ms: u64, abort: &Abort) -> Result<Response> {
         let t0 = self.0.host.now_ms();
-        let shot = self.full_shot(abort).await?;
-        let shot_ms = (self.0.host.now_ms() - t0).round();
-        let t1 = self.0.host.now_ms();
-        let (elements_text, elements_err) = if limit > 0 {
-            let budget = if budget_ms > 0 { budget_ms.min(LAYOUT_MS) } else { 4000 };
-            match self.fetch_elements("", limit, budget, abort).await {
-                Ok((text, _, _)) => (text, Value::Null),
-                Err(e) => {
-                    abort.check()?;
-                    (String::new(), json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e})")))
-                }
+        // Separate HDC channels can finish in either order. Only the image
+        // branch establishes the view. Always drain both, including on error.
+        let image = async {
+            let shot = self.full_shot(abort).await?;
+            let mut obs = json!({
+                "deviceId": self.0.device_id,
+                "imageBase64": b64(&shot.jpeg),
+                "caption": Self::caption(&shot.view),
+                "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": 1.0, "scaleY": 1.0},
+            });
+            if limit > 0 {
+                phone_use_execution::context::observation_image_ready(&obs);
             }
-        } else {
-            (String::new(), Value::Null)
-        };
-        let mut obs = json!({
-            "deviceId": self.0.device_id,
-            "imageBase64": b64(&shot.jpeg),
-            "caption": Self::caption(&shot.view),
-            "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": 1.0, "scaleY": 1.0},
-            "elementsText": elements_text,
-            "timings": {
-                "screenshotMs": shot_ms,
-                "elementsMs": (self.0.host.now_ms() - t1).round(),
+            obs["timings"] = json!({
+                "screenshotMs": (self.0.host.now_ms() - t0).round(),
                 "sourceBytes": shot.source_bytes,
                 "sourceFormat": "jpeg",
                 "uploadedBytes": shot.jpeg.len(),
+            });
+            Ok::<_, anyhow::Error>((obs, shot.view))
+        };
+        let tree = async {
+            if limit == 0 {
+                return (None, 0.0);
             }
-        });
-        if !elements_err.is_null() {
-            obs["elementsError"] = elements_err;
+            let start = self.0.host.now_ms();
+            let budget = if budget_ms > 0 { budget_ms.min(LAYOUT_MS) } else { 4000 };
+            let result = self.read_layout(budget, abort).await;
+            (Some(result), (self.0.host.now_ms() - start).round())
+        };
+        let (capture, (layout, elapsed)) = futures_util::future::join(image, tree).await;
+        abort.check()?;
+        let (mut obs, view) = capture?;
+        obs["timings"]["elementsMs"] = json!(elapsed);
+        obs["elementsText"] = json!("");
+        match layout {
+            Some(Ok(layout)) => {
+                if layout.screen.is_some_and(|size| size != (view.native_width, view.native_height)) {
+                    let mut state = self.0.state.borrow_mut();
+                    state.turned = true;
+                    state.geometry_generation += 1;
+                    bail!("鸿蒙截图与布局尺寸不一致，请重新观察");
+                }
+                obs["elementsText"] = self.elements_from(&layout, view, "", limit).0.into();
+            }
+            Some(Err(e)) => {
+                obs["elementsError"] = json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e})"))
+            }
+            None => {}
         }
         Ok(Response::text(obs.to_string()))
     }
 
-    /// The current layout in native pixels, with the view it maps through.
-    pub(crate) async fn layout(&self, timeout_ms: u64, abort: &Abort) -> Result<(Layout, View)> {
+    async fn read_layout(&self, timeout_ms: u64, abort: &Abort) -> Result<Layout> {
         let raw = self.exec_shell_text(LAYOUT_CMD, timeout_ms, abort).await?;
         let start = raw.find('{').ok_or_else(|| anyhow!("HarmonyOS dumpLayout returned no JSON"))?;
         let root: Value = serde_json::from_str(raw[start..].trim_end()).context("parse HarmonyOS layout JSON")?;
-        let layout = Layout::parse(&root);
+        Ok(Layout::parse(&root))
+    }
+
+    /// The current layout in native pixels, with the view it maps through.
+    pub(crate) async fn layout(&self, timeout_ms: u64, abort: &Abort) -> Result<(Layout, View)> {
+        let layout = self.read_layout(timeout_ms, abort).await?;
         // The root's bounds are the screen in native pixels; keep the view in step with rotation.
         let view = match (self.view(), layout.screen) {
             (Some(v), Some((w, h))) if v.native_width == w && v.native_height == h => v,
@@ -370,14 +419,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     /// `(text, elements in screenshot coordinates, matched count)`.
-    async fn fetch_elements(
+    fn elements_from(
         &self,
+        layout: &Layout,
+        view: View,
         filter: &str,
         limit: usize,
-        timeout_ms: u64,
-        abort: &Abort,
-    ) -> Result<(String, Vec<ElementData>, usize)> {
-        let (layout, view) = self.layout(timeout_ms, abort).await?;
+    ) -> (String, Vec<ElementData>, usize) {
         let needle = filter.trim().to_lowercase();
         let matched: Vec<ElementData> = layout
             .labelled()
@@ -387,6 +435,72 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             .map(|e| to_view(&view, &e.element()))
             .collect();
         let count = matched.len();
+        let complete = || {
+            filter.is_empty()
+                && count <= limit
+                && layout.core_complete
+                && !layout.has_web
+                && layout.overlay.is_none()
+                && !self.0.state.borrow().turned
+        };
+        phone_use_execution::calculator::inspect(|| {
+            use phone_use_execution::calculator;
+            if !complete()
+                || layout.core_windows.len() > 1
+                || layout.screen != Some((view.native_width, view.native_height))
+            {
+                return None;
+            }
+            let mut keys = Vec::new();
+            let mut fields = Vec::new();
+            for node in &layout.nodes {
+                if node.editable || node.in_overlay || (!node.text.is_empty() && !node.value_readable) {
+                    return None;
+                }
+                if node.clickable && calculator::key(&node.label).is_some() {
+                    if node.enabled != Some(true) || !matches!(node.kind.as_str(), "Button" | "Text") {
+                        return None;
+                    }
+                    let (x, y) = node.center();
+                    if layout
+                        .nodes
+                        .iter()
+                        .filter(|n| n.clickable && x >= n.x && x < n.x + n.width && y >= n.y && y < n.y + n.height)
+                        .count()
+                        != 1
+                    {
+                        return None;
+                    }
+                    keys.push(to_view(&view, &node.element()));
+                } else if !node.in_clickable && node.kind == "Text" && !node.text.is_empty() {
+                    fields.push(to_view(&view, &node.element()));
+                }
+            }
+            calculator::panel(keys, fields.into_iter())
+        });
+        phone_use_execution::context::inspect_navigation_target(|label| {
+            if !complete() {
+                return None;
+            }
+            let mut rows = layout.labelled().filter(|n| n.label.eq_ignore_ascii_case(label));
+            let row = rows.next()?;
+            let (x, y) = row.center();
+            let (left, top, width, height) = row.clickable_area?;
+            if rows.next().is_some()
+                || row.enabled != Some(true)
+                || row.in_overlay
+                || row.editable
+                || !matches!(row.kind.as_str(), "Button" | "Text" | "ListItem")
+                || !row.text.eq_ignore_ascii_case(label)
+                || x < left
+                || x >= left + width
+                || y < top
+                || y >= top + height
+            {
+                return None;
+            }
+            Some(to_view(&view, &row.element()))
+        });
         let capped: Vec<ElementData> = matched.into_iter().take(limit.max(1)).collect();
         let text = capped
             .iter()
@@ -396,11 +510,12 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        Ok((text, capped, count))
+        (text, capped, count)
     }
 
     async fn op_list_elements(&self, filter: &str, limit: usize, abort: &Abort) -> Result<Response> {
-        let (text, elements, count) = self.fetch_elements(filter, limit, LAYOUT_MS, abort).await?;
+        let (layout, view) = self.layout(LAYOUT_MS, abort).await?;
+        let (text, elements, count) = self.elements_from(&layout, view, filter, limit);
         let truncated = elements.len() < count;
         Ok(Response::Text {
             text: if text.is_empty() { "当前界面没有匹配的元素".into() } else { text },
@@ -508,18 +623,24 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 return Ok(None);
             }
         };
+        // Only an explicit boolean is evidence. A default mentioned in an
+        // error or a later contradictory field cannot establish unlocked state.
+        let mut state = None;
         for line in out.lines() {
-            let l = line.to_ascii_lowercase().replace([' ', '_', '-'], "");
-            if l.contains("screenlocked") || l.contains("islocked") || l.contains("screenlockstatus") {
-                if l.contains("true") {
-                    return Ok(Some(true));
-                }
-                if l.contains("false") {
-                    return Ok(Some(false));
-                }
+            let Some((key, value)) = line.split_once([':', '=']) else { continue };
+            let key = key.trim().trim_matches('"').to_ascii_lowercase().replace([' ', '_', '-'], "");
+            if !matches!(key.as_str(), "isscreenlocked" | "screenlocked" | "islocked" | "screenlockstatus") {
+                continue;
+            }
+            let value = value.trim();
+            let Ok(locked) = value.strip_suffix(',').unwrap_or(value).to_ascii_lowercase().parse::<bool>() else {
+                return Ok(None);
+            };
+            if state.replace(locked).is_some_and(|previous| previous != locked) {
+                return Ok(None);
             }
         }
-        Ok(None)
+        Ok(state)
     }
 
     /// The phone's marketing name (else its model), when the handshake only gave a host name ("localhost").

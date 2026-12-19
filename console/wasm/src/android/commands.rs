@@ -54,6 +54,10 @@ struct HostState {
     options: JsValue,
     signal: RefCell<JsValue>,
     clipboard_sequence: Cell<u64>,
+    windows: Option<super::windows::Reader>,
+    // Some only for a scrcpy tap in this serialized executor. Up is queued
+    // with Down, so error cleanup must never send a second Up through ADB.
+    touch_released: Cell<Option<bool>>,
 }
 
 #[derive(Clone)]
@@ -70,6 +74,17 @@ impl Drop for IsolatedShellSignal {
 impl BrowserHost {
     fn signal(&self) -> JsValue {
         self.0.signal.borrow().clone()
+    }
+    async fn probe_foreground(&self) -> Option<String> {
+        self.check_cancelled().ok()?;
+        let window = self.focused_window().await?;
+        let package = phone_use_android::text::foreground_package(&window)?;
+        let video = self.option("video");
+        if truth(&get(&video, "closed")) {
+            return None;
+        }
+        let checked = call(&get(&video, "mailbox"), "probeGuard", &[self.signal(), window.as_str().into()]).ok()?;
+        (checked.as_bool() == Some(true)).then(|| package.to_owned())
     }
     fn option(&self, key: &str) -> JsValue {
         get(&self.0.options, key)
@@ -131,10 +146,17 @@ impl BrowserHost {
 }
 
 impl Shell for BrowserHost {
+    async fn read_windows(&self, timeout: Duration) -> Option<String> {
+        let reader = self.0.windows.as_ref()?;
+        reader.read(&self.0.options, &self.signal(), timeout).await
+    }
     fn text_paste_available(&self) -> Option<bool> {
         Some(get(&self.option("controller"), "setClipboard").is_function())
     }
     async fn exec(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+        // A cancelled reader must not start the UIAutomator fallback. Gesture
+        // release uses its own isolated shell signal and still runs to completion.
+        self.check_cancelled()?;
         let ms = timeout.as_millis() as f64;
         let adb = self.option("adb");
         if truth(&adb) {
@@ -152,22 +174,102 @@ impl Shell for BrowserHost {
     fn requires_live_geometry(&self) -> bool {
         !get(&self.signal(), "frameGuard").is_undefined()
     }
-    fn gesture_current(&self, window: Option<&str>) -> bool {
+    fn gesture_current(&self, _window: Option<&str>) -> bool {
+        !self.requires_live_geometry()
+    }
+    fn gesture_current_at(
+        &self,
+        window: Option<&str>,
+        intent: phone_use_android::execution_core::gesture::AtomicGesture,
+        display: Option<Display>,
+    ) -> bool {
+        use phone_use_android::execution_core::gesture::AtomicGesture;
         if !self.requires_live_geometry() {
             return true;
         }
+        let (Some(window), Some(display)) = (window, display) else { return false };
+        if ![display.width, display.height].iter().all(|v| v.is_finite() && *v > 0.) {
+            return false;
+        }
+        let (from, to) = match intent {
+            AtomicGesture::Tap { at } => (at, at),
+            AtomicGesture::Stroke { from, to, .. } => (from, to),
+        };
+        let path = obj(&[
+            ("x", (from.0 / display.width).into()),
+            ("y", (from.1 / display.height).into()),
+            ("endX", (to.0 / display.width).into()),
+            ("endY", (to.1 / display.height).into()),
+        ]);
         let video = self.option("video");
         !truth(&get(&video, "closed"))
-            && window.is_some_and(|window| {
-                call(&get(&video, "mailbox"), "consumeGuard", &[self.signal(), window.into()])
-                    .ok()
-                    .and_then(|v| v.as_bool())
-                    == Some(true)
-            })
+            && call(&get(&video, "mailbox"), "consumeGuard", &[self.signal(), window.into(), path])
+                .ok()
+                .and_then(|v| v.as_bool())
+                == Some(true)
     }
     async fn gesture(&self, command: &str, timeout: Duration) -> anyhow::Result<Vec<u8>> {
         self.check_input()?;
         self.isolated_shell(command, timeout).await
+    }
+    async fn gesture_at(
+        &self,
+        intent: phone_use_android::execution_core::gesture::AtomicGesture,
+        display: Option<Display>,
+        command: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<u8>> {
+        use phone_use_android::execution_core::gesture::AtomicGesture;
+        self.0.touch_released.set(None);
+        let controller = self.option("controller");
+        let (AtomicGesture::Tap { at }, Some(display)) = (intent, display) else {
+            return self.gesture(command, timeout).await;
+        };
+        if !self.requires_live_geometry() || !get(&controller, "injectTouch").is_function() {
+            return self.gesture(command, timeout).await;
+        }
+        // The live check and this mapping run in the same turn, before any
+        // await. scrcpy requires encoded frame dimensions, not native ones.
+        let latest = get(&get(&self.option("video"), "mailbox"), "latest");
+        let (w, h) = (number(&latest, "width"), number(&latest, "height"));
+        let (x, y) = ((at.0 / display.width * w).floor(), (at.1 / display.height * h).floor());
+        if !(0.0..w).contains(&x) || !(0.0..h).contains(&y) || w.max(h) > 1280. {
+            return Err(phone_use_android::execution_core::context::ExecutionError::BeforeSend(Box::new(
+                phone_use_android::execution_core::context::ExecutionError::ContextChanged,
+            ))
+            .into());
+        }
+        let message = |action: u32| {
+            obj(&[
+                ("action", action.into()),
+                ("pointerId", js_sys::BigInt::from(-2i64).into()),
+                ("pointerX", x.into()),
+                ("pointerY", y.into()),
+                ("videoWidth", w.into()),
+                ("videoHeight", h.into()),
+                ("pressure", u32::from(action == 0).into()),
+                ("actionButton", 0.into()),
+                ("buttons", 0.into()),
+            ])
+        };
+        self.check_input()?;
+        self.0.touch_released.set(Some(false));
+        // Both writes enter the same FIFO synchronously, even on cancellation
+        // or a failing Down receipt. Neither failure permits a shell retry.
+        let down = call(&controller, "injectTouch", &[message(0)]);
+        let up = call(&controller, "injectTouch", &[message(1)]);
+        let sent = async {
+            let (down, up) =
+                futures_util::future::join(async { resolved(down?).await }, async { resolved(up?).await }).await;
+            self.0.touch_released.set(Some(up.is_ok()));
+            down.is_ok() && up.is_ok()
+        };
+        anyhow::ensure!(
+            matches!(phone_use_runtime::time::timeout(timeout.min(Duration::from_secs(1)), sent).await, Ok(true)),
+            "Android touch delivery unknown"
+        );
+        let _ = call(&get(&self.option("video"), "mailbox"), "noteTapSent", &[]);
+        Ok(Vec::new())
     }
     async fn release_contact(
         &self,
@@ -177,6 +279,10 @@ impl Shell for BrowserHost {
     ) -> anyhow::Result<Vec<u8>> {
         if permit.point() != point {
             return Err(phone_use_android::execution_core::context::ExecutionError::ContextChanged.into());
+        }
+        if let Some(released) = self.0.touch_released.take() {
+            anyhow::ensure!(permit.validate() && released, "Android touch release unknown");
+            return Ok(Vec::new());
         }
         phone_use_android::execution_core::control::cleanup_scope(
             permit,
@@ -249,6 +355,10 @@ impl Drop for Bitmap {
 
 impl Images for BrowserHost {
     type Bitmap = Bitmap;
+
+    fn calculator_preview(&self) -> bool {
+        self.requires_live_geometry() && get(&self.signal(), "calculatorPreview").as_bool() == Some(true)
+    }
 
     async fn decode(&self, image: Vec<u8>) -> anyhow::Result<Bitmap> {
         let bytes = Uint8Array::from(image.as_slice());
@@ -345,6 +455,9 @@ impl Images for BrowserHost {
 
     /// The latest frame of scrcpy's video, when it plays
     async fn frame(&self) -> anyhow::Result<Option<Frame<Bitmap>>> {
+        // Failure drops the sender; the window reader cannot use an early
+        // tree from a failed or previous frame.
+        let frame_ready = self.0.windows.as_ref().and_then(super::windows::Reader::frame_sender);
         let video = self.option("video");
         let guarded = self.requires_live_geometry();
         let snapshot = async {
@@ -369,6 +482,11 @@ impl Images for BrowserHost {
         let viewport = get(&frame, "viewport");
         if guarded {
             let window = window.ok_or_else(|| anyhow!("Android live focus unavailable"))?;
+            if get(&self.signal(), "calculatorPanel").as_bool() == Some(true) {
+                let orientation = number(&viewport, "orientation");
+                let epoch = number(&frame, "epoch");
+                crate::frame_guard::panel_context(&self.signal(), &format!("{epoch}:{orientation}:{window}"));
+            }
             let armed = call(
                 &get(&video, "mailbox"),
                 "armGuard",
@@ -379,6 +497,9 @@ impl Images for BrowserHost {
                 || get(&viewport, "orientation").as_f64().is_none()
             {
                 anyhow::bail!("Android live observation unavailable");
+            }
+            if let Some(ready) = frame_ready {
+                let _ = ready.send(());
             }
         }
         let display = truth(&viewport).then(|| Display {
@@ -412,6 +533,8 @@ impl AndroidCommands {
             options: options.clone(),
             signal: RefCell::new(JsValue::UNDEFINED),
             clipboard_sequence: Cell::new(1),
+            windows: super::windows::Reader::new(&options),
+            touch_released: Cell::new(None),
         }));
         let executor = AndroidExecutor::new(text(&options, "deviceId"), host.clone(), host.clone());
         Self { host, executor: Rc::new(Mutex::new(executor)), view: Rc::new(Cell::new(None)) }
@@ -455,7 +578,38 @@ impl AndroidCommands {
             );
             let guarded_read =
                 this.host.requires_live_geometry() && matches!(request["op"].as_str(), Some("observe" | "screenshot"));
-            let response = scope.run(executor.handle_json(request)).await;
+            let probe = guarded_read && request["op"] == "observe" && truth(&get(&signal, "probeForeground"));
+            if let Some(reader) = &this.host.0.windows {
+                reader.begin(
+                    probe
+                        && request["limit"].as_u64().is_some_and(|limit| limit > 0)
+                        && get(&signal, "inputBlocked").as_bool() == Some(true)
+                        && get(&signal, "calculatorPanel").as_bool() == Some(true)
+                        && this.host.calculator_preview(),
+                );
+            }
+            // Do not inline the full executor state machine into each nested
+            // observation scope; a debug WebAssembly stack is bounded.
+            let warm_reader = this.host.0.windows.as_ref().filter(|_| {
+                request["op"] == "launch_app"
+                    && request["app"] == "com.miui.calculator"
+                    && get(&signal, "warmWindowReader").as_bool() == Some(true)
+                    && get(&signal, "inputBlocked").as_bool() == Some(false)
+            });
+            let work = Box::pin(executor.handle_json(request));
+            let operation = scope.run(crate::frame_guard::stream_image(&signal, work));
+            let response = if let Some(reader) = warm_reader {
+                reader.during_launch(&this.host.0.options, &signal, operation).await
+            } else {
+                operation.await
+            };
+            let app = if probe && matches!(&response, phone_use_protocol::Response::Text { .. }) {
+                phone_use_android::execution_core::control::InputScope::read_only()
+                    .run(this.host.probe_foreground())
+                    .await
+            } else {
+                None
+            };
             if let Some(signal) = signal.dyn_ref::<web_sys::AbortSignal>() {
                 let _ = signal.remove_event_listener_with_callback("abort", listener.as_ref().unchecked_ref());
             }
@@ -465,6 +619,9 @@ impl AndroidCommands {
             let response = json(serde_json::to_value(&response).map_err(|e| error(e.to_string()))?);
             if guarded_read && text(&response, "kind") != "error" {
                 set(&response, "frameGuard", &get(&signal, "frameGuard"));
+                if let Some(app) = app {
+                    set(&response, "observedApp", &app.into());
+                }
             }
             // where the time went, for the gateway's log (stage names and milliseconds only)
             if !timing.is_empty() {

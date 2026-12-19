@@ -37,6 +37,41 @@ fn screenshots_are_scaled_to_points_through_the_codec() {
     });
 }
 
+#[test]
+fn captured_surface_defers_rgba_until_explicit_pixel_evidence() {
+    use std::{cell::Cell, rc::Rc, result::Result};
+    struct Surface(Bitmap, Rc<Cell<usize>>);
+    impl CaptureSurface for Surface {
+        fn size(&self) -> (u32, u32) {
+            (self.0.width, self.0.height)
+        }
+        fn pixels(&self) -> Result<Bitmap, String> {
+            self.1.set(self.1.get() + 1);
+            Ok(self.0.clone())
+        }
+        fn jpeg(&self, crop: Crop, out: (u32, u32), quality: u8) -> LocalFuture<'_, Result<Vec<u8>, String>> {
+            NativeCodec.encode_jpeg(&self.0, crop, out, quality)
+        }
+    }
+    block_on(async {
+        let readbacks = Rc::new(Cell::new(0));
+        let bitmap = NativeCodec.decode_png(&png(150, 300)).await.unwrap();
+        let frame = CaptureFrame::Surface(Box::new(Surface(bitmap.clone(), readbacks.clone())));
+        assert_eq!(frame.size(), (150, 300));
+        let screen = ScreenSize { width: 75., height: 150. };
+        for plan in [
+            imaging::plan_full(150, 300, screen, "WDA"),
+            imaging::plan_region(150, 300, screen, (10., 20., 30., 40.), "WDA").unwrap(),
+        ] {
+            let old = NativeCodec.encode_jpeg(&bitmap, plan.crop, plan.out, plan.quality).await.unwrap();
+            assert!(frame.encode(&NativeCodec, &plan).await.unwrap() == old);
+            assert_eq!(readbacks.get(), 0);
+        }
+        assert_eq!(frame.into_pixels().unwrap(), bitmap);
+        assert_eq!(readbacks.get(), 1);
+    });
+}
+
 /// What the gateway reads from a [`Response::Image`] is the daemon's shape
 #[test]
 fn image_geometry_serialises_like_the_daemon() {
@@ -85,7 +120,7 @@ fn offline_executor() -> IosExecutor {
             product_version: "27.0".into(),
         },
         tunnel: None,
-        images: Box::new(NativeCodec),
+        images: std::rc::Rc::new(NativeCodec),
         options: Default::default(),
         state: State::Ready,
         screen: None,

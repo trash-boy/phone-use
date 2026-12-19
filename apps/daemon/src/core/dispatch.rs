@@ -26,6 +26,19 @@ impl Daemon {
     }
 
     async fn handle_traced(self: &Arc<Self>, req: Request, queued_at: Instant, mut ctx: CallCtx) -> Response {
+        // Only a foreground local client pinned to the intended Android device may request keyguard dismissal.
+        if matches!(req, Request::AndroidUnlock { .. })
+            && (ctx.relay_input_blocked.is_some()
+                || ctx.background
+                || ctx.watched
+                || !ctx.expect_udid.as_deref().is_some_and(|id| id.starts_with("android:")))
+        {
+            return Response::error(phone_use_l10n::tr!(
+                "解锁仅限指定安卓设备的本机请求",
+                "Unlock requires a device-bound local Android request"
+            ))
+            .with_failure(Delivery::NotSent, FailureStage::Preflight);
+        }
         // 不需要设备锁的请求
         if matches!(req, Request::Daemon) {
             let mut s = self.snap.borrow().clone();
@@ -1038,6 +1051,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         | Request::TypeText { .. }
         | Request::ReplaceText { .. }
         | Request::PressButton { .. }
+        | Request::AndroidUnlock { .. }
         | Request::Touch { .. }
         | Request::ListApps { .. }
         | Request::LaunchApp { .. }

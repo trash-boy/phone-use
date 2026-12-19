@@ -415,7 +415,8 @@ fn validate_trust(request: &Request, cx: &ParseContext) -> Result<(), ToolContra
         }
         Request::SelectDevice { .. } if cx.remote_scope == RemoteScope::Pool => {}
         Request::ListDevices | Request::Daemon => {} // safe discovery / cached diagnostics
-        Request::AppLogs { .. }
+        Request::AndroidUnlock { .. }
+        | Request::AppLogs { .. }
         | Request::CrashReports { .. }
         | Request::InstallApp { .. }
         | Request::UninstallApp { .. }
@@ -585,6 +586,7 @@ pub fn request_owner(request: &Request) -> RequestOwner {
         | Request::Daemon
         | Request::Doctor
         | Request::Resign { .. }
+        | Request::AndroidUnlock { .. }
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }
         | Request::SetupStep { .. }

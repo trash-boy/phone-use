@@ -103,16 +103,23 @@ impl Drop for TaskStage<'_> {
     }
 }
 
+mod calculator;
 mod dispatch;
+mod semantic;
 use dispatch::Interrupt;
 pub(crate) use dispatch::{ReadReply, StepDispatch, TaskSubmitGate};
+
+struct PendingApproval {
+    sender: oneshot::Sender<()>,
+    preview: Option<Arc<crate::target::Review>>,
+}
 
 struct Task {
     session_id: String,
     started: Instant,
     state: TaskState,
     cancel: CancellationToken,
-    confirmation: Option<oneshot::Sender<()>>,
+    confirmation: Option<PendingApproval>,
     lease: Option<crate::control::TaskLease>,
     /// A goal update revokes planning and pending input, but never abandons a sent write.
     interrupt: Option<Interrupt>,
@@ -239,8 +246,15 @@ impl TaskManager {
         }
         Ok(())
     }
-    fn task_snapshot(&self, state: &TaskState) -> Value {
+    fn task_snapshot(&self, task: &Task) -> Value {
+        let state = &task.state;
         let mut snapshot = state.to_value();
+        if state.confirmation.is_some()
+            && !task.cancel.is_cancelled()
+            && task.confirmation.as_ref().and_then(|c| c.preview.as_ref()).is_some_and(|p| p.valid())
+        {
+            snapshot["confirmation"]["canPreview"] = json!(true);
+        }
         if state.state.terminal()
             && let Some((store, _)) = &self.store
         {
@@ -249,14 +263,14 @@ impl TaskManager {
         snapshot
     }
     pub async fn snapshot(&self) -> Value {
-        self.task.lock().await.as_ref().map(|t| self.task_snapshot(&t.state)).unwrap_or(Value::Null)
+        self.task.lock().await.as_ref().map(|t| self.task_snapshot(t)).unwrap_or(Value::Null)
     }
     pub(crate) async fn message_target(&self) -> MessageTarget {
         MessageTarget::from_task(self.task.lock().await.as_ref())
     }
     pub(crate) async fn snapshot_with_target(&self) -> (Value, MessageTarget) {
         let guard = self.task.lock().await;
-        let state = guard.as_ref().map(|t| self.task_snapshot(&t.state)).unwrap_or(Value::Null);
+        let state = guard.as_ref().map(|t| self.task_snapshot(t)).unwrap_or(Value::Null);
         (state, MessageTarget::from_task(guard.as_ref()))
     }
     pub async fn conversation(&self) -> Value {
@@ -478,18 +492,40 @@ impl TaskManager {
             .await;
         Ok(self.snapshot().await)
     }
+    fn awaiting(task: &Task, id: &str, action_id: &str) -> bool {
+        task.state.id == id
+            && task.state.state == TaskPhase::AwaitingConfirmation
+            && task.state.confirmation.as_ref().is_some_and(|c| c.action_id == action_id)
+            && !task.cancel.is_cancelled()
+    }
+    /// Only a display of an existing observation. Never ask the device for
+    /// replacement pixels or send any input if the original is unavailable.
+    pub(crate) async fn confirmation_preview(&self, id: &str, action_id: &str) -> Result<Value> {
+        let stale = || ApiError::new(409, "Confirmation image unavailable or expired");
+        let preview = self
+            .task
+            .lock()
+            .await
+            .as_ref()
+            .filter(|t| Self::awaiting(t, id, action_id))
+            .and_then(|t| t.confirmation.as_ref()?.preview.clone())
+            .ok_or_else(stale)?;
+        let mut result = preview.render().ok_or_else(stale)?;
+        if !self.task.lock().await.as_ref().is_some_and(|t| Self::awaiting(t, id, action_id)) || !preview.valid() {
+            return Err(stale());
+        }
+        result["taskId"] = json!(id);
+        result["actionId"] = json!(action_id);
+        Ok(result)
+    }
     pub async fn confirm(&self, id: &str, action_id: &str, approved: bool) -> Result<Value> {
         let mut guard = self.task.lock().await;
         let task = guard
             .as_mut()
-            .filter(|t| {
-                t.state.id == id
-                    && t.state.state == TaskPhase::AwaitingConfirmation
-                    && t.state.confirmation.as_ref().is_some_and(|c| c.action_id == action_id)
-                    && !t.cancel.is_cancelled()
-            })
+            .filter(|t| Self::awaiting(t, id, action_id))
             .ok_or_else(|| ApiError::new(409, "Invalid or stale confirmation"))?;
-        let sender = task.confirmation.take().ok_or_else(|| ApiError::new(409, "Invalid or stale confirmation"))?;
+        let sender =
+            task.confirmation.take().ok_or_else(|| ApiError::new(409, "Invalid or stale confirmation"))?.sender;
         task.state.confirmation = None;
         append_message(
             &mut *self.conversation.lock().await,
@@ -914,6 +950,24 @@ fn confirmation_required(action: &Value, request: &Value, context: &GateContext,
     }
 }
 
+/// Additional review for live tasks. Neither a model's explanation nor text on
+/// the device can establish intent to transmit, destroy or grant access. Only
+/// promote to manual review; never downgrade the ordinary approval gate.
+fn live_review(action: &Value, request: &Value, context: &GateContext) -> bool {
+    static SHARE_OR_GRANT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(share|forward|upload|allow|grant|enable access)\b|分享|转发|上传|允许|授权|授予").unwrap()
+    });
+    let consequential =
+        |text: &str| SENSITIVE_WORDS.is_match(text) || OUTGOING_WORDS.is_match(text) || SHARE_OR_GRANT.is_match(text);
+    let submit = request["op"] == "type_text" && request["submit"] == true;
+    if submit && app_in(context.foreground_app.as_deref(), &MESSAGING_APPS) {
+        return true;
+    }
+    (submit || matches!(request["op"].as_str(), Some("tap" | "tap_element" | "long_press")))
+        && (action["reason"].as_str().is_some_and(consequential)
+            || context.targets(request).iter().any(|s| consequential(s)))
+}
+
 /// The device side of a task: observation, dispatch and readiness. A seam so the
 /// loop can run against fakes in unit tests.
 pub(crate) trait TaskDevice {
@@ -922,9 +976,12 @@ pub(crate) trait TaskDevice {
     async fn observe(
         &self,
         elements: bool,
-        guard: Option<uuid::Uuid>,
+        guard: Option<crate::browser::GuardedRead>,
         cancel: CancellationToken,
     ) -> Result<Observation>;
+    fn frame_change(&self, _guard: uuid::Uuid) -> Option<CancellationToken> {
+        None
+    }
     fn pause_frame_watch(&self) -> Result<()> {
         Ok(())
     }
@@ -939,7 +996,18 @@ pub(crate) trait TaskPlanner {
         Ok(())
     }
     fn wants_elements(&self) -> bool;
-    async fn recognize(&self, observation: &Observation, cancel: CancellationToken) -> Option<Result<Value>>;
+    fn hybrid(&self) -> bool {
+        false
+    }
+    fn requires_ocr(&self) -> bool {
+        false
+    }
+    async fn recognize(
+        &self,
+        observation: &Observation,
+        cancel: CancellationToken,
+        batches: Option<&mut crate::ocr::LiveBatches>,
+    ) -> Option<Result<Value>>;
     async fn plan(&self, request: PlanRequest<'_>, cancel: CancellationToken) -> Result<Value>;
 }
 struct SessionDevice {
@@ -956,11 +1024,14 @@ impl TaskDevice for SessionDevice {
     async fn observe(
         &self,
         elements: bool,
-        guard: Option<uuid::Uuid>,
+        guard: Option<crate::browser::GuardedRead>,
         cancel: CancellationToken,
     ) -> Result<Observation> {
         let output = self.session.task_screen(cancel, &self.lease, elements, guard).await?;
         Ok(Observation::new(output.value, output.jpeg))
+    }
+    fn frame_change(&self, guard: uuid::Uuid) -> Option<CancellationToken> {
+        self.session.controller.get()?.frame_change(guard)
     }
     fn pause_frame_watch(&self) -> Result<()> {
         self.session
@@ -1013,11 +1084,40 @@ impl TaskPlanner for Model {
     fn wants_elements(&self) -> bool {
         Model::wants_elements(self)
     }
-    async fn recognize(&self, observation: &Observation, cancel: CancellationToken) -> Option<Result<Value>> {
-        Model::recognize(self, observation, cancel).await
+    fn hybrid(&self) -> bool {
+        self.observation_mode() == crate::model::ObservationMode::Hybrid
+    }
+    fn requires_ocr(&self) -> bool {
+        self.observation_mode() == crate::model::ObservationMode::Ocr
+    }
+    async fn recognize(
+        &self,
+        observation: &Observation,
+        cancel: CancellationToken,
+        batches: Option<&mut crate::ocr::LiveBatches>,
+    ) -> Option<Result<Value>> {
+        Model::recognize_live(self, observation, cancel, batches).await
     }
     async fn plan(&self, request: PlanRequest<'_>, cancel: CancellationToken) -> Result<Value> {
         Model::plan(self, request, cancel).await
+    }
+}
+
+/// Race only discardable work against the latched scene event. Dropping the
+/// future closes the local request even for a backend that ignores cancellation.
+/// Never use this for dispatch: an in-flight gesture needs its real receipt.
+async fn while_current<T, F: std::future::Future<Output = T>>(
+    change: Option<&CancellationToken>,
+    cancel: CancellationToken,
+    work: impl FnOnce(CancellationToken) -> F,
+) -> Option<T> {
+    let Some(change) = change else { return Some(work(cancel).await) };
+    let attempt = cancel.child_token();
+    let _retire = attempt.clone().drop_guard();
+    tokio::select! {
+        biased;
+        _ = change.cancelled() => None,
+        result = work(attempt) => Some(result),
     }
 }
 
@@ -1027,6 +1127,7 @@ impl TaskPlanner for Model {
 struct Counters {
     element_misses: u32,
     rejected_actions: u32,
+    scene_interrupts: u32,
     wait_misses: u32,
     /// Consecutive successful actions that left the screen unchanged.
     no_effect: u32,
@@ -1100,6 +1201,13 @@ enum Next {
     Done(String),
 }
 
+/// Once a local navigation was sent, the same goal can only be verified,
+/// never used as a reason to replay it or dispatch a different action.
+enum Navigation {
+    App { expected: String, mismatch: bool },
+    Review,
+}
+
 /// One task run: observe, plan, gate and execute until done or halted.
 struct TaskLoop<'a, D, P> {
     tasks: &'a TaskManager,
@@ -1116,7 +1224,12 @@ struct TaskLoop<'a, D, P> {
     next_observation: Option<Observation>,
     // Opaque references never enter model messages, previews or task history.
     guard_enabled: bool,
+    navigation: Option<Navigation>,
+    calculator: Option<calculator::Calculation>,
+    probed_launcher: bool,
+    review: Option<crate::target::Review>,
     frame_guard: Option<uuid::Uuid>,
+    ocr_batches: crate::ocr::LiveBatches,
     counters: Counters,
     /// Set when the goal changes; cleared once an action is dispatched for the new goal.
     steered: bool,
@@ -1162,7 +1275,12 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             step_log: Vec::new(),
             next_observation: None,
             guard_enabled: false,
+            navigation: None,
+            calculator: None,
+            probed_launcher: false,
+            review: None,
             frame_guard: None,
+            ocr_batches: Default::default(),
             counters: Counters::default(),
             steered: false,
             last_screen: None,
@@ -1191,7 +1309,7 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                     // Seal only the revision it saw, before returning to finish().
                     if self
                         .update(|task| {
-                            if task.state.user_messages.len() != self.seen_updates {
+                            if task.state.user_messages.len() != self.seen_updates || self.scene_is_stale() {
                                 return false;
                             }
                             task.completing = true;
@@ -1201,9 +1319,16 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                     {
                         return Ok(message);
                     }
+                    if self.scene_is_stale() {
+                        self.scene_changed().await?;
+                    }
                     continue;
                 }
             };
+            if self.scene_is_stale() {
+                self.scene_changed().await?;
+                continue;
+            }
             self.dispatch(action, &observation_id, timings, planned).await?;
         }
     }
@@ -1230,21 +1355,81 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         self.update(move |t| t.state.plan = remaining).await
     }
 
-    async fn observe(&mut self) -> Result<Observation> {
+    async fn observe(
+        &mut self,
+        explicit_navigation: bool,
+        app_check: Option<crate::browser::AppCheck>,
+    ) -> Result<(Observation, Option<EarlyPixels>)> {
         if let Some(observation) = self.next_observation.take() {
-            return Ok(observation);
+            return Ok((observation, None));
         }
         self.frame_guard = self.guard_enabled.then(uuid::Uuid::new_v4);
-        match self.device.observe(self.planner.wants_elements(), self.frame_guard, self.cancel.clone()).await {
-            Ok(observation) => Ok(observation),
+        // Home/launch don't derive coordinates from the tree. A genuine
+        // guarded device read is still required on both sides of the input.
+        let elements = !explicit_navigation
+            && app_check.as_ref().is_none_or(|check| check.label.is_some() || check.calculator)
+            && self.planner.wants_elements();
+        let result = if let Some(id) = self.frame_guard
+            && elements
+        {
+            self.observe_in_parallel(id, app_check).await
+        } else {
+            let guard = self.frame_guard.map(|id| crate::browser::GuardedRead { id, image: None, app_check });
+            self.device.observe(elements, guard, self.cancel.clone()).await.map(|obs| (obs, None))
+        };
+        match result {
             Err(error) if self.device.platform() == Platform::Ios && recoverable_observation_error(&error.message) => {
-                self.recover().await
+                self.recover().await.map(|obs| (obs, None))
             }
-            Err(error) => Err(error),
+            other => other,
         }
     }
 
+    /// A single device read and one optional image part. The planner and
+    /// preview cannot consume the provisional result before the full receipt.
+    async fn observe_in_parallel(
+        &mut self,
+        id: uuid::Uuid,
+        app_check: Option<crate::browser::AppCheck>,
+    ) -> Result<(Observation, Option<EarlyPixels>)> {
+        let (tx, rx) = oneshot::channel();
+        let guard = crate::browser::GuardedRead { id, image: Some(tx), app_check };
+        let cancel = self.cancel.child_token();
+        let _retire = cancel.clone().drop_guard();
+        let read = async {
+            let obs = self.device.observe(true, Some(guard), self.cancel.clone()).await?;
+            Ok::<_, ApiError>((obs, Instant::now()))
+        };
+        // Even a keypad read that needs no OCR can decode the fresh image
+        // while the device is still gathering the native hierarchy.
+        let recognize = self.calculator.as_ref().is_none_or(calculator::Calculation::final_read);
+        let prepare = async {
+            let Ok(image) = rx.await else { return Ok(None) };
+            let start = Instant::now();
+            let change = self.device.frame_change(id);
+            let prepared = while_current(change.as_ref(), cancel, |token| async {
+                if !recognize {
+                    return (ScreenFingerprint::pixels(&image).await, None);
+                }
+                tokio::join!(
+                    ScreenFingerprint::pixels(&image),
+                    self.planner.recognize(&image, token, Some(&mut self.ocr_batches))
+                )
+            })
+            .await;
+            Ok(prepared.map(|(pixels, ocr)| (start, Instant::now(), pixels, ocr)))
+        };
+        let ((mut observation, complete), part) = tokio::try_join!(read, prepare)?;
+        let early = part.map(|(start, finish, pixels, ocr)| {
+            observation.ocr = ocr;
+            let overlap = finish.min(complete).saturating_duration_since(start);
+            EarlyPixels { pixels, overlap_ms: overlap.as_millis() as u64 }
+        });
+        Ok((observation, early))
+    }
+
     async fn recover(&mut self) -> Result<Observation> {
+        self.ocr_batches = Default::default();
         self.recoveries += 1;
         let episode = self.recoveries;
         if episode > MAX_RECOVERIES {
@@ -1275,7 +1460,9 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 if self.device.ready(attempt.clone()).await? {
                     // A recovered WDA session cannot use the pre-recovery frame reference.
                     self.frame_guard = self.guard_enabled.then(uuid::Uuid::new_v4);
-                    match self.device.observe(elements, self.frame_guard, attempt).await {
+                    let guard =
+                        self.frame_guard.map(|id| crate::browser::GuardedRead { id, image: None, app_check: None });
+                    match self.device.observe(elements, guard, attempt).await {
                         Ok(observation) => return Ok(observation),
                         Err(error) if recoverable_observation_error(&error.message) => {}
                         Err(error) => return Err(error),
@@ -1308,8 +1495,34 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         result
     }
 
+    fn scene_is_stale(&self) -> bool {
+        self.frame_guard.and_then(|guard| self.device.frame_change(guard)).is_some_and(|c| c.is_cancelled())
+    }
+
+    async fn scene_changed(&mut self) -> Result<Next> {
+        if self.cancel.is_cancelled() {
+            return Err(ApiError::new(409, "Task cancelled"));
+        }
+        self.frame_guard = None;
+        self.ocr_batches = Default::default();
+        self.next_observation = None;
+        self.discard_plan().await?;
+        // User steering supersedes this round independently of scene churn.
+        if self.tasks.state(self.id, |t| t.user_messages.len()).await? == self.seen_updates {
+            if self.calculator.is_some() {
+                return Err(ApiError::new(409, "计算器画面已失效，已停止，不会重放按键。"));
+            }
+            if !self.counters.reject() {
+                return Err(ApiError::new(409, "Screen kept changing during planning; task stopped before input"));
+            }
+        }
+        self.counters.scene_interrupts += 1;
+        Ok(Next::Again)
+    }
+
     /// The next action: from the current plan, or from a fresh observation and model call.
     async fn next_action(&mut self) -> Result<Next> {
+        self.review = None;
         let (updates, goal_updates, instruction, total_steps, messages, pending_images) = self
             .update(|t| {
                 (
@@ -1333,11 +1546,42 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         self.seen_messages = messages.len();
         if updates != self.seen_updates {
             // The user changed the goal: actions planned for the old goal are void.
+            if goal_updates != self.seen_goal_updates {
+                self.navigation = None;
+                self.calculator = None;
+            } else if self.calculator.take().is_some() {
+                self.navigation = Some(Navigation::Review);
+            }
+            self.ocr_batches = Default::default();
             self.seen_updates = updates;
             self.steered = goal_updates != self.seen_goal_updates;
             self.seen_goal_updates = goal_updates;
             self.counters.no_effect = 0;
             self.discard_plan().await?;
+        }
+        // A calculator sequence can only start from an explicit new goal,
+        // either in the calculator or after one successful allowlisted launch.
+        // Never inherit a model's queued actions or a previous touch point.
+        if self.guard_enabled
+            && self.planner.hybrid()
+            && self.images.is_empty()
+            && updates == 0
+            && self.navigation.is_none()
+            && self.calculator.is_none()
+            && self.recoveries == 0
+        {
+            let launch = match self.step_log.as_slice() {
+                [step] if total_steps == 1 && step["tool"] == "phone_launch_app" && step["state"] == "succeeded" => {
+                    step["args"]["app"].as_str()
+                }
+                _ => None,
+            };
+            if (total_steps == 0 && self.history.is_empty()) || launch.is_some() {
+                self.calculator = calculator::Calculation::start(&instruction, self.device.platform(), launch);
+                if self.calculator.is_some() {
+                    self.discard_plan().await?;
+                }
+            }
         }
         if let Some(action) = self.queue.pop_front() {
             self.show_plan().await?;
@@ -1356,33 +1600,162 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         .await?;
         let observing = Instant::now();
         let observation_stage = TaskStage::start(self.session_id, self.id, &observation_id, "observe");
-        let direct = if !self.guard_enabled && self.images.is_empty() && self.history.is_empty() && total_steps == 0 {
-            direct_command_for(&instruction, self.device.platform())
+        let initial = self.images.is_empty()
+            && self.history.is_empty()
+            && total_steps == 0
+            && updates == 0
+            && self.navigation.is_none();
+        let local = self.guard_enabled && self.planner.hybrid() && self.images.is_empty() && updates == 0;
+        let platform = self.device.platform();
+        // Probe at most once. Other launchers and older peers need the normal
+        // full observation for app discovery, before any local action is sent.
+        let launch = if initial && local && !self.probed_launcher && self.recoveries == 0 && self.calculator.is_none() {
+            calculator::Calculation::from_home(&instruction, platform)
         } else {
             None
         };
-        let observation_result = if direct.is_some() {
-            Ok(Observation::from_value(json!({"deviceId":self.device.device_id(),"caption":"Explicit user command"})))
+        self.probed_launcher |= launch.is_some();
+        let sequence = local.then(|| semantic::Row::after_launch(&instruction, platform)).flatten();
+        let row = if initial && local {
+            semantic::Row::parse(&instruction, platform)
+        } else if let Some(Navigation::App { expected, .. }) = &self.navigation {
+            sequence.filter(|r| r.app == expected)
         } else {
-            self.observe().await
+            None
+        };
+        let direct = if initial {
+            direct_command_for(if sequence.is_some() { "打开设置" } else { &instruction }, platform)
+        } else {
+            None
+        };
+        // A stable target already in front needs neither a launch nor a
+        // planner request. Never infer this from OCR text or launch receipts.
+        let expected = match &self.navigation {
+            Some(Navigation::App { expected, .. }) => Some(expected.clone()),
+            _ if self.guard_enabled => self
+                .calculator
+                .as_ref()
+                .map(|c| c.app)
+                .or_else(|| launch.as_ref().map(|(home, _)| *home))
+                .or_else(|| row.map(|r| r.app))
+                .or_else(|| direct.as_ref().and_then(|a| a["args"]["app"].as_str()))
+                .map(str::to_owned),
+            _ => None,
+        };
+        let (check, mut verified) = match &expected {
+            Some(expected) => {
+                let (verified, rx) = oneshot::channel();
+                (
+                    Some(crate::browser::AppCheck {
+                        expected: expected.clone(),
+                        label: row.map(|r| r.label),
+                        calculator: self.calculator.is_some(),
+                        calculator_preview: self.calculator.as_ref().is_some_and(calculator::Calculation::preview),
+                        verified,
+                    }),
+                    Some(rx),
+                )
+            }
+            None => (None, None),
+        };
+        // Offer the same region to either the early image or the ordinary
+        // read. Only a final calculator observation can use it.
+        let result_rows = self.calculator.as_ref().and_then(calculator::Calculation::result_rows);
+        if let Some(rows) = result_rows {
+            self.ocr_batches = crate::ocr::LiveBatches::calculator_result(rows);
+        }
+        let observation_result = if direct.is_some() && !self.guard_enabled {
+            Ok((
+                Observation::from_value(json!({"deviceId":self.device.device_id(),"caption":"Explicit user command"})),
+                None,
+            ))
+        } else {
+            self.observe(direct.is_some(), check).await
         };
         observation_stage.finish(if observation_result.is_ok() { "ok" } else { "error" });
-        let mut observation = observation_result?;
+        let (mut observation, early) = observation_result?;
+        let overlap = early.as_ref().map(|p| p.overlap_ms);
         if observation.value["deviceId"] != self.device.device_id() {
             return Err(ApiError::new(409, "Observation device identity mismatch"));
         }
         observation.value["observationId"] = json!(observation_id);
         // The screen fingerprint and OCR both read the decoded frame: run them together.
-        let (screen, ocr) = if direct.is_some() || observation.ocr.is_some() {
-            (ScreenFingerprint::of(&observation).await, None)
+        let change = self.frame_guard.and_then(|guard| self.device.frame_change(guard));
+        let batches = self.frame_guard.is_some().then_some(&mut self.ocr_batches);
+        // App proof travels with the complete guarded receipt. A matched
+        // app-only readback in hybrid mode needs no text recognition. A row
+        // target, missing proof or OCR-only policy still needs the normal path.
+        let app_proof = verified.as_mut().and_then(|rx| rx.try_recv().ok());
+        let proof = app_proof.as_ref().map(|e| e.matched);
+        let launch_action = if let Some((_, calc)) = launch {
+            if proof != Some(true) || self.recoveries != 0 {
+                return Ok(Next::Again);
+            }
+            let action = calc.launch();
+            self.calculator = Some(calc);
+            Some(action)
         } else {
-            tokio::join!(ScreenFingerprint::of(&observation), self.planner.recognize(&observation, self.cancel.clone()))
+            None
         };
+        let app_only = self.guard_enabled
+            && self.planner.hybrid()
+            && self.calculator.is_none()
+            && row.is_none()
+            && expected.is_some()
+            && (direct.is_some() || proof == Some(true));
+        let skip_ocr = (direct.is_some() && !self.guard_enabled)
+            || app_only
+            || observation.ocr.is_some()
+            || self.calculator.as_ref().is_some_and(|c| !c.final_read());
+        let (planner, current) = (&self.planner, &observation);
+        let evidence = while_current(change.as_ref(), self.cancel.clone(), |cancel| async move {
+            if let Some(part) = early {
+                (ScreenFingerprint::from_pixels(current, part.pixels), None)
+            } else if skip_ocr {
+                (ScreenFingerprint::of(current).await, None)
+            } else {
+                tokio::join!(ScreenFingerprint::of(current), planner.recognize(current, cancel, batches))
+            }
+        })
+        .await;
+        if result_rows.is_some() {
+            self.ocr_batches = Default::default();
+        }
+        let Some((screen, ocr)) = evidence else { return self.scene_changed().await };
         if ocr.is_some() {
             observation.ocr = ocr;
         }
         if self.cancel.is_cancelled() {
             return Err(ApiError::new(409, "Task cancelled"));
+        }
+        if self.guard_enabled
+            && (direct.is_some() || self.navigation.is_some() || row.is_some() || self.calculator.is_some())
+        {
+            if screen.as_ref().is_none_or(|s| s.image.is_none()) || self.frame_guard.is_none() {
+                return Err(ApiError::new(409, "Missing fresh screen for navigation"));
+            }
+            // A local shortcut must not bypass text-only mode's OCR requirement.
+            if self.planner.requires_ocr() && observation.ocr.as_ref().is_none_or(Result::is_err) {
+                return Err(ApiError::unavailable("OCR unavailable for guarded navigation"));
+            }
+        }
+        if let Some(Navigation::App { mismatch, .. }) = &mut self.navigation
+            && proof != Some(true)
+        {
+            // A launch can acknowledge before the target takes focus. Allow
+            // one fresh read, never a second launch. Missing evidence cannot
+            // undo a previous contradiction, even if a planner says 'done'.
+            if self.tasks.state(self.id, |t| t.user_messages.len()).await? != self.seen_updates {
+                return Ok(Next::Again);
+            }
+            if *mismatch {
+                return Err(ApiError::new(409, "未能确认目标应用在前台，已停止，未重复启动。"));
+            }
+            if proof == Some(false) {
+                *mismatch = true;
+                self.ocr_batches = Default::default();
+                return Ok(Next::Again);
+            }
         }
         if let Some(screen) = screen {
             self.track_effect(&screen)?;
@@ -1392,20 +1765,94 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         let query_only = observation.value["queryOnly"] == true;
         let mut timings =
             json!({"observationMs":observing.elapsed().as_millis() as u64,"capture":observation.value["timings"]});
+        if self.guard_enabled {
+            timings["sceneInterrupts"] = json!(self.counters.scene_interrupts);
+            if let Some(ms) = overlap {
+                timings["imageOverlapMs"] = json!(ms);
+            }
+            if self.frame_guard.is_some() && observation.ocr.as_ref().is_some_and(Result::is_ok) {
+                timings["ocrRowsReused"] = json!(self.ocr_batches.reused);
+            } else {
+                self.ocr_batches = Default::default();
+            }
+        }
+        // A local keypad decision has no remote planning wait. Publish Thinking
+        // together with Pending instead of syncing a phase-only checkpoint.
+        let keypad = self.calculator.is_some();
         let (instruction, goal) = self
             .update(|t| {
-                t.state.state = TaskPhase::Thinking;
+                if !keypad {
+                    t.state.state = TaskPhase::Thinking;
+                }
                 t.state.timings = timings.clone();
                 (model_instruction(&t.state.instruction, &t.state.instruction_updates), t.state.instruction.clone())
             })
             .await?;
         self.history.trim();
+        // Already open: skip launch, but get a new guarded tree and OCR
+        // before proposing the row. Never finish a two-step goal at launch.
+        if initial
+            && proof == Some(true)
+            && let Some(target) = sequence
+        {
+            if !self.scene_is_stale() {
+                self.navigation = Some(Navigation::App { expected: target.app.to_owned(), mismatch: false });
+                return Ok(Next::Again);
+            }
+            return self.scene_changed().await;
+        }
         let thinking = Instant::now();
-        let model_stage = TaskStage::start(self.session_id, self.id, &observation_id, "model");
-        let action_result = if let Some(direct) = direct {
-            timings["direct"] = json!(true);
-            Ok(direct)
+        let stage = if self.calculator.is_some() {
+            "local_calculator"
+        } else if row.is_some() {
+            "local_target"
+        } else if proof == Some(true) {
+            "local_foreground"
+        } else if self.guard_enabled && direct.is_some() {
+            "local_navigation"
         } else {
+            "model"
+        };
+        let model_stage = TaskStage::start(self.session_id, self.id, &observation_id, stage);
+        let action_result = if let Some(calc) = &mut self.calculator {
+            timings["direct"] = json!(true);
+            timings["localDecision"] = json!("calculator");
+            launch_action.map_or_else(|| calc.propose(&observation, app_proof.as_ref()), Ok).map_err(|stage| {
+                eprintln!("event=calculator_check_failed stage={stage}");
+                ApiError::new(409, "无法核实计算器前台、键盘位置或显示值，已停止，未重复输入。")
+            })
+        } else if let Some(row) = row {
+            timings["direct"] = json!(true);
+            timings["localDecision"] = json!("target");
+            app_proof.as_ref().and_then(|e| row.propose(&observation, e)).ok_or_else(|| {
+                ApiError::new(409, "无法在系统设置中核实唯一可用的目标，请检查当前页面、同名项或遮挡。未点击。")
+            })
+        } else if let Some(direct) = direct.filter(|_| proof != Some(true)) {
+            timings["direct"] = json!(true);
+            if self.guard_enabled {
+                timings["localDecision"] = json!("navigation");
+            }
+            Ok(direct)
+        } else if proof == Some(true) {
+            timings["localDecision"] = json!("foreground");
+            let clock = expected.as_deref() == Some("com.apple.mobiletimer");
+            let message = match (goal.is_ascii(), clock) {
+                (true, true) => "Verified Clock is in the foreground.",
+                (true, false) => "Verified Settings is in the foreground.",
+                (false, true) => "已确认时钟在前台。",
+                (false, false) => "已确认设置在前台。",
+            };
+            Ok(json!({"type":"done", "message":message}))
+        } else {
+            // Older browsers and uncertain foreground evidence use the normal
+            // planner for verification, never as permission for a second write.
+            let instruction = if self.navigation.is_some() {
+                format!(
+                    "{instruction}\nThe single navigation was already attempted. Verify against this observation only. Return done with the observed result, or ask if uncertain. Do not issue another action."
+                )
+            } else {
+                instruction
+            };
             let interrupt = self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?;
             let follow_up = FollowUp {
                 instruction: (self.sent_instruction.as_deref() != Some(instruction.as_str()))
@@ -1422,8 +1869,13 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
                 // Host bridges keep one planner conversation per connection; OpenAI ignores this.
                 session: Some(self.session_id),
             };
-            let result = self.planner.plan(request, interrupt).await.and_then(validate_reply);
+            let reply = while_current(change.as_ref(), interrupt, |cancel| self.planner.plan(request, cancel)).await;
             self.tasks.disarm_interrupt(self.id).await;
+            let Some(reply) = reply.filter(|_| !change.as_ref().is_some_and(CancellationToken::is_cancelled)) else {
+                model_stage.finish("scene_changed");
+                return self.scene_changed().await;
+            };
+            let result = reply.and_then(validate_reply);
             if result.is_ok() {
                 self.sent_instruction = Some(instruction.clone());
                 self.sent_images = self.images.len();
@@ -1436,19 +1888,33 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             return Err(ApiError::new(409, "Task cancelled"));
         }
         // Kept to re-plan from the same screen when the goal changes during planning.
-        let reusable = (timings["direct"] != true && !self.guard_enabled).then_some(observation);
+        let (reusable, guarded) = if self.guard_enabled {
+            (None, Some(observation))
+        } else {
+            ((timings["direct"] != true).then_some(observation), None)
+        };
         if self.tasks.state(self.id, |t| t.user_messages.len()).await? != self.seen_updates {
             // Nothing was dispatched for the old goal: plan again for the new one.
             self.next_observation = reusable;
             return Ok(Next::Again);
         }
+        if change.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return self.scene_changed().await;
+        }
         let action = action_result?;
-        timings["modelMs"] = json!(thinking.elapsed().as_millis() as u64);
+        // The only permitted follow-up write is a locally proven Settings
+        // row. It still goes through the normal preview and explicit approval.
+        if self.navigation.is_some() && row.is_none() && !matches!(action["type"].as_str(), Some("done" | "ask")) {
+            return Err(ApiError::new(409, "导航结果未能确认，已停止，不会重复操作。"));
+        }
+        timings["modelMs"] =
+            if timings["localDecision"].is_string() { json!(0) } else { json!(thinking.elapsed().as_millis() as u64) };
         let shown = timings.clone();
         self.update(|t| t.state.timings = shown).await?;
         if action["type"] == "ask" {
             let question = action["question"].as_str().unwrap();
             if self.guard_enabled {
+                self.ocr_batches = Default::default();
                 self.device.pause_frame_watch()?;
             }
             self.tasks.ask(self.id, question, &self.cancel, self.seen_updates).await?;
@@ -1506,6 +1972,11 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             self.discard_plan().await?;
             return Ok(Next::Again);
         }
+        if COORDINATE_TOOLS.contains(&action["tool"].as_str().unwrap_or_default())
+            && let (Some(image), Some(change)) = (guarded, change)
+        {
+            self.review = crate::target::Review::new(&image, &action, observing, change);
+        }
         Ok(Next::Action { action, observation_id, timings, planned: false })
     }
 
@@ -1546,9 +2017,16 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
     }
 
     async fn set_step(&self, state: StepState, timings: Option<Value>, result: Option<Value>) -> Result<()> {
+        let observe_next = self.calculator.is_some() && state == StepState::Succeeded;
         self.update(move |t| {
             t.interrupt = None;
             t.in_flight = None;
+            // Every acknowledged calculator input requires a new observation.
+            // Persist the completed step and that transition in the same sync.
+            if observe_next {
+                t.state.state = TaskPhase::Observing;
+                t.state.observation_id = None;
+            }
             if let Some(timings) = &timings {
                 t.state.timings = timings.clone();
             }
@@ -1616,7 +2094,17 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         }
         let step_id = uuid::Uuid::new_v4().to_string();
         let auto_confirm = self.tasks.state(self.id, |t| t.auto_confirm).await?;
-        let needs_confirmation = confirmation_required(&action, &request, &self.gate, auto_confirm);
+        let review = self.guard_enabled && live_review(&action, &request, &self.gate);
+        let local_target = timings["localDecision"] == "target";
+        if local_target && self.review.as_ref().is_none_or(|p| !p.valid()) {
+            return Err(ApiError::new(409, "操作位置无法预览或已经过期。未点击。"));
+        }
+        let needs_confirmation =
+            local_target || review || confirmation_required(&action, &request, &self.gate, auto_confirm);
+        if self.calculator.is_some() && needs_confirmation {
+            // No key in this grammar can require a sensitive operation.
+            return Err(ApiError::new(409, "计算器按键涉及需确认的操作，已停止，未点击。"));
+        }
         let step = StepView {
             id: step_id.clone(),
             number: 0,
@@ -1631,25 +2119,40 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             timings: None,
         };
         let (sender, receiver) = oneshot::channel();
+        let preview = self.review.take().filter(|p| needs_confirmation && p.valid()).map(Arc::new);
+        let expires = preview.as_ref().map(|p| p.expires_at());
         let confirmation = needs_confirmation.then(|| ConfirmationView {
             action_id: step_id.clone(),
             tool: action["tool"].clone(),
             args: action["args"].clone(),
-            reason: action["reason"].clone(),
+            // An untrusted planner may describe a grant as just selecting a row.
+            // Warn independently without copying device text into the task log.
+            reason: if review {
+                json!(format!(
+                    "操作可能涉及发送、删除或授权，请先核对目标和内容。模型说明：{}",
+                    action["reason"].as_str().unwrap_or_default()
+                ))
+            } else {
+                action["reason"].clone()
+            },
         });
         // user_messages is append-only and bounded. Its length is the revision
         // observed by the planner, including queued actions from a multi-step plan.
         let revision = self.seen_updates;
+        let local_calculator = self.calculator.is_some();
         let current = self
             .update(|task| {
                 if task.state.user_messages.len() != revision {
                     return false;
                 }
                 task.state.push_step(step);
+                if local_calculator {
+                    task.state.state = TaskPhase::Thinking;
+                }
                 if let Some(confirmation) = confirmation {
                     task.state.state = TaskPhase::AwaitingConfirmation;
                     task.state.confirmation = Some(confirmation);
-                    task.confirmation = Some(sender);
+                    task.confirmation = Some(PendingApproval { sender, preview });
                 }
                 true
             })
@@ -1659,13 +2162,31 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         }
         if needs_confirmation {
             if self.guard_enabled {
+                self.ocr_batches = Default::default();
                 self.device.pause_frame_watch()?;
             }
             let interrupt = self.tasks.arm_interrupt(self.id, &self.cancel, self.seen_updates).await?;
+            // Release the review's image reference even if the browser never
+            // polls again. Expiry does not approve, decline or replay input.
+            let wait = async {
+                let mut receiver = receiver;
+                if let Some(at) = expires {
+                    if let Ok(reply) = tokio::time::timeout_at(at.into(), &mut receiver).await {
+                        return reply;
+                    }
+                    let mut guard = self.tasks.task.lock().await;
+                    if let Some(task) = guard.as_mut().filter(|t| TaskManager::awaiting(t, self.id, &step_id))
+                        && let Some(pending) = &mut task.confirmation
+                    {
+                        pending.preview = None;
+                    }
+                }
+                receiver.await
+            };
             let confirmed = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => return Err(ApiError::new(409, "Task cancelled")),
-                r = receiver => {
+                r = wait => {
                     r.map_err(|_| ApiError::new(409, "Task cancelled"))?;
                     true
                 }
@@ -1679,10 +2200,17 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         // Direct commands bypass the first planning call. A lease or checkpoint
         // may have waited while the host planner went away. Fail while pending,
         // before recording Executing or submitting anything to the device.
+        let local_navigation = self.guard_enabled && timings["direct"] == true && !local_calculator;
         if timings["direct"] == true {
             self.planner.check_direct().await?;
+            if self.scene_is_stale() {
+                return Err(ApiError::new(409, "导航前画面已改变，未向设备发送操作。"));
+            }
         }
         let mut dispatch = self.tasks.submit_gate.step(&self.cancel);
+        dispatch.require_receipt = local_calculator && request["op"] == "tap";
+        dispatch.warm_window_reader =
+            local_calculator && self.device.platform() == Platform::Android && request["op"] == "launch_app";
         let coordinates = COORDINATE_TOOLS.contains(&action["tool"].as_str().unwrap_or(""));
         if self.guard_enabled {
             // A screenshot query (including a crop) also feeds the next planning round.
@@ -1766,7 +2294,15 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
             }
         };
         let dispatch::StepReceipt { state, explicit_unknown, not_sent, recoverable } =
-            dispatch::StepReceipt::classify(&typed, &result, ios, rejected);
+            dispatch.receipt(&typed, &result, ios, rejected);
+        if local_navigation && !not_sent {
+            self.navigation = Some(match request["app"].as_str() {
+                Some(app) if state == StepState::Succeeded && result["outcome"]["alert_reported"] != true => {
+                    Navigation::App { expected: app.to_owned(), mismatch: false }
+                }
+                _ => Navigation::Review,
+            });
+        }
         let missed = state == StepState::Missed;
         let failed = result["kind"] == "error";
         dispatch.answered(state);
@@ -1808,6 +2344,35 @@ impl<'a, D: TaskDevice, P: TaskPlanner> TaskLoop<'a, D, P> {
         }
         if explicit_unknown && !failed {
             return Err(ApiError::unavailable("Action outcome unknown; verify the device before continuing"));
+        }
+        if local_target && state != StepState::Succeeded {
+            let message = if not_sent {
+                "已确认的位置不再有效，未点击。请重新查看页面。"
+            } else {
+                "本地点击结果未能核实，请先检查设备。不会重试。"
+            };
+            return Err(ApiError::new(409, message));
+        }
+        if let Some(calc) = &mut self.calculator {
+            let facts = phone_use_protocol::DeliveryFacts::reported(&result);
+            if state != StepState::Succeeded
+                || result["kind"] != "text"
+                || result["outcome"]["alert_reported"] == true
+                || facts.side_effect.is_some()
+            {
+                return Err(ApiError::new(409, "计算器步骤未能确认，已停止，不会重放按键。"));
+            }
+            if tool == "phone_tap" {
+                calc.advance();
+            } else if tool == "phone_press_button" {
+                // Let the planner verify the new home screen, never send again.
+                self.calculator = None;
+                self.navigation = Some(Navigation::Review);
+            } else if tool != "phone_launch_app" || request["app"] != calc.app {
+                return Err(ApiError::new(409, "计算器操作不匹配，已停止。"));
+            }
+            // A launch leaves the index at zero. Only a new full calculator
+            // observation can supply the AC key and establish the baseline.
         }
         if rejected {
             // Nothing reached the device; observe again and let the model re-plan.
@@ -1891,12 +2456,19 @@ struct ScreenFingerprint {
     image: Option<Vec<u8>>,
     elements: Option<u64>,
 }
+struct EarlyPixels {
+    pixels: Option<Vec<u8>>,
+    overlap_ms: u64,
+}
 impl ScreenFingerprint {
     async fn of(observation: &Observation) -> Option<Self> {
-        let image = match observation.jpeg.clone() {
-            Some(bytes) => tokio::task::spawn_blocking(move || thumbnail(&bytes)).await.ok().flatten(),
-            None => None,
-        };
+        Self::from_pixels(observation, Self::pixels(observation).await)
+    }
+    async fn pixels(observation: &Observation) -> Option<Vec<u8>> {
+        let bytes = observation.jpeg.clone()?;
+        tokio::task::spawn_blocking(move || thumbnail(&bytes)).await.ok().flatten()
+    }
+    fn from_pixels(observation: &Observation, image: Option<Vec<u8>>) -> Option<Self> {
         let elements = observation.value["elementsText"].as_str().filter(|text| !text.is_empty()).map(|text| {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -2061,7 +2633,7 @@ fn not_dispatched_history(action: &Value, message: &str) -> Value {
     json!({"tool":action["tool"],"args":action["args"],"reason":action["reason"],"state":"cancelled",
         "result":{"kind":"text","text":message}})
 }
-fn valid_instruction(instruction: &str) -> Result<&str> {
+pub(crate) fn valid_instruction(instruction: &str) -> Result<&str> {
     if instruction.trim().is_empty() || instruction.chars().count() > 4000 || instruction.contains('\0') {
         return Err(ApiError::new(400, "Invalid task instruction"));
     }
@@ -2175,7 +2747,8 @@ mod tests {
             });
             session.tasks.install(&session.id, state, CancellationToken::new(), None, &[]).await.unwrap();
             let (sender, mut receiver) = oneshot::channel();
-            session.tasks.task.lock().await.as_mut().unwrap().confirmation = Some(sender);
+            session.tasks.task.lock().await.as_mut().unwrap().confirmation =
+                Some(PendingApproval { sender, preview: None });
             let route = format!("/api/sessions/{}/tasks/{task_id}/confirm", session.id);
             let payload = json!({"actionId":"action", "approved":true});
             let (status, _) = call(&gateway, Method::POST, &route, &entry.token, Some(payload.clone())).await;
@@ -2378,6 +2951,42 @@ mod tests {
         assert!(continue_after_element_miss(1));
         assert!(continue_after_element_miss(MAX_ELEMENT_MISSES));
         assert!(!continue_after_element_miss(MAX_ELEMENT_MISSES + 1));
+    }
+
+    #[tokio::test]
+    async fn live_scene_change_retires_only_the_inflight_work() {
+        let change = CancellationToken::new();
+        let task = CancellationToken::new();
+        let mut seen = None;
+        let result = while_current(Some(&change), task.clone(), |attempt| {
+            seen = Some(attempt);
+            async {
+                change.cancel();
+                std::future::pending::<()>().await
+            }
+        })
+        .await;
+        assert!(result.is_none());
+        assert!(seen.unwrap().is_cancelled());
+        assert!(!task.is_cancelled());
+        assert!(while_current(Some(&change), task, |_| async { panic!("already stale work polled") }).await.is_none());
+    }
+
+    #[test]
+    fn live_review_uses_actual_targets_even_under_auto_confirm() {
+        let action = json!({"reason":"Next row", "requiresConfirmation":false});
+        let tap = json!({"op":"tap", "x":12, "y":18});
+        let mut context = GateContext::default();
+        for label in ["删除", "Allow", "Send", "分享"] {
+            context.elements = format!("Button \"{label}\" @(12,18) 20x20");
+            assert!(!confirmation_required(&action, &tap, &context, true));
+            assert!(live_review(&action, &tap, &context));
+        }
+        context.elements.clear();
+        assert!(!live_review(&action, &tap, &context));
+        context.foreground_app = Some("com.tencent.mm".into());
+        assert!(live_review(&action, &json!({"op":"type_text","submit":true}), &context));
+        assert!(!live_review(&action, &json!({"op":"type_text","submit":false}), &context));
     }
 
     #[test]
@@ -2662,7 +3271,7 @@ mod tests {
         async fn observe(
             &self,
             _elements: bool,
-            _guard: Option<uuid::Uuid>,
+            _guard: Option<crate::browser::GuardedRead>,
             _cancel: CancellationToken,
         ) -> Result<Observation> {
             let mut value = json!({"deviceId":"fake-device","caption":"fake 390x844 points"});
@@ -2683,6 +3292,7 @@ mod tests {
     }
     #[derive(Default)]
     struct FakePlannerState {
+        hybrid: bool,
         replies: StdMutex<VecDeque<Value>>,
         follow_ups: StdMutex<Vec<FollowUp>>,
         histories: StdMutex<Vec<Vec<Value>>>,
@@ -2692,10 +3302,18 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakePlanner(Arc<FakePlannerState>);
     impl TaskPlanner for FakePlanner {
+        fn hybrid(&self) -> bool {
+            self.0.hybrid
+        }
         fn wants_elements(&self) -> bool {
             true
         }
-        async fn recognize(&self, _observation: &Observation, _cancel: CancellationToken) -> Option<Result<Value>> {
+        async fn recognize(
+            &self,
+            _observation: &Observation,
+            _cancel: CancellationToken,
+            _batches: Option<&mut crate::ocr::LiveBatches>,
+        ) -> Option<Result<Value>> {
             None
         }
         async fn plan(&self, request: PlanRequest<'_>, _cancel: CancellationToken) -> Result<Value> {
@@ -3043,7 +3661,7 @@ mod tests {
             async fn observe(
                 &self,
                 elements: bool,
-                guard: Option<uuid::Uuid>,
+                guard: Option<crate::browser::GuardedRead>,
                 cancel: CancellationToken,
             ) -> Result<Observation> {
                 self.0.observe(elements, guard, cancel).await

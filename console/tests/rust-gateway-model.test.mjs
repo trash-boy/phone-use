@@ -10,6 +10,80 @@ import {
 
 // Model provider protocol: reply decoding and correction, schema fallback, catalog and observation modes.
 
+for(const mode of ['ocr','hybrid','image','unconfigured','failed']) contract(`guide text index: ${mode} never sends a model or device command`,async t=>{
+  const calls=[];
+  const provider=http.createServer(fixtureApiHandler(['POST /v1/chat/completions'],async(req,res)=>{
+    calls.push(req.url);res.writeHead(500);res.end();
+  }));
+  await new Promise(r=>provider.listen(0,'127.0.0.1',r));
+  t.after(()=>{provider.closeAllConnections();provider.close();});
+  const app=await harness(t,{...(mode==='unconfigured'?{}:{LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture-only'}),
+    AI_OBSERVATION:mode==='unconfigured'?'ocr':mode==='failed'?'hybrid':mode,FIXTURE_OCR_ERROR:mode==='failed'?'screen':''});
+  const s=await app.session(),p=await peer(t,s);await ready(app,s);
+  const config=await(await app.api('/api/config')).json();
+  assert.equal(config.snapshotText,mode!=='image');
+  if(mode==='unconfigured')assert.equal(config.aiReady,false);
+  const route=`/api/sessions/${s.id}`,url=route+'/guide-text',body={imageBase64:fixtureImageBase64};
+  assert.equal((await app.api(url,'wrong',body)).status,401);
+  assert.equal((await app.api(url,s.token,{...body,instruction:'secret'})).status,400);
+  assert.equal((await app.api(url,s.token,{...body,model:'override'})).status,400);
+  assert.equal((await app.api(url,s.token,{imageBase64:'invalid'})).status,400);
+  const response=await app.api(url,s.token,body);
+  if(mode==='image')assert.equal(response.status,409);
+  else if(mode==='failed')assert.equal(response.status,503);
+  else {
+    assert.equal(response.status,200,await response.clone().text());
+    assert.equal(response.headers.get('cache-control'),'no-store');
+    const result=await response.json();
+    assert.deepEqual(Object.keys(result).sort(),['height','lines','truncated','width']);
+    assert.deepEqual([result.width,result.height,result.truncated],[390,844,false]);
+    assert.equal(result.lines[0].text,'Fixture screen');
+    assert.equal(result.lines[0].imagePolygon.length,4);
+    assert.ok(!JSON.stringify(result).includes('phonePolygon'));
+  }
+  const state=await(await app.api(route,s.token)).json();
+  assert.equal(state.task,null);assert.deepEqual(state.conversation,[]);
+  assert.deepEqual(calls,[]);assert.deepEqual(p.requests,[]);
+  assert.equal((app.logs().match(/event=ocr_recognition /g)||[]).length,mode==='image'?0:1);
+});
+
+for (const mode of ['image','ocr','hybrid']) contract(`snapshot guide ${mode}: model actions never reach the device or history`, async t=>{
+  const calls=[];
+  const provider=http.createServer(fixtureApiHandler(['POST /v1/chat/completions'],async(req,res)=>{
+    let body='';for await(const chunk of req)body+=chunk;
+    calls.push(body);
+    if(calls.length===3)return;
+    const tap={type:'action',tool:'phone_tap',args:{x:calls.length===1?50:390,y:60},reason:'Find settings',requiresConfirmation:true};
+    const action={type:'plan',actions:[tap,{type:'action',tool:'phone_type_text',args:{text:'private draft',submit:true},reason:'Send'}]};
+    res.setHeader('Content-Type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:JSON.stringify(action)}}]}));
+  }));
+  await new Promise(r=>provider.listen(0,'127.0.0.1',r));
+  t.after(()=>{provider.closeAllConnections();provider.close();});
+  const app=await harness(t,{LLM_BASE_URL:`http://127.0.0.1:${provider.address().port}/v1`,LLM_MODEL:'fixture',LLM_API_KEY:'fixture-only',AI_OBSERVATION:mode});
+  const s=await app.session(), p=await peer(t,s);await ready(app,s);
+  const route=`/api/sessions/${s.id}`, url=route+'/guide';
+  const request={instruction:'Where is settings?',imageBase64:fixtureImageBase64};
+  assert.equal((await app.api(url,'wrong',request)).status,401);
+  assert.equal((await app.api(url,s.token,{...request,autoConfirm:true})).status,400);
+  assert.equal((await app.api(url,s.token,{...request,imageBase64:'not an image'})).status,400);
+  assert.equal(calls.length,0);
+  const answer=await app.api(url,s.token,request);
+  assert.equal(answer.status,200,await answer.clone().text());
+  assert.deepEqual(await answer.json(),{width:390,height:844,message:'Find settings',mark:{kind:'tap',at:{x:50,y:60}}});
+  assert.equal(calls[0].includes(fixtureImageBase64),mode!=='ocr');
+  assert.equal(calls[0].includes('Fixture screen'),mode!=='image');
+  assert.equal((await app.api(url,s.token,request)).status,422);
+  const outstanding=app.api(url,s.token,request);
+  await until(()=>calls.length===3);
+  assert.equal((await app.api(url,s.token,request)).status,409);
+  assert.equal((await app.api('/api/fleet/stop-all',token,{})).status,202);
+  assert.equal((await outstanding).status,409);
+  const state=await (await app.api(route,s.token)).json();
+  assert.equal(state.task,null);assert.deepEqual(state.conversation,[]);
+  assert.deepEqual(p.requests,[]);
+});
+
 contract('model reply accepts complete JSON fences and text content parts', async t => {
   const done = JSON.stringify({ type: 'done', message: 'Fixture verified' });
   for (const [name, content] of [
@@ -242,7 +316,7 @@ contract('provider model catalog is cached and each task keeps its own validated
   }));
   for (const config of configs) assert.deepEqual(config, {
     backend: 'openai', aiReady: true, model: 'codex/default', models: ['codex/default', 'other/text', 'other/vision'], build: 'dev',
-    modelReady: true, bridgeRequired: false, bridgeReady: null,
+    modelReady: true, bridgeRequired: false, bridgeReady: null, snapshotGuide: true, snapshotText: true,
     observationMode: 'ocr', ocrRequired: true, ocrReady: true, ocrStatus: 'ready',
   });
   assert.equal(catalogCalls, 1); assert.ok(!JSON.stringify(configs).includes('fixture-catalog-key'));

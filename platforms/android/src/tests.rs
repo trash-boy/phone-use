@@ -201,6 +201,119 @@ fn m2a_cancellation_and_budget_stop_fallback_and_further_reads() {
     }
 }
 
+#[cfg(feature = "native")]
+mod keyguard {
+    use super::*;
+    use phone_use_execution::control::{InputScope, shell_changes_device};
+    use phone_use_protocol::Delivery;
+    use std::collections::VecDeque;
+
+    const OPEN: &str = "mWakefulness=Awake\nshowing=false\ninputRestricted=false\noccluded=false\nsecure=true";
+    const LOCK: &str = "mWakefulness=Awake\nshowing=true\ninputRestricted=false\noccluded=false\nsecure=true";
+    const OFF: &str = "mWakefulness=Asleep\nshowing=true\ninputRestricted=false\noccluded=false\nsecure=true";
+    #[derive(Default)]
+    struct ShellScript {
+        reads: RefCell<VecDeque<String>>,
+        inputs: RefCell<Vec<String>>,
+        fail: bool,
+    }
+    impl Shell for ShellScript {
+        async fn exec(&self, command: &str, _: Duration) -> Result<Vec<u8>> {
+            if command.starts_with("dumpsys power ") {
+                return Ok(self.reads.borrow_mut().pop_front().expect("unexpected extra read").into_bytes());
+            }
+            assert!(shell_changes_device(command));
+            let action = command.split(" 2>&1").next().unwrap();
+            assert!(matches!(action, "input keyevent KEYCODE_WAKEUP" | "wm dismiss-keyguard"));
+            self.inputs.borrow_mut().push(action.to_owned());
+            anyhow::ensure!(!self.fail, "dropped reply");
+            Ok(b"OK\r\n".to_vec())
+        }
+    }
+    fn executor(reads: &[&str]) -> AndroidExecutor<ShellScript, FakeImages> {
+        let script =
+            ShellScript { reads: RefCell::new(reads.iter().map(|s| s.to_string()).collect()), ..Default::default() };
+        AndroidExecutor::new("fixture", script, FakeImages::default())
+    }
+    const REQUEST: Request = Request::AndroidUnlock { check_only: false };
+    const POLL: Request = Request::AndroidUnlock { check_only: true };
+    #[test]
+    fn android_unlock_wakes_once_and_requires_two_fresh_unlocked_reports() {
+        run(async {
+            let mut ex = executor(&[OFF, LOCK, OPEN, OPEN]);
+            assert_eq!(text_of(&ex.handle(REQUEST).await), "unlocked");
+            assert_eq!(*ex.shell().inputs.borrow(), ["input keyevent KEYCODE_WAKEUP", "wm dismiss-keyguard"]);
+            let mut ex = executor(&[OPEN, OPEN]);
+            assert_eq!(text_of(&ex.handle(REQUEST).await), "unlocked");
+            assert!(ex.shell().inputs.borrow().is_empty());
+            let mut ex = executor(&[&LOCK.replace("secure=true", "secure=false"), OPEN, OPEN]);
+            assert_eq!(text_of(&ex.handle(REQUEST).await), "unlocked");
+            assert_eq!(*ex.shell().inputs.borrow(), ["wm dismiss-keyguard"]);
+        })
+    }
+    #[test]
+    fn android_unlock_rejects_relay_frames_and_respects_a_new_lock() {
+        run(async {
+            let mut ex = executor(&[OPEN, OFF]);
+            for request in [POLL, REQUEST] {
+                let reply = ex.handle_json(serde_json::to_value(&request).unwrap()).await;
+                assert!(matches!(reply, Response::Error { .. }));
+                assert_eq!(reply.delivery(&request), Delivery::NotSent);
+            }
+            assert_ne!(text_of(&ex.handle(REQUEST).await), "unlocked");
+            assert!(ex.shell().inputs.borrow().is_empty());
+        });
+    }
+    #[test]
+    fn android_unlock_challenge_waits_without_reissuing_input() {
+        run(async {
+            let mut ex = executor(&[LOCK, LOCK, OFF, OPEN, LOCK, OPEN, OPEN]);
+            assert_eq!(text_of(&ex.handle(REQUEST).await), "authentication_required");
+            for _ in 0..2 {
+                assert_ne!(text_of(&ex.handle(POLL).await), "unlocked");
+            }
+            assert_eq!(text_of(&ex.handle(POLL).await), "unlocked");
+            assert_eq!(*ex.shell().inputs.borrow(), ["wm dismiss-keyguard"]);
+            assert!(REQUEST.requires_control() && !POLL.is_device_action());
+        })
+    }
+    #[test]
+    fn android_unlock_fails_closed_on_missing_ambiguous_or_restricted_state() {
+        run(async {
+            for state in
+                ["showing=false", &format!("{OPEN}\nshowing=false"), &OPEN.replace("secure=true", "secure=unknown")]
+            {
+                let mut ex = executor(&[state]);
+                assert_eq!(ex.handle(REQUEST).await.delivery(&REQUEST), Delivery::NotSent);
+                assert!(ex.shell().inputs.borrow().is_empty());
+            }
+            for state in [
+                LOCK.replace("occluded=false", "occluded=true"),
+                OPEN.replace("inputRestricted=false", "inputRestricted=true"),
+            ] {
+                let mut ex = executor(&[&state]);
+                assert_ne!(text_of(&ex.handle(POLL).await), "unlocked");
+                assert!(ex.shell().inputs.borrow().is_empty());
+            }
+            let mut ex = executor(&[LOCK]);
+            let r = InputScope::read_only().run(ex.handle(REQUEST)).await;
+            assert_eq!(r.delivery(&REQUEST), Delivery::NotSent);
+            assert!(ex.shell().inputs.borrow().is_empty());
+            let mut ex = executor(&[LOCK]);
+            ex.prepare_cancellation().unwrap().cancel();
+            assert!(matches!(ex.handle(REQUEST).await, Response::Error { .. }));
+            assert!(ex.shell().inputs.borrow().is_empty());
+            let mut ex = AndroidExecutor::new(
+                "fixture",
+                ShellScript { fail: true, reads: RefCell::new([OFF.to_string()].into()), ..Default::default() },
+                FakeImages::default(),
+            );
+            assert_eq!(ex.handle(REQUEST).await.delivery(&REQUEST), Delivery::Unknown);
+            assert_eq!(ex.shell().inputs.borrow().len(), 1);
+        })
+    }
+}
+
 fn ran(ex: &AndroidExecutor<FakeShell, FakeImages>) -> Vec<String> {
     ex.shell().ran.borrow().clone()
 }
@@ -400,6 +513,29 @@ fn android_coordinate_probes_overlap_but_input_waits_for_both() {
 }
 
 #[test]
+fn guarded_display_probe_only_falls_back_for_an_absent_field() {
+    run(async {
+        let focus = "mCurrentFocus=Window{42 u0 com.example/.Main}";
+        for (report, expected, calls) in [
+            (format!("Display: mDisplayId=0\n{focus}\nDisplay: mDisplayId=8\nmCurrentFocus=null"), Some(focus), 1),
+            ("Display: mDisplayId=0".into(), Some(focus), 2),
+            (String::new(), Some(focus), 2),
+            ("mCurrentFocus=null".into(), None, 1),
+            (format!("{focus}\n{focus}"), None, 1),
+            (format!("Display: mDisplayId=0\n{focus}\nDisplay: mDisplayId=8"), None, 1),
+        ] {
+            let shell = FakeShell::default().on("dumpsys window displays", report).on("dumpsys window |", focus);
+            assert_eq!(shell.focused_window().await.as_deref(), expected);
+            assert_eq!(shell.ran.borrow().len(), calls);
+        }
+        let shell =
+            FakeShell { failures: vec!["dumpsys window displays"], ..Default::default() }.on("dumpsys window |", focus);
+        assert!(crate::executor::guarded_window(&shell, Duration::from_secs(1)).await.is_err());
+        assert_eq!(shell.ran.borrow().len(), 1);
+    });
+}
+
+#[test]
 fn window_reader_refreshes_and_rejects_incomplete_or_empty_frames() {
     struct Reader(FakeShell, RefCell<std::collections::VecDeque<String>>);
     impl Shell for Reader {
@@ -424,6 +560,48 @@ fn window_reader_refreshes_and_rejects_incomplete_or_empty_frames() {
             assert!(text_of(&response).contains(expected));
             assert_eq!(ex.take_timing().contains("uiautomator="), index >= 2);
         }
+    });
+}
+
+#[test]
+fn window_reader_projection_is_scoped_to_one_read_and_counts_unshown_controls() {
+    struct Reader(RefCell<std::collections::VecDeque<String>>, String);
+    impl Shell for Reader {
+        async fn read_windows(&self, _: Duration) -> Option<String> {
+            self.0.borrow_mut().pop_front()
+        }
+        async fn exec(&self, command: &str, _: Duration) -> Result<Vec<u8>> {
+            assert!(command.starts_with("uiautomator dump --windows"), "{command}");
+            Ok(self.1.as_bytes().to_vec())
+        }
+    }
+    run(async {
+        let good = r#"<displays><display id="0"><window type="TYPE_APPLICATION" layer="1" bounds="[0,0][1080,2400]"><hierarchy><node class="android.widget.TextView" package="com.android.settings" text="A &amp; B" enabled="true" clickable="true" bounds="[100,400][980,520]"/></hierarchy></window></display></displays>"#;
+        let extra = good.replace("</hierarchy>", r#"<node text="Later" bounds="[20,700][100,780]"/></hierarchy>"#);
+        let malformed = good.replace("</hierarchy>", r#"<node visible-to-user="false"/></hierarchy>"#);
+        let overlay =
+            good.replace("</display>", r#"<window type="TYPE_SYSTEM" layer="3" bounds="[0,0][1080,2400]"/></display>"#);
+        let shell =
+            Reader(RefCell::new([good.into(), extra.clone(), overlay, malformed.clone(), extra].into()), malformed);
+        let images = FakeImages {
+            video: Some(((576, 1280), crate::Display { width: 1080., height: 2400., orientation: Some(0) })),
+            ..Default::default()
+        };
+        let mut ex = AndroidExecutor::new("reader", shell, images);
+        for index in 0..4 {
+            let read = ex.handle_json(json!({"op":"observe","limit":1,"snapshot_timeout_ms":1000}));
+            let (reply, target) = phone_use_execution::context::with_navigation_target("A & B".into(), read).await;
+            assert!(text_of(&reply).contains("A & B"));
+            assert!(!text_of(&reply).contains("Later"));
+            assert_eq!(target.map(|t| (t.x, t.y)), (index == 0).then_some((53., 213.)));
+            assert_eq!(ex.take_timing().contains("uiautomator="), index == 3);
+        }
+        let reply = ex.handle_json(json!({"op":"list_elements","limit":1,"filter":""})).await;
+        let Response::Text { data: Some(Data::Elements { elements, matched_count, truncated, .. }), .. } = reply else {
+            panic!("missing list");
+        };
+        assert_eq!((elements.len(), matched_count, truncated), (1, Some(2), Some(true)));
+        assert!(ex.shell().0.borrow().is_empty());
     });
 }
 

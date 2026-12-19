@@ -18,7 +18,14 @@ impl TaskSubmitGate {
     }
 
     pub(super) fn step(&self, parent: &CancellationToken) -> StepDispatch {
-        StepDispatch { frame_guard: None, cancel: parent.child_token(), gate: self.clone(), progress: Arc::default() }
+        StepDispatch {
+            frame_guard: None,
+            require_receipt: false,
+            warm_window_reader: false,
+            cancel: parent.child_token(),
+            gate: self.clone(),
+            progress: Arc::default(),
+        }
     }
 }
 
@@ -99,6 +106,8 @@ enum Progress {
 #[derive(Clone)]
 pub(crate) struct StepDispatch {
     pub(crate) frame_guard: Option<uuid::Uuid>,
+    pub(super) require_receipt: bool,
+    pub(crate) warm_window_reader: bool,
     pub(crate) cancel: CancellationToken,
     gate: TaskSubmitGate,
     progress: Arc<Mutex<Progress>>,
@@ -122,10 +131,37 @@ impl StepDispatch {
         true
     }
 
+    /// Before legacy normalization can copy a relay envelope into the
+    /// executor's outcome, preserve missing positive evidence as uncertain.
+    pub(crate) fn check_wire_receipt(&self, result: &mut Value) {
+        if self.require_receipt
+            && result["kind"] == "text"
+            && result["outcome"]["delivery"].is_null()
+            && DeliveryFacts::reported(result).primary != Some(Delivery::NotSent)
+        {
+            result["delivery"] = Value::from("unknown");
+        }
+    }
+
     /// Record the receipt before the first await after device execution. A stop
     /// that gets the task lock before the checkpoint must still see this fact.
     pub(crate) fn record_reply(&self, request: &Request, result: &Value, ios: bool) {
-        self.answered(StepReceipt::classify(request, result, ios, false).state);
+        self.answered(self.receipt(request, result, ios, false).state);
+    }
+
+    pub(super) fn receipt(&self, request: &Request, result: &Value, ios: bool, rejected: bool) -> StepReceipt {
+        let mut receipt = StepReceipt::classify(request, result, ios, rejected);
+        // Legacy compatibility may synthesize top-level delivery based on
+        // the operation name. Only an actual executor acknowledgment can
+        // advance a local sequence, including during a concurrent stop.
+        if self.require_receipt
+            && receipt.state == StepState::Succeeded
+            && (result["outcome"]["delivery"] != "sent" || result["deliveryInferred"] == true)
+        {
+            receipt.state = StepState::Uncertain;
+            receipt.explicit_unknown = true;
+        }
+        receipt
     }
 
     pub(crate) fn follow_read(&self, read: &ReadReply) {
@@ -179,6 +215,26 @@ mod tests {
     use serde_json::json;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn calculator_stop_preserves_missing_or_contradictory_receipts_as_uncertain() {
+        let tap = Request::Tap { x: 12., y: 30., count: 1 };
+        for (mut reply, expected) in [
+            (json!({"kind":"text","delivery":"sent"}), StepState::Uncertain),
+            (json!({"kind":"text","delivery":"not_sent"}), StepState::Failed),
+            (json!({"kind":"text","delivery":"unknown","outcome":{"delivery":"sent"}}), StepState::Uncertain),
+            (json!({"kind":"text","outcome":{"delivery":"sent"}}), StepState::Succeeded),
+        ] {
+            let mut step = StepDispatch::new(&CancellationToken::new());
+            step.require_receipt = true;
+            assert!(step.submit(|| {}));
+            step.check_wire_receipt(&mut reply);
+            DeliveryFacts::normalize(&mut reply);
+            step.record_reply(&tap, &reply, false);
+            assert_eq!(step.on_stop(), expected);
+            assert_eq!(step.receipt(&tap, &reply, false, false).state, expected);
+        }
+    }
 
     #[test]
     fn legacy_read_receipt_fails_the_wait_without_an_uncertain_input() {

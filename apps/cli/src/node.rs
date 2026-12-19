@@ -180,6 +180,7 @@ impl DaemonBackend {
             | Request::AppLogs { .. }
             | Request::CrashReports { .. } => self.allow_dev_tools,
             Request::Resign { .. }
+            | Request::AndroidUnlock { .. }
             | Request::UnlockReset
             | Request::UnlockResetDevice { .. }
             | Request::SetupStep { .. }

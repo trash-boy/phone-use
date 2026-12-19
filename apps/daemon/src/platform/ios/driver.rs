@@ -216,6 +216,7 @@ impl Daemon {
                 self.app_logs(g, &process, &grep, Duration::from_secs(since_secs), limit, errors_only).await
             }
             Request::Daemon
+            | Request::AndroidUnlock { .. }
             | Request::Resign { .. }
             | Request::InstallApp { .. }
             | Request::Doctor

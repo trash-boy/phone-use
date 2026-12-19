@@ -1,6 +1,21 @@
 # Auto-unlock
 
-This page applies to iPhone/iPad only. Android and HarmonyOS NEXT do not support automatic passcode unlock; unlock by hand when needed.
+## Android patterns (development build, local macOS only)
+
+Use this only for USB devices you manage. Use the primary Android user, authorize ADB, and update both the CLI and the local daemon. Pattern unlock is off by default. Only `android-unlock` and local tasks started with `--android-unlock` can trigger it. Ordinary screen reads, background refreshes and remote nodes cannot.
+
+1. Check the selected device with `phone-use devices`. Switch with `phone-use select android:<serial>` if needed.
+2. Run `phone-use android-pattern set` in a local interactive terminal. Number the dots from 1 to 9 in row order, starting at the top left. Enter your existing pattern twice with echo off. Android's midpoint rule inserts unvisited dots crossed exactly halfway between two nodes. Keep the pattern out of commands, chats and scripts.
+3. Run `phone-use android-unlock` or `phone-use task run --android-unlock -- <command>`. Phone Use checks the unlocked state twice before continuing. The default wait for manual authentication is 30 seconds.
+4. Run `phone-use android-pattern status` to check enrollment or `phone-use android-pattern clear` to remove the selected device's pattern and suspension record.
+
+::: warning Only enroll on a trusted Mac
+The macOS login keychain stores the pattern by device serial number. Anyone able to run the local client as you may be able to unlock the device. macOS may ask for keychain access. The executor reads lock-screen controls and sends a gesture over local ADB. The pattern stays out of task arguments, models and the gateway.
+:::
+
+The system must expose a recognizable pattern grid and accept continuous touch events. If the prompt cannot be verified, authenticate manually. The executor suspends automatic unlock before sending a stroke and lifts the suspension only after verified success. Wrong patterns, interruptions and uncertain delivery never trigger an automatic retry. Unlock manually and check the pattern before re-enrolling with `android-pattern set`. Android PINs, text passwords and HarmonyOS locks require manual verification.
+
+## iPhone / iPad
 
 
 Off by default. When enabled, MCP actions unlock the phone with your saved passcode if it is locked, and so do the read-only screenshot, element-list and `phone_wait_for` tools. Native control (iOS 27 and later) follows the same rules as WDA; a device on WDA isn't unlocked while WDA is unavailable.

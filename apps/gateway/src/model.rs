@@ -230,6 +230,17 @@ impl Model {
     pub fn observation_mode(&self) -> ObservationMode {
         self.observation_mode
     }
+    /// Explicit snapshot search has no planner dependency. Never probe a
+    /// provider, reuse task evidence, or fall back to a vision model here.
+    pub(crate) async fn snapshot_text(&self, image: &str, decoded: &[u8], cancel: CancellationToken) -> Result<Value> {
+        if self.observation_mode == ObservationMode::Image {
+            return Err(ApiError::new(409, "OCR is disabled in image mode"));
+        }
+        if !self.ocr.ready().await {
+            return Err(ApiError::unavailable("OCR unavailable; check the worker and model files"));
+        }
+        self.ocr.recognize(image, Some(decoded), None, cancel).await
+    }
     /// Text-only OCR planning deliberately omits the UI tree; other modes use it.
     pub fn wants_elements(&self) -> bool {
         self.observation_mode != ObservationMode::Ocr
@@ -456,6 +467,15 @@ impl Model {
     /// mode or without a phone image. Runs before planning on its own OCR
     /// deadline, so a cold OCR start never consumes the model's time budget.
     pub async fn recognize(&self, observation: &Observation, cancel: CancellationToken) -> Option<Result<Value>> {
+        self.recognize_live(observation, cancel, None).await
+    }
+
+    pub(crate) async fn recognize_live(
+        &self,
+        observation: &Observation,
+        cancel: CancellationToken,
+        batches: Option<&mut crate::ocr::LiveBatches>,
+    ) -> Option<Result<Value>> {
         if self.observation_mode == ObservationMode::Image {
             return None;
         }
@@ -472,7 +492,11 @@ impl Model {
                 return Some(Err(ApiError::unavailable(error)));
             }
         }
-        Some(self.ocr.recognize(image, observation.jpeg.as_deref(), Some(&observation.value), cancel).await)
+        Some(
+            self.ocr
+                .recognize_live(image, observation.jpeg.as_deref(), Some(&observation.value), cancel, batches)
+                .await,
+        )
     }
 
     /// Time one planning call may take once its evidence is ready, including the

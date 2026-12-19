@@ -55,6 +55,9 @@ libc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+zeroize = "=1.9.2"
+
 [features]
 default = ["ios-signing", "console"]
 console = ["dep:phone-use-gateway", "dep:axum", "dep:tower"]

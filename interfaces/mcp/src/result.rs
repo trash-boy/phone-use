@@ -23,6 +23,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         // 安装、卸载、Web Inspector 不碰屏幕（Web Inspector 也不该为它排队等设备锁）
         // the web viewer's finger isn't an MCP tool; the person watching sees any alert
         Request::PressButton { .. }
+        | Request::AndroidUnlock { .. }
         | Request::Touch { .. }
         | Request::TerminateApp { .. }
         | Request::SelectDevice { .. }

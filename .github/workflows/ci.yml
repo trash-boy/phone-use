@@ -99,6 +99,7 @@ jobs:
           "$OCR_WORKER" --prepare
           cargo test --locked -p phone-use-ocr --bin phone-use-ocr -- --ignored
           cargo test --locked -p phone-use-gateway --test ocr_inference -- --ignored
+          cargo test --locked -p phone-use-gateway --lib live_worker_reuses_text_but_remaps_the_current_crop_and_isolates_tasks -- --ignored
       # The vendored jktcp carries local fixes and regression tests (THIRD_PARTY.md).
       # local_tcp/handle_speed need root to create a TUN device.
       - name: vendored jktcp regression tests

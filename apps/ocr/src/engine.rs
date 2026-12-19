@@ -7,14 +7,85 @@ use rten::{Model, RunOptions, ThreadPool};
 use rten_imageproc::{BoundingRect, PointF, RetrievalMode, RotatedRect, Vec2, find_contours, min_area_rect};
 use rten_tensor::{AsView, Layout, NdTensor};
 use sha2::{Digest, Sha256};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasher, RandomState},
+    path::PathBuf,
+    sync::Arc,
+};
 
 const DET_SIDE: u32 = 1280;
 const REC_HEIGHT: usize = 48;
 const REC_BATCH: usize = 8;
 const REC_MAX_WIDTH: usize = 3200;
 
+// The gateway owns one frame's hints. No raw pixels, old polygons, task
+// identifiers or previous predictions live in the long-running worker.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Batches {
+    entries: BTreeMap<String, CachedRow>,
+    pub(crate) reused: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detection: Option<Detection>,
+    pub(crate) detection_reused: bool,
+}
+
+// Coordinates are image pixels, never device coordinates. Store the exact
+// f32 bits so an intervening JSON round trip cannot move a corner.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Detection {
+    boxes: Vec<[[u32; 2]; 4]>,
+    check: String,
+}
+impl Detection {
+    fn verify(&self, generation: &RandomState, raster: &[u8; 32]) -> Option<Vec<Region>> {
+        if self.boxes.len() > 1000 || self.check != generation.hash_one((raster, &self.boxes)).to_string() {
+            return None;
+        }
+        self.boxes.iter().map(|p| Region::new(p.map(|pair| pair.map(f32::from_bits)))).collect()
+    }
+    fn from_regions(regions: &[Region], generation: &RandomState, raster: &[u8; 32]) -> Self {
+        let boxes: Vec<_> = regions.iter().map(|r| r.polygon.map(|pair| pair.map(f32::to_bits))).collect();
+        let check = generation.hash_one((raster, &boxes)).to_string();
+        Self { boxes, check }
+    }
+}
+fn raster_key(image: &RgbImage) -> [u8; 32] {
+    let mut sha = Sha256::new();
+    sha.update(image.width().to_le_bytes());
+    sha.update(image.height().to_le_bytes());
+    sha.update(image.as_raw());
+    sha.finalize().into()
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedRow {
+    // Preserve exact confidence bits, including across JSON round trips.
+    prediction: (String, u32),
+    // JSON numbers above 2^53 cannot round-trip through every client.
+    check: String,
+}
+
+fn row_key(data: &[f32], width: usize) -> String {
+    // Hash the entire ordered, padded tensor, not just a bounding box or a
+    // thumbnail. Even the padding width can change CTC results. Each input
+    // float is from one of 256 byte values, or exactly zero for padding.
+    let mut sha = Sha256::new();
+    sha.update((width as u32).to_le_bytes());
+    let mut block = [0u8; 4096];
+    for chunk in data.chunks(block.len() / 4) {
+        for (bytes, value) in block.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            *bytes = value.to_bits().to_le_bytes();
+        }
+        sha.update(&block[..chunk.len() * 4]);
+    }
+    hex::encode(sha.finalize())
+}
+
 pub struct Paddle {
+    // Reject damaged hints and those from a different worker generation.
+    generation: RandomState,
     det: Model,
     rec: Model,
     labels: Vec<String>,
@@ -72,7 +143,7 @@ impl Paddle {
         // Share one bounded pool across detection and recognition, respecting CPU quotas.
         let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4));
         let options = RunOptions::default().with_thread_pool(Some(Arc::new(ThreadPool::with_num_threads(threads))));
-        Some(Self { det, rec, labels, options })
+        Some(Self { generation: RandomState::new(), det, rec, labels, options })
     }
 
     fn detect(&self, image: &RgbImage) -> Option<Vec<Region>> {
@@ -188,9 +259,44 @@ impl Region {
     }
 }
 
+impl Paddle {
+    fn recognize_batch(&self, data: Vec<f32>, count: usize, width: usize) -> Option<Vec<(String, u32)>> {
+        let input = NdTensor::from_data([count, 3, REC_HEIGHT, width], data);
+        let result = self.rec.run_one(input.into(), Some(self.options.clone())).ok()?;
+        let output: NdTensor<f32, 3> = result.try_into().ok()?;
+        let [rows, steps, classes] = output.shape();
+        if rows != count || steps == 0 || classes != self.labels.len() {
+            return None;
+        }
+        output
+            .into_data()
+            .chunks_exact(steps * classes)
+            .map(|scores| {
+                let (text, confidence) = decode_ctc(scores, &self.labels)?;
+                Some((text, confidence.to_bits()))
+            })
+            .collect()
+    }
+}
+
 impl Recognize for Paddle {
-    fn predict(&self, image: &RgbImage) -> Option<Vec<Line>> {
-        let mut regions = self.detect(image)?;
+    fn predict(&self, image: &RgbImage, mut batches: Option<&mut Batches>) -> Option<Vec<Line>> {
+        let previous = batches.as_deref_mut().map(std::mem::take);
+        let mut regions = if let (Some(prev), Some(out)) = (&previous, batches.as_deref_mut()) {
+            // Reuse DBNet output only for byte-identical decoded rasters and
+            // this exact worker. One changed pixel requires full detection.
+            let key = raster_key(image);
+            let hit = prev.detection.as_ref().and_then(|d| d.verify(&self.generation, &key));
+            out.detection_reused = hit.is_some();
+            let regions = match hit {
+                Some(regions) => regions,
+                None => self.detect(image)?,
+            };
+            out.detection = Some(Detection::from_regions(&regions, &self.generation, &key));
+            regions
+        } else {
+            self.detect(image)?
+        };
         regions.sort_by_key(|r| std::cmp::Reverse(r.width));
         let mut lines = vec![];
         let mut remaining = regions.as_slice();
@@ -206,17 +312,53 @@ impl Recognize for Paddle {
             for (region, dst) in batch.iter().zip(data.chunks_exact_mut(stride)) {
                 region.sample(image, dst, width)?;
             }
-            let input = NdTensor::from_data([batch.len(), 3, REC_HEIGHT, width], data);
-            let result = self.rec.run_one(input.into(), Some(self.options.clone())).ok()?;
-            let output: NdTensor<f32, 3> = result.try_into().ok()?;
-            let [count, steps, classes] = output.shape();
-            if count != batch.len() || steps == 0 || classes != self.labels.len() {
-                return None;
+            // The pinned recognizer runs independent lines. Keep the original
+            // padded width, compact misses in place, then restore detection order.
+            let mut rows = Vec::with_capacity(count);
+            let mut misses = 0;
+            for i in 0..count {
+                let range = i * stride..(i + 1) * stride;
+                let key = previous.as_ref().map(|_| row_key(&data[range.clone()], width));
+                let hit = previous.as_ref().zip(key.as_ref()).and_then(|(prev, key)| {
+                    prev.entries
+                        .get(key)
+                        .filter(|entry| entry.check == self.generation.hash_one((key, &entry.prediction)).to_string())
+                });
+                if hit.is_none() {
+                    if i != misses {
+                        data.copy_within(range, misses * stride);
+                    }
+                    misses += 1;
+                }
+                rows.push((key, hit));
             }
-            for (scores, region) in output.into_data().chunks_exact(steps * classes).zip(batch) {
-                let (text, confidence) = decode_ctc(scores, &self.labels)?;
+            data.truncate(misses * stride);
+            let mut fresh = if misses == 0 { vec![] } else { self.recognize_batch(data, misses, width)? }.into_iter();
+            for (region, (key, hit)) in batch.iter().zip(rows) {
+                let prediction = if let Some(entry) = hit {
+                    batches.as_deref_mut()?.reused += 1;
+                    entry.prediction.clone()
+                } else {
+                    fresh.next()?
+                };
+                let confidence = f32::from_bits(prediction.1);
+                let text = if let (Some(out), Some(key)) = (batches.as_deref_mut(), key) {
+                    let check = self.generation.hash_one((&key, &prediction)).to_string();
+                    let text = prediction.0.clone();
+                    out.entries.insert(key, CachedRow { prediction, check });
+                    text
+                } else {
+                    prediction.0
+                };
                 lines.push(Line { text, confidence, polygon: region.polygon });
             }
+        }
+        // On dense pages retain the smaller row hints in preference to
+        // detection metadata. The normal JSONL caps still apply to both.
+        if let Some(out) = batches
+            && serde_json::to_vec(&out).ok()?.len() > crate::MAX_BATCH_BYTES
+        {
+            out.detection = None;
         }
         Some(lines)
     }
@@ -258,6 +400,21 @@ fn decode_ctc(scores: &[f32], labels: &[String]) -> Option<(String, f32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizer_hint_binds_shape_order_padding_and_every_sample() {
+        let mut data = vec![0.0; 3 * REC_HEIGHT * 320 * 2];
+        data[0] = 1.0;
+        let key = row_key(&data, 320);
+        assert_ne!(key, row_key(&data, 640));
+        assert_ne!(key, row_key(&data[..data.len() / 2], 320));
+        let half = data.len() / 2;
+        data.swap(0, half);
+        assert_ne!(key, row_key(&data, 320));
+        data.swap(0, half);
+        *data.last_mut().unwrap() = -1.;
+        assert_ne!(key, row_key(&data, 320));
+    }
 
     #[test]
     fn detector_planes_match_pixel_normalization_for_every_byte() {

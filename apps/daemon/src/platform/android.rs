@@ -6,6 +6,9 @@ impl<S: phone_use_android::Shell + 'static, I: phone_use_android::Images + 'stat
     for phone_use_android::AndroidExecutor<S, I>
 {
     async fn handle(&mut self, request: Request) -> Response {
+        if matches!(request, Request::AndroidUnlock { .. }) {
+            return phone_use_android::AndroidExecutor::handle(self, request).await;
+        }
         match serde_json::to_value(request) {
             Ok(json) => self.handle_json(json).await,
             Err(e) => Response::error(e.to_string()).with_failure(Delivery::NotSent, FailureStage::Preflight),

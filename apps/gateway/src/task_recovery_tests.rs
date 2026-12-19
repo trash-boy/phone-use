@@ -36,6 +36,7 @@ struct Script {
     foreign_after_action: bool,
     hold_recovery: bool,
     guard_refs: Vec<(String, String)>,
+    foreground_reads: VecDeque<String>,
 }
 struct LiveFixture {
     gateway: Arc<Gateway>,
@@ -118,6 +119,18 @@ impl LiveFixture {
                 if let Some(id) = envelope["control"]["frameGuard"].as_str() {
                     state.lock().unwrap().guard_refs.push((op.to_owned(), id.to_owned()));
                     if matches!(op,"observe"|"screenshot") {result["frameGuard"] = json!(id);}
+                }
+                if envelope["control"]["probeForeground"] == true {
+                    assert_eq!(op, "observe");
+                    assert_eq!(envelope["control"]["inputBlocked"], true);
+                    if envelope["control"]["calculatorPanel"] == true {
+                        assert!(envelope["request"]["limit"].as_u64().unwrap() > 0);
+                    } else {
+                        assert_eq!(envelope["request"]["limit"], 0);
+                    }
+                    if let Some(app) = state.lock().unwrap().foreground_reads.pop_front() {
+                        result["observedApp"] = app.into();
+                    }
                 }
                 if state.lock().unwrap().hold_recovery && op == "tap" {
                     controller
@@ -707,6 +720,39 @@ async fn steering_while_pending_cancels_the_old_step_before_dispatch() {
     assert!(inputs.is_empty(), "old plan executed by full worker after accepted goal change");
 }
 
+#[tokio::test(start_paused = true)]
+async fn confirmation_preview_expires_without_polling_or_authorizing_input() {
+    let mut action = tap();
+    action["args"] = json!({"x":0,"y":0});
+    action["reason"] = json!("Send");
+    let obs = json!({"deviceId":SERIAL,"imageBase64":crate::gateway::boundary_tests::test_jpeg(),
+        "caption":"1x1 points","elementsText":"","coordinateMapping":{"offsetX":0,"offsetY":0,"scaleX":1,"scaleY":1}});
+    let script = Script { observations: [json!({"kind":"text","text":obs.to_string()})].into(), ..Default::default() };
+    let f = LiveFixture::new(vec![action], script).await;
+    let mut task = f.task();
+    task.guard_enabled = true;
+    let tasks = &f.session.tasks;
+    let review = async {
+        let id = loop {
+            if let Some(id) = tasks.snapshot().await["confirmation"]["actionId"].as_str() {
+                break id.to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        assert!(tasks.confirmation_preview("task",&id).await.is_ok());
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        let state = tasks.snapshot().await;
+        assert_eq!(state["state"],"awaiting_confirmation");
+        assert!(state["confirmation"]["canPreview"].is_null());
+        assert_eq!(tasks.confirmation_preview("task",&id).await.unwrap_err().status,409);
+        tasks.confirm("task",&id,false).await.unwrap();
+    };
+    let (_,()) = tokio::time::timeout(Duration::from_secs(40),async{tokio::join!(task.run(),review)}).await.unwrap();
+    assert!(f.input_ops().is_empty());
+    f.close().await;
+}
+
 #[tokio::test]
 async fn superseded_confirmation_cannot_authorize_the_previous_goal() {
     let submit = act("phone_type_text", json!({"text":"draft","submit":true}), "Submit draft");
@@ -838,7 +884,7 @@ async fn stop_waiting_on_task_lock_preserves_an_already_received_success() {
         fn platform(&self) -> Platform {
             Platform::Android
         }
-        async fn observe(&self, _: bool, _: Option<uuid::Uuid>, _: CancellationToken) -> Result<Observation> {
+        async fn observe(&self, _: bool, _: Option<crate::browser::GuardedRead>, _: CancellationToken) -> Result<Observation> {
             unreachable!()
         }
         async fn ready(&self, _: CancellationToken) -> Result<bool> {
@@ -919,6 +965,77 @@ async fn morecheck_mcp_handoff_while_task_awaits_reply() {
     assert_eq!(result.unwrap(), "verified");
     assert_eq!(f.script.lock().unwrap().observation_grants, [true, true]);
     assert!(f.input_ops().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn guarded_home_still_needs_a_fresh_model_verification_on_every_platform() {
+    for platform in [Platform::Ios, Platform::Android, Platform::Harmony] {
+        let f = LiveFixture::new_on(platform, vec![done()], Script::default()).await;
+        f.session.tasks.update("task", |t| t.state.instruction = "Go home".into()).await.unwrap();
+        let mut task = f.task();
+        task.guard_enabled = true;
+        assert_eq!(task.run().await.unwrap(), "verified");
+        assert_eq!(f.input_ops(), ["press_button"]);
+        assert_eq!(f.script.lock().unwrap().observation_grants, [true,true]);
+        assert_eq!(f.planner.0.histories.lock().unwrap().len(),1);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn calculator_launcher_proof_never_substitutes_for_a_fresh_native_panel() {
+    for (platform, launcher, app) in [
+        (Platform::Android, "com.miui.home", "com.miui.calculator"),
+        (Platform::Ios, "com.apple.springboard", "com.apple.calculator"),
+        (Platform::Harmony, "com.ohos.launcher", "com.huawei.hmos.calculator"),
+    ] {
+        let script = Script { foreground_reads: [launcher.into(), app.into()].into(), ..Default::default() };
+        let mut f = LiveFixture::new_on(platform, vec![tap()], script).await;
+        Arc::get_mut(&mut f.planner.0).unwrap().hybrid = true;
+        f.session.tasks.update("task", |t| t.state.instruction = "打开计算器，清零，计算 2×3".into()).await.unwrap();
+        let mut task = f.task();
+        task.guard_enabled = true;
+        assert!(task.run().await.unwrap_err().message.contains("无法核实计算器"));
+        assert_eq!(f.input_ops(), ["launch_app"]);
+        assert!(f.planner.0.histories.lock().unwrap().is_empty());
+        let reads = f.script.lock().unwrap().guard_refs.clone();
+        assert_eq!(reads.len(), 2);
+        assert_ne!(reads[0].1, reads[1].1);
+        f.close().await;
+    }
+}
+
+#[tokio::test]
+async fn guarded_navigation_verifies_exact_bundles_and_never_executes_a_second_plan() {
+    for (platform, goal, target, expected) in [
+        (Platform::Ios, "打开时钟", "com.apple.mobiletimer", "已确认时钟在前台。"),
+        (Platform::Ios, "open settings", "com.apple.Preferences", "Verified Settings is in the foreground."),
+        (Platform::Harmony, "打开设置", "com.huawei.hmos.settings", "已确认设置在前台。"),
+    ] {
+        let script = Script { foreground_reads: [format!("{target}.other"), target.into()].into(), ..Default::default() };
+        let f = LiveFixture::new_on(platform, vec![], script).await;
+        f.session.tasks.update("task", |t| t.state.instruction = goal.into()).await.unwrap();
+        let mut task = f.task();
+        task.guard_enabled = true;
+        assert_eq!(task.run().await.unwrap(),expected);
+        assert_eq!(f.input_ops(), ["launch_app"]);
+        assert_eq!(f.script.lock().unwrap().observation_grants,[true,true]);
+        assert!(f.planner.0.histories.lock().unwrap().is_empty());
+        f.close().await;
+    }
+    let script = Script {
+        foreground_reads: ["com.apple.springboard".into(), "com.apple.Preferences".into()].into(),
+        actions: [json!({"kind":"text","text":"System dialog", "outcome":{"alert_reported":true}})].into(),
+        ..Default::default()
+    };
+    let f = LiveFixture::new(vec![tap()], script).await;
+    f.session.tasks.update("task", |t| t.state.instruction = "打开设置".into()).await.unwrap();
+    let mut task = f.task();
+    task.guard_enabled = true;
+    assert!(task.run().await.unwrap_err().message.contains("不会重复操作"));
+    assert_eq!(f.input_ops(), ["launch_app"]);
+    assert_eq!(f.planner.0.histories.lock().unwrap().len(),1);
     f.close().await;
 }
 

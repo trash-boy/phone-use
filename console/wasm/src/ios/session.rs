@@ -11,7 +11,9 @@ use crate::{
     js,
 };
 use js_sys::{Promise, Uint8Array, Uint8ClampedArray};
-use phone_use_ios::{Bitmap, Crop, ImageCodec, IosExecutor, LocalFuture, WdaExecutor, WdaOptions};
+use phone_use_ios::{
+    Bitmap, CaptureFrame, CaptureSurface, Crop, ImageCodec, IosExecutor, LocalFuture, WdaExecutor, WdaOptions,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -34,35 +36,51 @@ fn canvas(w: u32, h: u32) -> Result<(JsValue, JsValue), String> {
     Ok((canvas, ctx))
 }
 
-impl ImageCodec for BrowserCodec {
-    fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>> {
-        Box::pin(async move {
-            // WDA's MJPEG frames come here too
-            let mime = if png.starts_with(&[0xFF, 0xD8]) { "image/jpeg" } else { "image/png" };
-            let bitmap = crate::image::Bitmap::decode(png, mime).await.map_err(|e| js::message(&e))?;
-            let (w, h) = (bitmap.width() as u32, bitmap.height() as u32);
-            let (_canvas, ctx) = canvas(w, h)?;
-            js::call(&ctx, "drawImage", &[bitmap.js().clone(), 0.into(), 0.into()]).map_err(|e| js::message(&e))?;
-            let data = js::call(&ctx, "getImageData", &[0.into(), 0.into(), w.into(), h.into()])
-                .map_err(|e| js::message(&e))?;
-            let rgba = Uint8ClampedArray::from(js::get(&data, "data")).to_vec();
-            Ok(Bitmap { width: w, height: h, rgba })
-        })
+// One private, immutable capture. Keep the source in the browser instead of
+// downloading a full RGBA frame to WASM and immediately uploading it again.
+struct Surface {
+    source: JsValue,
+    context: JsValue,
+    size: (u32, u32),
+}
+impl Drop for Surface {
+    fn drop(&mut self) {
+        js::set(&self.source, "width", &0.into());
     }
-
-    fn encode_jpeg<'a>(
-        &'a self,
-        image: &'a Bitmap,
-        crop: Crop,
-        out: (u32, u32),
-        quality: u8,
-    ) -> LocalFuture<'a, Result<Vec<u8>, String>> {
+}
+impl Surface {
+    fn new(w: u32, h: u32) -> Result<Self, String> {
+        if w == 0 || h == 0 {
+            return Err("Empty iOS image".into());
+        }
+        let (source, context) = canvas(w, h)?;
+        Ok(Self { source, context, size: (w, h) })
+    }
+    fn freeze(input: &JsValue, w: u32, h: u32) -> Result<CaptureFrame, String> {
+        let surface = Self::new(w, h)?;
+        js::call(&surface.context, "drawImage", &[input.clone(), 0.into(), 0.into(), w.into(), h.into()])
+            .map_err(|e| js::message(&e))?;
+        Ok(CaptureFrame::Surface(Box::new(surface)))
+    }
+}
+impl CaptureSurface for Surface {
+    fn size(&self) -> (u32, u32) {
+        self.size
+    }
+    fn pixels(&self) -> Result<Bitmap, String> {
+        let (width, height) = self.size;
+        let data = js::call(&self.context, "getImageData", &[0.into(), 0.into(), width.into(), height.into()])
+            .map_err(|e| js::message(&e))?;
+        let rgba = js::get(&data, "data").dyn_into::<Uint8ClampedArray>().map_err(|_| "Invalid iOS pixels")?.to_vec();
+        if rgba.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+            return Err("Unexpected iOS pixel count".into());
+        }
+        Ok(Bitmap { width, height, rgba })
+    }
+    fn jpeg(&self, crop: Crop, out: (u32, u32), quality: u8) -> LocalFuture<'_, Result<Vec<u8>, String>> {
         Box::pin(async move {
             let err = |e: JsValue| js::message(&e);
-            let pixels = Uint8ClampedArray::from(image.rgba.as_slice());
-            let data = js::ctor("ImageData", &[pixels.into(), image.width.into(), image.height.into()]).map_err(err)?;
-            let (src, src_ctx) = canvas(image.width, image.height)?;
-            js::call(&src_ctx, "putImageData", &[data, 0.into(), 0.into()]).map_err(err)?;
+            let src = self.source.clone();
             let (w, h) = (out.0.max(1), out.1.max(1));
             let (dst, ctx) = canvas(w, h)?;
             js::set(&ctx, "imageSmoothingQuality", &"high".into());
@@ -76,15 +94,48 @@ impl ImageCodec for BrowserCodec {
             Ok(Uint8Array::new(&js::invoke(&blob, "arrayBuffer", &[]).await.map_err(err)?).to_vec())
         })
     }
+}
 
+impl ImageCodec for BrowserCodec {
+    fn decode_capture<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<CaptureFrame, String>> {
+        Box::pin(async move {
+            let mime = if png.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+            let image = crate::image::Bitmap::decode(png, mime).await.map_err(|e| js::message(&e))?;
+            Surface::freeze(image.js(), image.width() as u32, image.height() as u32)
+        })
+    }
+    fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>> {
+        Box::pin(async move { self.decode_capture(png).await?.into_pixels() })
+    }
+    fn encode_jpeg<'a>(
+        &'a self,
+        image: &'a Bitmap,
+        crop: Crop,
+        out: (u32, u32),
+        quality: u8,
+    ) -> LocalFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(async move {
+            let err = |e: JsValue| js::message(&e);
+            let pixels = Uint8ClampedArray::from(image.rgba.as_slice());
+            let data = js::ctor("ImageData", &[pixels.into(), image.width.into(), image.height.into()]).map_err(err)?;
+            let surface = Surface::new(image.width, image.height)?;
+            js::call(&surface.context, "putImageData", &[data, 0.into(), 0.into()]).map_err(err)?;
+            surface.jpeg(crop, out, quality).await
+        })
+    }
     fn decodes_video(&self) -> bool {
         js::truth(&js::get(&js::global(), "VideoDecoder"))
     }
-
     fn video_frame<'a>(
         &'a self,
         feed: &'a phone_use_ios_device::ScreenFeed,
     ) -> LocalFuture<'a, Result<Option<Bitmap>, String>> {
+        Box::pin(async move { self.capture_video(feed).await?.map(CaptureFrame::into_pixels).transpose() })
+    }
+    fn capture_video<'a>(
+        &'a self,
+        feed: &'a phone_use_ios_device::ScreenFeed,
+    ) -> LocalFuture<'a, Result<Option<CaptureFrame>, String>> {
         Box::pin(async move {
             let Some(mut frames) = feed.subscribe() else { return Err("screen video stopped".into()) };
             feed.request_keyframe();
@@ -112,21 +163,19 @@ impl ImageCodec for BrowserCodec {
 /// How long a screenshot waits for the video's keyframe before taking the PNG
 const KEYFRAME_WAIT: Duration = Duration::from_millis(1500);
 
-/// One HEVC keyframe decoded by WebCodecs to RGBA
-async fn decode_keyframe(data: &[u8], codec: &str) -> Result<Bitmap, String> {
+/// Freeze one decoded HEVC keyframe before closing the WebCodecs frame.
+async fn decode_keyframe(data: &[u8], codec: &str) -> Result<CaptureFrame, String> {
     let err = |e: JsValue| js::message(&e);
-    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Bitmap, String>>();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<CaptureFrame, String>>();
     let tx = Rc::new(std::cell::RefCell::new(Some(tx)));
     let output = {
         let tx = tx.clone();
         js::callback(move |frame: JsValue| {
-            let result = (|| {
-                let (w, h) = (js::number(&frame, "displayWidth") as u32, js::number(&frame, "displayHeight") as u32);
-                let (_canvas, ctx) = canvas(w.max(1), h.max(1))?;
-                js::call(&ctx, "drawImage", &[frame.clone(), 0.into(), 0.into(), w.into(), h.into()]).map_err(err)?;
-                let data = js::call(&ctx, "getImageData", &[0.into(), 0.into(), w.into(), h.into()]).map_err(err)?;
-                Ok(Bitmap { width: w, height: h, rgba: Uint8ClampedArray::from(js::get(&data, "data")).to_vec() })
-            })();
+            let result = Surface::freeze(
+                &frame,
+                js::number(&frame, "displayWidth") as u32,
+                js::number(&frame, "displayHeight") as u32,
+            );
             let _ = js::call(&frame, "close", &[]);
             if let Some(tx) = tx.borrow_mut().take() {
                 let _ = tx.send(result);
@@ -177,10 +226,22 @@ enum Executor {
 
 struct GuardedIos<'a>(&'a mut Executor, phone_use_ios::Abort);
 impl frame_guard::Device for GuardedIos<'_> {
+    async fn observation_context(&mut self) -> Option<String> {
+        match self.0 {
+            Executor::Native(e) => e.frame_guard_context().await,
+            Executor::Wda(e) => e.observation_context().await,
+        }
+    }
     async fn context(&mut self) -> Option<String> {
         match self.0 {
             Executor::Native(e) => e.frame_guard_context().await,
             Executor::Wda(e) => e.frame_guard_context().await,
+        }
+    }
+    async fn observed_app(&mut self, before: &str) -> Option<String> {
+        match self.0 {
+            Executor::Native(e) => e.observed_app(before).await,
+            Executor::Wda(e) => e.observed_app(before).await,
         }
     }
     async fn request(&mut self, request: serde_json::Value) -> JsValue {

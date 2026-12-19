@@ -19,6 +19,9 @@ use crate::{Display, Images, Rect, Shell};
 mod core;
 #[path = "gesture_execution.rs"]
 mod gesture_execution;
+#[cfg(feature = "native")]
+#[path = "keyguard.rs"]
+mod keyguard;
 #[path = "text_execution.rs"]
 mod text_execution;
 
@@ -35,6 +38,29 @@ pub(crate) const FOCUS: &str = concat!(
     "dumpsys window displays | grep -E '^[[:space:]]*mCurrentFocus[[:space:]]*=[[:space:]]*Window[{].*/'",
     " || dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'",
 );
+// Keep display ownership for guarded input: a mirror can have null focus,
+// but a focused secondary display cannot stand in for display zero.
+pub(crate) const GUARDED_DISPLAY_FOCUS: &str =
+    "dumpsys window displays | grep -E '^[[:space:]]*(Display:[[:space:]]+mDisplayId=|mCurrentFocus[[:space:]]*=)'";
+pub(crate) const GUARDED_FOCUS: &str =
+    "dumpsys window | grep -E '^[[:space:]]*(Display:[[:space:]]+mDisplayId=|mCurrentFocus[[:space:]]*=)'";
+/// The display section is usually sufficient. Never retry an explicit null,
+/// conflicting focus or incomplete set of display records with a looser probe.
+pub(crate) async fn guarded_window(shell: &(impl Shell + ?Sized), budget: Duration) -> Result<Option<String>> {
+    let start = phone_use_runtime::Instant::now();
+    let display = shell.exec(GUARDED_DISPLAY_FOCUS, budget).await?;
+    let report = std::str::from_utf8(&display)?;
+    if report.contains("mCurrentFocus") {
+        return Ok(text::focused_window(report).map(str::to_owned));
+    }
+    let left = budget.saturating_sub(start.elapsed());
+    if left.is_zero() {
+        bail!("Android window probe timed out");
+    }
+    let full = shell.exec(GUARDED_FOCUS, left).await?;
+    Ok(text::focused_window(std::str::from_utf8(&full)?).map(str::to_owned))
+}
+
 /// Where `uiautomator dump` writes, one file per shell (`$$`): a dump left running by a cancelled request can't
 /// delete or half-write the next one's
 const UI_DUMP: &str = "/data/local/tmp/ictl-ui-$$.xml";
@@ -124,8 +150,31 @@ struct Capture<B> {
     source_format: String,
 }
 
+/// Consumed by a single observation. Keep the reader's projection and raw
+/// evidence together until the concurrent screenshot supplies the current view.
+/// Never store a parsed hierarchy on the executor or reuse it for an input.
+enum ObservationTree {
+    Raw(String),
+    Checked { xml: String, visible: text::UiDump },
+}
+
+impl ObservationTree {
+    fn from_reader(xml: String) -> Option<Self> {
+        if !crate::window_reader_envelope(&xml) {
+            return None;
+        }
+        let (count, quality) = core::raw_evidence(&xml);
+        if count == 0 || quality != phone_use_execution::model::SnapshotQuality::Complete {
+            return None;
+        }
+        let visible = text::ui_nodes(&xml)?;
+        (!visible.0.is_empty()).then_some(Self::Checked { xml, visible })
+    }
+}
+
 struct Shot {
     jpeg: Vec<u8>,
+    raster: (u32, u32),
     view: View,
     source_bytes: usize,
     source_format: String,
@@ -283,6 +332,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             .map(Box::new);
         let op = value.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
         match serde_json::from_value::<Request>(value) {
+            // A raw relay frame (including an Android-direct node) never requests local authentication.
+            Ok(Request::AndroidUnlock { .. }) => {
+                Response::error(phone_use_l10n::tr!("解锁仅限本机守护进程", "Unlock requires the local daemon"))
+                    .with_failure(Delivery::NotSent, FailureStage::Preflight)
+            }
             Ok(req) => self.handle(req).await,
             Err(e) => Response::error(phone_use_l10n::trf!("无效的请求 {op}：{e}", "Invalid request {op}: {e}")),
         }
@@ -330,6 +384,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                 )
             }
             Request::Status => self.status().await?,
+            #[cfg(feature = "native")]
+            Request::AndroidUnlock { check_only } => self.android_unlock(check_only).await,
             Request::ListDevices => {
                 text(format!("Android {} ({})", self.device_id(), self.prop("ro.product.model").await))
             }
@@ -486,15 +542,27 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     /// A full screenshot, rendered; the view is the caller's to keep
-    async fn render_full(&self) -> Result<Shot> {
+    async fn render_full(&self, preview: bool) -> Result<Shot> {
         let t0 = phone_use_runtime::Instant::now();
         let c = self.capture().await?;
         let (bw, bh) = self.images.size(&c.bitmap);
         let source = Rect { x: 0.0, y: 0.0, width: f64::from(bw), height: f64::from(bh) };
         let t1 = phone_use_runtime::Instant::now();
-        let jpeg = self.images.render_jpeg(&c.bitmap, source, c.view.width as u32, c.view.height as u32).await?;
+        // The live guard already owns the original bitmap. Only reduce the
+        // outgoing JPEG, never the view used for hit testing or native input.
+        let full = (c.view.width as u32, c.view.height as u32);
+        let raster =
+            if preview { phone_use_execution::calculator::preview_size(full.0, full.1).unwrap_or(full) } else { full };
+        let jpeg = self.images.render_jpeg(&c.bitmap, source, raster.0, raster.1).await?;
         self.time("jpeg", t1);
-        Ok(Shot { jpeg, view: c.view, source_bytes: c.source_bytes, source_format: c.source_format, ms: millis(t0) })
+        Ok(Shot {
+            jpeg,
+            raster,
+            view: c.view,
+            source_bytes: c.source_bytes,
+            source_format: c.source_format,
+            ms: millis(t0),
+        })
     }
 
     /// The view taps map through, checked against the display first: a phone turned since the screenshot would
@@ -540,7 +608,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
 
     async fn screenshot(&mut self, region: Option<(f64, f64, f64, f64)>) -> Result<Response> {
         let Some((x, y, w, h)) = region else {
-            let shot = self.render_full().await?;
+            let shot = self.render_full(false).await?;
             let v = shot.view;
             self.view = Some(v);
             return Ok(Response::Image {
@@ -596,45 +664,64 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     /// The screenshot and the hierarchy at once (each takes a while over USB)
     async fn observe(&mut self, limit: usize, budget_ms: u64) -> Result<Response> {
         let budget = if budget_ms > 0 { Duration::from_millis(budget_ms).min(LAYOUT) } else { LAYOUT };
-        let cached = self.take_text_snapshot();
+        let cached = self.take_text_snapshot().filter(|_| !phone_use_execution::context::needs_navigation_target());
+        // No overlap is left to exploit when a fast window reader finishes
+        // ahead of JPEG encoding. Keep a single reply in that case.
+        let tree_ready = AtomicBool::new(cached.is_some());
         let read_tree = async {
             let t0 = phone_use_runtime::Instant::now();
             let xml = if limit > 0 {
                 Some(match cached {
-                    Some(xml) => Ok(xml),
+                    Some(xml) => Ok(ObservationTree::Raw(xml)),
                     None => self.dump(budget).await,
                 })
             } else {
                 None
             };
+            tree_ready.store(true, Ordering::Relaxed);
             (xml, millis(t0))
         };
-        let (shot, (xml, elements_ms)) = futures_util::future::join(self.render_full(), read_tree).await;
-        let shot = shot?;
-        self.view = Some(shot.view);
+        let read_image = async {
+            let shot = self.render_full(limit > 0 && self.images.calculator_preview()).await?;
+            let (w, h) = shot.raster;
+            let sx = shot.view.width / f64::from(w);
+            let sy = shot.view.height / f64::from(h);
+            let caption = if sx == 1. && sy == 1. {
+                Self::caption(&shot.view)
+            } else {
+                format!("Android {w}x{h} preview ({}x{} points)", shot.view.width, shot.view.height)
+            };
+            let obs = json!({
+                "deviceId": self.device_id(),
+                "imageBase64": b64(&shot.jpeg),
+                "caption": caption,
+                "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": sx, "scaleY": sy},
+                "timings": {
+                    "screenshotMs": shot.ms,
+                    "sourceBytes": shot.source_bytes,
+                    "sourceFormat": shot.source_format,
+                    "uploadedBytes": shot.jpeg.len(),
+                }
+            });
+            if limit > 0 && !tree_ready.load(Ordering::Relaxed) {
+                phone_use_execution::context::observation_image_ready(&obs);
+            }
+            Ok::<_, anyhow::Error>((shot.view, obs))
+        };
+        let (shot, (xml, elements_ms)) = futures_util::future::join(read_image, read_tree).await;
+        let (view, mut obs) = shot?;
+        self.view = Some(view);
         let (elements_text, elements_error) = match xml {
             None => (String::new(), Value::Null),
-            Some(xml) => match async { self.elements_from(&xml?, "", limit).await }.await {
+            Some(tree) => match async { self.elements_from(tree?, "", limit).await }.await {
                 Ok((t, _, _)) => (t, Value::Null),
                 Err(e) => {
                     (String::new(), json!(format!("UI hierarchy unavailable; use screenshot coordinates ({e:#})")))
                 }
             },
         };
-        let mut obs = json!({
-            "deviceId": self.device_id(),
-            "imageBase64": b64(&shot.jpeg),
-            "caption": Self::caption(&shot.view),
-            "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": 1.0, "scaleY": 1.0},
-            "elementsText": elements_text,
-            "timings": {
-                "screenshotMs": shot.ms,
-                "elementsMs": elements_ms,
-                "sourceBytes": shot.source_bytes,
-                "sourceFormat": shot.source_format,
-                "uploadedBytes": shot.jpeg.len(),
-            }
-        });
+        obs["elementsText"] = elements_text.into();
+        obs["timings"]["elementsMs"] = json!(elements_ms);
         if !elements_error.is_null() {
             obs["elementsError"] = elements_error;
         }
@@ -644,7 +731,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     // -------------------------------------------------------------------------------------------- the elements
 
     /// Observation only. Gesture, wait and text evidence keep their own fenced reads.
-    async fn dump(&self, budget: Duration) -> Result<String> {
+    async fn dump(&self, budget: Duration) -> Result<ObservationTree> {
         use phone_use_runtime::time::{Instant, timeout_at};
         let deadline = Instant::now() + budget;
         let remaining = || {
@@ -658,14 +745,8 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
         let started = phone_use_runtime::Instant::now();
         if let Some(xml) = timeout_at(deadline, self.shell.read_windows(remaining()?)).await? {
             self.time("windows", started);
-            let (nodes, quality) = core::raw_evidence(&xml);
-            if nodes > 0
-                && quality == phone_use_execution::model::SnapshotQuality::Complete
-                && xml.contains("<displays>")
-                && xml.trim_end().ends_with("</displays>")
-                && text::ui_nodes(&xml).is_some_and(|(visible, _)| !visible.is_empty())
-            {
-                return Ok(xml);
+            if let Some(tree) = ObservationTree::from_reader(xml) {
+                return Ok(tree);
             }
         }
         if self.windows_dump.load(Ordering::Relaxed) {
@@ -676,7 +757,7 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
                     && !text::reports_error(diagnostics)
                     && !diagnostics.to_ascii_lowercase().contains("usage")
                 {
-                    return Ok(xml);
+                    return Ok(ObservationTree::Raw(xml));
                 }
                 if text::windows_dump_unsupported(&xml) {
                     self.windows_dump.store(false, Ordering::Relaxed);
@@ -684,21 +765,12 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             }
         }
         let cmd = format!("uiautomator dump --compressed {path} >/dev/null 2>&1 && cat {path}; rm -f {path}");
-        timeout_at(deadline, self.exec_text(&cmd, remaining()?)).await?
+        timeout_at(deadline, self.exec_text(&cmd, remaining()?)).await?.map(ObservationTree::Raw)
     }
 
-    /// The visible nodes in display pixels and the view they map through: the latest screenshot's, otherwise
-    /// the plain hierarchy's root bounds or the actual display geometry for a multi-window dump.
-    async fn nodes_from(&mut self, xml: &str) -> Result<(Vec<UiNode>, View)> {
-        let (nodes, screen) = text::ui_nodes(xml).ok_or_else(|| {
-            anyhow!(
-                "{}",
-                phone_use_l10n::tr!(
-                    "读不到安卓界面元素（uiautomator 没有返回界面），请改用截图坐标",
-                    "The Android UI hierarchy is unavailable (uiautomator returned none); use screenshot coordinates"
-                )
-            )
-        })?;
+    /// Map native bounds through the current screenshot, falling back to
+    /// root bounds or a display probe for standalone element listings.
+    async fn element_view(&mut self, screen: Option<(f64, f64)>) -> Result<View> {
         let view = match (self.view, screen) {
             (Some(v), _) => v,
             (None, Some((w, h))) if w > 0.0 && h > 0.0 => View::for_native(w, h),
@@ -708,31 +780,62 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
             },
         };
         self.view = Some(view);
-        Ok((nodes, view))
+        Ok(view)
     }
 
     /// (text, elements in screenshot coordinates up to `limit`, how many matched)
     async fn elements_from(
         &mut self,
-        xml: &str,
+        tree: ObservationTree,
         filter: &str,
         limit: usize,
     ) -> Result<(String, Vec<ElementData>, usize)> {
-        let (nodes, view) = self.nodes_from(xml).await?;
+        let (xml, (nodes, screen), checked) = match tree {
+            ObservationTree::Checked { xml, visible } => (xml, visible, true),
+            ObservationTree::Raw(xml) => {
+                let visible = text::ui_nodes(&xml).ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        phone_use_l10n::tr!(
+                            "读不到安卓界面元素（uiautomator 没有返回界面），请改用截图坐标",
+                            "The Android UI hierarchy is unavailable (uiautomator returned none); use screenshot coordinates"
+                        )
+                    )
+                })?;
+                (xml, visible, false)
+            }
+        };
+        let view = self.element_view(screen).await?;
         let needle = filter.trim().to_lowercase();
-        let matched: Vec<ElementData> = nodes
-            .iter()
-            .filter(|n| listed(n))
-            .filter(|n| {
-                needle.is_empty()
-                    || [n.text.as_str(), n.desc.as_str(), n.id.as_str(), n.kind.as_str()]
-                        .iter()
-                        .any(|f| f.to_lowercase().contains(&needle))
-            })
-            .map(|n| element(&view, n))
-            .collect();
-        let count = matched.len();
-        let shown: Vec<ElementData> = matched.into_iter().take(limit.max(1)).collect();
+        let mut matched = nodes.iter().filter(|n| listed(n)).filter(|n| {
+            needle.is_empty()
+                || [n.text.as_str(), n.desc.as_str(), n.id.as_str(), n.kind.as_str()]
+                    .iter()
+                    .any(|f| f.to_lowercase().contains(&needle))
+        });
+        // Count every match for truncation and panel safety, but allocate
+        // strings and map coordinates only for rows we will return.
+        let shown: Vec<_> = matched.by_ref().take(limit.max(1)).map(|n| element(&view, n)).collect();
+        let count = shown.len() + matched.count();
+        let complete = || {
+            filter.is_empty()
+                && count <= limit
+                && nodes.len() < 5000
+                && (checked || core::raw_evidence(&xml).1 == phone_use_execution::model::SnapshotQuality::Complete)
+                && !text::unresolved_window_cover(&xml)
+        };
+        phone_use_execution::context::inspect_navigation_target(|label| {
+            if !complete() {
+                return None;
+            }
+            Some(element(&view, text::navigation_row(&xml, &nodes, label)?))
+        });
+        phone_use_execution::calculator::inspect(|| {
+            if !complete() {
+                return None;
+            }
+            text::calculator_panel(&xml, &nodes, |n| element(&view, n))
+        });
         let lines = shown
             .iter()
             .map(|e| {
@@ -745,11 +848,11 @@ impl<S: Shell, I: Images> AndroidExecutor<S, I> {
     }
 
     async fn list_elements(&mut self, filter: &str, limit: usize) -> Result<Response> {
-        let xml = match self.take_text_snapshot() {
-            Some(xml) => xml,
+        let tree = match self.take_text_snapshot() {
+            Some(xml) => ObservationTree::Raw(xml),
             None => self.dump(LAYOUT).await?,
         };
-        let (lines, elements, count) = self.elements_from(&xml, filter, limit).await?;
+        let (lines, elements, count) = self.elements_from(tree, filter, limit).await?;
         let truncated = elements.len() < count;
         Ok(Response::Text {
             text: if lines.is_empty() {

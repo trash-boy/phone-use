@@ -104,6 +104,9 @@ impl frame_guard::Device for GuardedHdc<'_> {
     async fn context(&mut self) -> Option<String> {
         self.0.frame_guard_context(self.1).await
     }
+    async fn observed_app(&mut self, before: &str) -> Option<String> {
+        self.0.observed_app(before, self.1).await
+    }
     async fn request(&mut self, request: serde_json::Value) -> JsValue {
         json(self.0.execute(request, self.1).await)
     }

@@ -7,12 +7,27 @@ use wasm_bindgen_futures::future_to_promise;
 const STILL_WAIT_MS: u32 = 250;
 // Prefer a frame already in flight. A guarded static view then needs a decoder refresh.
 const GUARDED_WAIT_MS: u32 = 60;
+// Budget by frame count as well as wall time: the same sequence of startup
+// refinements can take much longer on a 10 fps USB stream than at 30 fps.
+const RESET_SAMPLE_LIMIT: usize = 16;
+const RESET_SETTLE_MS: f64 = 1600.;
+const RESET_IDLE_MS: f64 = 150.;
+// A press ripple can be unchanged for several frames before fading out.
+// Charge time already spent delivering the input and probing the viewport.
+const TAP_RIPPLE_MS: f64 = 135.;
+const TAP_SETTLE_MS: f64 = 350.;
+struct Contact {
+    at: f64,
+    hint: Option<crate::frame_guard::TapHint>,
+}
 struct Mailbox {
     sequence: u32,
     epoch: u32,
     epoch_frames: u32,
     latest: JsValue,
     guard: Option<crate::frame_guard::Guard>,
+    // Timing hint only. Never authorizes input or reuses an observation.
+    contact: Option<Contact>,
     error: JsValue,
     waiters: HashMap<u64, JsValue>,
     next_id: u64,
@@ -33,6 +48,7 @@ impl FrameMailbox {
                 epoch_frames: 0,
                 latest: JsValue::NULL,
                 guard: None,
+                contact: None,
                 error: JsValue::NULL,
                 waiters: HashMap::new(),
                 next_id: 0,
@@ -65,9 +81,12 @@ impl FrameMailbox {
     }
     pub fn configure(&self) {
         let mut i = self.inner.borrow_mut();
-        i.guard = None;
+        if let Some(guard) = i.guard.take() {
+            guard.invalidate();
+        }
         i.epoch += 1;
         i.epoch_frames = 0;
+        i.contact = None;
     }
     /// Bind exactly the immutable bitmap encoded for the planner. The live
     /// canvas can already have changed while viewport checks were in flight.
@@ -75,20 +94,45 @@ impl FrameMailbox {
     pub fn arm_guard(&self, signal: JsValue, window: String, bitmap: JsValue, epoch: f64) -> bool {
         let mut i = self.inner.borrow_mut();
         i.guard = None;
+        i.contact = None;
         if truth(&i.error) || epoch != i.epoch as f64 || !truth(&i.latest) || number(&i.latest, "epoch") != epoch {
             return false;
         }
-        let Some(mut guard) = crate::frame_guard::Guard::arm(signal, window, &bitmap) else { return false };
-        // A change during capture invalidates the next touch, never rebind it to the newer pixels.
-        if guard.current(&get(&i.latest, "canvas"), true) {
+        let Some(mut guard) = crate::frame_guard::Guard::arm(signal, window, &bitmap, true) else { return false };
+        // Always compare with the frozen capture, not a newer live bitmap.
+        if guard.bind_capture(&get(&i.latest, "canvas")) {
             i.guard = Some(guard);
         }
         true
     }
-    #[wasm_bindgen(js_name=consumeGuard)]
-    pub fn consume_guard(&self, signal: JsValue, window: String) -> bool {
+    /// Read-only comparison after encoding. Never renew the guard or consume
+    /// it: a scene transition before task completion must still invalidate it.
+    #[wasm_bindgen(js_name=probeGuard)]
+    pub fn probe_guard(&self, signal: JsValue, window: String) -> bool {
         let mut i = self.inner.borrow_mut();
-        i.guard.take().is_some_and(|mut g| g.matches(&signal, &window) && g.current(&get(&i.latest, "canvas"), true))
+        let canvas = get(&i.latest, "canvas");
+        i.guard.as_mut().is_some_and(|g| g.matches(&signal, &window) && g.current(&canvas))
+    }
+    #[wasm_bindgen(js_name=consumeGuard)]
+    pub fn consume_guard(&self, signal: JsValue, window: String, path: JsValue) -> bool {
+        let mut i = self.inner.borrow_mut();
+        let Some(mut guard) = i.guard.take() else { return false };
+        if !guard.matches(&signal, &window)
+            || abort_check(&signal).is_err()
+            || !guard.current_for_gesture(&get(&i.latest, "canvas"), &path)
+        {
+            return false;
+        }
+        i.contact = Some(Contact { at: now(), hint: guard.tap_hint(&path) });
+        true
+    }
+    // The control writer may queue behind other traffic. Count the ripple
+    // from its receipt, never from before the device could receive Down.
+    #[wasm_bindgen(js_name = noteTapSent)]
+    pub fn note_tap_sent(&self) {
+        if let Some(contact) = &mut self.inner.borrow_mut().contact {
+            contact.at = now();
+        }
     }
     pub fn publish(&self, canvas: JsValue) {
         let waiters = {
@@ -96,7 +140,15 @@ impl FrameMailbox {
             if truth(&i.error) {
                 return;
             }
-            if i.guard.as_mut().is_some_and(|g| !g.current(&canvas, false)) {
+            // Discard the signature once stale. Keep the timestamp slot in
+            // case a delayed control writer still has to acknowledge Up.
+            if let Some(c) = &mut i.contact
+                && c.hint.is_some()
+                && now() - c.at >= TAP_SETTLE_MS
+            {
+                c.hint = None;
+            }
+            if i.guard.as_mut().is_some_and(|g| !g.observe(&canvas)) {
                 i.guard = None;
             }
             i.sequence += 1;
@@ -124,8 +176,11 @@ impl FrameMailbox {
             }
             i.error =
                 if get(&value, "message").is_string() { value } else { error("Android video stream unavailable") };
-            i.guard = None;
+            if let Some(guard) = i.guard.take() {
+                guard.invalidate();
+            }
             i.latest = JsValue::NULL;
+            i.contact = None;
             i.waiters.values().cloned().collect::<Vec<_>>()
         };
         for callback in waiters {
@@ -518,20 +573,92 @@ impl AndroidVideoCapture {
     }
 }
 impl AndroidVideoCapture {
+    // The first inter-frames after reset may still refine a static picture.
+    // Spend a bounded budget BEFORE freezing the evidence, never rebase an
+    // existing decision. A quiet stream already supplied two fresh frames.
+    async fn settle_frame(
+        mailbox: &FrameMailbox,
+        mut frame: JsValue,
+        signal: &JsValue,
+        contact: Option<&Contact>,
+        deadline: f64,
+    ) -> Result<JsValue, JsValue> {
+        use crate::frame_guard::Feedback;
+        let hint = contact.and_then(|c| c.hint.as_ref()).filter(|h| h.matches(signal));
+        let epoch = number(&frame, "epoch");
+        let mut sampler = crate::frame_guard::Warmup::new().ok_or_else(|| error("Video sample unavailable"))?;
+        for _ in 0..RESET_SAMPLE_LIMIT {
+            abort_check(signal)?;
+            if mailbox.epoch() as f64 != epoch || truth(&mailbox.error()) {
+                return Err(error("Android video stream changed during warmup"));
+            }
+            let (settled, feedback) =
+                sampler.settled(&get(&frame, "canvas"), hint).ok_or_else(|| error("Video sample unavailable"))?;
+            let at = now();
+            let left = deadline - at;
+            // A pressed key can look static until the release animation.
+            // Once it looks normal and another region has updated, the same
+            // stability test can finish early. Both paths still arm anew.
+            let ready = match feedback {
+                Feedback::LocalHighlight => false,
+                Feedback::ChangedElsewhere => true,
+                Feedback::Uncertain => contact.is_none_or(|c| at - c.at >= TAP_RIPPLE_MS),
+            };
+            if left <= 0. || (settled && ready) {
+                break;
+            }
+            let next = mailbox.wait(obj(&[
+                ("after", get(&frame, "sequence")),
+                ("epoch", epoch.into()),
+                ("signal", signal.clone()),
+                ("timeoutMs", if feedback == Feedback::LocalHighlight { left } else { left.min(RESET_IDLE_MS) }.into()),
+            ]));
+            match resolved(next.into()).await {
+                Ok(newer) => frame = newer,
+                Err(e) => {
+                    abort_check(signal)?;
+                    if truth(&mailbox.error()) || mailbox.epoch() as f64 != epoch {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+        if mailbox.epoch() as f64 != epoch || truth(&mailbox.error()) {
+            return Err(error("Video warmup interrupted"));
+        }
+        Ok(frame)
+    }
     async fn snapshot_inner(&self, signal: JsValue) -> Result<JsValue, JsValue> {
         abort_check(&signal)?;
         let options = self.inner.borrow().options.clone();
         // A guarded request can use a frame decoded during the viewport probe.
         let guarded = truth(&get(&signal, "frameGuard"));
-        let initial = self.mailbox().sequence();
+        let mailbox = self.mailbox();
+        let initial = mailbox.sequence();
+        let initial_epoch = mailbox.epoch();
+        let contact = mailbox.inner.borrow_mut().contact.take();
         let before = invoke(&options, "readViewport", std::slice::from_ref(&signal)).await?;
+        abort_check(&signal)?;
         if !truth(&before) {
             return Err(error("Android video display geometry unavailable"));
         }
-        let mailbox = self.mailbox();
         let sequence = if guarded { initial } else { mailbox.sequence() };
         let mut epoch = mailbox.epoch();
-        let changed = !same_viewport(before.clone(), self.inner.borrow().viewport.clone());
+        let prior = self.inner.borrow().viewport.clone();
+        // A running preview can already have a healthy decoder at first read.
+        // Require two more frames in that epoch after the request. On silence
+        // take the ordinary reset path. A known rotation always forces reset.
+        let warm = guarded
+            && prior.is_null()
+            && epoch == initial_epoch
+            && mailbox.epoch_frames() >= 2
+            && get(&before, "orientation").as_f64().is_some()
+            && (number(&mailbox.latest(), "width") / number(&mailbox.latest(), "height")
+                - number(&before, "width") / number(&before, "height"))
+            .abs()
+                <= 0.03;
+        let changed = !warm && !same_viewport(before.clone(), prior);
         if changed {
             epoch += 1;
             invoke(&get(&options, "controller"), "resetVideo", &[]).await?;
@@ -543,14 +670,16 @@ impl AndroidVideoCapture {
         let waited = resolved(
             mailbox
                 .wait(obj(&[
-                    ("after", sequence.into()),
+                    ("after", sequence.saturating_add(u32::from(warm)).into()),
                     ("epoch", epoch.into()),
-                    ("minFrames", if changed { 2 } else { 1 }.into()),
+                    ("minFrames", if changed || warm { 2 } else { 1 }.into()),
                     ("signal", signal.clone()),
                     (
                         "timeoutMs",
                         if !still {
                             1800
+                        } else if warm {
+                            2 * GUARDED_WAIT_MS
                         } else if guarded {
                             GUARDED_WAIT_MS
                         } else {
@@ -590,6 +719,26 @@ impl AndroidVideoCapture {
                     latest
                 }
             }
+        };
+        let frame = if guarded && (changed || warm || initial_epoch != epoch || number(&frame, "epoch") != epoch as f64)
+        {
+            Self::settle_frame(&mailbox, frame, &signal, None, now() + RESET_SETTLE_MS).await?
+        } else if guarded
+            && let Some(contact) = contact.as_ref().filter(|c| (0. ..TAP_SETTLE_MS).contains(&(now() - c.at)))
+        {
+            Self::settle_frame(&mailbox, frame, &signal, Some(contact), contact.at + TAP_SETTLE_MS).await?
+        } else if guarded
+            && contact.is_none()
+            && truth(&get(&signal, "calculatorPanel"))
+            && truth(&get(&signal, "inputBlocked"))
+            && truth(&get(&signal, "probeForeground"))
+            && !truth(&get(&signal, "calculatorPreview"))
+        {
+            // A launch has no preceding guarded touch. A warm decoder may
+            // still be drawing its transition while the native tree arrives.
+            Self::settle_frame(&mailbox, frame, &signal, None, now() + TAP_SETTLE_MS).await?
+        } else {
+            frame
         };
         if (number(&frame, "width") / number(&frame, "height") - number(&before, "width") / number(&before, "height"))
             .abs()

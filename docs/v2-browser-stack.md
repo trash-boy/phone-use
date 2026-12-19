@@ -82,6 +82,54 @@ holds admission until the release receipt, and closes the relay on ambiguous lea
 releases the lease. Update both gateway and node: older clients without this capability retain session-only
 control. WebUSB and direct Android nodes do not lease a separate daemon.
 
+### Snapshot guide (advice only)
+
+`GET /api/config` advertises `snapshotGuide: true` when this protocol is supported. The single-device WebUSB
+client displays a frozen preview, optionally cropped in the browser, and submits only on an explicit request.
+It sends `POST /api/sessions/{id}/guide` using the session token, with `{"instruction":"…", "model":"…", "imageBase64":"…"}`.
+`model` is optional. Use JPEG, no data URL prefix, at most 1280 pixels on the long edge; the entire JSON body
+is bounded by the regular 1 MiB limit. The client sends the selected region as a new raster and does not attach
+extra image data or metadata from the source. The gateway still receives the image in OCR mode; only the model
+input is text-only in that mode.
+
+The response is `{"width":390,"height":844,"message":"…","mark":{"kind":"tap","at":{"x":30,"y":75}}}`.
+`mark` can be null, `tap`, `hold` or `swipe` (also has a `to` point). Coordinates are pixels in the submitted
+preview, never a device control grant. Reject mismatched dimensions. The gateway uses the first suggestion
+only; it does not dispatch any phone tool, claim a lease or append to the conversation. A guide shares the
+session's model-run concurrency limit and stop-all fence. Closing the dialog aborts the fetch and clears local
+state; it cannot retract previously sent pixels. Never retry unsupported guidance through `/tasks` or `/messages`.
+
+### Find text in a snapshot
+
+`GET /api/config` advertises `snapshotText` independently of `aiReady`. It is false in image-only mode;
+true means the OCR route is enabled, not that the worker has loaded successfully. A planner, provider
+key or live model thread is not required. With the current WebUSB session token, send
+`POST /api/sessions/{id}/guide-text` with **only** `{"imageBase64":"…"}` after the user reviews the image.
+The same snapshot dimensions, payload limit, cancellation and per-session concurrency rules apply as for
+`/guide`. Search terms, model choices, actions and instructions are not accepted. An unavailable worker
+returns an error, never a fallback to `/guide`, `/messages` or `/tasks`.
+
+The `no-store` result contains `width`, `height`, `truncated` and `lines`. Each line has `text`, `confidence`
+and four `imagePolygon` points in the submitted image. This is neither device geometry nor input permission.
+The client matches literal text in memory and highlights the full line. Changing the query or cycling through
+matches does not send another request. A new crop, mode, session or closed dialog discards the index.
+
+### Confirmation target preview
+
+When a guarded coordinate gesture awaits human approval, a session snapshot can advertise
+`task.confirmation.canPreview: true`. This is a display hint only. On user request, send
+`POST /api/sessions/{id}/confirmation-preview` with exactly `{"taskId":"…","actionId":"…"}`
+and the originating browser's `approvalToken`. The MCP execution token is not sufficient.
+This route cannot approve an action, acquire control, request a fresh screenshot, or advance the task.
+
+The `no-store` response contains `taskId`, `actionId`, `remainingMs`, `mime`, `imageBase64`, `width`,
+`height` and a gesture `mark` in **original snapshot pixels**, using the same marker format as guide mode.
+The server inverts the task's coordinate mapping, including any crop, before returning the marker.
+Reject late replies, identity or dimension mismatches, and expired previews. Display the image only
+in the corresponding confirmation card, never on the current video. A 409 means that this step's
+image is no longer available; do not substitute a frame from `/preview`. Approval remains a separate
+request, subject to the original device-side input checks.
+
 ### WebUSB task frame guard (experimental)
 
 Set `frameGuard` to `true` when creating a single iOS, Android or HarmonyOS NEXT task through `/tasks` or `/messages`.
@@ -90,10 +138,92 @@ captures a fresh screenshot locally before coordinate input. It compares the sam
 geometry without forwarding the extra capture. When a local preview is open, a change in its sampled
 frames can independently invalidate the observation. Starting or stopping that source invalidates the old reference.
 
+An Android preview with an established decoder waits for new frames before the first protected capture. Recent taps get a short settling window before the next reference is frozen. The timestamp cannot authorize input. The browser checks both the filtered thumbnail and the unfiltered full-resolution contact path before dispatch. A compatible scrcpy control writer receives the down and up in order, using video coordinates. Missing touch support selects shell before dispatch. Uncertain delivery never triggers a second tap through shell.
+
+The optional [Android window reader build](../platforms/android/ui/README.md) requires browser operator consent per connection on Android 14+. A local build pins the adapter hash. The task and relay cannot select device code. A short-lived process returns fresh multi-window XML on each read over shell v2. Cancellation retires that stream. The stock reader remains the default.
+
+The gateway may set `control.warmWindowReader` on a local calculator launch. Only the Android executor with an already enabled reader accepts this hint for `com.miui.calculator`. It can start the private process while the launch is in flight. It sends no read command during launch. A slow spawn cannot delay the launch receipt. Cancellation or launch failure discards the speculative process. The first subsequent read still requires `W` and a fresh full panel.
+
+A warm reader can start a guarded calculator preview with `P` while the browser obtains a new frame. Only the local browser sends `F` after binding that frame. The adapter monitors accessibility events during the early read and the wait. Changes invalidate the candidate and require another full read. Both bytes belong to the private ADB stream. Neither is a relay command or an input grant. Ordinary requests continue to use `W`.
+
 The gateway sends `control.frameGuard` (an opaque
 reference) and `control.frameGeneration` in frame 14 for an observation or screenshot. A successful
 frame 15 result must echo the reference in `result.frameGuard`. The gateway removes it before
 publishing the observation. Guarded captures cannot join preview or manual requests.
+
+For an allowlisted local app navigation, a guarded `observe` may include `control.probeForeground: true`.
+Only an executor that verified the foreground across this capture may add `result.observedApp` (an exact
+package or bundle identifier) alongside `result.frameGuard`. The expected app is not provided in the probe.
+The gateway compares the identifier only after checking the echoed guard and strips the field before
+returning the read. Neither OCR text nor `foregroundApp` inside the observation JSON constitutes this proof.
+A verified app-only readback in hybrid mode may skip OCR. Missing proof, Settings-row verification and OCR-only mode retain their original recognition requirements. A contradictory result can trigger one new read but not another launch.
+Older clients may omit the field and still use normal readback verification.
+
+For guarded iOS and HarmonyOS checks, executors can overlap independent reads within a single observation.
+WDA uses a second connection only for the foreground and lock GETs paired with session-specific reads.
+Native iOS reads lock state alongside the foreground PID, and HarmonyOS checks lock state alongside
+the foreground app. If one reply is over 100 ms old when both finish, the executor refreshes it once.
+Changed values, missing evidence or excessive skew after refresh invalidate the pair. Session replacement
+discards the old results. These optimizations leave the pre-input screenshot and input order unchanged.
+
+For an exact allowlisted Settings-row instruction in a guarded hybrid task, the same read also carries
+`control.navigationLabel`. This read is input-blocked and requests the full element budget. The browser
+looks up the label only in the scoped, freshly acquired native tree. The final result may contain
+`result.observedTarget` (one `ElementData` in phone points) alongside the verified foreground. Neither
+field belongs in the image part, planner input or task cache. The gateway checks the app, label, unique
+OCR polygon and previewability before asking for human confirmation, even when `autoConfirm` is set.
+Missing evidence does not grant permission to fall back to another tap. The approved gesture still uses
+its original one-use guard. `timings.localDecision: "target"` denotes the locally proposed step.
+
+For an explicit calculator launch and multiplication goal in a guarded hybrid task, the gateway
+may first probe the foreground with `inputBlocked`, `probeForeground` and a zero element limit.
+Only an exact platform launcher match allows a local launch. Missing or different foreground
+evidence requires a new full observation for ordinary planning. A successful launch must be
+followed by a separate guarded observation with the full native panel before the first key.
+
+For a guarded hybrid calculator task the gateway may request `control.calculatorPanel: true`
+with `probeForeground`, `inputBlocked` and a positive element limit. This excludes `navigationLabel`.
+The browser may return `result.observedCalculator` with `keys` and `display` in `ElementData` format
+and a 16-digit hexadecimal `context` fingerprint. The fingerprint can veto a sequence across a window,
+session, orientation or control change. Only the one-use frame guard can authorize the next tap.
+The gateway strips the evidence from the receipt before exposing the observation. It requires a fresh
+panel for every step, an explicit `outcome.delivery` of `sent` for each key and matching display OCR
+after equals. A legacy success message or an envelope-only `delivery` cannot establish a successful
+key press. The gateway checks this before normalizing the wire receipt. `timings.localDecision: "calculator"`
+identifies local decisions. Intermediate captures still reach the gateway and can overlap thumbnail
+preparation with tree acquisition without invoking the OCR worker or planner.
+
+On Android, `control.calculatorPreview: true` may accompany `calculatorPanel` between the initial
+full capture and the full result capture. The initial raster must have a unit mapping, a long edge
+of 960–1280 pixels and a short edge of at least 384. The browser may encode the entire current
+frame at `ceil(width / 4)` by `ceil(height / 4)`. Each axis maps back to the original view by its
+own full-to-preview size ratio. The gateway checks both dimensions and both ratios against the
+initial view. A peer can always return an unchanged full-size mapping. The browser keeps the
+original local video reference, contact pixels and device coordinates for the gesture guard.
+
+For a guarded `observe` requesting the element tree, the gateway may also set
+`control.earlyImage: true`. Only then may a browser send **one frame 20** before the final frame 15,
+using the same request ID and `{"deviceId", "frameGuard", "text": JSON{...}}`. The inner object
+contains `deviceId`, `imageBase64`, `caption`, `coordinateMapping` and optional `geometry`. This is the
+same task screenshot, not a video frame or the local preflight capture. A successful split result echoes
+the metadata, sets the inner `imageBase64` to `null`, and still echoes `result.frameGuard`. Without a
+part, send the original complete result, including the image. Older clients can ignore the offer.
+
+The gateway can prepare a thumbnail and hybrid OCR in parallel with the hierarchy. It checks the
+request, device, reference, image dimensions and completion metadata, preserving the original payload
+budget. Partial data cannot publish a preview, reach the planner or authorize an action on its own.
+The normal device timeout, final error and cancellation rules still apply. Late parts for retired
+requests are ignored. A missing part cannot be replaced with another request's pixels.
+
+On iOS, image encoding can run alongside the element read once the frame and mapping have been frozen. WDA still refreshes exact rotation before a guarded read and before input. Reading a stable launch early does not release the input barrier. HarmonyOS can request a screenshot and layout on separate read-only HDC channels. It maps the returned layout only after resolving the screenshot geometry and rejects conflicting dimensions. Both platforms still recapture independently before coordinate input.
+
+When a guarded observation is already stale at binding, its local preview changes substantially, or the video context is lost, the browser can send
+one frame 17 `{"deviceId":"…","event":{"type":"scene_changed","readId":123}}` per read. The ID is the
+original frame 14 read ID on this connection, not an input ID or an observation UUID. The gateway
+latches the event starting at read dispatch, even before frame 15 arrives. It abandons stale OCR
+or planning, spends one of the two consecutive re-plans and obtains a fresh observation. Duplicate
+and superseded events have no effect. This notification is optional: it cannot authorize a gesture,
+replace local validation or cancel an already dispatched input. No image or tile data is included.
 
 A coordinate tap, swipe or long press carries the reference from the planning observation and the
 current generation. The browser checks the available evidence before dispatch and consumes the reference once.
@@ -102,6 +232,11 @@ human review. Frame 16 with that same read ID retires sampling without cancellin
 A missing acknowledgement stops the guarded task. Existing clients can continue to use ordinary tasks.
 
 ### Device and frame continuity
+
+When a still image finishes decoding between 20 ms input ticks, the workbench publishes readiness
+immediately for the matching `currentSrc`, using the original capture stamp and the session cutoff.
+Loading, expired or replaced images cannot admit a click. Decoding is not a fresh capture and does
+not clear an unknown input outcome or dispatch any queued gesture.
 
 Automatic selection on `/mcp` binds the sole session to that MCP conversation. A replacement session is not
 a continuation, even for the same serial number: call `phone_list_devices`, explicitly choose the session or
@@ -236,6 +371,8 @@ payload of at most 1 MiB (`core/protocol/src/relay.rs`). Code: `browser.rs` (exe
   for retired IDs are dropped; never answer with a different call's result.
   `observe` must answer `{"kind":"text","text": JSON{"deviceId","imageBase64","caption","elementsText",...}}`
   as the iOS daemon did. `daemon` (status polling) is never sent: the gateway answers it from events.
+- **20** browser → gateway: optional image part for a [negotiated guarded observation](#webusb-task-frame-guard-experimental).
+  Only in this case may the final successful `observe` reply omit the bytes with `imageBase64: null`.
 - **17** browser → gateway device event `{"deviceId", "event": {...}}`, one of
   - `{"type":"ready","detail"?: {...}}` — the executor accepts requests;
   - `{"type":"state","state": "<[a-z_]{1,32}>","message"?: str,"detail"?: {...}}` — e.g. `connecting`, `pairing`,

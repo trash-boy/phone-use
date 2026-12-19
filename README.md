@@ -110,7 +110,9 @@ sudo udevadm control --reload-rules
 
 **USB ownership.** Before browser use, release local ADB/Android Studio/scrcpy for Android, and `hdc`/DevEco Studio or the local daemon for HarmonyOS. Local Android shares the ADB server. HarmonyOS 2/3/4 devices using Android debugging belong on the Android route.
 
-**Platform capabilities.** Signing, auto-unlock, app installation/removal, logs, crash reports, and Web Inspector are iOS-only. HarmonyOS preview uses screenshots. Android browser text uses scrcpy clipboard paste; local non-ASCII input requires the ADBKeyBoard input method to be active.
+**Local Android unlock.** Select an ADB-authorized device, then run `phone-use android-unlock` or start a local task with `phone-use task run --android-unlock -- <command>`. Phone Use wakes the device and asks Android to dismiss the keyguard. On macOS you can optionally enroll a pattern per device in the local keychain with `phone-use android-pattern set`. The default wait for manual authentication is 30 seconds. See [Auto-unlock and safeguards](website/en/guide/auto-unlock.md).
+
+**Platform capabilities.** Signing, saved-passcode unlock, app installation/removal, logs, crash reports, and Web Inspector are iOS-only. HarmonyOS preview uses screenshots. Android browser text uses scrcpy clipboard paste. Local non-ASCII input requires the ADBKeyBoard input method to be active.
 
 Secure fields, protected screens, and inaccessible UI can limit observation. Use screenshot geometry from the latest observation; rotation can invalidate coordinates.
 
@@ -200,6 +202,7 @@ Commands below are the public CLI operations; use `phone-use <command> --help` f
 | `wda-retry --generation <n>` | Human retry for the current WDA generation |
 | `reconcile --generation <n> --executor-stopped --contact-released` | Confirm executor/contact cleanup; requires fresh observation afterwards |
 | `passcode set\|clear` / `unlock-reset [--device <UDID>]` | Configure or re-enable iOS auto-unlock |
+| `android-unlock [--wait <seconds>]` | Wake a local Android device, request system unlock and verify it |
 | `wda-bridge [--port 8100]` | Explicitly expose WDA on loopback |
 | `notify-test [event]` | Test configured notifications |
 | `update` / `update check [--json]` | Check/install an update supported by the installation |

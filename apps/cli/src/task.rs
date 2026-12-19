@@ -31,6 +31,8 @@ pub enum TaskAction {
         owner: String,
         #[arg(long = "app", value_name = "APP", help = phone_use_l10n::tr!("任务只在这些 App 里操作（App 名或 Bundle ID，可以写多次）；到了别的 App 每一步都先等你确认。不写就不限制", "Limit the task to these apps (name or bundle ID, repeatable); in any other app each step waits for you first. No limit if not given"))]
         apps: Vec<String>,
+        #[arg(long, help=phone_use_l10n::tr!("命令开始前自动唤醒本机安卓设备并请求系统解锁，需要本人验证时最多等待 30 秒", "Wake the local Android device and request unlock before starting the command. Wait up to 30 seconds for on-device authentication"))]
+        android_unlock: bool,
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -84,6 +86,12 @@ pub async fn run(
     action: TaskAction,
 ) -> anyhow::Result<()> {
     if let Some(url) = url {
+        if matches!(action, TaskAction::Run { android_unlock: true, .. }) {
+            bail!(
+                "{}",
+                phone_use_l10n::tr!("安卓解锁仅限本机任务", "Android unlock is only available for local tasks")
+            );
+        }
         return run_remote(&url, ca.as_deref(), action).await;
     }
     let control = |id: String, action: &str, step: Option<u64>, approve: bool| Request::TaskControl {
@@ -95,8 +103,9 @@ pub async fn run(
         for_pid: None,
     };
     let req = match action {
-        TaskAction::Run { title, owner, apps, command } => {
-            return run_command(&Backend::Local(socket), title, &owner, &apps, &command).await;
+        TaskAction::Run { title, owner, apps, command, android_unlock } => {
+            let target = if android_unlock { Some(android_target(socket).await?) } else { None };
+            return run_command(&Backend::Local(socket), title, &owner, &apps, &command, target.as_deref()).await;
         }
         TaskAction::List { json } => return list(socket, json).await,
         TaskAction::Events { id } => {
@@ -128,6 +137,67 @@ pub async fn run(
     // inside a task (its agent's shell) the token goes along, and the daemon refuses: only the user controls a task
     let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty());
     expect_ok(protocol::as_task(token, None, ask(socket, &req)).await)
+}
+
+#[cfg(target_os = "macos")]
+#[path = "android_pattern.rs"]
+mod android_pattern;
+#[cfg(target_os = "macos")]
+pub use android_pattern::{PatternAction, configure_pattern};
+
+async fn android_target(socket: &Path) -> anyhow::Result<String> {
+    let current = crate::client::snapshot(socket).await?.device.map(|d| d.udid);
+    current.filter(|id| id.starts_with("android:") && id.len() > 8).context(phone_use_l10n::tr!(
+        "请先用 phone-use select 选择本机安卓设备",
+        "Select a local Android device first with phone-use select"
+    ))
+}
+
+pub async fn android_unlock(socket: &Path, wait: u64) -> anyhow::Result<()> {
+    let target = android_target(socket).await?;
+    let task = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|v| !v.is_empty());
+    protocol::as_task(task, None, unlock_on(socket, &target, wait)).await
+}
+
+async fn unlock_on(socket: &Path, device: &str, wait: u64) -> anyhow::Result<()> {
+    let request = async |check_only| -> anyhow::Result<bool> {
+        let req = Request::AndroidUnlock { check_only };
+        // The initial request can include two fresh Android hierarchy reads and a Keychain prompt.
+        let budget = Duration::from_secs(if check_only { 5 } else { 45 });
+        match protocol::call_expecting(socket, &req, Some(budget), Some(device)).await? {
+            Response::Text { text, .. } if text == "unlocked" => Ok(true),
+            Response::Text { text, .. } if matches!(text.as_str(), "locked" | "authentication_required") => Ok(false),
+            Response::Error { message, .. } => bail!("{message}"),
+            _ => bail!("{}", phone_use_l10n::tr!("无法确认安卓解锁结果", "Unrecognized Android unlock reply")),
+        }
+    };
+    if !request(false).await? {
+        let locked = phone_use_l10n::tr!(
+            "安卓仍处于锁屏状态，请在设备上验证",
+            "Android is still locked. Authenticate on the device."
+        );
+        if wait == 0 {
+            bail!("{locked}");
+        }
+        eprintln!(
+            "{}",
+            phone_use_l10n::trf!(
+                "{locked}，验证后自动继续，最多等待 {wait} 秒",
+                "{locked} Waiting up to {wait} seconds to continue automatically."
+            )
+        );
+        let poll = async {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if request(true).await? {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(wait), poll).await.context(locked)??;
+    }
+    eprintln!("{}", phone_use_l10n::tr!("已确认安卓设备亮屏且解锁", "Verified Android is awake and unlocked"));
+    Ok(())
 }
 
 async fn ask(socket: &Path, req: &Request) -> anyhow::Result<Response> {
@@ -185,8 +255,8 @@ async fn run_remote(url: &str, ca: Option<&Path>, action: TaskAction) -> anyhow:
     }
     let r = remote::Remote::new(url, ca, Some(remote::Remote::login_from_env()?))?;
     let (id, action, body) = match action {
-        TaskAction::Run { title, owner, apps, command } => {
-            return run_command(&Backend::Remote(r), title, &owner, &apps, &command).await;
+        TaskAction::Run { title, owner, apps, command, .. } => {
+            return run_command(&Backend::Remote(r), title, &owner, &apps, &command, None).await;
         }
         TaskAction::List { json } => return print_list(r.list().await?, json),
         TaskAction::Events { id } => {
@@ -232,10 +302,17 @@ impl Lease {
 }
 
 impl Backend<'_> {
-    async fn open(&self, title: &str, owner: &str, apps: &[String]) -> anyhow::Result<(protocol::TaskOpened, Lease)> {
+    async fn open(
+        &self,
+        title: &str,
+        owner: &str,
+        apps: &[String],
+        target: Option<&str>,
+    ) -> anyhow::Result<(protocol::TaskOpened, Lease)> {
         Ok(match self {
             Self::Local(socket) => {
-                let (o, s) = protocol::open_task(socket, title, owner, apps).await.map_err(anyhow::Error::msg)?;
+                let (o, s) =
+                    protocol::open_task_on(socket, title, owner, apps, target).await.map_err(anyhow::Error::msg)?;
                 (o, Lease::Local(s))
             }
             Self::Remote(r) => {
@@ -309,9 +386,25 @@ async fn run_command(
     owner: &str,
     apps: &[String],
     command: &[String],
+    unlock_device: Option<&str>,
 ) -> anyhow::Result<()> {
     let title = title.unwrap_or_else(|| command.join(" "));
-    let (opened, mut lease) = backend.open(&title, owner, apps).await?;
+    let (opened, mut lease) = backend.open(&title, owner, apps, unlock_device).await?;
+    if let (Backend::Local(socket), Some(device)) = (backend, unlock_device) {
+        let prepare = unlock_on(socket, device, 30);
+        let result = protocol::as_task(Some(opened.token.clone()), None, prepare).await;
+        if let Err(error) = result {
+            backend
+                .finish(
+                    &opened.token,
+                    false,
+                    phone_use_l10n::tr!("安卓设备未解锁，未启动命令", "Android not unlocked. Command not started."),
+                )
+                .await;
+            return Err(error);
+        }
+        protocol::task_check(socket, &opened.token).await.map_err(anyhow::Error::msg)?;
+    }
     eprintln!("{}", phone_use_l10n::trf!("任务 {} 已开始", "Task {} started", opened.id));
     if !apps.is_empty() {
         eprintln!("{}", phone_use_l10n::trf!("只在这些 App 里操作：{}", "Limited to these apps: {}", apps.join(", ")));

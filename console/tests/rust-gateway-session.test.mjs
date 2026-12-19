@@ -14,7 +14,7 @@ import {
 
 // Session lifecycle: authentication, identities, browser-reported setup, manual commands, pair records and static files.
 const unconfigured = {
-  backend: 'openai', aiReady: false, model: null, build: 'dev',
+  backend: 'openai', aiReady: false, model: null, build: 'dev', snapshotGuide: true, snapshotText: true,
   modelReady: false, bridgeRequired: false, bridgeReady: null,
   observationMode: 'ocr', ocrRequired: true, ocrReady: null, ocrStatus: 'notConfigured',
 };

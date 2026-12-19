@@ -3736,6 +3736,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3777,8 +3778,10 @@ dependencies = [
  "phone-use-protocol",
  "phone-use-runtime",
  "quick-xml",
+ "security-framework 3.7.0",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3960,6 +3963,7 @@ name = "phone-use-ios"
 version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
+ "futures-util",
  "idevice",
  "image",
  "phone-use-execution",

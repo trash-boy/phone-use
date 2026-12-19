@@ -188,12 +188,38 @@ pub fn loose_package(value: &str) -> bool {
 
 /// Require one actual focused window. A resumed activity can be covered by a dialog.
 pub fn focused_window(output: &str) -> Option<&str> {
-    let mut windows = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.split_once('=').is_some_and(|(field, _)| field.trim() == "mCurrentFocus"));
-    let window = windows.next()?;
-    (windows.next().is_none() && foreground_package(window).is_some()).then_some(window)
+    let mut display = None;
+    let mut window = None;
+    let mut pending = false;
+    for line in output.lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix("Display:") {
+            if pending || (display.is_none() && window.is_some()) {
+                return None;
+            }
+            display = Some(header.trim().strip_prefix("mDisplayId=")?.split_whitespace().next()?.parse::<u32>().ok()?);
+            pending = true;
+            continue;
+        }
+        let Some((field, value)) = line.split_once('=') else { continue };
+        if field.trim() != "mCurrentFocus" {
+            continue;
+        }
+        if display.is_some() && !pending {
+            return None;
+        }
+        pending = false;
+        if display.is_some_and(|id| id != 0) {
+            if value.trim() != "null" {
+                return None;
+            }
+            continue;
+        }
+        if window.is_some() || foreground_package(line).is_none() {
+            return None;
+        }
+        window = Some(line);
+    }
+    if pending { None } else { window }
 }
 
 /// Foreground package from `dumpsys window` or `dumpsys activity activities`.
@@ -337,6 +363,102 @@ impl UiNode {
     }
 }
 
+/// Stronger evidence than an ordinary element listing. A plain hierarchy
+/// doesn't describe other windows, so it cannot prove this shortcut safe.
+pub(crate) fn navigation_row<'a>(xml: &str, nodes: &'a [UiNode], label: &str) -> Option<&'a UiNode> {
+    let (_, displays) = sections(xml, "displays").next()?;
+    let (_, display) = sections(displays, "display").find(|(d, _)| attribute(d, "id") == Some("0"))?;
+    let mut matching = nodes.iter().filter(|n| n.label().eq_ignore_ascii_case(label));
+    let row = matching.next()?;
+    if matching.next().is_some()
+        || row.package != "com.android.settings"
+        || !row.enabled_known
+        || !row.enabled
+        || !row.text_complete
+        || row.editable()
+        || row.password == Some(true)
+        || !matches!(row.kind.as_str(), "Button" | "TextView")
+        || !row.text.eq_ignore_ascii_case(label)
+    {
+        return None;
+    }
+    let (x, y) = ((row.x + row.right) / 2., (row.y + row.bottom) / 2.);
+    let mut app = false;
+    for (attrs, _) in sections(display, "window") {
+        let [l, t, r, b] = bounds(attribute(attrs, "bounds")?)?;
+        if x >= l && x < r && y >= t && y < b {
+            if app || attribute(attrs, "type") != Some("TYPE_APPLICATION") {
+                return None;
+            }
+            app = true;
+        }
+    }
+    let mut controls = nodes.iter().filter(|n| n.clickable && x >= n.x && x < n.right && y >= n.y && y < n.bottom);
+    let control = controls.next()?;
+    (app && controls.next().is_none()
+        && control.window_key == row.window_key
+        && control.package == row.package
+        && control.enabled_known
+        && control.enabled
+        && !control.editable()
+        && matches!(
+            control.kind.as_str(),
+            "Button" | "TextView" | "LinearLayout" | "RelativeLayout" | "FrameLayout" | "ViewGroup"
+        ))
+    .then_some(row)
+}
+
+/// Require every calculator key to be the only clickable control at its
+/// centre, in one application window on the primary display.
+pub(crate) fn calculator_panel(
+    xml: &str,
+    nodes: &[UiNode],
+    map: impl Fn(&UiNode) -> phone_use_protocol::ElementData,
+) -> Option<phone_use_protocol::CalculatorPanel> {
+    use phone_use_execution::calculator;
+    let (_, displays) = sections(xml, "displays").next()?;
+    let (_, display) = sections(displays, "display").find(|(a, _)| attribute(a, "id") == Some("0"))?;
+    let windows: Vec<_> = sections(display, "window")
+        .map(|(a, _)| Some((attribute(a, "type")?, bounds(attribute(a, "bounds")?)?)))
+        .collect::<Option<_>>()?;
+    if windows.iter().filter(|(kind, _)| *kind == "TYPE_APPLICATION").count() != 1 {
+        return None;
+    }
+    let mut keys = Vec::new();
+    let mut fields = Vec::new();
+    for n in nodes.iter().filter(|n| n.package == "com.miui.calculator") {
+        if n.password == Some(true) || n.editable() || n.kind == "WebView" {
+            return None;
+        }
+        if !n.text_complete || n.text.is_empty() && n.desc.is_empty() {
+            continue;
+        }
+        let (x, y) = ((n.x + n.right) / 2., (n.y + n.bottom) / 2.);
+        let is_key = n.clickable && calculator::key(n.label()).is_some();
+        if !is_key && (n.clickable || n.kind != "TextView" || n.text.is_empty()) {
+            continue;
+        }
+        let mut covering = windows.iter().filter(|(_, [l, t, r, b])| x >= *l && x < *r && y >= *t && y < *b);
+        if covering.next()?.0 != "TYPE_APPLICATION" || covering.next().is_some() {
+            return None;
+        }
+        if is_key {
+            if !n.enabled_known
+                || !n.enabled
+                || !matches!(n.kind.as_str(), "Button" | "TextView")
+                || nodes.iter().filter(|v| v.clickable && x >= v.x && x < v.right && y >= v.y && y < v.bottom).count()
+                    != 1
+            {
+                return None;
+            }
+            keys.push(map(n));
+        } else {
+            fields.push(map(n));
+        }
+    }
+    calculator::panel(keys, fields.into_iter())
+}
+
 /// A dump's visible nodes and the screen size it was taken at
 pub type UiDump = (Vec<UiNode>, Option<(f64, f64)>);
 
@@ -433,19 +555,28 @@ fn hierarchy_nodes(xml: &str) -> Option<UiDump> {
 }
 
 fn ui_node(body: &str) -> Option<UiNode> {
+    use std::borrow::Cow;
     let attrs = attributes(body);
-    let get = |name: &str| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| decode_xml(v)).unwrap_or_default();
+    // Most attributes, including bounds and boolean flags, can be inspected
+    // directly in the current XML. Decode escaped values before comparing.
+    let get = |name: &str| {
+        let value = attrs.iter().find(|(n, _)| *n == name).map_or("", |(_, v)| *v);
+        if value.contains('&') { Cow::Owned(decode_xml(value)) } else { Cow::Borrowed(value) }
+    };
     let [x, y, right, bottom] = bounds(&get("bounds"))?;
     if get("visible-to-user") == "false" || right <= x || bottom <= y {
         return None;
     }
-    let short = |s: String, max: usize| s.chars().take(max).collect::<String>();
+    let short = |s: Cow<'_, str>, max: usize| {
+        if s.len() <= max { s.into_owned() } else { s.chars().take(max).collect::<String>() }
+    };
     let class = get("class");
+    let id = get("resource-id");
     let value = get("text");
     let hint = get("hint");
     let hint = if hint.is_empty() { get("android:hint") } else { hint };
     let placeholder = !hint.is_empty() && value == hint;
-    let flag = |name: &str| match get(name).as_str() {
+    let flag = |name: &str| match get(name).as_ref() {
         "true" => Some(true),
         "false" => Some(false),
         _ => None,
@@ -457,17 +588,17 @@ fn ui_node(body: &str) -> Option<UiNode> {
             && flag("truncated") != Some(true)
             && (placeholder || (!value.ends_with('…') && !value.ends_with("..."))),
         explicitly_editable: flag("editable") == Some(true),
-        identity_complete: get("resource-id").chars().count() <= 512,
+        identity_complete: id.chars().count() <= 512,
         focused: flag("focused"),
         password: flag("password"),
-        package: get("package"),
+        package: get("package").into_owned(),
         window: None,
         window_key: None,
         text: if placeholder { String::new() } else { short(value, 1024) },
         desc: short(get("content-desc"), 1024),
-        id: short(get("resource-id"), 512),
-        kind: short(class.rsplit('.').next().unwrap_or_default().to_owned(), 128),
-        raw_type: class,
+        id: short(id, 512),
+        kind: short(Cow::Borrowed(class.rsplit('.').next().unwrap_or_default()), 128),
+        raw_type: class.into_owned(),
         x,
         y,
         right,
@@ -662,6 +793,25 @@ mod tests {
     }
 
     #[test]
+    fn node_attributes_preserve_decoded_flags_and_unicode_limits() {
+        let body = r#"bounds="[0,0][30,40]" class="android.widget.&#66;utton" package="a.b" text="清零 &amp; 重试" enabled="fals&#101;" clickable="tru&#101;" password="tr&#117;e" resource-id="a.b:id/x&amp;y""#;
+        let n = ui_node(body).unwrap();
+        assert!(n.enabled_known && !n.enabled && n.clickable && n.password == Some(true));
+        assert_eq!(n.kind, "Button");
+        assert_eq!(n.id, "a.b:id/x&y");
+        assert_eq!(n.label(), "清零 & 重试");
+        assert!(ui_node(&format!(r#"{body} visible-to-user="fa&#108;se""#)).is_none());
+        for extra in ["", "多"] {
+            let text = "列".repeat(1024);
+            let id = "名".repeat(512);
+            let n =
+                ui_node(&format!(r#"bounds="[0,0][30,40]" text="{text}{extra}" resource-id="{id}{extra}""#)).unwrap();
+            assert_eq!((n.text, n.id), (text, id));
+            assert_eq!((n.text_complete, n.identity_complete), (extra.is_empty(), extra.is_empty()));
+        }
+    }
+
+    #[test]
     fn viewport_from_dumpsys_input() {
         let input = "  Viewport INTERNAL: displayId=0, uniqueId=local:1, port=1, orientation=1, logicalFrame=[0, 0, 2800, 1752], valid=true\n";
         assert_eq!(input_viewport(input), Some((2800, 1752, 1)));
@@ -689,6 +839,26 @@ mod tests {
         assert!(reports_error("ERROR: no activity"));
         assert!(reports_error("java.lang.SecurityException"));
         assert!(!reports_error("Status: ok"));
+    }
+
+    #[test]
+    fn guarded_focus_only_ignores_explicitly_unfocused_mirrors() {
+        let focus = "mCurrentFocus=Window{42 u0 com.miui.calculator/.Calculator}";
+        let main = format!("Display: mDisplayId=0 (organized)\n    {focus}");
+        let mirror = "Display: mDisplayId=9\n    mCurrentFocus=null";
+        assert_eq!(focused_window(&format!("{main}\n{mirror}")), Some(focus));
+        assert_eq!(focused_window(&format!("{mirror}\n{main}")), Some(focus));
+        assert_eq!(focused_window(focus), Some(focus));
+        for invalid in [
+            format!("{main}\nDisplay: mDisplayId=1\n{focus}"),
+            format!("Display: mDisplayId=0\nmCurrentFocus=null\nDisplay: mDisplayId=2\n{focus}"),
+            format!("{main}\nDisplay: mDisplayId=1"),
+            format!("{focus}\nmCurrentFocus=null"),
+            format!("Display: mDisplayId=1\n{focus}"),
+            format!("{main}\nmCurrentFocus=Window{{88 u0 com.example/.Popup}}"),
+        ] {
+            assert_eq!(focused_window(&invalid), None);
+        }
     }
 
     #[test]

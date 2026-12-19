@@ -458,6 +458,23 @@ pub(super) fn LiveScreen(
             screen_size.set(size);
         }
     };
+    let publish_frame = move || {
+        let connected = untrack(|| d.ready());
+        let at = d.frame_at.get_untracked();
+        let stamp = at.filter(|at| *at >= d.frame_cutoff.get_untracked()).unwrap_or(-1.0e12);
+        let live = untrack(|| d.live());
+        d.input.update(|s| {
+            s.observe_frame(
+                now(),
+                stamp,
+                connected,
+                loaded.get_untracked(),
+                live,
+                !live || (d.platform.get_untracked() == Some(Platform::Android) && d.stream_is_local()),
+            )
+        });
+        at
+    };
     spawn_local(async move {
         while running.load(std::sync::atomic::Ordering::Relaxed) {
             if loaded.get_untracked()
@@ -466,19 +483,7 @@ pub(super) fn LiveScreen(
             {
                 measure(&image);
             }
-            let connected = untrack(|| d.ready());
-            let at = d.frame_at.get_untracked();
-            let stamp = at.filter(|at| *at >= d.frame_cutoff.get_untracked()).unwrap_or(-1.0e12);
-            d.input.update(|s| {
-                s.observe_frame(
-                    now(),
-                    stamp,
-                    connected,
-                    loaded.get_untracked(),
-                    d.live(),
-                    !d.live() || (d.platform.get_untracked() == Some(Platform::Android) && d.stream_is_local()),
-                )
-            });
+            let at = publish_frame();
             if d.input.with_untracked(|s| s.active.is_none()) {
                 d.release_capture();
             }
@@ -573,7 +578,18 @@ pub(super) fn LiveScreen(
                     draggable="false"
                     on:load=move |e| {
                         if let Some(image) = e.current_target().and_then(|v| v.dyn_into::<HtmlImageElement>().ok()) {
+                            // Decode may finish between ticks. Only admit the exact current
+                            // still, using its original timestamp, not the load event's time.
+                            let still = match d.frame.get_untracked() {
+                                Frame::Still(s) if image.complete() && image.natural_width() > 0 && image.current_src() == s.src => Some(s.src),
+                                Frame::Stream(url) if url != LOCAL_LIVE && url != VIEWER_LIVE => None,
+                                _ => return,
+                            };
                             measure(&image);
+                            if let Some(src) = still {
+                                load_state.update_value(|state| { state.sync(false,Some(src),true); });
+                                publish_frame();
+                            }
                             fade_frame(image.as_ref());
                         }
                     }

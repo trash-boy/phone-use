@@ -21,7 +21,7 @@ fn line(text: &str, x: f32, y: f32) -> Line {
 
 struct Fake(Option<Vec<Line>>);
 impl Recognize for Fake {
-    fn predict(&self, image: &RgbImage) -> Option<Vec<Line>> {
+    fn predict(&self, image: &RgbImage, _: Option<&mut engine::Batches>) -> Option<Vec<Line>> {
         assert_eq!(image.dimensions(), (80, 40));
         assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0]);
         self.0.clone()
@@ -59,6 +59,46 @@ fn preserves_raster_unicode_ids_and_reuses_engine() {
         })
     );
     assert_eq!(replies[1]["id"], "中文");
+}
+
+#[test]
+fn top_rows_preserve_both_edges_and_never_carry_over_to_another_request() {
+    let mut pixels = RgbImage::new(81, 40);
+    pixels.put_pixel(0, 0, Rgb([1, 2, 3]));
+    pixels.put_pixel(80, 16, Rgb([4, 5, 6]));
+    pixels.put_pixel(20, 17, Rgb([7, 8, 9]));
+    let mut encoded = Cursor::new(Vec::new());
+    pixels.write_to(&mut encoded, ImageFormat::Png).unwrap();
+    let mut req = json!({"id":"display", "imageBase64":STANDARD.encode(encoded.into_inner()), "topRows":17});
+    let band = input_raster(&req).unwrap();
+    assert_eq!(band.dimensions(), (81, 17));
+    assert_eq!(band.as_raw(), &pixels.as_raw()[..81 * 17 * 3]);
+    let mut input = format!("{req}\n");
+    req["batches"] = json!({});
+    input.push_str(&format!("{req}\n"));
+    req.as_object_mut().unwrap().remove("batches");
+    for bad in [json!(0), json!(-1), json!(40), json!(41), json!(1.5), json!("17"), json!(u64::MAX), Value::Null] {
+        req["topRows"] = bad;
+        input.push_str(&format!("{req}\n"));
+    }
+    req.as_object_mut().unwrap().remove("topRows");
+    input.push_str(&format!("{req}\n"));
+    struct ReportSize;
+    impl Recognize for ReportSize {
+        fn predict(&self, image: &RgbImage, hints: Option<&mut engine::Batches>) -> Option<Vec<Line>> {
+            assert!(hints.is_none());
+            Some(vec![line("6", 70., (image.height() - 6) as f32)])
+        }
+    }
+    let mut output = Vec::new();
+    serve(input.as_bytes(), &mut output, || Some(ReportSize)).unwrap();
+    let replies: Vec<Value> =
+        output.split_inclusive(|b| *b == b'\n').map(|bytes| serde_json::from_slice(bytes).unwrap()).collect();
+    assert_eq!(replies[0]["height"], 17);
+    assert_eq!(replies[0]["lines"][0]["polygon"][2], json!([80., 16.]));
+    assert_eq!(replies.len(), 11);
+    assert!(replies[1..10].iter().all(|v| v["error"].is_string()));
+    assert_eq!(replies[10]["height"], 40);
 }
 
 #[test]
@@ -199,9 +239,57 @@ fn mobile_models_read_chinese_and_english() {
     let bytes = include_bytes!("../../gateway/tests/fixtures/ocr-bilingual.png");
     let image = decode_image(&STANDARD.encode(bytes)).unwrap();
     let paddle = engine::Paddle::load().unwrap();
-    let lines = paddle.predict(&image).unwrap();
+    let lines = paddle.predict(&image, None).unwrap();
     let result = response("fixture", image.dimensions(), lines).unwrap();
     let text: String = result.lines.iter().map(|l| l.text.as_str()).collect();
     assert_eq!(text.replace(' ', ""), "设置中心Phone123");
     assert!(result.lines.iter().all(|l| l.confidence > 0.5));
+    let expected = serde_json::to_value(result).unwrap();
+    let predict = |hints: &mut engine::Batches| {
+        let lines = paddle.predict(&image, Some(hints)).unwrap();
+        let actual = response("fixture", image.dimensions(), lines).unwrap();
+        assert_eq!(serde_json::to_value(actual).unwrap(), expected);
+    };
+    let mut hints = engine::Batches::default();
+    predict(&mut hints);
+    assert_eq!(hints.reused, 0);
+    let mut json = serde_json::to_value(&hints).unwrap();
+    let mut warm = serde_json::from_value(json.clone()).unwrap();
+    predict(&mut warm);
+    assert!(warm.reused > 0 && warm.detection_reused);
+    let mut forged = json.clone();
+    forged["detection"]["boxes"][0][0][0] = json!(u32::MAX);
+    let mut forged = serde_json::from_value(forged).unwrap();
+    predict(&mut forged);
+    assert!(!forged.detection_reused);
+    let mut changed = image.clone();
+    changed.get_pixel_mut(0, 0).0[0] ^= 1;
+    let _ = paddle.predict(&changed, Some(&mut warm)).unwrap();
+    assert!(!warm.detection_reused);
+    for batch in json["entries"].as_object_mut().unwrap().values_mut() {
+        batch["prediction"][0] = json!("incorrect text");
+    }
+    let mut corrupt = serde_json::from_value(json).unwrap();
+    predict(&mut corrupt);
+    assert_eq!(corrupt.reused, 0);
+
+    // Make a list taller than one recognition batch. Change the first row of
+    // digits but not the repeated rows: this exercises both compaction and
+    // restoring the latest polygons for identical text at different positions.
+    let mut list = RgbImage::new(image.width(), image.height() * 6);
+    for row in 0..6 {
+        image::imageops::replace(&mut list, &image, 0, i64::from(row * image.height()));
+    }
+    let mut rows = engine::Batches::default();
+    let before = paddle.predict(&list, Some(&mut rows)).unwrap();
+    for y in 80..160 {
+        for x in 216..image.width() {
+            list.put_pixel(x, y, image::Rgb([255; 3]));
+        }
+    }
+    let full = paddle.predict(&list, None).unwrap();
+    let partial = paddle.predict(&list, Some(&mut rows)).unwrap();
+    assert!(rows.reused > 0 && rows.reused < full.len(), "{} of {} rows", rows.reused, full.len());
+    assert_ne!(serde_json::to_vec(&before).unwrap(), serde_json::to_vec(&full).unwrap());
+    assert_eq!(serde_json::to_vec(&partial).unwrap(), serde_json::to_vec(&full).unwrap());
 }

@@ -45,7 +45,7 @@ const tlv = (pairs) => pairs.map(([k, v]) => k.padEnd(16) + String(v.length).pad
 
 /** A fake WebUSB USBDevice exposing the HDC interface, backed by a simulated HarmonyOS NEXT hdcd that requires
  * RSA-PSS-SHA512 authentication (verified with WebCrypto against the host's SPKI public key). */
-function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true, onInput = null, foreground = () => "com.huawei.hmos.settings" }) {
+function fakeDevice({ layout, onRead = null, onProbe = null, refuse = 0, haltSurvivesReopen = false, startBroken = false, clearHaltWorks = true, startOpened = false, clearHaltResets = false, answer = "allow", resetOnAsk = false, screen = null, streams = true, onInput = null, foreground = () => "com.huawei.hmos.settings", lockStatus = () => '' }) {
   const inbox = []; const waiters = []; const commands = [];
   let stream = new Uint8Array(0); let publicKey = null; let sessionId = 0; let opened = startOpened; let claimed = null;
   // like a real phone after "unauthorized": its USB function resets, so the open pipe fails until reopened
@@ -104,6 +104,15 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
         pump();
         return;
       }
+      if (onRead && (cmd.includes('snapshot_display') || cmd.includes('dumpLayout'))) {
+        const image = cmd.includes('snapshot_display');
+        const bytes = image ? screen : enc.encode(JSON.stringify(layout));
+        onRead(image ? 'image' : 'tree', () => {
+          push(frame(sessionId,channel,10,bytes));
+          push(frame(sessionId,channel,2,Uint8Array.of(0)));
+        });
+        return;
+      }
       if (cmd.includes("snapshot_display") && screen) {
         push(frame(sessionId, channel, 10, screen));
         push(frame(sessionId, channel, 2, Uint8Array.of(0)));
@@ -120,7 +129,15 @@ function fakeDevice({ layout, refuse = 0, haltSurvivesReopen = false, startBroke
       }
       if (cmd.includes("dumpLayout")) out = JSON.stringify(layout);
       else if (cmd === "aa dump -l") out = `Mission ID #1\n  app name [${foreground()}]\n  state #FOREGROUND\n`;
+      else if (cmd.startsWith('hidumper -s 3704')) out = lockStatus();
       else if (cmd.includes("snapshot_display")) out = "fail";
+      if (onProbe && (cmd === 'aa dump -l' || cmd.startsWith('hidumper -s 3704'))) {
+        onProbe(cmd === 'aa dump -l' ? 'app' : 'lock', () => {
+          push(frame(sessionId, channel, 10, enc.encode(out)));
+          push(frame(sessionId, channel, 2, Uint8Array.of(0)));
+        });
+        return;
+      }
       push(frame(sessionId, channel, 10, enc.encode(out)));
       push(frame(sessionId, channel, 2, Uint8Array.of(0)));
     }
@@ -433,9 +450,158 @@ test('P0B HDC cancellation after dispatch preserves structured terminal receipt'
 });
 
 
+test('HarmonyOS guarded observation overlaps screenshot and tree without confusing reply order or rotation', {timeout:30000}, async t => {
+  let imagePending=false, overlap=false, mode='normal';
+  const tree=structuredClone(layout);
+  const phone=fakeDevice({layout:tree,screen:jpegOf(1260,2720),onRead(kind,complete){
+    if(kind==='image') imagePending=true;
+    else if(imagePending) overlap=true;
+    const delay=mode==='normal'?(kind==='image'?120:180):(kind==='image'?40:1);
+    setTimeout(()=>{if(kind==='image')imagePending=false;complete()},delay);
+  }});
+  const harmony=await HarmonyDevice.open(phone.device,{deviceId:'harmony:MATE70PRO'});
+  t.after(()=>harmony.close());
+  for (const key of ['createImageBitmap','OffscreenCanvas']) {
+    const saved=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>{if(saved)Object.defineProperty(globalThis,key,saved);else delete globalThis[key]});
+  }
+  globalThis.createImageBitmap=async()=>({close(){}});
+  globalThis.OffscreenCanvas=class {getContext(){return {drawImage(){}}} async convertToBlob(){return new Blob([Uint8Array.of(255,1,217)])}};
+  const signal=id=>Object.assign(new AbortController().signal,{frameGuard:id,controlGeneration:1});
+  const read=(id,limit=80)=>harmony.execute({op:'observe',limit,snapshot_timeout_ms:1000},signal(id));
+  const tap=id=>harmony.execute({op:'tap',x:100,y:200},signal(id));
+  const started=performance.now();
+  const obs=await read('first');const observed=performance.now()-started;
+  assert.match(JSON.parse(obs.text).elementsText,/搜索/);
+  assert.equal((await tap('first')).kind,'text');
+  t.diagnostic(`simulated HDC observe=${Math.round(observed)}ms guarded cycle=${Math.round(performance.now()-started)}ms`);
+  assert.ok(overlap,'start both read-only channels before the screenshot reply');
+  mode='tree first';
+  assert.match(JSON.parse((await read('next')).text).elementsText,/搜索/);
+  const count=()=>phone.commands.filter(c=>c.includes('dumpLayout')).length;
+  const before=count();await read('pixel',0);assert.equal(count(),before);
+  tree.attributes.bounds='[0,0][2720,1260]';
+  const mismatch=await read('rotated');
+  assert.equal(mismatch.kind,'error');
+  assert.equal((await tap('rotated')).failure.delivery,'not_sent');
+  assert.equal(phone.commands.filter(c=>c.startsWith('uitest uiInput')).length,1);
+});
+
+test('HarmonyOS cancels both observation channels and ignores late image and layout replies', {timeout:30000}, async t=>{
+  const pending=new Map(),ready=Promise.withResolvers();
+  const phone=fakeDevice({layout,screen:jpegOf(1260,2720),onRead(kind,complete){
+    pending.set(kind,complete);
+    if(pending.size===2)ready.resolve();
+  }});
+  const harmony=await HarmonyDevice.open(phone.device,{deviceId:'harmony:MATE70PRO'});
+  t.after(()=>harmony.close());
+  const abort=new AbortController(),images=[];
+  const s=Object.assign(abort.signal,{frameGuard:'cancel',controlGeneration:1,onObservationImage:v=>images.push(v)});
+  const work=harmony.execute({op:'observe',limit:80,snapshot_timeout_ms:2000},s);
+  await ready.promise;
+  abort.abort();
+  assert.equal((await work).kind,'error');
+  pending.get('tree')();pending.get('image')();
+  const next=Object.assign(new AbortController().signal,{frameGuard:'cancel',controlGeneration:1});
+  assert.equal((await harmony.execute({op:'tap',x:10,y:25},next)).failure.delivery,'not_sent');
+  assert.equal((await harmony.execute({op:'status'},new AbortController().signal)).kind,'text');
+  assert.deepEqual(images,[]);
+  assert.equal(phone.commands.filter(c=>c.startsWith('uitest uiInput')).length,0);
+});
+
+test('HarmonyOS guarded foreground overlaps the lock read and rejects stale evidence', {timeout:30000}, async t=>{
+  let app='com.huawei.hmos.settings', locked=false, mode='normal';
+  let apps=0, locks=0, pending=0, overlap=false;
+  const held=[], both=Promise.withResolvers();
+  const phone=fakeDevice({layout,screen:jpegOf(1260,2720),foreground:()=>app,
+    lockStatus:()=>`isScreenLocked: ${locked}`,onProbe(kind,complete){
+      if(kind==='app' && ++apps===1){complete();return;} // initial context
+      if(kind==='lock')locks++;
+      if(++pending===2)overlap=true;
+      if(mode==='cancel'){
+        held.push(complete);
+        if(held.length===2)both.resolve();
+        return;
+      }
+      const delay=mode==='normal'?(kind==='app'?60:80):(kind===mode?160:1);
+      setTimeout(()=>{
+        pending--;complete();
+        if(mode==='lock'&&kind==='app')app='com.example.other';
+        if(mode==='app'&&kind==='lock')locked=true;
+      },delay);
+    }});
+  const h=await HarmonyDevice.open(phone.device,{deviceId:'harmony:MATE70PRO'});
+  t.after(()=>h.close());
+  for(const key of ['createImageBitmap','OffscreenCanvas']){
+    const prior=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,key,prior);else delete globalThis[key]});
+  }
+  globalThis.createImageBitmap=async()=>({close(){}});
+  globalThis.OffscreenCanvas=class{getContext(){return {drawImage(){}}}async convertToBlob(){return new Blob([Uint8Array.of(255,1,217)])}};
+  const observe=async scenario=>{
+    mode=scenario;app='com.huawei.hmos.settings';locked=false;apps=locks=pending=0;overlap=false;
+    const sig=Object.assign(new AbortController().signal,{frameGuard:scenario,controlGeneration:1,probeForeground:true,inputBlocked:true});
+    const start=performance.now();
+    const r=await h.execute({op:'observe',limit:0,snapshot_timeout_ms:0},sig);
+    assert.equal(r.kind,'text');
+    t.diagnostic(`HDC ${scenario} time=${Math.round(performance.now()-start)}ms app=${apps} lock=${locks} overlap=${overlap}`);
+    return r.observedApp;
+  };
+  assert.equal(await observe('normal'),'com.huawei.hmos.settings');
+  assert.ok(overlap);
+  assert.deepEqual([apps,locks],[2,1]);
+  assert.equal(await observe('lock'),undefined);
+  assert.deepEqual([apps,locks],[3,1]);
+  assert.equal(await observe('app'),undefined);
+  assert.deepEqual([apps,locks],[2,2]);
+  mode='cancel';apps=0;locked=false;
+  const controller=new AbortController();
+  const signal=Object.assign(controller.signal,{frameGuard:'cancel',controlGeneration:1,probeForeground:true,inputBlocked:true});
+  const current=h.execute({op:'observe',limit:0,snapshot_timeout_ms:0},signal);
+  await both.promise;
+  controller.abort();
+  assert.equal((await current).observedApp,undefined);
+  for(const complete of held)complete();
+  const tap=await h.execute({op:'tap',x:10,y:25},Object.assign(new AbortController().signal,{frameGuard:'cancel',controlGeneration:1}));
+  assert.equal(tap.failure.delivery,'not_sent');
+  assert.equal(phone.commands.filter(c=>c.startsWith('uitest uiInput')).length,0);
+});
+
+test('HarmonyOS calculator panel requires fresh unlocked HDC evidence and unique enabled keys',async t=>{
+  const keys=['AC','7','8','9','×','4','5','6','1','2','3','0','='];
+  const tree=structuredClone(layout);
+  tree.children=keys.map((text,i)=>{
+    const x=90+(i%4)*290,y=620+Math.floor(i/4)*350;
+    return {attributes:{type:'Button',text,bounds:`[${x},${y}][${x+180},${y+200}]`,enabled:'true',clickable:'true'}};
+  });
+  tree.children.push({attributes:{type:'Text',text:'42',bounds:'[25,60][1200,350]'}});
+  let locked=false;
+  const phone=fakeDevice({layout:tree,screen:jpegOf(1260,2720),foreground:()=> 'com.huawei.hmos.calculator',lockStatus:()=>`isScreenLocked: ${locked}`});
+  const h=await HarmonyDevice.open(phone.device,{deviceId:'harmony:MATE70PRO'});
+  t.after(()=>h.close());
+  for(const key of ['createImageBitmap','OffscreenCanvas']){
+    const prior=Object.getOwnPropertyDescriptor(globalThis,key);
+    t.after(()=>{if(prior)Object.defineProperty(globalThis,key,prior);else delete globalThis[key]});
+  }
+  globalThis.createImageBitmap=async()=>({close(){}});
+  globalThis.OffscreenCanvas=class{getContext(){return {drawImage(){}}}async convertToBlob(){return new Blob([Uint8Array.of(255,1,217)])}};
+  let n=0;
+  const observe=async()=>{
+    const sig=Object.assign(new AbortController().signal,{frameGuard:`k${++n}`,controlGeneration:1,calculatorPanel:true,probeForeground:true,inputBlocked:true});
+    const result=await h.execute({op:'observe',limit:80,snapshot_timeout_ms:1000},sig);
+    assert.equal(result.kind,'text');return {app:result.observedApp,panel:sig.panelEvidence};
+  };
+  const ok=await observe();assert.equal(ok.app,'com.huawei.hmos.calculator');assert.equal(ok.panel.keys.length,13);assert.equal(ok.panel.display.label,'42');
+  tree.children[1].attributes.enabled='false';assert.equal((await observe()).panel,undefined);
+  tree.children[1].attributes.enabled='true';locked=true;assert.equal((await observe()).app,undefined);
+  assert.equal(phone.commands.filter(c=>c.startsWith('uitest uiInput')).length,0);
+});
+
 test('HarmonyOS frame guard checks active HDC screenshots, app identity, stream history and stale references', { timeout: 30000 }, async t => {
-  let app = 'com.example.one', pixel = 1;
-  const phone = fakeDevice({layout, screen:jpegOf(1260,2720),foreground:()=>app});
+  let app = 'com.example.one', pixel = 1, lock = '';
+  const navigationLayout=structuredClone(layout);
+  Object.assign(navigationLayout.children[0].attributes,{text:'关于手机',clickable:'true',enabled:'true'});
+  const phone = fakeDevice({layout:navigationLayout, screen:jpegOf(1260,2720),foreground:()=>app,lockStatus:()=>lock});
   const harmony = await HarmonyDevice.open(phone.device, {deviceId:'harmony:MATE70PRO'});
   t.after(async()=>{await harmony.close();});
   for (const name of ['createImageBitmap','OffscreenCanvas']) {
@@ -450,8 +616,8 @@ test('HarmonyOS frame guard checks active HDC screenshots, app identity, stream 
     };}
     async convertToBlob(){return new Blob([Uint8Array.of(255,this.pixel,217)]);}
   };
-  let reference = 0;
-  const signal = (generation=1) => Object.assign(new AbortController().signal,{frameGuard:`obs-${reference}`,controlGeneration:generation});
+  let reference = 0, changes = 0;
+  const signal = (generation=1) => Object.assign(new AbortController().signal,{frameGuard:`obs-${reference}`,controlGeneration:generation,onSceneChanged:()=>changes++});
   const inputs = () => phone.commands.filter(cmd=>cmd.startsWith('uitest uiInput'));
   const read = async (op='observe') => {
     reference++;
@@ -467,6 +633,30 @@ test('HarmonyOS frame guard checks active HDC screenshots, app identity, stream 
     assert.deepEqual(result.failure,{delivery:'not_sent',stage:'preflight'});
     assert.equal(inputs().length,before);
   };
+  const probe = async () => harmony.execute({op:'observe',limit:0,snapshot_timeout_ms:0},Object.assign(signal(),{probeForeground:true}));
+  assert.equal((await probe()).observedApp,undefined,'unknown lock status cannot verify navigation');
+  lock='isScreenLocked: true';
+  assert.equal((await probe()).observedApp,undefined);
+  for(const invalid of ['isScreenLocked: false\nisLocked: true','isScreenLocked: falsehood','isScreenLocked: unknown (default false)']){
+    lock=invalid;
+    assert.equal((await probe()).observedApp,undefined,'ambiguous lock reports cannot verify navigation');
+  }
+  lock='isScreenLocked: false';
+  assert.equal((await probe()).observedApp,app);
+  assert.equal(inputs().length,0);
+  const parts = [];
+  const published = Object.assign(signal(), {navigationLabel:'关于手机',probeForeground:true,onObservationImage:body=>parts.push(JSON.parse(body))});
+  const full = await harmony.execute({op:'observe',limit:80,snapshot_timeout_ms:1000},published);
+  assert.equal(parts.length,1);
+  assert.ok(!parts[0].elementsText);
+  assert.equal(published.navigationTarget?.label,'关于手机');
+  assert.equal(published.navigationTarget.x,47);
+  assert.equal(full.observedApp,app);
+  assert.ok(!full.text.includes('navigationTarget'));
+  const observation = JSON.parse(full.text);
+  for(const key of ['imageBase64','caption','coordinateMapping','deviceId']) assert.deepEqual(parts[0][key],observation[key]);
+  pixel++; await blocked(Object.assign(signal(),{onObservationImage:published.onObservationImage}));
+  assert.equal(parts.length,1,'verification screenshot stays local');
   await read(); pixel++; await blocked();
   await read(); app='com.example.two'; await blocked();
   await read(); await blocked(signal(2));
@@ -485,6 +675,12 @@ test('HarmonyOS frame guard checks active HDC screenshots, app identity, stream 
   pixel++; await waitPixel(pixel);
   await new Promise(resolve=>setTimeout(resolve,180));
   pixel=before; await waitPixel(pixel); await blocked();
+  assert.equal(changes,0,'minor changes still block the touch without interrupting the planner');
+  await read(); pixel=240; await waitPixel(pixel);
+  const deadline = performance.now()+3000;
+  while (!changes && performance.now()<deadline) await new Promise(r=>setTimeout(r,15));
+  assert.equal(changes,1,'major live transition interrupts the planner');
+  await blocked();
   await read(); assert.equal((await tap()).kind,'text');
   await read(); await harmony.stopLive();
   assert.equal(phone.liveLoops(),0, 'stopLive resolves only after closing the channel');

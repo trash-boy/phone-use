@@ -122,6 +122,15 @@
 
 `phone-use task run --title … [--app …] -- <命令>` 创建任务、持有连接租约，并在独立进程组中带着 `PHONE_USE_TASK_TOKEN` 与 `PHONE_USE_TASK_ID` 启动命令。命令内拉起的 `phone-use mcp` 自动加入该任务；命令退出则任务结束（结果取退出码），或由命令内部调用 `task finish [--failed] <总结>` 主动收尾（之后给 5 秒宽限退出）；若任务在别处被停止，则直接终止整个进程组。
 
+**本机 Android 自动解锁**。CLI 和本机守护进程均需支持此功能。先用 `phone-use devices` 核对当前设备，必要时运行 `phone-use select android:<serial>` 切换。
+
+- 用 `phone-use android-unlock --wait 60` 唤醒当前设备并请求 Android 解除锁屏。`--wait` 范围为 0 到 300 秒，默认 30 秒，设为 0 时完成首次检查即返回。未解锁时退出码非零。
+- 用 `phone-use task run --android-unlock -- <命令>` 自动处理任务开始时的锁屏。任务先绑定设备并取得控制权，再由守护进程按需发送一次 `KEYCODE_WAKEUP` 和一次 `wm dismiss-keyguard`。普通任务、后台刷新及设备发现不会触发这些操作。
+- Android 可直接解除无密码锁屏，也可以在系统已信任且允许的状态下解除安全锁。macOS 还可用 `phone-use android-pattern set` 在本机终端配置当前设备的九宫格。凭据由同一用户的钥匙串保存，CLI 和守护进程之间只传设备编号和操作类型。参见[配置与停用](../website/guide/auto-unlock.md)。
+- 已配置图案时，执行器限定本机 USB 传输和主用户，复核 System UI 验证页、窗口、方向和两次读取的九宫格区域。发送前在钥匙串建立独占停用记录。手势只提交一次，随后连续两次确认已解锁且 USB 连接代次未变才清除停用记录。无法确认的操作不会自动重放。
+- 若仍需本人验证，等待期间每隔约 500 毫秒只读锁屏状态。确认已亮屏、锁屏界面已关闭、输入未受限且没有锁屏遮挡后才启动命令。超时、状态不明、换机或任务终止均不会启动命令。
+- 此选项仅限本机 Android。远程 Viewer 任务、Gateway、WebUSB 和 MCP 工具目录不提供此操作。iOS 的 `passcode` 配置保持独立。
+
 ### 5.5 任务范围
 
 开任务时可传 `apps`（App 名称或 Bundle ID，`--app` 可重复，控制台通过 Agent 旁的 App 选择器传入），创建时即解析为 Bundle ID，名称无效直接报错拒绝。有范围限制的任务在动作前均经过 `tasks::scope_check`：

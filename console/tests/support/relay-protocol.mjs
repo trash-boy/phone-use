@@ -6,7 +6,7 @@ export const FrameType = Object.freeze({
   InstallProgress: 6, Error: 7, Ping: 8, Pong: 9, StartPairing: 10,
   StartInstall: 11, PairRecordReady: 12,
   // v2 executor protocol (all platforms).
-  Request: 14, Result: 15, Cancel: 16, DeviceEvent: 17, ServiceReply: 18, ServiceCall: 19,
+  Request: 14, Result: 15, Cancel: 16, DeviceEvent: 17, ServiceReply: 18, ServiceCall: 19, ObservationImage: 20,
 });
 export const MAX_FRAME_PAYLOAD = 1024 * 1024;
 

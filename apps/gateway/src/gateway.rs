@@ -7,6 +7,7 @@ use routes::handle;
 #[cfg(test)]
 pub(crate) mod boundary_tests;
 mod fleet;
+mod guide;
 mod task_runs;
 pub(crate) use task_runs::TaskTicket;
 mod ledger;
@@ -171,7 +172,7 @@ enum CommandSource {
 
 enum JobRequest {
     Command(Value, CommandSource),
-    Observe { include_elements: bool, frame_guard: Option<uuid::Uuid> },
+    Observe { include_elements: bool, frame_guard: Option<crate::browser::GuardedRead> },
     Preview,
 }
 impl JobRequest {
@@ -786,7 +787,7 @@ impl Session {
         cancel: CancellationToken,
         lease: &crate::control::TaskLease,
         include_elements: bool,
-        frame_guard: Option<uuid::Uuid>,
+        frame_guard: Option<crate::browser::GuardedRead>,
     ) -> Result<Output> {
         let entered = Instant::now();
         let deadline = phone_use_protocol::ActionDeadline::admit()
@@ -800,7 +801,7 @@ impl Session {
         queued_at: Instant,
         deadline: phone_use_protocol::ActionDeadline,
         include_elements: bool,
-        frame_guard: Option<uuid::Uuid>,
+        frame_guard: Option<crate::browser::GuardedRead>,
     ) -> Result<Output> {
         let admission = Some(match task {
             Some(task) => self.control.task_read(task)?,

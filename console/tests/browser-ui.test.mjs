@@ -82,10 +82,12 @@ after(async () => {
   await dev?.close();
   if (built) await new Promise((resolve) => built.httpServer.close(resolve));
 });
-async function pageFor(t, fixture = true, { login = true, clock = false, reducedMotion = false } = {}) {
+async function pageFor(t, fixture = true, { login = true, clock = false, reducedMotion = false, noPlanner = false } = {}) {
   const page = await browser.newPage({
     viewport: { width: 1440, height: 1100 },
   });
+  // Configuration can load before the login form. Set the fixture's backend before navigation.
+  if (noPlanner) await page.addInitScript(()=>{window.fixtureNoPlanner=true;});
   // Install before navigation: every WASM performance.now stamp must use this clock.
   if (clock) await page.clock.install();
   if (reducedMotion) await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -526,6 +528,24 @@ test("model selection, confirmation details and Stop remain independent of held 
   assert.match(await page.locator(".chat-message.system").textContent(), /任务已停止/);
 });
 
+test('double Escape stops only the current gateway task and ignores key repeat', async t => {
+  const page = await pageFor(t);
+  await connect(page);
+  await page.locator('#task-instruction').fill('Inspect fixture');
+  await page.getByRole('button', {name:'发送', exact:true}).click();
+  await page.getByText('这一步需要你的确认', {exact:true}).waitFor();
+  const stops = () => page.evaluate(() => fixture.calls.filter(c => c.url?.endsWith('/stop')).length);
+  await page.keyboard.down('Escape');
+  await page.keyboard.down('Escape');
+  await page.keyboard.up('Escape');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Escape');
+  assert.equal(await stops(), 0);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => document.querySelector('.chat-message.system')?.textContent.includes('任务已停止'));
+  assert.equal(await stops(), 1);
+});
+
 test("screen refresh preserves image pointer capture and text focus while manual input dispatches once", async (t) => {
   const page = await pageFor(t);
   await connect(page);
@@ -758,6 +778,21 @@ test('each task observation is shown without the user refreshing', async t => {
   await page.evaluate(() => { fixture.state.task = { ...fixture.state.task, state: 'executing' }; });
   await page.evaluate(() => { fixture.state.task = { ...fixture.state.task, state: 'thinking', observationId: 'o2' }; });
   await page.waitForFunction(() => fixture.calls.filter(c => /\/preview(\?image=0)?$/.test(c.url ?? '')).length === 2);
+});
+
+test('task timing distinguishes a local navigation from an AI round and shows actual overlap', async t=>{
+  const page=await pageFor(t);await connect(page);
+  await page.evaluate(()=>{
+    fixture.state.task={id:'task',instruction:'打开设置',state:'observing',confirmation:null,observationId:'o2',
+      steps:[{id:'s1',tool:'phone_launch_app',reason:'Open settings',state:'succeeded',
+        timings:{localDecision:'navigation',observationMs:123,modelMs:0,actionMs:420,ocrRowsReused:8}},
+        {id:'s2',tool:'phone_tap',reason:'Select row',state:'succeeded',timings:{modelMs:900,imageOverlapMs:115}},
+        {id:'s3',tool:'phone_tap',reason:'General',state:'succeeded',timings:{modelMs:0,localDecision:'target'}}]};
+  });
+  await page.locator('.operation-card summary').click();
+  await page.locator('.step-timing').first().waitFor();
+  assert.deepEqual(await page.locator('.step-timing').allTextContents(),[
+    '观察 0.12 秒 · 本地导航 · 操作 0.42 秒 · OCR 复用 8 行', '模型 0.90 秒 · 并行 115 毫秒', '本地双重定位']);
 });
 
 test('each task step shows its observation, model and action time', async t => {
@@ -1426,6 +1461,34 @@ test('U1 continuity: storage contains only UI context and inline takeover keeps 
   await page.waitForFunction(() => !Object.keys(sessionStorage).some(k=>k.startsWith('phone-use.ui.v1.')));
 });
 
+
+test('P0B a decoded still is usable before the next 20ms tick, never while loading',async t=>{
+  const page=await pausedScreen(t);
+  const point=await screenPoint(page);
+  // Hold the load notification until the input loop has seen the new,
+  // pending source. Then deliver it between two ticks with wall time frozen.
+  await page.evaluate(()=>{
+    const image=document.querySelector('img.phone-screen');
+    image.addEventListener('load',e=>{
+      e.stopImmediatePropagation();
+      fixture.resumeLoad=()=>image.dispatchEvent(new Event('load'));
+    },{capture:true,once:true});
+  });
+  await page.mouse.click(point.x,point.y);
+  await page.clock.runFor(40);
+  await page.waitForFunction(()=>!!fixture.resumeLoad);
+  await page.clock.runFor(20);
+  const frame=page.locator('.phone-frame');
+  assert.equal(await frame.getAttribute('data-input-state'),'loading');
+  await page.mouse.click(point.x,point.y);
+  const count=()=>page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/command')).length);
+  assert.equal(await count(),1);
+  await page.evaluate(()=>fixture.resumeLoad());
+  assert.equal(await frame.getAttribute('data-input-state'),'ready');
+  await page.mouse.click(point.x,point.y);
+  await page.clock.runFor(40);
+  assert.equal(await count(),2);
+});
 
 test('P0B notice changes preserve screen placement and repeated clicks survive cancellation', async t => {
   const page = await pausedScreen(t);
@@ -2834,7 +2897,9 @@ for (const platform of ['android','ios','harmony']) test(`${platform} WebUSB fra
   const option = page.getByTestId('frame-guard');
   await option.waitFor();
   assert.equal(await option.isChecked(), false);
+  assert.equal(await page.getByTestId('settings-row-hint').count(),0);
   await option.check();
+  assert.match(await page.getByTestId('settings-row-hint').textContent(),platform==='ios'?/「通用」/:/「关于手机」/);
   await page.locator('.task-options summary').click();
   await page.locator('#task-instruction').fill('按时间排序');
   await page.getByRole('button', {name: /^发送$/}).click();
@@ -2842,6 +2907,504 @@ for (const platform of ['android','ios','harmony']) test(`${platform} WebUSB fra
   const body = await page.evaluate(() => fixture.calls.find(c => c.url?.endsWith('/messages')).body);
   assert.equal(body.frameGuard, true);
   assert.equal(body.autoConfirm, false);
+});
+
+for (const platform of ['ios','android','harmony']) test(`${platform} snapshot guide is explicit and marks only the selected pixels`, async t => {
+  const page=await pageFor(t);
+  if(platform !== 'ios') await page.evaluate(()=>{fixture.localLive=true;fixture.livePixels=[100,200];});
+  await connect(page,platform);
+  if(platform === 'harmony') await page.getByRole('button',{name:'实时画面',exact:true}).click();
+  await page.locator('.phone-frame[data-frame-state=fresh]').waitFor();
+  const posted=()=>page.evaluate(()=>fixture.calls.filter(c=>c.method==='POST').map(c=>c.url));
+  const before=await posted();
+  await page.getByTestId('guide-open').click();
+  const dialog=page.locator('.guide-dialog[open]');
+  await dialog.waitFor({timeout:4000});
+  const src=await dialog.locator('img').getAttribute('src');
+  assert.ok(src.startsWith('data:image/jpeg;base64,'));
+  assert.deepEqual(await posted(),before,'opening the dialog sends nothing');
+  if(platform!=='ios') await page.evaluate(()=>fixture.drawLive(200,100));
+  await dialog.getByRole('textbox').fill('在哪里？');
+  await dialog.getByRole('button',{name:'获取指导'}).click();
+  const ring=dialog.locator('svg.guide-mark circle').first();
+  await ring.waitFor({timeout:4000});
+  assert.equal(await ring.getAttribute('cx'),'25');
+  assert.equal(await ring.getAttribute('cy'),'60');
+  assert.equal(await dialog.locator('img').getAttribute('src'),src);
+  assert.equal(await page.locator('.phone-frame .guide-mark').count(),0);
+  assert.equal(await ring.evaluate(el=>getComputedStyle(el).pointerEvents),'none');
+  const call=await page.evaluate(()=>fixture.calls.find(c=>c.url?.endsWith('/guide')));
+  assert.deepEqual(call.body,{instruction:'在哪里？',model:'fixture/default',imageBase64:src.split(',')[1]});
+  assert.deepEqual(await posted(),[...before,call.url]);
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(()=>!document.querySelector('.guide-dialog img').hasAttribute('src'));
+  assert.equal(await page.locator('.guide-mark').count(),0);
+});
+
+for (const scenario of ['show','late','mismatch','expires']) test(`confirmation target is bound to one human review: ${scenario}`, async t=>{
+  const page=await pageFor(t);
+  page.setDefaultTimeout(6000);
+  await page.evaluate(()=>{fixture.enableReview=true;});
+  await connect(page);
+  await page.evaluate(scenario=>{
+    fixture.holdReview=scenario==='late';
+    fixture.reviewResult=scenario==='mismatch'?{actionId:'another'}:scenario==='expires'?{remainingMs:700}:{};
+    fixture.state.task={id:'task',state:'awaiting_confirmation',instruction:'Review',steps:[],
+      confirmation:{actionId:'first',tool:'phone_swipe',args:{from_x:25,from_y:140,to_x:30,to_y:40},reason:'Check first',canPreview:true}};
+  },scenario);
+  const toggle=page.getByTestId('review-toggle');await toggle.waitFor();
+  assert.equal(await page.evaluate(()=>fixture.reviewSignal===undefined),true);
+  await toggle.click();await page.waitForFunction(()=>!!fixture.reviewSignal);
+  const mark=page.locator('.review-target .guide-mark');
+  const unavailable=page.getByText('位置预览不可用或已过期');
+  if(scenario==='late') {
+    await page.evaluate(()=>{fixture.state.task.confirmation={...fixture.state.task.confirmation,actionId:'second',reason:'Check second'};});
+    await page.getByText('Check second',{exact:true}).waitFor();
+    await page.waitForFunction(()=>fixture.reviewSignal.aborted);
+    await page.evaluate(()=>fixture.releaseReview());
+    assert.equal(await page.locator('.review-target').count(),0);
+  } else if(scenario==='mismatch') {
+    await unavailable.waitFor();assert.equal(await mark.count(),0);
+  } else {
+    await mark.locator('path').waitFor();
+    assert.equal(await mark.getAttribute('viewBox'),'0 0 100 200');
+    assert.equal(await page.locator('.phone-frame .guide-mark').count(),0);
+    if(scenario==='expires') {await unavailable.waitFor();assert.equal(await mark.count(),0);}
+    else {await toggle.click();await page.locator('.review-target').waitFor({state:'detached'});}
+  }
+  const posts=await page.evaluate(()=>fixture.calls.filter(c=>c.method==='POST'&&/\/(confirmation-preview|command|confirm|guide|messages|tasks)$/.test(c.url)));
+  assert.equal(posts.length,1);assert.ok(posts[0].url.endsWith('/confirmation-preview'));
+  assert.deepEqual(posts[0].body,{taskId:'task',actionId:'first'});
+  assert.equal(posts[0].headers.Authorization,'Bearer fixture-human-review');
+  assert.equal(await page.getByRole('button',{name:'确认这一步',exact:true}).isEnabled(),true);
+});
+
+for(const platform of ['ios','android','harmony']) test(`${platform} guide text searches one frozen frame repeatedly without sending the keyword`,async t=>{
+  const page=await pageFor(t);page.setDefaultTimeout(6000);
+  if(platform!=='ios') await page.evaluate(()=>{fixture.localLive=true;fixture.livePixels=[100,200];});
+  await connect(page,platform);
+  if(platform==='harmony')await page.getByRole('button',{name:'实时画面',exact:true}).click();
+  await page.locator('.phone-frame[data-frame-state=fresh]').waitFor();
+  await page.getByTestId('guide-open').click();
+  const dialog=page.locator('.guide-dialog[open]');
+  await dialog.getByRole('button',{name:'查找文字'}).click();
+  const field=dialog.getByRole('textbox');
+  const requests=()=>page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/guide-text')));
+  await field.fill('设置');assert.equal((await requests()).length,0);
+  await dialog.getByRole('button',{name:'识别并查找'}).click();
+  const matches=dialog.locator('.guide-hits polygon');
+  await matches.first().waitFor();assert.equal(await matches.count(),2);
+  const active=dialog.locator('.guide-hits .current');
+  assert.equal(await active.getAttribute('points'),'10,10 80,10 80,22 10,22');
+  await dialog.getByRole('button',{name:'下一处'}).click();
+  assert.equal(await active.getAttribute('points'),'10,50 80,50 80,62 10,62');
+  await field.fill('phone  123');await dialog.getByText('匹配行 1 / 1').waitFor();
+  assert.equal(await matches.count(),1);
+  await field.fill('DO_NOT_UPLOAD_THIS_QUERY');await dialog.getByText('未找到匹配的文字行').waitFor();
+  assert.equal(await matches.count(),0);
+  await field.press('Enter');
+  const req=await requests();assert.equal(req.length,1);
+  assert.deepEqual(Object.keys(req[0].body),['imageBase64']);
+  assert.equal(await page.evaluate(()=>JSON.stringify(fixture.calls).includes('DO_NOT_UPLOAD_THIS_QUERY')),false);
+  await dialog.getByRole('button',{name:'AI 指导'}).click();
+  assert.equal(await field.inputValue(),'');
+  assert.equal(await dialog.getByRole('button',{name:'获取指导'}).isEnabled(),false);
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>/\/(guide|command|messages|tasks)$/.test(c.url||'')).length),0);
+});
+
+test('guide text clears the old index on crop and requires explicit scanning again',async t=>{
+  const page=await pageFor(t);page.setDefaultTimeout(6000);
+  await page.setViewportSize({width:390,height:844});await connect(page);
+  await page.getByTestId('guide-open').click();
+  const dialog=page.locator('.guide-dialog[open]'),image=dialog.locator('.guide-picture img');
+  await dialog.getByRole('button',{name:'查找文字'}).click();
+  await dialog.getByRole('textbox').fill('设置');
+  const scan=dialog.getByRole('button',{name:'识别并查找'});
+  await scan.click();await dialog.getByText('匹配行 1 / 2').waitFor();
+  const original=await image.getAttribute('src');
+  await dialog.getByRole('button',{name:'框选局部'}).click();
+  const rect=await image.boundingBox();
+  await page.mouse.move(rect.x+rect.width*.1,rect.y+rect.height*.1);await page.mouse.down();
+  await page.mouse.move(rect.x+rect.width*.8,rect.y+rect.height*.7);await page.mouse.up();
+  await scan.waitFor();
+  await page.waitForFunction(()=>document.querySelector('.guide-picture img').naturalWidth<95 && !document.querySelector('.guide-question button').disabled);
+  assert.equal(await dialog.locator('.guide-hits polygon').count(),0);
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/guide-text')).length),1);
+  await image.evaluate(i=>{fixture.textResult={width:i.naturalWidth,height:i.naturalHeight,lines:[]};});
+  await scan.click();await dialog.getByText('未找到匹配的文字行').waitFor();
+  const cropped=await image.getAttribute('src');assert.notEqual(cropped,original);
+  const sent=await page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/guide-text')).map(c=>c.body.imageBase64));
+  assert.deepEqual(sent,[original.split(',')[1],cropped.split(',')[1]]);
+  assert.equal(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth+1),true);
+});
+
+test('guide text handles OCR without a planner and discards late or wrong-size results',async t=>{
+  const page=await pageFor(t,true,{noPlanner:true});page.setDefaultTimeout(6000);
+  await page.evaluate(()=>{fixture.holdText=true;});
+  await connect(page);
+  const trigger=page.getByTestId('guide-open');await trigger.click();
+  assert.equal(await page.getByRole('button',{name:'AI 指导'}).count(),0);
+  const dialog=page.locator('.guide-dialog[open]');
+  const field=dialog.getByRole('textbox');
+  await field.fill('设置');await dialog.getByRole('button',{name:'识别并查找'}).click();
+  await page.waitForFunction(()=>fixture.releaseText);
+  await page.keyboard.press('Escape');await page.waitForFunction(()=>fixture.textSignal.aborted);
+  await trigger.click();
+  await page.evaluate(()=>{fixture.releaseText();fixture.holdText=false;fixture.textResult={width:200,height:100};});
+  assert.equal(await field.inputValue(),'');await field.fill('设置');
+  await dialog.getByRole('button',{name:'识别并查找'}).click();
+  await dialog.getByText(/文字识别不可用/).waitFor();assert.equal(await dialog.locator('.guide-hits').count(),0);
+  assert.equal(await page.evaluate(()=>fixture.calls.filter(c=>c.url?.endsWith('/guide')).length),0);
+});
+
+test('snapshot guide crops locally and never sends the hidden pixels or the original frame', async t => {
+  const page=await pageFor(t);
+  await page.setViewportSize({width:390,height:844});
+  await connect(page);
+  await page.getByTestId('guide-open').click();
+  const dialog=page.locator('.guide-dialog[open]');
+  const img=dialog.locator('.guide-picture img');
+  const original=await img.getAttribute('src');
+  await dialog.getByRole('textbox').fill('Which row?');
+  const submit=dialog.getByRole('button',{name:'获取指导'});
+  await dialog.getByRole('button',{name:'框选局部'}).click();
+  assert.equal(await submit.isEnabled(),false);
+  const box=await img.boundingBox();
+  const move=(x,y)=>page.mouse.move(box.x+x*box.width,box.y+y*box.height);
+  await move(.8,.8);await page.mouse.down();await move(.2,.2);
+  await dialog.locator('.guide-crop').waitFor({timeout:4000});await page.mouse.up();
+  await page.waitForFunction(()=>document.querySelector('.guide-picture img').naturalWidth<90 && !document.querySelector('.guide-question button').disabled);
+  const cropped=await img.getAttribute('src');
+  const [w,h]=await img.evaluate(i=>[i.naturalWidth,i.naturalHeight]);
+  assert.ok(w>=58 && w<=62 && h>=118 && h<=122,`${w}x${h}`);
+  assert.notEqual(cropped,original);
+  assert.equal(await page.evaluate(()=>fixture.calls.some(c=>c.url?.endsWith('/guide'))),false);
+  await page.evaluate(([width,height])=>{fixture.guideResult={width,height,message:'Here',mark:{kind:'hold',at:{x:20,y:25}}};},[w,h]);
+  await submit.click();await dialog.getByText('Here').waitFor();
+  assert.equal(await dialog.locator('.guide-mark').getAttribute('viewBox'),`0 0 ${w} ${h}`);
+  assert.ok(Number(await dialog.locator('.guide-mark circle').first().getAttribute('r'))>4);
+  const body=await page.evaluate(()=>fixture.calls.find(c=>c.url?.endsWith('/guide')).body);
+  assert.equal(body.imageBase64,cropped.split(',')[1]);
+  assert.ok(!JSON.stringify(body).includes(original.split(',')[1]));
+  assert.equal(await dialog.evaluate(d=>d.scrollWidth<=d.clientWidth+1),true);
+});
+
+test('snapshot guide cancels requests on close and rejects stale or mismatched replies', async t=>{
+  const page=await pageFor(t);await connect(page);
+  await page.evaluate(()=>{fixture.holdGuide=true;});
+  const trigger=page.getByTestId('guide-open');
+  const dialog=page.locator('.guide-dialog[open]');
+  await trigger.click();await dialog.getByRole('textbox').fill('First');
+  await dialog.getByRole('button',{name:'获取指导'}).click();
+  await page.waitForFunction(()=>fixture.releaseGuide);
+  await page.keyboard.press('Escape');await page.waitForFunction(()=>fixture.guideSignal.aborted);
+  await trigger.click();
+  await page.evaluate(()=>{fixture.releaseGuide();fixture.holdGuide=false;fixture.guideResult={width:200,height:100,message:'wrong frame',mark:{kind:'tap',at:{x:10,y:25}}};});
+  await dialog.getByRole('textbox').fill('Second');await dialog.getByRole('button',{name:'获取指导'}).click();
+  await dialog.getByText(/未能获取指导/).waitFor();
+  assert.equal(await dialog.locator('.guide-mark').count(),0);
+  assert.doesNotMatch(await dialog.textContent(),/选择第二行|wrong frame/);
+  await page.evaluate(()=>{fixture.guideResult={width:100,height:200,message:'向上滑动',mark:{kind:'swipe',at:{x:50,y:160},to:{x:50,y:25}}};});
+  await dialog.getByRole('button',{name:'获取指导'}).click();
+  await dialog.locator('svg.guide-mark path').waitFor();
+  assert.equal(await page.evaluate(()=>fixture.calls.some(c=>/\/(tasks|messages|command)$/.test(c.url||''))),false);
+});
+
+test('real canvas keeps minor changes local but interrupts once on a later scene transition', async t => {
+  const page = await pageFor(t, true);
+  const result = await page.evaluate(async () => {
+    const {FrameMailbox} = await import('/web/android/video.mjs');
+    const mailbox = new FrameMailbox(), canvas = new OffscreenCanvas(192,384);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white'; ctx.fillRect(0,0,192,384);
+    mailbox.configure(); mailbox.publish(canvas);
+    let events = 0;
+    const signal = Object.assign(new AbortController().signal,
+      {frameGuard:'read',controlGeneration:2,onSceneChanged:()=>events++});
+    const bitmap = await createImageBitmap(canvas);
+    const armed = mailbox.armGuard(signal,'app',bitmap,mailbox.epoch);
+    bitmap.close();
+    const draw = async h => {
+      await new Promise(resolve=>setTimeout(resolve,115));
+      ctx.fillStyle = 'black'; ctx.fillRect(0,0,192,h); mailbox.publish(canvas);
+      return events;
+    };
+    return [armed,await draw(16),await draw(240),await draw(384),mailbox.consumeGuard(signal,'app')];
+  });
+  assert.deepEqual(result,[true,0,1,1,false]);
+});
+
+test('Android video tolerates sparse decoder noise but checks actual tap, hold and swipe pixels', async t => {
+  const page = await pageFor(t, true);
+  const results = await page.evaluate(async () => {
+    const {FrameMailbox} = await import('/web/android/video.mjs');
+    const {AndroidCommands} = await import('/web/android/core.mjs');
+    const mailbox = new FrameMailbox(), canvas = new OffscreenCanvas(960,960);
+    const ctx=canvas.getContext('2d',{alpha:false});
+    const paint=(value,x=0,y=0,w=960,h=960)=>{ctx.fillStyle=`rgb(${value},${value},${value})`;ctx.fillRect(x,y,w,h);};
+    const inputs=[];
+    let focus='com.example/.Main';
+    const device=new AndroidCommands({deviceId:'android:fixture',video:{mailbox,snapshot:async()=>({
+      bitmap:await createImageBitmap(canvas),epoch:mailbox.epoch,viewport:{width:1920,height:1920,orientation:0},sourceFormat:'h264-stream'})},shell:async cmd=>{
+      if(cmd.startsWith('dumpsys window'))return `mCurrentFocus=Window{42 u0 ${focus}}`;
+      if(cmd.startsWith('dumpsys input'))return 'Viewport INTERNAL: displayId=0, valid=true, orientation=0, logicalFrame=[0, 0, 1920, 1920]';
+      if(cmd.startsWith('input '))inputs.push(cmd);
+      return '';
+    }});
+    const out={};
+    for(const name of ['116/3','136/7','16/1','target jitter','arm noise','overlay','tap detail','hold detail','swipe detail','focus','sweep','restored','replay']) {
+      const signal=()=>Object.assign(new AbortController().signal,{frameGuard:name,controlGeneration:2});
+      focus='com.example/.Main';paint(100);mailbox.publish(canvas);
+      const sample=signal();
+      const noise=()=>{
+        const [count,delta]=name.includes('/')?name.split('/').map(Number):[136,7];
+        for(let i=0;i<count;i++)paint(100+1+i%delta,(i%23)*40,Math.floor(i/23)*40,10,10);
+      };
+      const bitmap=await createImageBitmap(canvas);
+      if(name==='arm noise')noise();
+      const armed=mailbox.armGuard(sample,'mCurrentFocus=Window{42 u0 com.example/.Main}',bitmap,mailbox.epoch);
+      bitmap.close();
+      if(!armed)throw Error('arm failed');
+      noise();
+      if(name==='target jitter')paint(103,480,480,1,1);
+      if(name==='overlay')paint(255,300,300,200,100);
+      // Native video detail missed by a 96x96 downsample (device coordinates are 2x larger).
+      if(name.endsWith('detail'))paint(160,479,479,3,3);
+      if(name==='focus')focus='com.example/.Modal';
+      if(name==='sweep')paint(101);
+      if(name==='restored'){
+        await new Promise(r=>setTimeout(r,115));paint(240,300,300,120,110);mailbox.publish(canvas);paint(100);noise();
+      }
+      mailbox.publish(canvas);
+      const action=name==='swipe detail'?{op:'swipe',from:[200,200],to:[1080,1080],seconds:0.3,hold:0}:
+        name==='hold detail'?{op:'long_press',x:640,y:640,seconds:1}:{op:'tap',x:640,y:640};
+      const start=inputs.length;
+      const result=await device.execute(action,signal());
+      out[name]=[result.kind,result.failure?.delivery??null,inputs.length-start];
+      if(name==='replay')out.second=(await device.execute(action,signal())).failure?.delivery;
+    }
+    return out;
+  });
+  for(const name of ['116/3','136/7','16/1','target jitter','arm noise','replay']) assert.deepEqual(results[name],['text',null,1],name);
+  for(const name of ['overlay','tap detail','hold detail','swipe detail','focus','sweep','restored']) assert.deepEqual(results[name],['error','not_sent',0],name);
+  assert.equal(results.second,'not_sent');
+});
+
+test('guarded Android reset selects a settled frame and cleans up cancelled warmup',async t=>{
+  const page=await pageFor(t,true);
+  const output=await page.evaluate(async()=>{
+    const wasm=(await import('/web/wasm.mjs')).default;
+    const run=async mode=>{
+      let renderer;
+      const ac=new AbortController(),sample=Object.assign(ac.signal,{frameGuard:'r',controlGeneration:1});
+      const canvas=new OffscreenCanvas(192,384),ctx=canvas.getContext('2d');
+      const frame=value=>{ctx.fillStyle=`rgb(${value},${value},${value})`;ctx.fillRect(0,0,192,384);renderer.setSize(192,384);renderer.draw(canvas);};
+      const capture=new wasm.AndroidVideoCapture({signal:new AbortController().signal,
+        controller:{resetVideo:async()=>{
+          capture.mailbox.configure();frame(10);frame(20);
+          setTimeout(()=>{
+            if(mode==='abort')ac.abort();
+            else if(mode==='restart'){capture.mailbox.configure();frame(40);}
+            else if(mode==='slow') {
+              for(const [i,color] of [30,40,50,60,70,80,80].entries())setTimeout(()=>frame(color),i*105);
+            } else {frame(80);setTimeout(()=>frame(80),10);}
+          },15);
+        }},
+        readViewport:async()=>({width:192,height:384,orientation:0}),
+        video:{metadata:{codec:0},stream:new ReadableStream()},
+        decoderFactory(options){renderer=options.renderer;return {writable:new WritableStream(),dispose(){}};},
+        streamFactory:sink=>new WritableStream(sink),
+      });
+      try {
+        const shot=await capture.snapshot(sample);
+        ctx.drawImage(shot.bitmap,0,0);shot.bitmap.close();
+        return [ctx.getImageData(0,0,1,1).data[0],capture.mailbox.waiters.size];
+      } catch { return ['rejected',capture.mailbox.waiters.size]; }
+      finally {capture.close();}
+    };
+    return [await run('ready'),await run('abort'),await run('restart'),await run('slow')];
+  });
+  assert.deepEqual(output,[[80,0],['rejected',0],['rejected',0],[80,0]]);
+});
+
+test('Android warm preview waits for fresh frames and skips the previous tap ripple before freezing',async t=>{
+  const page=await pageFor(t,true);
+  const result=await page.evaluate(async()=>{
+    const wasm=(await import('/web/wasm.mjs')).default;
+    const source=new OffscreenCanvas(192,384),ctx=source.getContext('2d',{alpha:false});
+    let renderer,resets=0;
+    const capture=new wasm.AndroidVideoCapture({signal:new AbortController().signal,
+      controller:{resetVideo:async()=>{resets++;throw Error('unexpected reset');}},
+      readViewport:async()=>({width:192,height:384,orientation:0}),
+      video:{metadata:{codec:0},stream:new ReadableStream()},
+      decoderFactory(options){renderer=options.renderer;return {writable:new WritableStream(),dispose(){}};},
+      streamFactory:sink=>new WritableStream(sink),
+    });
+    const frame=value=>{ctx.fillStyle=`rgb(${value},${value},${value})`;ctx.fillRect(0,0,192,384);renderer.draw(source);};
+    const mailbox=capture.mailbox;
+    const signal=id=>Object.assign(new AbortController().signal,{frameGuard:id,controlGeneration:1});
+    const path={x:.5,y:.5,endX:.5,endY:.5};
+    let timer;
+    try {
+      mailbox.configure(); renderer.setSize(192,384);frame(10);frame(10);
+      const s=signal('first');let value=100;
+      timer=setInterval(()=>frame(value),20);
+      const one=await capture.snapshot(s);
+      const first=mailbox.armGuard(s,'app',one.bitmap,one.epoch)&&mailbox.consumeGuard(s,'app',path);
+      one.bitmap.close();
+      value=40; // transient pressed state before the new screen is ready
+      setTimeout(()=>{value=170},78);
+      const s2=signal('second');const two=await capture.snapshot(s2);
+      clearInterval(timer);
+      ctx.drawImage(two.bitmap,0,0);const frozen=ctx.getImageData(0,0,1,1).data[0];
+      mailbox.armGuard(s2,'app',two.bitmap,two.epoch);two.bitmap.close();
+      frame(230); // actual change after the new observation must still block
+      return {resets,first,frozen,second:mailbox.consumeGuard(s2,'app',path),pending:mailbox.waiters.size};
+    } finally {clearInterval(timer);capture.close();}
+  });
+  assert.deepEqual(result,{resets:0,first:true,frozen:170,second:false,pending:0});
+});
+
+test('Android calculator waits for a stable first panel after a guarded launcher read',async t=>{
+  const page=await pageFor(t,true,{clock:true});
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+60000));
+  await page.evaluate(async()=>{
+    const wasm=(await import('/web/wasm.mjs')).default;
+    const source=new OffscreenCanvas(192,384),ctx=source.getContext('2d',{alpha:false});
+    let renderer;
+    const capture=new wasm.AndroidVideoCapture({signal:new AbortController().signal,
+      controller:{resetVideo:async()=>{throw Error('unexpected reset')}},
+      readViewport:async()=>({width:192,height:384,orientation:0}),
+      video:{metadata:{codec:0},stream:new ReadableStream()},
+      decoderFactory(options){renderer=options.renderer;return {writable:new WritableStream(),dispose(){}}},
+      streamFactory:sink=>new WritableStream(sink),
+    });
+    const mailbox=capture.mailbox;
+    const draw=value=>{ctx.fillStyle=`rgb(${value},${value},${value})`;ctx.fillRect(0,0,192,384);renderer.draw(source)};
+    const signal=id=>Object.assign(new AbortController().signal,{frameGuard:id,controlGeneration:1,probeForeground:true,inputBlocked:true});
+    mailbox.configure();renderer.setSize(192,384);draw(20);draw(20);
+    window.home=capture.snapshot(signal('home'));
+    for(const at of [10,20,30,40])setTimeout(()=>draw(20),at);
+    window.openCalculator=async()=>{
+      (await window.home).bitmap.close();
+      const panel=Object.assign(signal('panel'),{calculatorPanel:true});
+      window.shot=capture.snapshot(panel).then(shot=>{
+        const read=new OffscreenCanvas(192,384).getContext('2d');
+        read.drawImage(shot.bitmap,0,0);shot.bitmap.close();
+        return read.getImageData(10,10,1,1).data[0];
+      });
+      for(const [i,value] of [80,135,200,200].entries())setTimeout(()=>draw(value),(i+1)*20);
+    };
+    window.finish=async()=>{try{return [await window.shot,mailbox.waiters.size]}finally{capture.close()}};
+  });
+  await page.clock.runFor(60);
+  await page.evaluate(()=>window.openCalculator());
+  await page.clock.runFor(120);
+  assert.deepEqual(await page.evaluate(()=>window.finish()),[200,0]);
+});
+
+test('Android tap feedback waits out long highlights, releases settled keys early and never grants input', async t=>{
+  const page=await pageFor(t,true,{clock:true});
+  await page.clock.pauseAt(await page.evaluate(()=>Date.now()+60000));
+  await page.evaluate(async()=>{
+    const wasm=(await import('/web/wasm.mjs')).default;
+    const source=new OffscreenCanvas(384,384),ctx=source.getContext('2d',{alpha:false});
+    const read=new OffscreenCanvas(384,384).getContext('2d',{willReadFrequently:true});
+    let renderer;
+    const capture=new wasm.AndroidVideoCapture({signal:new AbortController().signal,
+      controller:{resetVideo:async()=>{throw Error('unexpected reset')}},
+      readViewport:async()=>({width:384,height:384,orientation:0}),
+      video:{metadata:{codec:0},stream:new ReadableStream()},
+      decoderFactory(options){renderer=options.renderer;return {writable:new WritableStream(),dispose(){}}},
+      streamFactory:sink=>new WritableStream(sink),
+    });
+    const m=capture.mailbox;
+    const signal=(id,generation=1)=>Object.assign(new AbortController().signal,{frameGuard:id,controlGeneration:generation});
+    let path={x:.55,y:.55,endX:.55,endY:.55};
+    const frame=(key,display)=>{
+      ctx.fillStyle='white';ctx.fillRect(0,0,384,384);
+      ctx.fillStyle=display?'black':'#ccc';ctx.fillRect(12,6,80,40);
+      ctx.fillStyle='#eee';ctx.fillRect(180,180,72,72);
+      if(key){
+        ctx.fillStyle='#666';
+        if(path.x===.5)ctx.fillRect(184,184,16,16);
+        else ctx.fillRect(180,180,72,72);
+      }
+      renderer.draw(source);
+    };
+    m.configure();renderer.setSize(384,384);frame(false,false);frame(false,false);
+    const observe=(s)=>{window.result=null;window.pending=capture.snapshot(s).then(shot=>{
+      read.drawImage(shot.bitmap,0,0);window.result=read.getImageData(192,192,1,1).data[0];
+      if(!m.armGuard(s,'app',shot.bitmap,shot.epoch))throw Error('missing reference');
+      shot.bitmap.close();
+    })};
+    window.advance=(id,hold)=>{
+      const s=signal(id);observe(s);
+      for(let i=1;i<=16;i++)setTimeout(()=>frame(i*25<hold,id!=='corner'),i*25);
+    };
+    window.setPath=x=>{path={x,y:x,endX:x,endY:x}};
+    window.touch=async id=>{
+      await window.pending;
+      if(!m.consumeGuard(signal(id),'app',path))throw Error('unchanged contact rejected');
+      m.noteTapSent();
+    };
+    window.overlay=()=>{frame(true,true);return m.consumeGuard(signal('long'),'app',path)};
+    window.capture=capture;
+    observe(signal('start'));
+    for(const at of [10,20,30,40])setTimeout(()=>frame(false,false),at);
+  });
+  await page.clock.runFor(60);
+  await page.evaluate(async()=>{await touch('start'); advance('short',0)});
+  await page.clock.runFor(90);
+  assert.equal(await page.evaluate(()=>window.result),238,'stable display changes need no 135ms floor');
+  await page.clock.runFor(320);
+  // A small ripple split across four tiles barely changes any one tile.
+  // The display has already changed, so a coarse sample can look ready.
+  await page.evaluate(async()=>{setPath(.5);await touch('short');advance('corner',220)});
+  await page.clock.runFor(180);
+  assert.equal(await page.evaluate(()=>window.result),null,'do not freeze a ripple at a tile corner');
+  await page.clock.runFor(230);
+  assert.equal(await page.evaluate(async()=>{await window.pending;return window.result}),238);
+  await page.evaluate(async()=>{setPath(.55);await touch('corner');advance('long',220)});
+  await page.clock.runFor(180);
+  assert.equal(await page.evaluate(()=>window.result),null,'do not freeze a held key');
+  await page.clock.runFor(110);
+  assert.equal(await page.evaluate(async()=>{await window.pending;return window.result}),238);
+  assert.equal(await page.evaluate(()=>window.overlay()),false);
+  await page.evaluate(()=>window.capture.close());
+});
+
+test('Android video drops frozen pixels on abort, timeout, replacement, rejection and consumption',async t=>{
+  const page=await pageFor(t,true,{clock:true});
+  await page.evaluate(async()=>{
+    const {FrameMailbox}=await import('/web/android/video.mjs');
+    const Real=OffscreenCanvas, canvas=new Real(192,384);
+    const ctx=canvas.getContext('2d',{alpha:false});ctx.fillStyle='white';ctx.fillRect(0,0,192,384);
+    const mailbox=new FrameMailbox();mailbox.configure();mailbox.publish(canvas);
+    const frozen=[];
+    window.OffscreenCanvas=class extends Real {constructor(w,h){super(w,h);if(w===192&&h===384)frozen.push(this);}};
+    const arm=async()=>{
+      const controller=new AbortController();
+      const signal=Object.assign(controller.signal,{frameGuard:'ref',controlGeneration:1});
+      const bitmap=await createImageBitmap(canvas);
+      if(!mailbox.armGuard(signal,'app',bitmap,mailbox.epoch))throw Error('arming failed');
+      bitmap.close();return controller;
+    };
+    const path={x:.5,y:.5,endX:.5,endY:.5};
+    const consume=(p=path)=>mailbox.consumeGuard({frameGuard:'ref',controlGeneration:1},'app',p);
+    (await arm()).abort();
+    if(consume())throw Error('accepted after abort');
+    await arm();await arm();
+    if(consume(null))throw Error('accepted without final path');
+    await arm();if(!consume())throw Error('unchanged target rejected');
+    await arm();mailbox.configure();mailbox.publish(canvas);
+    await arm();
+    window.guardCheck={sizes:()=>frozen.map(c=>c.width),consume};
+  });
+  assert.deepEqual(await page.evaluate(()=>guardCheck.sizes()),[0,0,0,0,0,192]);
+  await page.clock.runFor(30001);
+  assert.deepEqual(await page.evaluate(()=>guardCheck.sizes()),[0,0,0,0,0,0]);
+  assert.equal(await page.evaluate(()=>guardCheck.consume()),false);
 });
 
 test('real browser canvas rejects an overlay that arrives during a guarded Android tap', async t => {

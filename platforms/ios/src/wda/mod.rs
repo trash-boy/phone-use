@@ -105,7 +105,7 @@ pub struct WdaExecutor<T: Transport + Clone + 'static = DeviceTransport> {
     /// The phone itself (apps through installation_proxy, the log for the passcode prompt); none in tests
     device: Option<Device>,
     info: DeviceInfo,
-    images: Box<dyn ImageCodec>,
+    images: std::rc::Rc<dyn ImageCodec>,
     options: WdaOptions,
     state: State,
     /// The screen in points as turned at the last read
@@ -221,7 +221,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             transport,
             device,
             info,
-            images,
+            images: images.into(),
             options,
             state: State::Preparing,
             screen: None,
@@ -470,17 +470,37 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             "retryInMs":self.supervisor.due().map(|at|at.saturating_duration_since(phone_use_runtime::time::Instant::now()).as_millis() as u64)})
     }
 
-    /// Include the exact interface direction, even when a half turn preserves dimensions.
+    /// A launch may release reads early after stable UI and foreground checks.
+    /// A read cannot consume the launch barrier or authorize input.
+    pub async fn observation_context(&mut self) -> Option<String> {
+        self.guard_snapshot().await.map(|(context, _)| context)
+    }
+
+    /// The pre-input context and its independent verification screenshot must
+    /// both be acquired after the launch barrier, even on a fast launch.
     pub async fn frame_guard_context(&mut self) -> Option<String> {
-        self.look.settled_frame = None;
         self.client.wait_for_launch_input().await;
-        let app = self.client.active_app().await.ok()?;
-        self.client.forget_orientation();
-        let rotation = match self.client.rotation().await {
-            Ok(r) => r,
-            Err(_) => self.device.as_ref()?.interface_rotation().await.ok()??,
+        self.observation_context().await
+    }
+
+    /// Only report a foreground identity after a fresh, unobstructed read
+    /// in the same WDA generation and orientation as the observation.
+    pub async fn observed_app(&mut self, before: &str) -> Option<String> {
+        if !self.client.guard_unobstructed().await {
+            return None;
+        }
+        let (after, app) = self.guard_snapshot().await?;
+        (before == after).then_some(app)
+    }
+
+    async fn guard_snapshot(&mut self) -> Option<(String, String)> {
+        self.look.settled_frame = None;
+        let (app, rotation) = self.client.capture_app_rotation().await?;
+        let rotation = match rotation {
+            Some(r) => r,
+            None => self.device.as_ref()?.interface_rotation().await.ok()??,
         };
-        (!app.is_empty()).then(|| format!("{}:{rotation:?}:{app}", self.client.session_generation()))
+        Some((format!("{}:{rotation:?}:{app}", self.client.session_generation()), app))
     }
 
     pub fn info(&self) -> &DeviceInfo {
@@ -858,7 +878,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
                 data = Some(d);
                 t
             }),
-            Request::Tap { x, y, count } => self.tap(x, y, count).await,
+            Request::Tap { x, y, count } => self.tap(x, y, count).await.inspect(|_| {
+                outcome.delivery = Some(self.input.delivery());
+            }),
             Request::TapSequence { points } => self.tap_sequence(&points).await,
             Request::TapElement { ref text, index, scroll, ref selector, .. } => {
                 let target = crate::actions::TapTarget { text, index, scroll, selector };

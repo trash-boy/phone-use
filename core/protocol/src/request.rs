@@ -205,6 +205,10 @@ pub enum Request {
     PressButton {
         button: String,
     },
+    /// Local Android keyguard only. Polls must explicitly opt out of sending any input.
+    AndroidUnlock {
+        check_only: bool,
+    },
     /// A finger that follows the pointer in the web viewer: `down` touches at the point, `move` drags it there, `up`
     /// lifts it there; `prepare` only opens the HID session, so the first touch doesn't wait for it. Over CoreDevice
     /// HID (iOS 27 and later), one report each, so the screen moves while the pointer does
@@ -444,6 +448,7 @@ impl Request {
                 | Self::LongPress { .. }
                 | Self::TapSequence { .. }
                 | Self::PressButton { .. }
+                | Self::AndroidUnlock { check_only: false }
                 | Self::LaunchApp { .. }
                 | Self::TerminateApp { .. }
                 | Self::OpenUrl { .. }
@@ -476,7 +481,8 @@ impl Request {
     pub fn is_device_action(&self) -> bool {
         match self {
             // only opens the HID session ahead of the finger: nothing on the screen changes
-            Self::Touch { phase: TouchPhase::Prepare, .. } => false,
+            Self::Touch { phase: TouchPhase::Prepare, .. } | Self::AndroidUnlock { check_only: true } => false,
+            Self::AndroidUnlock { check_only: false } => true,
             Self::Tap { .. }
             | Self::ScrollCollect(_)
             | Self::TapElement { .. }

@@ -345,6 +345,15 @@ impl Daemon {
         g: &mut Inner,
         region: Option<(f64, f64, f64, f64)>,
     ) -> crate::error::Result<Response> {
+        self.capture_screen(g, region).await?.encode().await
+    }
+
+    /// Complete device access and freeze geometry before starting CPU work.
+    async fn capture_screen(
+        &self,
+        g: &mut Inner,
+        region: Option<(f64, f64, f64, f64)>,
+    ) -> crate::error::Result<CapturedScreen> {
         let bounded = capture_bounded(self.cfg.capture_policy, self.native(g));
         if region.is_some() && bounded {
             return Err("Full-resolution capture is unsupported under bounded-remote policy".into());
@@ -414,25 +423,39 @@ impl Daemon {
         } else {
             png
         };
-        // 解码、缩放、JPEG 编码是 CPU 活（1290×2796），放到阻塞线程，不卡住主循环
-        // 说明文字在阻塞线程里生成：带上这个请求的语言
+        Ok(CapturedScreen { png, screen, region, via, fetch_ms: fetched.elapsed().as_millis() })
+    }
+}
+
+struct CapturedScreen {
+    png: Vec<u8>,
+    screen: ScreenSize,
+    region: Option<(f64, f64, f64, f64)>,
+    via: &'static str,
+    fetch_ms: u128,
+}
+
+impl CapturedScreen {
+    async fn encode(self) -> crate::error::Result<Response> {
+        let Self { png, screen, region, via, fetch_ms } = self;
         let lang = phone_use_l10n::lang();
         let (png_len, processed) = (png.len(), Instant::now());
-        let fetch_ms = processed.duration_since(fetched).as_millis();
-        let (jpeg, caption, geometry) = tokio::task::spawn_blocking(move || {
-            phone_use_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))
+        let image = tokio::task::spawn_blocking(move || {
+            let (jpeg, caption, geometry) =
+                phone_use_l10n::with_lang(lang, || imaging::answer(&png, screen, region, via))?;
+            Ok::<_, String>(Response::Image {
+                jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
+                caption,
+                geometry: Some(geometry),
+            })
         })
         .await
         .map_err(|e| phone_use_l10n::trf!("图像处理任务异常：{e}", "Image processing task failed: {e}"))??;
         tracing::debug!(
-            "screenshot via {via}: {png_len} bytes of PNG in {fetch_ms} ms, processed in {} ms",
+            "screenshot via {via}: {png_len} bytes in {fetch_ms} ms, processed in {} ms",
             processed.elapsed().as_millis()
         );
-        Ok(Response::Image {
-            jpeg_base64: base64::engine::general_purpose::STANDARD.encode(jpeg),
-            caption,
-            geometry: Some(geometry),
-        })
+        Ok(image)
     }
 }
 
@@ -504,6 +527,25 @@ mod tests {
     use super::*;
 
     /// 默认先短按电源键；记过这台设备上它不灵，就先用 WDA 的。两种都会试
+    #[tokio::test]
+    async fn frozen_screenshot_keeps_geometry_and_encoding_off_the_device_lane() {
+        let mut file = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(240, 360).write_to(&mut file, image::ImageFormat::Png).unwrap();
+        let png = file.into_inner();
+        let screen = ScreenSize { width: 120., height: 180. };
+        for region in [None, Some((10., 15., 40., 80.))] {
+            let (expected, caption, geometry) = imaging::answer(&png, screen, region, "WDA").unwrap();
+            let shot = CapturedScreen { png: png.clone(), screen, region, via: "WDA", fetch_ms: 0 };
+            let Response::Image { jpeg_base64, caption: actual, geometry: Some(mapped) } = shot.encode().await.unwrap()
+            else {
+                panic!("expected image")
+            };
+            assert_eq!(caption, actual);
+            assert_eq!(geometry, mapped);
+            assert!(jpeg_base64 == base64::engine::general_purpose::STANDARD.encode(expected));
+        }
+    }
+
     #[test]
     fn a_failed_lock_says_why_not_that_wda_is_down() {
         let m = lock_failed(&[

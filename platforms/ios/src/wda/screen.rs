@@ -13,7 +13,7 @@ use phone_use_runtime::Instant;
 use phone_use_ui::Tree;
 
 use super::{State, WdaExecutor};
-use crate::codec::{Bitmap, ImageCodec};
+use crate::codec::{CaptureFrame, ImageCodec};
 use crate::error::{Error, Result};
 use crate::imaging::{self, fmt_g};
 use crate::look::{Look, Screen};
@@ -187,8 +187,9 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
     }
 
     /// A frame turned as the screen last read: same orientation and about the same shape
-    fn frame_fits(&self, b: &Bitmap) -> bool {
-        imaging::fits_screen(b.width, b.height, self.screen)
+    fn frame_fits(&self, b: &CaptureFrame) -> bool {
+        let (width, height) = b.size();
+        imaging::fits_screen(width, height, self.screen)
     }
 
     pub(super) async fn list_elements(
@@ -211,7 +212,11 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
         }
         let tree = self.tree(max_age).await?;
         // WDA's own note on its snapshot limits first, as the daemon says it
-        Ok(observe::list_elements(&tree, filter, limit, &self.snapshot_note(&tree)))
+        let note = self.snapshot_note(&tree);
+        if filter.is_empty() && max_age.is_zero() && note.is_empty() {
+            crate::look::navigation_target(&tree, limit);
+        }
+        Ok(observe::list_elements(&tree, filter, limit, &note))
     }
 
     /// A system alert over the screen: the note for the agent, and the alert's text. Looked for when SpringBoard is
@@ -268,8 +273,8 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
         &mut self.timings
     }
 
-    fn images(&self) -> &dyn ImageCodec {
-        &*self.images
+    fn images(&self) -> std::rc::Rc<dyn ImageCodec> {
+        self.images.clone()
     }
 
     fn udid(&self) -> &str {
@@ -281,10 +286,10 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
     }
 
     /// WDA's PNG, decoded
-    async fn png_bitmap(&mut self) -> Result<Bitmap> {
+    async fn png_frame(&mut self) -> Result<CaptureFrame> {
         let png = self.png().await?;
         let t0 = Instant::now();
-        let b = self.images.decode_png(&png).await;
+        let b = self.images.decode_capture(&png).await;
         self.timings.add("decode_png", t0);
         Ok(b?)
     }
@@ -292,7 +297,7 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
     /// The screen now as pixels: one frame of WDA's MJPEG stream (a JPEG of ~100 KB, a fraction of a second), else
     /// the PNG. A stream that fails, or whose frame is turned otherwise than the screen (it isn't turned upright
     /// in landscape), is left alone for a while
-    async fn frame(&mut self) -> Result<Bitmap> {
+    async fn capture_frame(&mut self) -> Result<CaptureFrame> {
         if self.mjpeg_off_until.is_none_or(|t| Instant::now() >= t) {
             // why the frame wasn't taken goes into the request's timing (the host's log): `mjpeg_unfit_…`,
             // `mjpeg_undecodable`, `mjpeg_failed_…`
@@ -300,7 +305,7 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
             match self.client.mjpeg_frame().await {
                 Ok(Some(jpeg)) => {
                     let t0 = Instant::now();
-                    let b = self.images.decode_png(&jpeg).await;
+                    let b = self.images.decode_capture(&jpeg).await;
                     self.timings.add("decode_jpeg", t0);
                     match b {
                         Ok(b) if self.frame_fits(&b) => return Ok(b),
@@ -308,7 +313,10 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
                             let s = self.screen.unwrap_or(ScreenSize { width: 0.0, height: 0.0 });
                             let why = format!(
                                 "mjpeg_unfit_{}x{}_screen_{}x{}",
-                                b.width, b.height, s.width as u32, s.height as u32
+                                b.size().0,
+                                b.size().1,
+                                s.width as u32,
+                                s.height as u32
                             );
                             tracing::debug!("{why}");
                             self.timings.add(&why, t0);
@@ -332,12 +340,13 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
                 }
             }
         }
-        self.png_bitmap().await
+        self.png_frame().await
     }
 
-    async fn screen_for(&mut self, picture: &Bitmap) -> Result<ScreenSize> {
+    async fn screen_for(&mut self, picture: &CaptureFrame) -> Result<ScreenSize> {
         let screen = self.screen_now().await?;
-        if imaging::fits_screen(picture.width, picture.height, Some(screen)) {
+        let (width, height) = picture.size();
+        if imaging::fits_screen(width, height, Some(screen)) {
             return Ok(screen);
         }
         // the orientation is remembered a while (`fast_client`): a picture turned otherwise says it changed
@@ -346,6 +355,9 @@ impl<T: Transport + Clone + 'static> Screen for WdaExecutor<T> {
     }
 
     async fn all_elements(&mut self, limit: usize) -> Result<(String, Data)> {
+        if phone_use_execution::context::needs_navigation_target() {
+            return self.list_elements("", limit, Duration::ZERO, false).await;
+        }
         // a swipe just read the list at rest: that read is the screen now (an agent observes right after its swipe;
         // reading again cost one more WDA round trip of about 0.2 s)
         if let Some((at, tree, _)) = self.core.stopped.as_ref().filter(|(at, _, _)| at.elapsed() < SWIPED_TREE_FRESH) {

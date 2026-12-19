@@ -1,5 +1,19 @@
 import { defineConfig } from "vite";
-export default defineConfig({
+import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+
+// Only an explicit local build can bundle the reviewed adapter. No URL or
+// runtime configuration supplied by a gateway can select device code.
+function windowReader(mode) {
+  if (mode !== "android-reader") return null;
+  const dex = readFileSync(new URL("../target/android-ui/phone-use-windows.dex", import.meta.url));
+  if (createHash("sha256").update(dex).digest("hex") !== "7cb9d98749a9f972248758ac37d03649a4dc0f2468cfc7563a85517a878e9343") {
+    throw new Error("Unrecognized WindowReader. Rebuild with platforms/android/ui/build.sh and the documented SDK.");
+  }
+  return dex.toString("base64");
+}
+export default defineConfig(({ mode }) => ({
+  define: { __ANDROID_WINDOW_READER__: JSON.stringify(windowReader(mode)) },
   // Portable assets for both the standalone gateway and viewer /console/.
   base: process.env.WEB_BASE || "./",
   plugins: [
@@ -32,4 +46,4 @@ export default defineConfig({
     },
   },
   build: { outDir: "dist", target: "es2022" },
-});
+}));

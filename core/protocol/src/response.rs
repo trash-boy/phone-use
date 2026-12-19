@@ -244,6 +244,15 @@ pub struct ElementData {
     pub height: f64,
 }
 
+/// Structured evidence for a single guarded calculator observation. No
+/// executable plan, action identity or coordinates from an earlier read.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CalculatorPanel {
+    pub keys: Vec<ElementData>,
+    pub display: ElementData,
+}
+
 /// The names are stable across daemon and MCP languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

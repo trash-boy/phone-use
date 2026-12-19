@@ -23,6 +23,7 @@ const MAX_IMAGE_PIXELS: u32 = 24_000_000;
 const MAX_DIMENSION: u32 = 8192;
 const MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 512;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
 const MAX_TEXT_CHARS: usize = 2048;
 
 #[derive(Clone, Serialize)]
@@ -45,6 +46,9 @@ struct Response<'a> {
     height: u32,
     lines: Vec<Line>,
     truncated: bool,
+    // Internal gateway/worker sidecar, never part of model evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batches: Option<engine::Batches>,
 }
 
 fn decode_image(encoded: &str) -> Option<RgbImage> {
@@ -80,8 +84,23 @@ fn decode_image(encoded: &str) -> Option<RgbImage> {
     Some(DynamicImage::from_decoder(decoder).ok()?.into_rgb8())
 }
 
+/// A full-width prefix keeps the origin and scale of the original raster.
+/// Validate the complete image first, then reuse its contiguous RGB storage.
+fn input_raster(request: &Value) -> Option<RgbImage> {
+    let image = decode_image(request.get("imageBase64")?.as_str()?)?;
+    let Some(rows) = request.get("topRows") else { return Some(image) };
+    let rows = u32::try_from(rows.as_u64()?).ok()?;
+    let (width, height) = image.dimensions();
+    if rows == 0 || rows >= height || request.get("batches").is_some() {
+        return None;
+    }
+    let mut pixels = image.into_raw();
+    pixels.truncate((width * rows * 3) as usize);
+    RgbImage::from_raw(width, rows, pixels)
+}
+
 fn response<'a>(id: &'a str, (width, height): (u32, u32), mut lines: Vec<Line>) -> Option<Response<'a>> {
-    let mut result = Response { id, width, height, lines: vec![], truncated: false };
+    let mut result = Response { id, width, height, lines: vec![], truncated: false, batches: None };
     for line in &lines {
         if !(0.0..=1.0).contains(&line.confidence)
             || line.polygon.iter().any(|[x, y]| !(0.0..=width as f32).contains(x) || !(0.0..=height as f32).contains(y))
@@ -113,7 +132,7 @@ fn response<'a>(id: &'a str, (width, height): (u32, u32), mut lines: Vec<Line>) 
 }
 
 trait Recognize {
-    fn predict(&self, image: &RgbImage) -> Option<Vec<Line>>;
+    fn predict(&self, image: &RgbImage, batches: Option<&mut engine::Batches>) -> Option<Vec<Line>>;
 }
 
 fn serve<E: Recognize>(
@@ -147,12 +166,30 @@ fn serve<E: Recognize>(
             if id.is_empty() {
                 return None;
             }
-            let image = decode_image(request.as_ref()?.get("imageBase64")?.as_str()?)?;
+            let image = input_raster(request.as_ref()?)?;
             if engine.is_none() {
                 engine = factory();
             }
-            let predictions = engine.as_ref()?.predict(&image)?;
-            response(id, image.dimensions(), predictions)
+            let mut batches = request
+                .as_ref()?
+                .get("batches")
+                .filter(|b| b.is_object())
+                .filter(|b| b.to_string().len() <= MAX_BATCH_BYTES)
+                .and_then(|b| serde_json::from_value(b.clone()).ok());
+            let predictions = engine.as_ref()?.predict(&image, batches.as_mut())?;
+            let mut reply = response(id, image.dimensions(), predictions)?;
+            // Never truncate ordinary evidence or bypass the text/output caps
+            // to make room for an optional optimization.
+            if !reply.truncated
+                && let Some(batches) = batches
+                && serde_json::to_vec(&batches).ok()?.len() <= MAX_BATCH_BYTES
+            {
+                reply.batches = Some(batches);
+                if serde_json::to_vec(&reply).ok()?.len() >= MAX_OUTPUT_BYTES {
+                    reply.batches = None;
+                }
+            }
+            Some(reply)
         }));
         if result.is_err() {
             engine = None;

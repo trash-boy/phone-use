@@ -142,6 +142,13 @@ pub trait Transport: Send + Sync {
     ) -> impl Future<Output = std::io::Result<(u16, Vec<u8>)>> + Send;
 }
 
+// The ordinary HTTP pool holds its lock until the whole response arrives.
+// Only the guarded app and lock GETs paired with session reads may use a
+// second socket. Health checks and all mutations keep their original pools.
+tokio::task_local! {
+    pub(crate) static GUARD_FOREGROUND: ();
+}
+
 /// 经 usbmux 直连手机上 WDA 端口：本机 usbmuxd，或浏览器里页面的 WebUSB usbmux（任何 [`IdeviceProvider`]）
 #[derive(Clone)]
 pub struct DeviceTransport {
@@ -150,6 +157,7 @@ pub struct DeviceTransport {
     mjpeg_port: u16,
     idle: Arc<Mutex<Option<IdleConnection>>>,
     health_idle: Arc<Mutex<Option<IdleConnection>>>,
+    foreground_idle: Arc<Mutex<Option<IdleConnection>>>,
 }
 
 struct IdleConnection {
@@ -165,6 +173,7 @@ impl DeviceTransport {
             mjpeg_port: crate::MJPEG_PORT,
             idle: Arc::new(Mutex::new(None)),
             health_idle: Arc::new(Mutex::new(None)),
+            foreground_idle: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -277,7 +286,15 @@ impl DeviceTransport {
         let mut reused_connection = false;
         let mut timed_out = false;
         let operation = async {
-            let mut idle = self.idle.lock().await;
+            let pool = if method == "GET"
+                && matches!(path, "/wda/activeAppInfo" | "/wda/locked")
+                && GUARD_FOREGROUND.try_with(|_| ()).is_ok()
+            {
+                &self.foreground_idle
+            } else {
+                &self.idle
+            };
+            let mut idle = pool.lock().await;
             // Take the socket OUT of the pool before awaiting. Dropping this future
             // after cancellation cannot return a half-consumed response to the pool.
             let mut connection = idle.take().filter(|c| c.at.elapsed() < Duration::from_secs(15));
@@ -965,6 +982,51 @@ mod tests {
         assert!(error.to_string().contains("stage=write"));
         assert_eq!(provider.connects.load(Ordering::SeqCst), 1);
         assert!(transport.idle.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn guarded_foreground_uses_a_second_reusable_socket_only_for_the_paired_get() {
+        async fn reply(peer: &mut tokio::io::DuplexStream, json: &str) {
+            let body = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{json}", json.len());
+            peer.write_all(body.as_bytes()).await.unwrap();
+        }
+        let (transport, provider, mut peers) = transport(2);
+        let mut foreground = peers.pop().unwrap();
+        let mut control = peers.pop().unwrap();
+        let server = async {
+            assert!(request(&mut control).await.starts_with(b"POST /session "));
+            reply(&mut control, r#"{"sessionId":"S"}"#).await;
+            for _ in 0..2 {
+                // Neither request gets a reply until both are on the wire.
+                let (a, b) = tokio::join!(request(&mut foreground), request(&mut control));
+                assert!(a.starts_with(b"GET /wda/activeAppInfo "));
+                assert!(b.starts_with(b"GET /session/S/rotation "));
+                reply(&mut control, r#"{"value":{"z":90}}"#).await;
+                reply(&mut foreground, r#"{"value":{"bundleId":"example"}}"#).await;
+            }
+            let (lock, alert) = tokio::join!(request(&mut foreground), request(&mut control));
+            assert!(lock.starts_with(b"GET /wda/locked "));
+            assert!(alert.starts_with(b"GET /session/S/alert/text "));
+            reply(&mut foreground, r#"{"value":false}"#).await;
+            reply(&mut control, r#"{"value":null}"#).await;
+            // First lock cross-check, then an ordinary foreground request.
+            for _ in 0..2 {
+                assert!(request(&mut control).await.starts_with(b"GET /wda/activeAppInfo "));
+                reply(&mut control, r#"{"value":{"bundleId":"ordinary"}}"#).await;
+            }
+        };
+        let client = async {
+            let mut client = crate::WdaClient::new(transport);
+            for _ in 0..2 {
+                let (app, rotation) = client.capture_app_rotation().await.unwrap();
+                assert_eq!(app, "example");
+                assert_eq!(rotation, Some(phone_use_ios_device::Rotation::TopToRight));
+            }
+            assert!(client.guard_unobstructed().await);
+            assert_eq!(client.active_app().await.unwrap(), "ordinary");
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(server, client) }).await.unwrap();
+        assert_eq!(provider.connects.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

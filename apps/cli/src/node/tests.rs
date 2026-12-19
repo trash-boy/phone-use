@@ -268,6 +268,16 @@ async fn gateway_leases_are_local_device_bound_and_released_on_end_or_drop() {
 }
 
 #[test]
+fn gateway_nodes_cannot_request_android_unlock() {
+    for allow_dev in [false, true] {
+        for check_only in [false, true] {
+            let req = json!({"op":"android_unlock", "check_only":check_only});
+            assert!(backend(allow_dev).prepare(req).is_err());
+        }
+    }
+}
+
+#[test]
 fn gateway_deadlines_use_remaining_time_and_preserve_input_restrictions() {
     let node = backend(false);
     let before = protocol::monotonic_ns().unwrap();

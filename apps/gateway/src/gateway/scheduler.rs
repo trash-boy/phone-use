@@ -530,7 +530,7 @@ impl Session {
     }
     async fn execute_inner(
         &self,
-        request: JobRequest,
+        mut request: JobRequest,
         cancel: CancellationToken,
         entered: Instant,
         dispatch: &mut crate::browser::Dispatch,
@@ -564,8 +564,14 @@ impl Session {
             dispatch.lease = None;
         }
         dispatch.input_blocked = dispatch.lease.is_none();
-        dispatch.frame_guard = match &request {
-            JobRequest::Observe { frame_guard, .. } => *frame_guard,
+        dispatch.frame_guard = match &mut request {
+            JobRequest::Observe { frame_guard: Some(guard), include_elements } => {
+                dispatch.app_check = guard.app_check.take();
+                if *include_elements {
+                    dispatch.early_image = guard.image.take();
+                }
+                Some(guard.id)
+            }
             JobRequest::Command(_, CommandSource::Task(step)) => step.frame_guard,
             _ => None,
         };

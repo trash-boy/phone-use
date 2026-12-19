@@ -822,6 +822,23 @@ fn a_source_written_as_xml_reads_back_the_same() {
     }
 }
 
+#[test]
+fn wda_fields_decode_once_and_invalid_attributes_mark_the_tree_incomplete() {
+    let src = Source::from_xml(
+        r#"<XCUIElementTypeButton enabled="true" y="4" width="9.5" name=" A&amp;B " label=" 数字&#x32; " value="&amp;lt;" x="-2" height="12"/>"#,
+    );
+    assert!(!src.incomplete);
+    let n = &src.roots[0];
+    assert_eq!(n.kind, "Button");
+    assert_eq!(n.label, "数字2");
+    assert_eq!(n.name, "A&B");
+    assert_eq!(n.value, "&lt;");
+    assert_eq!(n.frame, Rect { x: -2., y: 4., w: 9.5, h: 12. });
+    for invalid in [r#"<Button label="1" label="2"/>"#, r#"<Button label="&missing;"/>"#] {
+        assert!(Source::from_xml(invalid).incomplete);
+    }
+}
+
 /// XML cut off keeps what came, nested as it was, and says it is incomplete; a node's kind is its `type`, or its tag
 #[test]
 fn a_cut_source_keeps_what_came() {

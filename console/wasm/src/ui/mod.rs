@@ -18,6 +18,7 @@ mod connect;
 mod console;
 mod device;
 mod fleet;
+mod guide;
 mod icons;
 mod local_panels;
 mod local_setup;

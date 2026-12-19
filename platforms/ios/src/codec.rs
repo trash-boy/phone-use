@@ -37,8 +37,55 @@ impl Crop {
     }
 }
 
+/// Immutable capture held in the host's image pipeline. Only settling and
+/// pixel comparisons need a full RGBA readback into Rust.
+pub trait CaptureSurface {
+    fn size(&self) -> (u32, u32);
+    fn pixels(&self) -> Result<Bitmap, String>;
+    fn jpeg(&self, crop: Crop, out: (u32, u32), quality: u8) -> LocalFuture<'_, Result<Vec<u8>, String>>;
+}
+
+pub enum CaptureFrame {
+    Pixels(Bitmap),
+    Surface(Box<dyn CaptureSurface>),
+}
+impl CaptureFrame {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Pixels(b) => (b.width, b.height),
+            Self::Surface(s) => s.size(),
+        }
+    }
+    pub fn into_pixels(self) -> Result<Bitmap, String> {
+        match self {
+            Self::Pixels(b) => Ok(b),
+            Self::Surface(s) => s.pixels(),
+        }
+    }
+    pub(crate) async fn encode(
+        &self,
+        codec: &dyn ImageCodec,
+        plan: &crate::imaging::ShotPlan,
+    ) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Pixels(b) => codec.encode_jpeg(b, plan.crop, plan.out, plan.quality).await,
+            Self::Surface(s) => s.jpeg(plan.crop, plan.out, plan.quality).await,
+        }
+    }
+}
+
 /// The host's image codec. Errors are texts for the caller (an agent): say what failed
 pub trait ImageCodec {
+    fn decode_capture<'a>(&'a self, bytes: &'a [u8]) -> LocalFuture<'a, Result<CaptureFrame, String>> {
+        Box::pin(async move { self.decode_png(bytes).await.map(CaptureFrame::Pixels) })
+    }
+    fn capture_video<'a>(
+        &'a self,
+        feed: &'a phone_use_ios_device::ScreenFeed,
+    ) -> LocalFuture<'a, Result<Option<CaptureFrame>, String>> {
+        Box::pin(async move { Ok(self.video_frame(feed).await?.map(CaptureFrame::Pixels)) })
+    }
+
     /// A PNG (the phone's screenshot, about 1290×2796) decoded to RGBA. A JPEG (WDA's MJPEG frames) must decode
     /// too: tell them apart by their first bytes
     fn decode_png<'a>(&'a self, png: &'a [u8]) -> LocalFuture<'a, Result<Bitmap, String>>;

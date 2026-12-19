@@ -32,13 +32,31 @@ pub(super) fn state_label(state: &str) -> String {
 }
 /// "观察 0.90 秒 · 模型 3.12 秒 · 操作 0.85 秒" for the stages a timing record contains.
 pub(super) fn timing_text(timings: &Value) -> String {
-    [("观察", "observationMs"), ("模型", "modelMs"), ("操作", "actionMs")]
-        .into_iter()
-        .filter_map(|(label, key)| {
-            timings[key].as_f64().map(|ms| trf("{} {} 秒", &[tr(label).to_owned(), format!("{:.2}", ms / 1000.0)]))
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+    let mut parts = Vec::new();
+    for (label, key) in [("观察", "observationMs"), ("模型", "modelMs"), ("操作", "actionMs")] {
+        if key == "modelMs" {
+            let local = match timings["localDecision"].as_str() {
+                Some("navigation") => Some(tr("本地导航")),
+                Some("foreground") => Some(tr("本地前台核验")),
+                Some("target") => Some(tr("本地双重定位")),
+                Some("calculator") => Some(tr("本地计算器核验")),
+                _ => None,
+            };
+            if let Some(label) = local {
+                parts.push(label.to_owned());
+                continue;
+            }
+        }
+        if let Some(ms) = timings[key].as_f64() {
+            parts.push(trf("{} {} 秒", &[tr(label).to_owned(), format!("{:.2}", ms / 1000.0)]));
+        }
+    }
+    for (key, label) in [("ocrRowsReused", "OCR 复用 {} 行"), ("imageOverlapMs", "并行 {} 毫秒")] {
+        if let Some(n) = timings[key].as_u64().filter(|n| *n > 0) {
+            parts.push(trf(label, &[n.to_string()]));
+        }
+    }
+    parts.join(" · ")
 }
 pub(super) fn step_label(state: &str) -> String {
     match state {

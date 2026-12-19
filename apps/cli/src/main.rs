@@ -175,6 +175,17 @@ enum Command {
     },
     #[command(about = phone_use_l10n::tr!("列出 USB 上接着的 iPhone/iPad、安卓、HarmonyOS NEXT，标出正在控制哪台", "List iPhone/iPad, Android and HarmonyOS NEXT devices over USB and mark the one being controlled"))]
     Devices,
+    #[cfg(target_os = "macos")]
+    #[command(about = phone_use_l10n::tr!("在本机钥匙串管理当前 USB 安卓设备的九宫格解锁图案", "Manage the selected USB Android device's pattern in the local keychain"))]
+    AndroidPattern {
+        #[command(subcommand)]
+        action: task::PatternAction,
+    },
+    #[command(about = phone_use_l10n::tr!("唤醒当前安卓设备，请求系统解锁。已配置九宫格时仅尝试一次", "Wake the selected local Android device, request system unlock and try an enrolled pattern once"))]
+    AndroidUnlock {
+        #[arg(long, default_value_t=30, value_parser=clap::value_parser!(u64).range(0..=300), help = phone_use_l10n::tr!("等待本人验证的秒数，0 表示不等待", "Seconds to wait for authentication on the device (0 to return immediately)"))]
+        wait: u64,
+    },
     #[command(about = phone_use_l10n::tr!("改为控制另一台设备，重启后还记得；auto 改回自动选（正在控制的那台断开才换）", "Control another device, remembered across restarts; auto goes back to automatic (switches only when the controlled one disconnects)"))]
     Select {
         #[arg(help = phone_use_l10n::tr!("iOS UDID、android:<serial>、harmony:<serial>、设备名或 auto", "iOS UDID, android:<serial>, harmony:<serial>, device name or auto"))]
@@ -565,6 +576,9 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
+        #[cfg(target_os = "macos")]
+        Command::AndroidPattern { action } => task::configure_pattern(&cli.socket, action).await,
+        Command::AndroidUnlock { wait } => task::android_unlock(&cli.socket, wait).await,
         Command::Select { device } => print_text(&cli.socket, Request::SelectDevice { device, exact: false }).await,
         Command::WdaBridge { port } => wda_bridge(&cli.socket, port).await,
         Command::Viewer { port, lan, lan_hosts, tls, tls_cert, tls_key, mcp, console_dir, action } => {

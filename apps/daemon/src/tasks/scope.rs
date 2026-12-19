@@ -67,6 +67,7 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         }),
         Request::Touch { phase: TouchPhase::Prepare | TouchPhase::Up, .. }
         | Request::PressButton { .. }
+        | Request::AndroidUnlock { .. }
         | Request::TerminateApp { .. }
         | Request::SelectDevice { .. }
         | Request::Status

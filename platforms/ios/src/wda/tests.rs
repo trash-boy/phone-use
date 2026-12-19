@@ -176,6 +176,7 @@ async fn taps_and_swipes_are_gestures() {
     let mut e = ready(&w).await;
     let r = run(&mut e, Request::Tap { x: 20.0, y: 40.0, count: 1 }).await;
     assert_eq!(text(&r), "Tapped (20,40)");
+    assert_eq!(phone_use_protocol::DeliveryFacts::from_response(&r).primary, Some(Delivery::Sent));
     let r = run(&mut e, Request::Tap { x: 20.0, y: 40.0, count: 3 }).await;
     assert_eq!(text(&r), "Tapped (20,40), 3 times");
     let r = run(&mut e, Request::Swipe { from: (65.0, 200.0), to: (65.0, 60.0), seconds: 0.3, hold: 0.0 }).await;
@@ -417,6 +418,28 @@ async fn buttons_go_through_wda() {
 }
 
 use phone_use_ios_wda::client::SPRINGBOARD;
+
+#[tokio::test(start_paused = true)]
+async fn guarded_wda_launch_releases_reads_early_but_not_input_preflight() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    w.on("POST", "/wda/apps/launchUnattached", Reply::value(Value::Null));
+    w.on("GET", "/alert/text", Reply::value(Value::Null));
+    let started = tokio::time::Instant::now();
+    let r = run(&mut e, Request::LaunchApp { app: "com.apple.Preferences".into() }).await;
+    assert_eq!(text(&r), "Launched com.apple.Preferences");
+    let initial = e.observation_context().await.unwrap();
+    let image = run(&mut e, Request::Observe { limit: 0, snapshot_timeout_ms: 0 }).await;
+    assert!(matches!(image, Response::Text { .. }));
+    assert_eq!(e.observed_app(&initial).await.as_deref(), Some("com.apple.Preferences"));
+    assert!(started.elapsed() < Duration::from_millis(800), "early read consumed input barrier");
+    let prior = w.count("GET", "/rotation");
+    assert_eq!(e.frame_guard_context().await.as_deref(), Some(initial.as_str()));
+    assert!(started.elapsed() >= Duration::from_millis(800));
+    assert_eq!(w.count("GET", "/rotation"), prior + 1);
+    assert_eq!(w.count("POST", "/wda/apps/launchUnattached"), 1);
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
 
 #[tokio::test(start_paused = true)]
 async fn apps_launch_and_terminate() {
@@ -1772,12 +1795,212 @@ async fn elements_settle_allows_source_reads_longer_than_pixel_probe_budget() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn semantic_target_uses_fresh_unique_wda_controls_not_plain_text() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    for (rows, expected) in [
+        (vec![("Button", "General", 50)], true),
+        (vec![("Button", "General", 50), ("Button", "General", 100)], false),
+        (vec![("StaticText", "General", 50)], false),
+        (vec![("Button", "General", 50), ("Alert", "Allow", 100)], false),
+    ] {
+        w.on("GET", "/source", Reply::value(json!(xml(&rows))));
+        let (_, target) = phone_use_execution::context::with_navigation_target(
+            "General".into(),
+            run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }),
+        )
+        .await;
+        assert_eq!(target.is_some(), expected, "{rows:?}");
+    }
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn calculator_panel_requires_fresh_uncovered_wda_controls() {
+    let w = wda();
+    w.on("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.calculator"})));
+    w.on("GET", "/alert/text", Reply::value(Value::Null));
+    let mut e = ready(&w).await;
+    let mut keys = String::new();
+    for (i, label) in ["AC", "7", "8", "9", "×", "4", "5", "6", "1", "2", "3", "0", "="].iter().enumerate() {
+        let (x, y) = (5 + (i % 4) * 30, 60 + (i / 4) * 45);
+        keys.push_str(&format!(r#"<XCUIElementTypeButton type="XCUIElementTypeButton" label="{label}" enabled="true" x="{x}" y="{y}" width="25" height="34"/>"#));
+    }
+    let source =
+        xml(&[("StaticText", "42", 5)]).replace("</XCUIElementTypeWindow>", &format!("{keys}</XCUIElementTypeWindow>"));
+    for (xml, expected) in [
+        (source.clone(), true),
+        (source.replace("label=\"7\"", "label=\"8\""), false),
+        (source.replace("XCUIElementTypeStaticText", "XCUIElementTypeAlert"), false),
+    ] {
+        w.on("GET", "/source", Reply::value(json!(xml)));
+        let before = e.frame_guard_context().await.unwrap();
+        let (_, panel) = phone_use_execution::calculator::with_panel(run(
+            &mut e,
+            Request::Observe { limit: 80, snapshot_timeout_ms: 1000 },
+        ))
+        .await;
+        assert_eq!(panel.is_some(), expected);
+        if let Some(panel) = panel {
+            assert_eq!(panel.keys.len(), 13);
+            assert_eq!(panel.display.label, "42");
+            assert_eq!(e.observed_app(&before).await.as_deref(), Some("com.apple.calculator"));
+        }
+    }
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn navigation_verification_needs_matching_unlocked_foreground_without_an_alert() {
+    let w = wda();
+    w.on("GET", "/alert/text", Reply::value(Value::Null));
+    let mut e = ready(&w).await;
+    let before = e.frame_guard_context().await.unwrap();
+    assert_eq!(e.observed_app(&before).await.as_deref(), Some("com.apple.Preferences"));
+    w.once("GET", "/alert/text", Reply::value(json!("Allow?")));
+    assert!(e.observed_app(&before).await.is_none());
+    w.once("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"com.apple.springboard"})));
+    assert!(e.observed_app(&before).await.is_none());
+    w.once("GET", "/wda/locked", Reply::value(json!(true)));
+    assert!(e.observed_app(&before).await.is_none());
+    w.once("GET", "/wda/locked", Reply::value(Value::Null));
+    assert!(e.observed_app(&before).await.is_none());
+    w.once("GET", "/alert/text", Reply::Json(404, json!({"value":{"error":"no such alert"}})));
+    assert!(e.observed_app(&before).await.is_some());
+    for reply in [Reply::Json(200, json!({})), Reply::Json(500, json!({"value":{"error":"unexpected alert open"}}))] {
+        w.once("GET", "/alert/text", reply);
+        assert!(e.observed_app(&before).await.is_none());
+    }
+    let sessions = w.count("POST", "/session");
+    w.once("GET", "/alert/text", Reply::Json(404, json!({"value":{"error":"invalid session id"}})));
+    assert!(e.observed_app(&before).await.is_none());
+    assert_eq!(w.count("POST", "/session"), sessions);
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn guarded_rotation_recovery_discards_the_old_foreground_reply() {
+    let w = wda();
+    let mut e = ready(&w).await;
+    let before = e.frame_guard_context().await.unwrap();
+    let apps = w.count("GET", "/wda/activeAppInfo");
+    let sessions = w.count("POST", "/session");
+    w.once("GET", "/wda/activeAppInfo", Reply::value(json!({"bundleId":"previous.app"})));
+    w.once("GET", "/rotation", Reply::Json(404, json!({"value":{"error":"invalid session id"}})));
+    let after = e.frame_guard_context().await.unwrap();
+    assert_ne!(before, after);
+    assert!(after.ends_with(":com.apple.Preferences"));
+    assert_eq!(w.count("GET", "/wda/activeAppInfo"), apps + 2);
+    assert_eq!(w.count("POST", "/session"), sessions + 1);
+    w.once("GET", "/rotation", Reply::value(json!({"z":37})));
+    assert!(e.frame_guard_context().await.is_none(), "no cached or approximate rotation");
+    assert_eq!(w.count("POST", "/actions"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn guarded_observation_overlaps_encoding_with_source_and_reuses_exact_rotation() {
+    #[derive(Clone)]
+    struct Delayed(ScriptedWda);
+    impl Transport for Delayed {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            body: Option<Vec<u8>>,
+            timeout: Duration,
+        ) -> std::io::Result<(u16, Vec<u8>)> {
+            let ms = if path.contains("/source") {
+                200
+            } else if path.ends_with("/orientation") {
+                120
+            } else {
+                40
+            };
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            self.0.send(method, path, body, timeout).await
+        }
+    }
+    struct Codec;
+    impl ImageCodec for Codec {
+        fn decode_png<'a>(
+            &'a self,
+            bytes: &'a [u8],
+        ) -> crate::LocalFuture<'a, std::result::Result<crate::Bitmap, String>> {
+            NativeCodec.decode_png(bytes)
+        }
+        fn encode_jpeg<'a>(
+            &'a self,
+            image: &'a crate::Bitmap,
+            crop: crate::codec::Crop,
+            size: (u32, u32),
+            quality: u8,
+        ) -> crate::LocalFuture<'a, std::result::Result<Vec<u8>, String>> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                NativeCodec.encode_jpeg(image, crop, size, quality).await
+            })
+        }
+    }
+    let w = wda();
+    let mut e = WdaExecutor::with_transport(Delayed(w.clone()), info(), None, Box::new(Codec), WdaOptions::default());
+    assert!(e.prepare().await);
+    let _ = run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }).await;
+    let orientations = w.count("GET", "/orientation");
+    let rotations = w.count("GET", "/rotation");
+    let sources = w.count("GET", "/source");
+    let t = tokio::time::Instant::now();
+    let context = e.frame_guard_context().await.unwrap();
+    let obs = run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }).await;
+    let first = t.elapsed();
+    let obs: Value = serde_json::from_str(text(&obs)).unwrap();
+    assert!(obs["elementsText"].as_str().unwrap().contains("Bluetooth"));
+    assert_eq!(e.frame_guard_context().await.as_ref(), Some(&context));
+    let read = run(&mut e, Request::Observe { limit: 0, snapshot_timeout_ms: 0 }).await;
+    let read: Value = serde_json::from_str(text(&read)).unwrap();
+    assert!(obs["imageBase64"] == read["imageBase64"]);
+    assert_eq!(e.frame_guard_context().await.as_ref(), Some(&context));
+    let tap = run(&mut e, Request::Tap { x: 20., y: 40., count: 1 }).await;
+    assert_eq!(text(&tap), "Tapped (20,40)");
+    println!(
+        "scripted WDA observe={first:?} guarded cycle={:?} orientation={} rotation={}",
+        t.elapsed(),
+        w.count("GET", "/orientation") - orientations,
+        w.count("GET", "/rotation") - rotations
+    );
+    assert_eq!(w.count("POST", "/actions"), 1);
+    assert_eq!(w.count("GET", "/source"), sources + 1);
+    assert_eq!(w.count("GET", "/rotation"), rotations + 3);
+    assert_eq!(w.count("GET", "/orientation"), orientations);
+    assert!(first < Duration::from_millis(320), "{first:?}");
+    assert!(t.elapsed() < Duration::from_millis(600), "{:?}", t.elapsed());
+
+    // Time the separate proof used for guarded navigation and keypad reads.
+    w.on("GET", "/alert/text", Reply::value(Value::Null));
+    assert!(!e.client.locked().await.unwrap());
+    let t = tokio::time::Instant::now();
+    assert_eq!(e.observed_app(&context).await.as_deref(), Some("com.apple.Preferences"));
+    println!("scripted WDA foreground proof={:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_millis(120));
+}
+
+#[tokio::test(start_paused = true)]
 async fn frame_guard_binds_the_frontmost_app_and_wda_generation_without_input() {
     let w = wda();
     let mut e = ready(&w).await;
     let original = e.frame_guard_context().await.unwrap();
-    let initial = run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }).await;
+    let partial = std::rc::Rc::new(std::cell::OnceCell::new());
+    let sent = partial.clone();
+    let initial = phone_use_execution::context::with_observation_image(
+        move |image| assert!(sent.set(image.clone()).is_ok()),
+        run(&mut e, Request::Observe { limit: 80, snapshot_timeout_ms: 1000 }),
+    )
+    .await;
     let initial: Value = serde_json::from_str(text(&initial)).unwrap();
+    let partial = partial.get().unwrap();
+    assert_eq!(partial["elementsText"], "");
+    for key in ["imageBase64", "geometry", "coordinateMapping", "caption", "deviceId"] {
+        assert!(partial[key] == initial[key], "mismatched early {key}");
+    }
     // A stale settle image must never stand in for a fresh local comparison.
     let dummy = crate::Bitmap { width: 130, height: 280, rgba: vec![0; 130 * 280 * 4] };
     e.look.settled_frame = Some((Instant::now(), dummy));

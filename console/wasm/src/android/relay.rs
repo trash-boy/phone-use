@@ -39,6 +39,38 @@ pub fn decode_frame(data: JsValue) -> Result<JsValue, JsValue> {
         ("value", js_sys::JSON::parse(payload)?),
     ]))
 }
+/// Omit only the exact image that was already accepted for frame 20. Slice
+/// the canonical string in JS so e.g. a `1.0` coordinate stays `1.0` on the
+/// wire. Parsing and re-stringifying all numbers in JS could change the
+/// gateway's metadata comparison. Keep the general path for other encoders.
+fn completion_text(raw: JsValue, image: JsValue) -> Option<JsValue> {
+    let body = parse_json_string(&raw)?;
+    if !image.is_string() || get(&body, "imageBase64") != image {
+        return None;
+    }
+    let string = raw.dyn_ref::<js_sys::JsString>()?;
+    const KEY: &str = "\"imageBase64\":\"";
+    let pos = string.index_of(KEY, 0);
+    if pos >= 0 {
+        let start = pos as u32 + KEY.len() as u32;
+        let end = start.checked_add(image.dyn_ref::<js_sys::JsString>()?.length())?;
+        if end < string.length() && string.char_code_at(end) == 34. && JsValue::from(string.slice(start, end)) == image
+        {
+            let small =
+                string.slice(0, start - 1).concat(&"null".into()).concat(&string.slice(end + 1, string.length()));
+            if get(&parse_json_string(&small)?, "imageBase64").is_null() {
+                return Some(small.into());
+            }
+        }
+    }
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw.as_string()?).ok()?;
+    if !parsed["imageBase64"].as_str().is_some_and(|s| image == s) {
+        return None;
+    }
+    parsed["imageBase64"] = serde_json::Value::Null;
+    Some(parsed.to_string().into())
+}
+
 struct RelayState {
     socket: JsValue,
     device_id: String,
@@ -235,10 +267,40 @@ impl AndroidRelay {
         let abort = ctor("AbortController", &[])?;
         let control = get(&value, "control");
         set(&get(&abort, "signal"), "inputBlocked", &get(&control, "inputBlocked"));
+        if get(&control, "warmWindowReader").as_bool() == Some(true)
+            && get(&control, "inputBlocked").as_bool() == Some(false)
+            && text(&get(&value, "request"), "op") == "launch_app"
+        {
+            set(&get(&abort, "signal"), "warmWindowReader", &JsValue::TRUE);
+        }
         if !get(&control, "frameGuard").is_undefined() {
             let signal = get(&abort, "signal");
             js_sys::Reflect::set(&signal, &"frameGuard".into(), &get(&control, "frameGuard"))?;
             js_sys::Reflect::set(&signal, &"controlGeneration".into(), &get(&control, "frameGeneration"))?;
+            if get(&control, "probeForeground").as_bool() == Some(true) {
+                set(&signal, "probeForeground", &JsValue::TRUE);
+                let label = text(&control, "navigationLabel");
+                if !label.is_empty()
+                    && label.len() <= 96
+                    && truth(&get(&signal, "inputBlocked"))
+                    && text(&get(&value, "request"), "op") == "observe"
+                {
+                    set(&signal, "navigationLabel", &label.into());
+                } else if label.is_empty()
+                    && get(&control, "calculatorPanel").as_bool() == Some(true)
+                    && get(&signal, "inputBlocked").as_bool() == Some(true)
+                    && text(&get(&value, "request"), "op") == "observe"
+                    && number(&get(&value, "request"), "limit") > 0.
+                {
+                    set(&signal, "calculatorPanel", &JsValue::TRUE);
+                    if get(&control, "calculatorPreview").as_bool() == Some(true) {
+                        set(&signal, "calculatorPreview", &JsValue::TRUE);
+                    }
+                }
+            }
+            if get(&control, "earlyImage").as_bool() == Some(true) {
+                set(&signal, "earlyImage", &JsValue::TRUE);
+            }
             if get(&signal, "frameGuard") != get(&control, "frameGuard") {
                 return Err(error("Cannot bind device observation"));
             }
@@ -339,6 +401,70 @@ impl AndroidRelay {
     }
 }
 impl AndroidRelay {
+    /// One content-free notification per read, including changes observed
+    /// before the screenshot RPC finishes. A lost event cannot authorize input.
+    fn watch_scene(&self, id: u32, signal: &JsValue) {
+        let weak = Rc::downgrade(&self.inner);
+        let mut notified = false;
+        let notify = callback(move |_| {
+            if notified {
+                return JsValue::UNDEFINED;
+            }
+            notified = true;
+            let Some(inner) = weak.upgrade() else { return JsValue::UNDEFINED };
+            let (device, socket) = {
+                let i = inner.borrow();
+                if i.closed
+                    || !(i.pending.contains_key(&id) || i.watched_read.as_ref().is_some_and(|(read, _)| *read == id))
+                {
+                    return JsValue::UNDEFINED;
+                }
+                (i.device_id.clone(), i.socket.clone())
+            };
+            let event = json(serde_json::json!({"deviceId":device,"event":{"type":"scene_changed","readId":id}}));
+            if let Ok(frame) = encode_frame(relay::EVENT.into(), None, event) {
+                let _ = call(&socket, "send", &[frame.into()]);
+            }
+            JsValue::UNDEFINED
+        });
+        set(signal, "onSceneChanged", &notify);
+    }
+    /// Send the same image early, not a second screenshot. Retain its string
+    /// only until the final receipt so we can verify and omit that exact field.
+    fn stream_image(&self, id: u32, signal: &JsValue) -> Rc<RefCell<Option<JsValue>>> {
+        let sent = Rc::new(RefCell::new(None));
+        let slot = Rc::downgrade(&sent);
+        let inner = Rc::downgrade(&self.inner);
+        let guard = get(signal, "frameGuard");
+        let publish = callback(move |body| {
+            let (Some(slot), Some(inner)) = (slot.upgrade(), inner.upgrade()) else { return JsValue::UNDEFINED };
+            if slot.borrow().is_some() {
+                return JsValue::UNDEFINED;
+            }
+            let (device, socket) = {
+                let i = inner.borrow();
+                if i.closed || !i.pending.contains_key(&id) {
+                    return JsValue::UNDEFINED;
+                }
+                (i.device_id.clone(), i.socket.clone())
+            };
+            if let Some(image) = parse_json_string(&body)
+                && text(&image, "deviceId") == device
+                && get(&image, "imageBase64").is_string()
+                && let Ok(frame) = encode_frame(
+                    relay::OBSERVATION_IMAGE.into(),
+                    Some(id as f64),
+                    obj(&[("deviceId", device.into()), ("frameGuard", guard.clone()), ("text", body)]),
+                )
+                && call(&socket, "send", &[frame.into()]).is_ok()
+            {
+                *slot.borrow_mut() = Some(get(&image, "imageBase64"));
+            }
+            JsValue::UNDEFINED
+        });
+        set(signal, "onObservationImage", &publish);
+        sent
+    }
     fn end_watch(&self) {
         let previous = self.inner.borrow_mut().watched_read.take();
         if let Some((_, controller)) = previous {
@@ -365,6 +491,11 @@ impl AndroidRelay {
         if !guarded || capture {
             self.end_watch();
         }
+        if capture {
+            self.watch_scene(id, &signal);
+        }
+        let streamed = (capture && raw["op"] == "observe" && truth(&get(&signal, "earlyImage")))
+            .then(|| self.stream_image(id, &signal));
         let expired = budget.is_some_and(|ms| !ms.is_finite() || started < arrived || started - arrived >= ms);
         let mut result =
             if expired || abort_check(&signal).is_err() {
@@ -413,13 +544,39 @@ impl AndroidRelay {
                 ])
             }
         });
+        if let Some(image) = streamed.and_then(|s| s.take())
+            && text(&result, "kind") == "text"
+            && let Some(body) = completion_text(get(&result, "text"), image)
+        {
+            set(&result, "text", &body);
+        }
         if capture && text(&result, "kind") != "error" && !truth(&get(&signal, "aborted")) {
+            if get(&signal, "navigationLabel").is_string()
+                && get(&result, "observedApp").is_string()
+                && get(&signal, "navigationTarget").is_object()
+            {
+                set(&result, "observedTarget", &get(&signal, "navigationTarget"));
+            }
+            if get(&signal, "calculatorPanel").as_bool() == Some(true)
+                && get(&result, "observedApp").is_string()
+                && get(&signal, "panelEvidence").is_object()
+                && get(&signal, "panelContext").is_string()
+            {
+                let panel = get(&signal, "panelEvidence");
+                set(&panel, "context", &get(&signal, "panelContext"));
+                set(&result, "observedCalculator", &panel);
+            }
             self.inner.borrow_mut().watched_read = Some((id, abort));
         } else if guarded {
             self.end_watch();
             if capture {
                 let _ = call(&abort, "abort", &[]);
             }
+        }
+        // The abort controller can outlive the response while watching video.
+        // Do not retain the display value or keypad on that signal.
+        if get(&signal, "calculatorPanel").as_bool() == Some(true) {
+            set(&signal, "panelEvidence", &JsValue::UNDEFINED);
         }
         if text(&result, "kind") == "error" {
             set(&result, "message", &redactor.message(&text(&result, "message")).into());

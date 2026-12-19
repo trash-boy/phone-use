@@ -93,11 +93,23 @@ impl Daemon {
         snapshot_timeout_ms: u64,
     ) -> crate::error::Result<String> {
         let start = Instant::now();
-        let Response::Image { jpeg_base64: jpeg, caption, geometry: Some(geometry) } = self.screenshot(g, None).await?
-        else {
+        let capture = self.capture_screen(g, None).await?;
+        let image = async { (capture.encode().await, start.elapsed().as_millis() as u64) };
+        let tree = async {
+            if limit == 0 {
+                return None;
+            }
+            let t = Instant::now();
+            let read = self.list_elements(g, "", limit, Duration::ZERO, false);
+            let result = tokio::time::timeout(Duration::from_millis(snapshot_timeout_ms.max(1)), read).await;
+            Some((result, t.elapsed().as_millis() as u64))
+        };
+        // Only the tree owns the device. Wait for it even if the host codec
+        // fails, so no in-flight session read is silently abandoned.
+        let ((image, screenshot_ms), elements) = tokio::join!(biased; image, Box::pin(tree));
+        let Response::Image { jpeg_base64: jpeg, caption, geometry: Some(geometry) } = image? else {
             return Err("Invalid screenshot response".into());
         };
-        let screenshot_ms = start.elapsed().as_millis() as u64;
         let mut value = serde_json::json!({
             "imageBase64": jpeg, "caption": caption, "geometry": geometry,
             "coordinateMapping": {"offsetX": geometry.region.x, "offsetY": geometry.region.y,
@@ -105,9 +117,9 @@ impl Daemon {
             "deviceId": g.ios.device.as_ref().map(|d| d.udid.as_str()).unwrap_or(""), "elementsText": "",
             "timings": {"screenshotMs": screenshot_ms}
         });
-        if limit > 0 {
-            let read = self.list_elements(g, "", limit, Duration::ZERO, false);
-            match tokio::time::timeout(Duration::from_millis(snapshot_timeout_ms.max(1)), read).await {
+        if let Some((result, elements_ms)) = elements {
+            value["timings"]["elementsMs"] = elements_ms.into();
+            match result {
                 Ok(Ok((text, _))) => value["elementsText"] = text.into(),
                 Ok(Err(e)) => value["elementsError"] = e.to_string().into(),
                 Err(_) => value["elementsError"] = "Accessibility snapshot timed out".into(),
