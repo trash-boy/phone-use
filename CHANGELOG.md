@@ -6,6 +6,24 @@ What changed in each release, one line per change. Versions follow [Semantic Ver
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
+### Upgrade notes
+
+- Continuous observation (`frameGuard`), deterministic local fast paths, and local macOS Android pattern unlock are experimental and off by default. Existing MCP, CLI, local agent, and fleet task behaviors remain unchanged unless enabled.
+- Upgrade the gateway, browser console, and `phone-use-ocr` together to use Guide mode, staged screenshot delivery, and incremental/partial-region OCR. Older browser clients and OCR workers fall back to the previous protocol.
+- Android scrcpy frame guard and optional `WindowReader` optimizations have automated Chrome/emulator coverage and only small-sample physical tablet runs; keep `frameGuard` opt-in until broader physical-device validation completes.
+
+### Changes
+
+- **Continuous observation & pre-input frame guard (experimental)**: single-device WebUSB tasks on iOS/iPadOS (WDA MJPEG and iOS 27+ native HEVC), Android (scrcpy), and HarmonyOS NEXT (HDC) bind coordinate gestures (`tap`, `long_press`, `swipe`) to one observation reference and control generation, verify screen and foreground context before input, interrupt in-flight planning on large scene changes, and replan only after confirmed `not_sent` preflight rejections.
+- **Android scrcpy stream fusion & observation speedups**: filter H.264 compression noise while checking the 64×64 pixel touch region, wait through short key-highlight animations, inject guarded taps directly over the scrcpy touch channel, retry once on initial video startup failure, and overlap frame selection with optional `WindowReader` preheating, speculative intermediate reads (`P`/`F`), and per-observation XML parse reuse.
+- **Read-only Guide mode & screenshot text search**: single-device WebUSB consoles add a read-only Guide dialog with optional local cropping before upload so models can annotate static previews without device control or leases, plus local OCR keyword search with in-memory line indexing and match highlights.
+- **Target preview on approval & quick stop**: approval cards for guarded coordinate steps let you inspect the planned tap/long-press/swipe overlay on the exact planning screenshot; pressing Esc twice within one second stops the active single-device task.
+- **Staged delivery, incremental/partial OCR & parallel checks**: guarded WebUSB observations stream screenshots ahead of UI trees so the gateway can thumbnail and run OCR in parallel; `phone-use-ocr` reuses unchanged full-frame detections and text-row inferences across adjacent observations and supports partial top-row OCR; iOS (WDA/AX) and HarmonyOS overlap independent foreground, rotation, and lock-screen reads and reduce XML/AX tree allocation overhead.
+- **Local fast paths (experimental)**: under `frameGuard` + `hybrid` mode, whitelisted first-turn navigation (`Open Settings`, `Open Clock`, `Go home`, Settings row targeting with mandatory approval) and step-by-step verified calculator tasks execute locally on the gateway while preserving pre-input checks and dual native + OCR verification.
+- **Local Android pattern unlock (macOS, opt-in)**: adds `phone-use android-pattern` (stored in the macOS login keychain) and `phone-use android-unlock` / `phone-use task run --android-unlock`, suspending auto-unlock before each stroke so wrong or interrupted attempts never retry automatically.
+
 ## [0.8.0] - 2026-12-13
 
 ### Upgrade notes
@@ -726,7 +744,8 @@ First public release.
 - `setup`, `doctor`, `status` and `mcp-config`.
 - Docker image and prebuilt Linux binaries.
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/trash-boy/phone-use/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/trash-boy/phone-use/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0

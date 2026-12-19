@@ -6,6 +6,24 @@
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-19
+
+### 升级注意事项
+
+- 连续观察（`frameGuard`）、本地确定性快捷路径以及 macOS 本机 Android 九宫格解锁均为实验性/可选功能且默认关闭，不开启时现有 MCP、CLI、本机 Agent 和群控行为保持不变。
+- 请同步升级网关、浏览器控制台和 `phone-use-ocr`，以使用「只指导」模式、分段传图及增量/局部 OCR；旧版浏览器端和旧版 OCR 进程会自动回退到原协议。
+- Android scrcpy 帧守卫与可选 `WindowReader` 加速已覆盖 Chrome 合成帧与 Android 15 模拟器回归，物理设备目前仅完成小样本对照，全面真机验证前保持实验默认关闭。
+
+### 改进
+
+- **连续观察与操作前复核（实验）**：单设备 WebUSB 任务在 iOS/iPadOS（WDA MJPEG 与 iOS 27+ 原生 HEVC）、Android（scrcpy 实时流）和 HarmonyOS NEXT（HDC 取帧）上将坐标操作（点击、长按、滑动）绑定到单次观察引用与控制代次；执行前复核画面、前台和几何，界面大幅变化时中断在途规划，仅在确认未发出（`not_sent`）的预检拒绝后重规划。
+- **Android scrcpy 实时流融合与读树提速**：区分 H.264 压缩波动与真实画面/64×64 触点区域变化，支持按键短高亮动画等待、scrcpy 控制流直发受保护点击与视频启动失败重试一次；同时结合可选 `WindowReader` 进程预热、计算器中间步提前读树（`P`/`F`）与单次观察内 XML 解析复用。
+- **只指导不代操作 & 截图查找文字**：单设备 WebUSB 工作台新增只读「只指导」入口（支持上传前本地框选裁剪），不持有设备控制权或租约，仅在静态预览上展示建议；内置 OCR 关键词查找，支持内存行索引与原图高亮定位。
+- **待确认操作位置预览与快捷急停**：受保护坐标步骤在等待人工审批时可点击「查看操作位置」，在模型规划时的静态截图上预览计划的点击或滑动落点；单设备工作台 1 秒内连按两次 Esc 可快速停止当前任务。
+- **分段传图、增量/局部 OCR 与并行前台核验**：受保护的 WebUSB 观察提前传图以并行缩略与 OCR；`phone-use-ocr` 支持相邻观察复用未变化的全图检测框与文字行推理，并支持计算器结果区顶部局部 OCR；iOS（WDA/AX）与鸿蒙并行读取独立的前台、旋转与锁屏状态，同时降低 XML/AX 界面树解析分配开销。
+- **本地快捷路径（实验）**：在 `frameGuard` + `hybrid` 模式下，对白名单首轮导航（打开设置、打开时钟、回到主屏幕及需人工确认的设置项行定位）和计算器逐键核验任务提供网关本地执行路径，同时保留完整输入前复核与原生+OCR 双重校验。
+- **本机 Android 九宫格解锁（macOS，可选）**：新增 `phone-use android-pattern`（存入 macOS 登录钥匙串）及 `phone-use android-unlock` / `phone-use task run --android-unlock`，每次划动前先挂起自动解锁，失败或中断绝不自动重试。
+
 ## [0.8.0] - 2026-12-13
 
 ### 升级注意事项
@@ -726,7 +744,8 @@ chmod 600 ~/.config/phone-use/env
 - `setup`、`doctor`、`status`、`mcp-config`。
 - Docker 镜像和预编译的 Linux 二进制。
 
-[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/trash-boy/phone-use/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/trash-boy/phone-use/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/trash-boy/phone-use/compare/v0.7.1...v0.8.0
 [0.7.1]: https://github.com/trash-boy/phone-use/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/trash-boy/phone-use/compare/v0.6.0...v0.7.0
