@@ -223,8 +223,8 @@ impl Daemon {
             })?;
         for attempt in 0..2 {
             // the user's apps first: a system app never shares their paths, but this keeps the order of resolve
-            let mut apps = self.list_apps(g, false).await?;
-            apps.extend(self.list_apps(g, true).await?);
+            let mut apps = self.lookup_apps(g, false).await?;
+            apps.extend(self.lookup_apps(g, true).await?);
             if let Some(b) = apps::bundle_of_process(&exe, &apps) {
                 g.ios.dev.bundles.insert(pid, b.clone());
                 return Ok(b);

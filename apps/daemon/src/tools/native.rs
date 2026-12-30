@@ -19,6 +19,7 @@ use super::*;
 use crate::config::IosBackend;
 
 pub(crate) use ax::AX_WAIT;
+pub(super) use unlock::TOUCH_LANDS;
 
 /// See [`IosBackend::drives_natively`]
 fn native_for(backend: IosBackend, info: Option<&DeviceInfo>) -> bool {

@@ -180,6 +180,9 @@ impl Daemon {
         // next one ([`crate::hidmark`])
         if !was_open {
             g.ios.hid_marker = crate::hidmark::mark(&self.cfg.hid_marker_dir(), &device.udid);
+            // Arm even if the caller is cancelled before its first input report.
+            g.ios.hid_used = Some(Instant::now());
+            self.hid_wake.notify_one();
         }
         // 第二次调用直接返回已开好的会话（这样写是为了绕开借用检查对条件返回的限制）
         Ok(Box::pin(g.ios.tunnel.as_mut().expect("刚建好").hid(screen, max_bitrate)).await?)

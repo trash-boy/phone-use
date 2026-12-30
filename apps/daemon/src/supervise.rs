@@ -1,5 +1,6 @@
 //! 巡检和后台任务：每 10 秒推进状态机、后台启动 WDA、重签（含证书出问题时自动重签）、Apple ID 会话检查。
 
+mod hid;
 pub(crate) mod native;
 #[cfg(feature = "ios-signing")]
 pub(crate) mod resign;
@@ -30,9 +31,6 @@ const DISPLAY_SAMPLE_GRACE: Duration = Duration::from_secs(30);
 /// or swiping may well go on, and the measurement would sit in WDA's queue before their next gesture
 const ACTION_QUIET: Duration = Duration::from_secs(3);
 
-/// HID 会话空闲这么久就关掉。它持有屏幕媒体流，开着时 iOS 当作屏幕被远程查看：不会自动锁屏，
-/// 还会弹「viewed remotely」通知。重开约 0.5 秒
-pub(crate) const HID_IDLE: Duration = Duration::from_secs(30);
 /// 原生控制：无障碍会话空闲这么久就关掉。开着时手机为我们开着无障碍运行时，每次界面变化都推一棵树；重开约 1 秒
 pub(crate) const AX_IDLE: Duration = Duration::from_secs(60);
 /// 连续这么多轮列不出设备才当作离线
@@ -98,19 +96,6 @@ impl Daemon {
         let g = &mut *g;
 
         Box::pin(self.restore_deferred_paste(g, true)).await;
-        if g.ios.tunnel.as_ref().is_some_and(Tunnel::hid_open)
-            && g.ios.screen_viewers == 0
-            && g.ios.hid_used.is_none_or(|t| t.elapsed() >= HID_IDLE)
-        {
-            close_hid(g).await;
-            tracing::info!(
-                "{}",
-                phone_use_l10n::log_tr!(
-                    "HID 会话空闲，已关闭（停止屏幕媒体流）",
-                    "HID session idle, closed it (screen media stream stopped)"
-                )
-            );
-        }
         if g.ios.ax_used.is_none_or(|t| t.elapsed() >= AX_IDLE)
             && let Some(t) = g.ios.tunnel.as_mut().filter(|t| t.ax_open())
         {

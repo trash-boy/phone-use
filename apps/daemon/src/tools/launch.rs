@@ -1,9 +1,39 @@
 //! Apps: listing, resolving a name to a bundle ID, launching, quitting, opening links
 
 use super::*;
+use phone_use_ios::Due;
+
+/// AppService and WDA don't need DisplayService. On iOS 27 it can block the camera,
+/// including in third-party apps. Keep only the time needed for the last touch to land.
+async fn release_for_app(g: &mut Inner, open: bool) {
+    match g.ios.hid_due(open, native::TOUCH_LANDS) {
+        Due::Never => return,
+        Due::At(at) => tokio::time::sleep_until(at.into()).await,
+        Due::Now => {}
+    }
+    // The caller holds the device lock through the wait and the app transition.
+    crate::core::close_hid(g).await;
+}
 
 impl Daemon {
+    async fn prepare_app_action(&self, g: &mut Inner) -> crate::error::Result<()> {
+        // Unlock can itself open HID. Release it even if unlocking failed.
+        let unlocked = self.ensure_unlocked(g).await;
+        let open = g.ios.hid_open();
+        release_for_app(g, open).await;
+        unlocked
+    }
+
     pub(crate) async fn list_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
+        // Resolving Camera by name may spend several seconds listing system apps.
+        let open = g.ios.hid_open();
+        release_for_app(g, open).await;
+        self.lookup_apps(g, include_system).await
+    }
+
+    /// A foreground scope check can run between preparing HID and sending the first report.
+    /// Looking up a PID during that check must leave the prepared session alone.
+    pub(super) async fn lookup_apps(&self, g: &mut Inner, include_system: bool) -> crate::error::Result<Vec<AppInfo>> {
         if let Some(a) = g.ios.dev.apps.get(&include_system) {
             return Ok(a.clone());
         }
@@ -52,7 +82,7 @@ impl Daemon {
 
     pub(crate) async fn launch_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<(String, bool)> {
         let bid = self.resolve_app(g, app).await?;
-        self.ensure_unlocked(g).await?;
+        self.prepare_app_action(g).await?;
         let r = match self.route(g) {
             Route::Wda(w) => w.launch_app(&bid).await?,
             Route::Native => Box::pin(self.native_launch(g, &bid, None)).await?,
@@ -78,7 +108,7 @@ impl Daemon {
 
     pub(crate) async fn terminate_app(&self, g: &mut Inner, app: &str) -> crate::error::Result<String> {
         let bid = self.resolve_app(g, app).await?;
-        self.ensure_unlocked(g).await?;
+        self.prepare_app_action(g).await?;
         match self.route(g) {
             Route::Wda(w) => w.terminate_app(&bid).await?,
             Route::Native => {
@@ -92,7 +122,7 @@ impl Daemon {
     }
 
     pub(crate) async fn open_url(&self, g: &mut Inner, url: &str) -> crate::error::Result<(String, bool)> {
-        self.ensure_unlocked(g).await?;
+        self.prepare_app_action(g).await?;
         let (r, app) = match self.route(g) {
             Route::Wda(w) => w.open_url(url).await?,
             Route::Native => {
@@ -123,5 +153,72 @@ impl Daemon {
             ),
         };
         Ok((text, blocked))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::tests::test_daemon;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn app_release_waits_only_for_the_last_touch_and_clears_the_hid_marker() {
+        let (d, dir) = test_daemon("hid-app");
+        let mut g = d.inner.lock().await;
+        let marker = dir.join("camera");
+        for elapsed in [Some(100), Some(350), Some(2500), None] {
+            let now = Instant::now();
+            g.ios.hid_used = elapsed.map(|ms| now.into_std() - Duration::from_millis(ms));
+            std::fs::write(&marker, b"").unwrap();
+            g.ios.hid_marker = Some(marker.clone());
+            release_for_app(&mut g, true).await;
+            if elapsed == Some(100) {
+                assert!((250..=252).contains(&now.elapsed().as_millis()));
+            } else {
+                assert_eq!(now.elapsed(), Duration::ZERO);
+            }
+            assert!(!marker.exists());
+            assert!(g.ios.hid_used.is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelled_app_release_leaves_the_original_deadline_for_idle_cleanup() {
+        let (d, dir) = test_daemon("hid-app-cancel");
+        let mut g = d.inner.lock().await;
+        let last = Instant::now().into_std();
+        g.ios.hid_used = Some(last);
+        let marker = dir.join("camera");
+        std::fs::write(&marker, b"").unwrap();
+        g.ios.hid_marker = Some(marker.clone());
+        assert!(tokio::time::timeout(Duration::from_millis(50), release_for_app(&mut g, true)).await.is_err());
+        assert!(marker.exists());
+        assert_eq!(g.ios.hid_due(true, phone_use_ios::DEFAULT_HID_IDLE), Due::At(last + Duration::from_secs(2)));
+        // A scope check after cancellation can still resolve a PID without touching the session.
+        g.ios.dev.apps.insert(false, Vec::new());
+        assert!(d.lookup_apps(&mut g, false).await.unwrap().is_empty());
+        assert!(d.lookup_apps(&mut g, true).await.is_err());
+        assert_eq!(g.ios.hid_used, Some(last));
+        assert_eq!(g.ios.hid_marker.as_ref(), Some(&marker));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn app_release_skips_a_viewer_contact_or_closed_session() {
+        let (d, dir) = test_daemon("hid-app-busy");
+        let mut g = d.inner.lock().await;
+        let now = Instant::now();
+        for (open, viewers, finger) in [(true, 1, None), (true, 0, Some(Rotation::Portrait)), (false, 0, None)] {
+            g.ios.hid_used = Some(now.into_std());
+            g.ios.screen_viewers = viewers;
+            g.ios.dev.touch_rotation = finger;
+            release_for_app(&mut g, open).await;
+            assert_eq!(g.ios.dev.touch_rotation, finger);
+            assert_eq!(g.ios.hid_used, Some(now.into_std()));
+            assert_eq!(now.elapsed(), Duration::ZERO);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

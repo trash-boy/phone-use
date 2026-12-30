@@ -304,6 +304,8 @@ pub struct Daemon {
     /// A supervision round is due now, not at the next [`TICK`]: starting WDA finished, so its outcome is taken
     /// (ready seconds sooner after a restart or a hang)
     pub(crate) wake: Arc<tokio::sync::Notify>,
+    /// Recheck HID when a session opens, the last viewer leaves or a finger lifts.
+    pub(crate) hid_wake: tokio::sync::Notify,
     /// Actions waiting for the device lock: a background check doesn't start while there are any
     /// ([`phone_use_protocol::BACKGROUND`])
     waiting: std::sync::atomic::AtomicUsize,
@@ -369,6 +371,7 @@ pub(crate) async fn close_hid(g: &mut Inner) {
 /// The HID session was closed properly: its marker goes, and with it any state an earlier daemon left on that phone
 /// (closing a session clears it, see [`crate::hidmark`])
 fn hid_closed(g: &mut Inner) {
+    g.ios.hid_used = None;
     if let Some(p) = g.ios.hid_marker.take() {
         if let Some(udid) = p.file_name().and_then(|n| n.to_str()) {
             g.ios.hid_orphans.remove(udid);
@@ -547,6 +550,7 @@ impl Daemon {
             heartbeat: Heartbeat::new(),
             tasks,
             wake: Arc::default(),
+            hid_wake: tokio::sync::Notify::new(),
             waiting: std::sync::atomic::AtomicUsize::new(0),
             give_way: tokio::sync::Notify::new(),
             last_action: std::sync::Mutex::new(None),

@@ -78,8 +78,11 @@ impl Drop for Viewer {
                     );
                 }
             }
-            // the idle countdown starts now
-            g.ios.hid_used = Some(Instant::now());
+            if g.ios.screen_viewers == 0 {
+                // The last viewer leaving starts a fresh idle period.
+                g.ios.hid_used = Some(tokio::time::Instant::now().into_std());
+                d.hid_wake.notify_one();
+            }
         });
     }
 }
@@ -362,6 +365,30 @@ mod tests {
     use super::*;
     use crate::core::{DisplayGeometry, tests::test_daemon};
     use phone_use_ios_device::{Rotation, ScreenSize};
+
+    #[tokio::test(start_paused = true)]
+    async fn hid_idle_restarts_only_after_the_last_viewer_drops() {
+        let (d, dir) = test_daemon("hid-viewers");
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                d.inner.lock().await.ios.screen_viewers = 2;
+                drop(Viewer(d.clone(), false));
+                assert!(tokio::time::timeout(Duration::from_secs(3), d.hid_wake.notified()).await.is_err());
+                assert_eq!(d.inner.lock().await.ios.screen_viewers, 1);
+                let left = tokio::time::Instant::now().into_std();
+                drop(Viewer(d.clone(), false));
+                tokio::time::timeout(Duration::from_millis(10), d.hid_wake.notified()).await.unwrap();
+                let g = d.inner.lock().await;
+                assert_eq!(g.ios.screen_viewers, 0);
+                assert_eq!(g.ios.hid_used, Some(left));
+                assert_eq!(
+                    g.ios.hid_due(true, phone_use_ios::DEFAULT_HID_IDLE),
+                    phone_use_ios::Due::At(left + Duration::from_secs(2))
+                );
+            })
+            .await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// One sampler however many pages watch; it stops once none does, and the next page starts it again
     #[tokio::test]

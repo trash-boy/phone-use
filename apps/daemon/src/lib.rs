@@ -220,6 +220,8 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
     let android = daemon.spawn_discovery();
+    let (stop_hid, stopping_hid) = tokio::sync::oneshot::channel();
+    let hid_idle = tokio::task::spawn_local(daemon.clone().supervise_hid(stopping_hid));
     let touch_watchdog = tokio::task::spawn_local({
         let daemon = daemon.clone();
         async move {
@@ -305,6 +307,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
+    let _ = stop_hid.send(());
     touch_watchdog.abort();
     let _ = touch_watchdog.await;
     android.abort();
@@ -316,6 +319,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         t.abort();
         let _ = t.await;
     }
+    let _ = hid_idle.await;
     daemon.shutdown().await;
     run_state.mark_clean_shutdown();
     Ok(())
