@@ -43,7 +43,7 @@ pub(crate) struct IosState {
     pub resigning: bool,
     pub wda_misses: Misses,
     pub backoff: Backoff,
-    /// HID 会话最近一次使用的时间；空闲超过 [`crate::supervise::HID_IDLE`] 就关掉（它持有屏幕媒体流）
+    /// Last HID activity. The media stream closes after [`phone_use_ios::DEFAULT_HID_IDLE`] without a viewer or touch.
     pub hid_used: Option<Instant>,
     /// The marker of the HID session open now ([`crate::hidmark`]), removed when it closes properly
     pub hid_marker: Option<std::path::PathBuf>,

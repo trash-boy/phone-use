@@ -55,6 +55,9 @@ pub const ANDROID_UI_DEX: &str = "PHONE_USE_ANDROID_UI_DEX";
 /// raises it for the phones it relays
 pub const AX_REQUEST_TIMEOUT_MS: &str = "PHONE_USE_AX_REQUEST_TIMEOUT_MS";
 
+/// `1` skips DisplayService audio setup when testing native iOS 27 HID with video alone.
+pub const IOS_EXPERIMENTAL_VIDEO_ONLY: &str = "PHONE_USE_IOS_EXPERIMENTAL_VIDEO_ONLY";
+
 pub const SIGNING_ROOT: &str = "PHONE_USE_SIGNING_ROOT";
 
 pub const SIGNING_LEGACY_DATA_ROOT: &str = "PHONE_USE_SIGNING_LEGACY_DATA_ROOT";
@@ -158,6 +161,7 @@ pub const ALL: &[Var] = &[
     var(ANDROID_UI_DEX, Kind::Experiment, false),
     var(CAPTURE_POLICY, Kind::Experiment, false),
     var(AX_REQUEST_TIMEOUT_MS, Kind::Experiment, false),
+    var(IOS_EXPERIMENTAL_VIDEO_ONLY, Kind::Experiment, false),
     var(USBMUXD_BIN, Kind::Setting, false),
     var(MANAGE_USBMUXD, Kind::Setting, false),
     var(UDID, Kind::Setting, true),

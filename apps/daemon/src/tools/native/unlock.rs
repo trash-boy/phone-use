@@ -77,7 +77,7 @@ async fn read_lock_screen(d: &Daemon, g: &mut Inner) -> crate::error::Result<(el
 /// every key. Unlocks while it lost them, by how long the session stayed open after the touch (iPhone19,7,
 /// iOS 27.2.1, one daemon, the waits taken in turn): 0 ms 0 of 9, 50 ms 0 of 3, 100 ms 0 of 3, 150 ms 1 of 3,
 /// 200 ms 3 of 4, 250 ms 5 of 5, 350 ms 3 of 3. An unlock takes about 1.5 s longer for it (8.3 s without)
-pub(super) const TOUCH_LANDS: Duration = Duration::from_millis(350);
+pub(in crate::tools) const TOUCH_LANDS: Duration = Duration::from_millis(350);
 
 /// How much longer the HID session has to stay open for the last touch sent over it to count, `since` it was sent
 pub(super) fn touch_lands_in(since: Option<Duration>) -> Option<Duration> {

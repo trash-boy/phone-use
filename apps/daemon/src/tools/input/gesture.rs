@@ -198,7 +198,12 @@ impl Daemon {
             };
             g.ios.dev.touch_rotation = Some(rotation);
         }
-        self.send_touch(g, phase, x, y).await
+        let result = self.send_touch(g, phase, x, y).await;
+        // A held finger suspends the idle timer. Re-arm on Up or a rejected Down.
+        if g.ios.dev.touch_rotation.is_none() {
+            self.hid_wake.notify_one();
+        }
+        result
     }
 
     pub(in crate::tools) async fn send_touch(

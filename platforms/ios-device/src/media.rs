@@ -41,7 +41,7 @@ const STEP: Duration = Duration::from_secs(10);
 /// 发设备的掩码会让协商出无效的视频配置。
 const CLIENT_SUPPORTED_FEATURES: u64 = 140;
 
-/// 活着的媒体流。两个 UDP 套接字必须一直绑定，丢掉就会解绑端口。
+/// 活着的媒体流。已开启的 UDP 套接字必须一直绑定，丢掉就会解绑端口。
 ///
 /// 手机按码率不停地发 RTP 包，jktcp 给每个 UDP 端口的是无界队列：不读的话包一直堆在内存里，HID 会话开多久就
 /// 堆多久。`receive` 任务一直读：音频丢掉，视频解包成帧（[`ScreenFeed`]），随媒体流结束
@@ -53,7 +53,7 @@ pub(crate) struct ScreenMediaStream {
 
 impl Drop for ScreenMediaStream {
     fn drop(&mut self) {
-        // 任务持有两个套接字：中止后它们随之释放、解绑端口；订阅者随之收到流结束
+        // 任务持有套接字：中止后它们随之释放、解绑端口；订阅者随之收到流结束
         self.receive.abort();
     }
 }
@@ -92,9 +92,9 @@ const FEED_CAPACITY: usize = 90;
 /// 关键帧请求最多这么频繁（PLI/FIR 每个都会让手机编一个 15～50 KB 的关键帧）
 const KEYFRAME_EVERY: Duration = Duration::from_millis(300);
 
-/// 收两个套接字上的数据，直到它们关闭：音频丢掉；视频解包、组帧、发给订阅者，并回传 RTCP（见模块说明）
+/// 收到的音频丢掉；视频解包、组帧、发给订阅者，并回传 RTCP（见模块说明）
 fn receive(
-    audio: UdpSocketHandle,
+    audio: Option<UdpSocketHandle>,
     video: UdpSocketHandle,
     our_ssrc: u32,
     frames: broadcast::Sender<ScreenFrame>,
@@ -115,7 +115,9 @@ fn receive(
         loop {
             // mpsc 的接收可以安全取消：没收完的包留在队列里，下一轮照样读到
             tokio::select! {
-                r = audio.recv() => if r.is_err() { return },
+                r = async { audio.as_ref().expect("audio enabled").recv().await }, if audio.is_some() => {
+                    if r.is_err() { return }
+                },
                 r = video.recv() => {
                     let Ok(dg) = r else { return };
                     if is_rtcp(&dg.data) {
@@ -337,6 +339,16 @@ impl ScreenMediaStream {
     }
 }
 
+/// Native diagnostic only. A successful video negotiation alone doesn't establish that
+/// dtuhidd accepted a gesture, so keep the known audio-first handshake by default.
+async fn prepare_audio<T>(video_only: Option<&str>, prepare: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+    if video_only == Some("1") {
+        Ok(None)
+    } else {
+        prepare.await.map(Some)
+    }
+}
+
 pub(crate) async fn start(
     adapter: &mut AdapterHandle,
     handshake: &mut RsdHandshake,
@@ -353,10 +365,6 @@ pub(crate) async fn start(
             .map_err(|e| fail(phone_use_l10n::tr!("连接 displayservice", "connect to displayservice"), &e))
     })
     .await?;
-    let audio_udp =
-        adapter.bind_udp(0).await.map_err(|e| fail(phone_use_l10n::tr!("绑定音频 UDP", "bind audio UDP"), &e))?;
-    let video_udp =
-        adapter.bind_udp(0).await.map_err(|e| fail(phone_use_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e))?;
     let receiver_ip = adapter.host_ip().to_string();
     let sender_ip = adapter.peer_ip().to_string();
 
@@ -372,20 +380,32 @@ pub(crate) async fn start(
     };
     let session = uuid::Uuid::new_v4();
 
-    // 先起音频流建立屏幕共享会话，再在同一会话上起视频流
-    let audio_call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
-    let audio_offer = build_screen_audio_offer(&audio_call_id, &call_info)
-        .map_err(|e| fail(phone_use_l10n::tr!("音频报价", "audio offer"), &e))?;
-    let audio_params = build_start_audio_parameters(
-        &receiver_ip,
-        audio_udp.local_port(),
-        &sender_ip,
-        50000,
-        audio_offer,
-        CLIENT_SUPPORTED_FEATURES,
-        session,
-    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let video_only = std::env::var(phone_use_protocol::env::IOS_EXPERIMENTAL_VIDEO_ONLY).ok();
+    #[cfg(target_arch = "wasm32")]
+    let video_only: Option<String> = None;
+    let (audio_udp, audio_params) = prepare_audio(video_only.as_deref(), async {
+        let udp =
+            adapter.bind_udp(0).await.map_err(|e| fail(phone_use_l10n::tr!("绑定音频 UDP", "bind audio UDP"), &e))?;
+        let id = uuid::Uuid::new_v4().to_string().to_uppercase();
+        let offer = build_screen_audio_offer(&id, &call_info)
+            .map_err(|e| fail(phone_use_l10n::tr!("音频报价", "audio offer"), &e))?;
+        let params = build_start_audio_parameters(
+            &receiver_ip,
+            udp.local_port(),
+            &sender_ip,
+            50000,
+            offer,
+            CLIENT_SUPPORTED_FEATURES,
+            session,
+        );
+        Ok((udp, params))
+    })
+    .await?
+    .unzip();
 
+    let video_udp =
+        adapter.bind_udp(0).await.map_err(|e| fail(phone_use_l10n::tr!("绑定视频 UDP", "bind video UDP"), &e))?;
     let call_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let ssrc = uuid::Uuid::new_v4().as_u128() as u32;
     let offer = video_offer(&call_id, &call_info, ssrc, max_bitrate)
@@ -401,10 +421,12 @@ pub(crate) async fn start(
         session,
     );
     let started = limit(phone_use_l10n::text!("启动媒体流", "start the media stream"), STEP * 2, async {
-        client
-            .start_media_stream(audio_params)
-            .await
-            .map_err(|e| fail(phone_use_l10n::tr!("启动音频流", "start the audio stream"), &e))?;
+        if let Some(audio) = audio_params {
+            client
+                .start_media_stream(audio)
+                .await
+                .map_err(|e| fail(phone_use_l10n::tr!("启动音频流", "start the audio stream"), &e))?;
+        }
         client
             .start_media_stream(params)
             .await
@@ -412,7 +434,7 @@ pub(crate) async fn start(
     })
     .await;
     if let Err(e) = started {
-        // 音频流可能已经起来了（包括超时的情况），要停掉：stopAll 连同会话一起结束，否则手机端一直挂着
+        // 媒体流可能已经起来了（包括超时的情况），要停掉：stopAll 连同会话一起结束，否则手机端一直挂着
         stop(&mut client).await;
         return Err(e);
     }
@@ -532,6 +554,19 @@ async fn stop(client: &mut DisplayServiceClient<Box<dyn ReadWrite>>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn video_only_skips_both_audio_socket_and_offer_only_when_explicitly_enabled() {
+        let skipped = prepare_audio::<(u16, ())>(Some("1"), async { panic!("audio setup must not run") }).await;
+        let (port, offer) = skipped.unwrap().unzip();
+        assert_eq!((port, offer), (None, None));
+        for setting in [None, Some(""), Some("0"), Some("true"), Some(" 1 ")] {
+            let audio = prepare_audio(setting, async { Ok((50000, "offer")) }).await.unwrap();
+            assert_eq!(audio.unzip(), (Some(50000), Some("offer")));
+        }
+        let failed = prepare_audio::<()>(None, async { Err(DeviceError::Timeout("bind".into())) }).await;
+        assert!(matches!(failed, Err(DeviceError::Timeout(_))), "no silent fallback on audio failure");
+    }
 
     /// 手机按请求补发的关键帧只有 IDR 切片：前面补上开头那一帧带的参数集；没有画面数据的不算一帧
     #[test]
