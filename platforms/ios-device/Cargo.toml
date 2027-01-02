@@ -16,7 +16,7 @@ phone-use-ios-ax.workspace = true
 phone-use-ui.workspace = true
 phone-use-l10n.workspace = true
 phone-use-runtime.workspace = true
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["sync", "macros", "io-util"] }
 thiserror.workspace = true
 tracing.workspace = true
 plist.workspace = true

@@ -38,4 +38,4 @@ idevice.workspace = true
 tracing-subscriber.workspace = true
 phone-use-ios-wda = { workspace = true, features = ["test-util"] }
 image.workspace = true
-tokio = { version = "=1.54.1", features = ["rt", "macros", "time", "test-util"] }
+tokio = { version = "=1.55.1", features = ["rt", "macros", "time", "test-util"] }

@@ -21,7 +21,7 @@ phone-use-ui.workspace = true
 phone-use-runtime.workspace = true
 plist.workspace = true
 # io-util/sync/macros only, so it builds for the browser (wasm32); time and spawn come from phone-use-runtime
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["sync", "macros", "io-util"] }
 serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true
