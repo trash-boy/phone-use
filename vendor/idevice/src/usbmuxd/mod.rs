@@ -46,6 +46,8 @@ pub enum Connection {
 pub struct UsbmuxdDevice {
     /// How the device is connected
     pub connection_type: Connection,
+    /// Interface index from sockaddr_in6, needed for link-local Wi-Fi addresses.
+    pub scope_id: Option<u32>,
     /// Unique Device Identifier
     pub udid: String,
     /// usbmuxd-assigned device ID

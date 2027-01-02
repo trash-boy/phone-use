@@ -52,6 +52,7 @@ impl TryFrom<DeviceListResponse> for UsbmuxdDevice {
     type Error = IdeviceError;
 
     fn try_from(dev: DeviceListResponse) -> Result<Self, Self::Error> {
+        let mut scope_id = None;
         let connection_type = match dev.properties.connection_type.as_str() {
             "Network" => {
                 if let Some(addr) = dev.properties.network_address {
@@ -96,7 +97,9 @@ impl TryFrom<DeviceListResponse> for UsbmuxdDevice {
                         }
 
                         [family, ..] | [0x1C, family, ..] if *family == AF_INET6 as u8 => {
-                            // IPv6
+                            // sin6_scope_id is in host byte order, unlike the address.
+                            let index = u32::from_ne_bytes([addr[24], addr[25], addr[26], addr[27]]);
+                            scope_id = (index != 0).then_some(index);
                             Connection::Network(IpAddr::V6(Ipv6Addr::new(
                                 u16::from_be_bytes([addr[8], addr[9]]),
                                 u16::from_be_bytes([addr[10], addr[11]]),
@@ -145,6 +148,7 @@ impl TryFrom<DeviceListResponse> for UsbmuxdDevice {
         debug!("Connection type: {connection_type:?}");
         Ok(UsbmuxdDevice {
             connection_type,
+            scope_id,
             udid: dev.properties.serial_number,
             device_id: dev.device_id,
         })

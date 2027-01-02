@@ -70,6 +70,31 @@ pub(crate) enum StartOutcome {
 }
 
 impl Daemon {
+    /// Wi-Fi can reach an already running WDA without a USB CoreDeviceProxy tunnel.
+    /// Do not launch, change its bind address, or claim ownership of its process.
+    pub(super) async fn attach_wifi_wda(&self, g: &mut Inner, device: &Device) -> bool {
+        let probe = WdaRunner::attach(device.provider(), Duration::ZERO, None);
+        let Ok(Ok((runner, client))) = tokio::time::timeout(Duration::from_secs(3), probe).await else {
+            return false;
+        };
+        // A reachable external runner starts a fresh generation without spending a local
+        // crash retry. Keep input gated until the normal status and XCTest checks pass.
+        g.ios.wda_supervisor.replaced();
+        if !g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()) {
+            return false; // Stopped during shutdown.
+        }
+        self.install_wda(g, runner, client);
+        true
+    }
+
+    fn install_wda(&self, g: &mut Inner, runner: WdaRunner, mut client: WdaClient<DeviceTransport>) {
+        crate::diagnostics::lock(&self.diagnostics).set_runner(runner.diagnostics());
+        client.capture_policy(self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote, self.cfg.low_latency);
+        client.fast_stream();
+        g.ios.runner = Some(runner);
+        g.ios.wda = Some(client);
+    }
+
     /// 按客户端记录的连续无应答或长请求后的失败短探测判断是否需恢复。
     /// 尚未判定时再探测一次；正常回答或远端错误都表明仍有响应，会清零计数。
     pub(super) async fn xctest_stalled(&self, g: &mut Inner) -> bool {
@@ -101,7 +126,9 @@ impl Daemon {
             "WDA is considered stuck: {why}; restarting WDA"
         ));
         // 后台启动的那个不能再接上：忘掉它，重新后台启动时会先结束它
-        self.forget_detached_here(g);
+        if g.current_transport() != Some(phone_use_protocol::TransportKind::Wifi) {
+            self.forget_detached_here(g);
+        }
         self.update_display(g, None).await;
         self.wda_lost(g, &why);
         self.drop_session(g).await;
@@ -427,7 +454,7 @@ impl Daemon {
         });
         // 后台启动被拒绝和 XCTest 会话启动被拒绝（unexpected response）走同一条路：记失败，查证书
         match outcome {
-            StartOutcome::Ready { runner, mut client, mounted, detached, proof } => {
+            StartOutcome::Ready { runner, client, mounted, detached, proof } => {
                 if let Some(v) = mounted {
                     self.log.log(&phone_use_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
                 }
@@ -448,15 +475,7 @@ impl Daemon {
                 }
                 g.ios.dev.ddi_failures = 0;
                 runner.diagnostics().detached_process(detached.pid());
-                crate::diagnostics::lock(&self.diagnostics).set_runner(runner.diagnostics());
-                client.capture_policy(
-                    self.cfg.capture_policy == crate::config::CapturePolicy::BoundedRemote,
-                    self.cfg.low_latency,
-                );
-                g.ios.runner = Some(runner);
-                // the live viewer's picture at 60 fps, so it follows the pointer (see `WdaClient::fast_stream`)
-                client.fast_stream();
-                g.ios.wda = Some(*client);
+                self.install_wda(g, runner, *client);
                 // 状态在下面 online() 的健康检查里变成 Ready
             }
             StartOutcome::NeedsUnlock => {
@@ -591,7 +610,7 @@ mod supervisor_tests {
             .run_until(async {
                 let (d, dir) = crate::core::tests::test_daemon("ddi-retry");
                 let mut g = d.inner.lock().await;
-                let device = Device::from_usb(&phone_use_ios_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
+                let device = Device::from_usb(&phone_use_ios_device::UsbDevice::usb("TEST", 1));
                 g.ios.device = Some(device.clone());
                 let cache = d.cfg.ddi_cache_for(false);
                 std::fs::create_dir_all(&cache).unwrap();
@@ -650,7 +669,7 @@ mod supervisor_tests {
             .run_until(async {
                 let (d, dir) = crate::core::tests::test_daemon("ddi-late");
                 let mut g = d.inner.lock().await;
-                let device = Device::from_usb(&phone_use_ios_device::UsbDevice { udid: "TEST".into(), device_id: 1 });
+                let device = Device::from_usb(&phone_use_ios_device::UsbDevice::usb("TEST", 1));
                 g.ios.runner = Some(WdaRunner::fake_alive());
                 g.ios.wda = Some(WdaClient::new(DeviceTransport::new(device.provider(), 8100)));
                 g.ios.wda_supervisor.ready(tokio::time::Instant::now());
@@ -682,7 +701,7 @@ mod supervisor_tests {
                 let (d, dir) = crate::core::tests::test_daemon("wda-supervisor");
                 let mut g = d.inner.lock().await;
                 g.ios.device =
-                    Some(Device::from_usb(&phone_use_ios_device::UsbDevice { udid: "TEST".into(), device_id: 1 }));
+                    Some(Device::from_usb(&phone_use_ios_device::UsbDevice::usb("TEST", 1)));
                 let start = tokio::time::Instant::now();
                 assert!(g.ios.wda_supervisor.begin_launch(start));
                 g.ios.wda_supervisor.ready(tokio::time::Instant::now());

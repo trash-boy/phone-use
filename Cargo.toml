@@ -59,6 +59,7 @@ phone-use-http = { path = "interfaces/http" }
 idevice = { version = "=0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
+    "tcp",
     "pair",
     "amfi",
     "afc",

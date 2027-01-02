@@ -431,7 +431,7 @@ mod tests {
     const B: &str = "00008020-00000000000000BB";
 
     fn usb(udid: &str, id: u32) -> UsbDevice {
-        UsbDevice { udid: udid.into(), device_id: id }
+        UsbDevice::usb(udid, id)
     }
 
     /// A daemon controlling A, with B connected too

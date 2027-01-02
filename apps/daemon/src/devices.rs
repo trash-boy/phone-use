@@ -53,6 +53,16 @@ const METADATA_RETRY: Duration = Duration::from_secs(60);
 pub(crate) const PROBES_AT_ONCE: usize = 2;
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
+// A sleeping phone can leave wireless lockdown unanswered even when WDA is reachable.
+// Limit the time spent waiting for optional metadata under the daemon lock.
+async fn leased_info(device: &Device) -> Option<DeviceInfo> {
+    if device.transport() == phone_use_protocol::TransportKind::Wifi {
+        tokio::time::timeout(PROBE_BUDGET, device.info()).await.ok()?.ok()
+    } else {
+        device.info().await.ok()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CachedInfo {
     pub value: Option<DeviceInfo>,
@@ -107,7 +117,7 @@ impl CachedInfo {
 }
 
 /// Details read in the background, by UDID and the usbmuxd connection they were read over ([`Daemon::probed`])
-pub(crate) type Probed = std::sync::Arc<std::sync::Mutex<HashMap<(String, u32), DeviceInfo>>>;
+pub(crate) type Probed = std::sync::Arc<std::sync::Mutex<HashMap<UsbDevice, DeviceInfo>>>;
 
 /// Reads a device other than the one controlled, for display (#243)
 struct Aside {
@@ -133,7 +143,7 @@ impl Aside {
             _ => None,
         };
         if let Some(info) = info {
-            self.slot.lock().unwrap_or_else(|p| p.into_inner()).insert((d.udid, d.device_id), info);
+            self.slot.lock().unwrap_or_else(|p| p.into_inner()).insert(d, info);
         }
     }
 }
@@ -155,7 +165,7 @@ impl Daemon {
             }
             let cached = g.infos.entry(d.udid.clone()).or_default();
             // read over this very connection: one from before a replug may be another device's state
-            if let Some(info) = probed.get(&(d.udid.clone(), d.device_id)) {
+            if let Some(info) = probed.get(d) {
                 cached.take(info.clone());
             }
             if !cached.due(now) {
@@ -176,7 +186,7 @@ impl Daemon {
         // the ones read here, at once rather than one after another
         let mut reads = tokio::task::JoinSet::new();
         for d in here {
-            reads.spawn_local(async move { (d.udid.clone(), Device::from_usb(&d).info().await.ok()) });
+            reads.spawn_local(async move { (d.udid.clone(), leased_info(&Device::from_usb(&d)).await) });
         }
         while let Some(done) = reads.join_next().await {
             if let Ok((udid, Some(info))) = done
@@ -192,13 +202,10 @@ impl Daemon {
     /// at once (the iOS version decides how it is driven)
     /// The iOS version is read now, whatever the retry delay says: reading the device aside (before its lease was
     /// taken) may have spent it without getting there
-    pub(crate) async fn read_leased(&self, g: &mut Inner, d: &UsbDevice) {
-        let cached = g.infos.entry(d.udid.clone()).or_default();
-        if cached.value.as_ref().is_some_and(|i| !i.product_version.is_empty()) {
-            return;
-        }
-        if let Ok(info) = Device::from_usb(d).info().await
-            && let Some(cached) = g.infos.get_mut(&d.udid)
+    pub(crate) async fn read_leased(&self, g: &mut Inner, device: &Device) {
+        let cached = g.infos.entry(device.udid.clone()).or_default();
+        if cached.value.as_ref().is_none_or(|i| i.major_version() == 0)
+            && let Some(info) = leased_info(device).await
         {
             cached.take(info);
         }
@@ -305,9 +312,10 @@ impl Daemon {
                 .get(&i.udid)
                 .map(|e| phone_use_l10n::trf!("（{}）", " ({})", e.describe()))
                 .unwrap_or_default();
+            let transport = g.connected.iter().find(|d| d.udid == i.udid).map(|d| d.transport.kind()).unwrap_or_default();
             lines.push(phone_use_l10n::trf!(
-                "{mark}{} [iOS] [USB]自动解锁密码{pin}{by}",
-                "{mark}{} [iOS] [USB]auto-unlock passcode {pin}{by}",
+                "{mark}{} [iOS] [{transport}]自动解锁密码{pin}{by}",
+                "{mark}{} [iOS] [{transport}]auto-unlock passcode {pin}{by}",
                 device_label(i)
             ));
         }
@@ -405,6 +413,39 @@ mod tests {
         let odd = cfg.passcode_file_for("../../etc/x");
         assert_eq!(odd.parent(), Some(cfg.passcodes_dir().as_path()));
         assert_ne!(cfg.passcode_file_for("A"), cfg.legacy_passcode_file());
+    }
+
+    #[tokio::test]
+    async fn wifi_rebinding_rejects_old_probe_and_updates_status_and_list() {
+        use phone_use_ios_device::MuxTransport;
+        use phone_use_protocol::TransportKind;
+        let (d, dir) = crate::core::tests::test_daemon("wifi-metadata");
+        let mut g = d.inner.lock().await;
+        let usb = UsbDevice::usb("A", 1);
+        let wifi = UsbDevice { transport: MuxTransport::Network { addr: std::net::Ipv4Addr::LOCALHOST.into(), scope_id: None }, ..usb.clone() };
+        g.connected.push(usb.clone());
+        g.ios.device = Some(Device::from_usb(&usb));
+        assert_eq!(g.current_transport(), Some(TransportKind::Usb));
+        assert!(d.list_devices_text(&g).contains("[USB]"));
+        let mut old = dev("A", "old");
+        old.product_type = "old model".into();
+        d.probed.lock().unwrap().insert(usb, old);
+        d.probed.lock().unwrap().insert(wifi.clone(), dev("A", "new"));
+        d.note_connected(&mut g, vec![wifi.clone()]).await;
+        assert!(!g.ios.device.as_ref().unwrap().is_connection(&wifi));
+        g.ios.device = Some(Device::from_usb(&wifi));
+        assert_eq!(g.current_transport(), Some(TransportKind::Wifi));
+        assert_eq!(g.infos["A"].value.as_ref().unwrap().name, "new");
+        assert!(d.list_devices_text(&g).contains("[Wi-Fi]"));
+        d.publish(&g);
+        drop(g);
+        let response = d.handle(phone_use_protocol::Request::Daemon, Instant::now(), Default::default()).await;
+        let phone_use_protocol::Response::Text { text, .. } = response else { panic!("missing snapshot") };
+        let snapshot: crate::Snapshot = serde_json::from_str(&text).unwrap();
+        assert_eq!(snapshot.transport, Some(TransportKind::Wifi));
+        assert_eq!(snapshot.device.unwrap().udid, "A");
+        drop(d);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

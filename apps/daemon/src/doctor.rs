@@ -8,13 +8,19 @@ use crate::core::{Daemon, Inner};
 #[cfg(feature = "ios-signing")]
 use crate::machine::DeviceState;
 
+fn has_wireless_ios(devices: &[phone_use_ios_device::UsbDevice]) -> bool {
+    devices.iter().any(|d| d.transport.kind() == phone_use_protocol::TransportKind::Wifi)
+}
+
 impl Daemon {
     /// What [`Self::doctor`] checks without the phone, done before it takes the device lock (`ffmpeg -version` alone
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
     pub(crate) async fn doctor_host(&self) -> DoctorHost {
+        let devices = phone_use_ios_device::list_devices().await;
+        let wireless = devices.as_deref().is_ok_and(has_wireless_ios);
         DoctorHost {
-            usbmuxd: phone_use_ios_device::list_devices().await.map(|_| ()).map_err(|e| e.to_string()),
-            usb: phone_use_ios_device::host_ios_usb_present().await,
+            usbmuxd: devices.map(|_| ()).map_err(|e| e.to_string()),
+            usb: if wireless { None } else { phone_use_ios_device::host_ios_usb_present().await },
             signing: self.doctor_signing_host().await,
             picture: viewer_picture().await,
             removed_env: crate::protocol::env::active_removed(),
@@ -674,6 +680,18 @@ mod tests {
             .await;
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn wifi_discovery_skips_physical_usb_check_only_when_present() {
+        use phone_use_ios_device::{MuxTransport, UsbDevice};
+        let mut devices = vec![UsbDevice::usb("A", 1)];
+        assert!(!has_wireless_ios(&[]));
+        assert!(!has_wireless_ios(&devices));
+        devices[0].transport = MuxTransport::Network { addr: std::net::Ipv4Addr::LOCALHOST.into(), scope_id: None };
+        assert!(has_wireless_ios(&devices));
+        devices.push(UsbDevice::usb("B", 2));
+        assert!(has_wireless_ios(&devices));
     }
 
     #[test]

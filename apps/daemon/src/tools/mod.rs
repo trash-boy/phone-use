@@ -288,13 +288,15 @@ impl Daemon {
             daemon_line = format!("{l}\n{daemon_line}");
         }
         let unlock = self.unlock_cfg(g.ios.device.as_ref().map(|d| d.udid.as_str()));
+        let transport = g.current_transport();
+        let unavailable = StatusData { transport, ..Default::default() };
         if !self.native(g)
             && !matches!(
                 g.ios.wda_supervisor.phase(),
                 phone_use_execution::wda_supervisor::Phase::Ready | phone_use_execution::wda_supervisor::Phase::Missing
             )
         {
-            return (format!("{daemon_line}\nWDA {}", g.ios.wda_supervisor.phase().as_str()), StatusData::default());
+            return (format!("{daemon_line}\nWDA {}", g.ios.wda_supervisor.phase().as_str()), unavailable);
         }
         let w = match self.route(g) {
             Route::Wda(w) => w,
@@ -304,11 +306,11 @@ impl Daemon {
                     return (format!("{text}\n{daemon_line}"), data);
                 }
                 let text = format!("{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()));
-                return (text, StatusData { native: true, ..Default::default() });
+                return (text, StatusData { native: true, ..unavailable });
             }
             Route::Hid | Route::Unavailable => {
                 let text = format!("{}\n{}\n{daemon_line}", wda_down(&g.state, g.info.as_ref()), needs_wda());
-                return (text, StatusData::default());
+                return (text, unavailable);
             }
         };
         let r: Result<(String, StatusData), WdaError> = async {
@@ -319,7 +321,7 @@ impl Daemon {
             let locked = check.locked;
             let lock = lock_text(locked, check.uncertain, &unlock);
             let data = StatusData {
-                transport: Some(phone_use_protocol::TransportKind::Usb),
+                transport,
                 wda_ready: ready,
                 locked: Some(locked || check.uncertain),
                 possibly_locked: check.uncertain,
@@ -340,7 +342,7 @@ impl Daemon {
         .await;
         match r {
             Ok((t, data)) => (format!("{t}\n{daemon_line}"), data),
-            Err(e) => (format!("{e}\n{}\n{daemon_line}", needs_wda()), StatusData::default()),
+            Err(e) => (format!("{e}\n{}\n{daemon_line}", needs_wda()), unavailable),
         }
     }
 

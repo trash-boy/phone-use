@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::{future::Future, pin::Pin, sync::Arc};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod wifi;
+
 #[derive(Clone)]
 enum Phone {
     Scene(ScriptedWda, bool),

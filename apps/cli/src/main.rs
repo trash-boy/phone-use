@@ -82,7 +82,7 @@ enum WifiAction {
         #[arg(value_name = "HOST:PORT")]
         addr: String,
     },
-    #[command(about = phone_use_l10n::tr!("在当前 USB 安卓设备上启用 TCP 调试并连接，仅在可信网络使用", "Enable TCP debugging on the selected USB Android device and connect. Use only on trusted networks"))]
+    #[command(about = phone_use_l10n::tr!("在已配对的 USB iOS 设备上启用无线连接，或在 USB 安卓设备上启用 TCP 调试（--port 仅用于安卓）。仅在可信网络使用", "Enable Wi-Fi on a paired USB iOS device or TCP debugging on USB Android (--port is Android-only). Use only on trusted networks"))]
     Enable {
         #[arg(long, default_value_t = 5555, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
@@ -214,7 +214,7 @@ enum Command {
     },
     #[command(about = phone_use_l10n::tr!("列出已连接的设备、连接方式和正在控制的设备", "List connected devices, their transports and the controlled device"))]
     Devices,
-    #[command(about = phone_use_l10n::tr!("管理安卓无线调试", "Manage Android wireless debugging"))]
+    #[command(about = phone_use_l10n::tr!("管理 iOS 无线连接和安卓无线调试", "Manage iOS Wi-Fi connections and Android wireless debugging"))]
     Wifi {
         #[command(subcommand)]
         action: WifiAction,

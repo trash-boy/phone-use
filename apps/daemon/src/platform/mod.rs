@@ -291,8 +291,8 @@ impl Inner {
     }
 
     pub(crate) fn current_transport(&self) -> Option<phone_use_protocol::TransportKind> {
-        if self.ios.device.is_some() {
-            Some(phone_use_protocol::TransportKind::Usb)
+        if let Some(device) = &self.ios.device {
+            Some(device.transport())
         } else {
             self.peers.get(self.current_id()?).and_then(|p| p.identity.transport)
         }
