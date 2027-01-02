@@ -12,21 +12,26 @@ fn has_wireless_ios(devices: &[phone_use_ios_device::UsbDevice]) -> bool {
     devices.iter().any(|d| d.transport.kind() == phone_use_protocol::TransportKind::Wifi)
 }
 
+mod discovery;
+use discovery::Discovery;
+
 pub(crate) struct Wireless {
-    mux: Result<Vec<phone_use_ios_device::UsbDevice>, String>,
+    discovery: Discovery,
+    mux: Option<Result<Vec<phone_use_ios_device::UsbDevice>, String>>,
     saved: anyhow::Result<Vec<phone_use_protocol::WifiTarget>>,
 }
 
 impl Wireless {
     pub(crate) fn report(&self, g: &Inner) -> (String, u32) {
         let mut lines = vec![phone_use_l10n::tr!("== Wi-Fi 无线控制", "== Wi-Fi control").to_owned()];
-        let mut issues = 0;
+        let mut issues = self.discovery.report(&mut lines, self.saved.as_deref().unwrap_or_default());
         match &self.mux {
-            Err(e) => lines.push(format!("usbmuxd Network: {e}")),
-            Ok(devices) if !has_wireless_ios(devices) => lines.push(phone_use_l10n::tr!(
+            None => lines.push(phone_use_l10n::tr!("纯无线模式，已跳过 usbmuxd", "Wi-Fi only, skipped usbmuxd").into()),
+            Some(Err(e)) => lines.push(format!("usbmuxd Network: {e}")),
+            Some(Ok(devices)) if !has_wireless_ios(devices) => lines.push(phone_use_l10n::tr!(
                 "usbmuxd Network：未发现网络设备", "usbmuxd Network: no network devices visible"
             ).into()),
-            Ok(devices) => {
+            Some(Ok(devices)) => {
                 for device in devices {
                     if let Some(addr) = device.transport.network_address() {
                         lines.push(format!("usbmuxd Network: {} {addr}", device.udid));
@@ -77,8 +82,8 @@ impl Wireless {
             }
         }
         lines.push(phone_use_l10n::tr!(
-            "排查：确认处于同一可信网段，关闭 AP 隔离，唤醒休眠设备并核对端口。Android 11+ 首次用 phone-use wifi pair 配对，再用连接端口运行 phone-use wifi connect。iOS 首次用 USB 信任电脑后运行 phone-use wifi enable。鸿蒙需授权 HDC。",
-            "Check the same trusted subnet, AP isolation and current ports. Wake sleeping devices. For first pairing on Android 11+, run phone-use wifi pair, then phone-use wifi connect with the connection port. On iOS, trust this computer over USB first and run phone-use wifi enable. Authorize HDC on HarmonyOS."
+            "发现不到服务时，确认处于同一可信网段，关闭路由器 AP/访客隔离和组播过滤，放行 mDNS（UDP 5353）。休眠后断线请唤醒手机，检查 WLAN 休眠策略和无线调试开关。\niOS 17+ 用 phone-use wifi pair --platform ios 输入信任码。Android 11+ 用 phone-use wifi pair --qr，或配对后用当前连接端口运行 phone-use wifi connect。鸿蒙需授权 HDC。",
+            "Missing services? Check the trusted subnet, disable router AP/guest isolation and multicast filtering, and allow mDNS (UDP 5353). After sleep, wake the phone and check WLAN sleep settings and wireless debugging.\nFor iOS 17+ enter the PIN with phone-use wifi pair --platform ios. For Android 11+ use phone-use wifi pair --qr or run phone-use wifi connect with the current connection port after pairing. Authorize HDC on HarmonyOS."
         ).into());
         (lines.join("\n"), issues)
     }
@@ -86,8 +91,21 @@ impl Wireless {
 
 impl Daemon {
     pub(crate) async fn doctor_wireless(&self) -> Wireless {
+        let store = phone_use_ios_device::remote_pairing::RemotePairingStore::new(&self.cfg.data_dir);
+        let mux = async {
+            if self.cfg.wifi_only {
+                return None;
+            }
+            Some(phone_use_ios_device::list_endpoints().await.map_err(|e| e.to_string()))
+        };
+        let (mux, ios, android) = tokio::join!(
+            mux,
+            store.discover(Duration::from_millis(1500)),
+            self.wifi.android_endpoints(),
+        );
         Wireless {
-            mux: phone_use_ios_device::list_endpoints().await.map_err(|e| e.to_string()),
+            discovery: Discovery { paired: store.paired_devices(), ios, android },
+            mux,
             saved: crate::platform::Wifi::saved_targets(&self.cfg.data_dir),
         }
     }
@@ -95,7 +113,8 @@ impl Daemon {
     /// What [`Self::doctor`] checks without the phone, done before it takes the device lock (`ffmpeg -version` alone
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
     pub(crate) async fn doctor_host(&self, wireless: Wireless) -> DoctorHost {
-        let network_visible = wireless.mux.as_deref().is_ok_and(has_wireless_ios);
+        let network_visible = wireless.mux.as_ref().is_none_or(|mux| mux.as_deref().is_ok_and(has_wireless_ios))
+            || !self.wifi.ios.endpoints().is_empty();
         DoctorHost {
             wireless,
             usb: if network_visible { None } else { phone_use_ios_device::host_ios_usb_present().await },
@@ -115,16 +134,13 @@ impl Daemon {
             out.push(format!("{} {} {} {}", d.identity.platform, d.identity.id, d.identity.model, d.identity.hint()));
         }
 
-        out.push(
-            phone_use_l10n::tr!(
-                "== iPhone/iPad 连接（usbmuxd）",
-                "== iPhone/iPad connection (usbmuxd)"
-            )
-            .into(),
-        );
+        let remote = g.ios.device.as_ref().is_some_and(|d| d.is_remote_pairing());
+        out.push(phone_use_l10n::tr!("== iPhone/iPad 连接", "== iPhone/iPad connection").into());
         match host.wireless.mux {
-            Ok(_) => out.push(phone_use_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
-            Err(e) => {
+            _ if remote => out.push("RemotePairing (RSD)".into()),
+            None => {}
+            Some(Ok(_)) => out.push(phone_use_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
+            Some(Err(e)) => {
                 out.push(phone_use_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
                     if cfg!(target_os = "macos") {
                         phone_use_l10n::tr!("macOS 自带 usbmuxd，应一直在运行：sudo launchctl kickstart -k system/com.apple.usbmuxd", "macOS ships usbmuxd and it should always be running: sudo launchctl kickstart -k system/com.apple.usbmuxd")
@@ -136,7 +152,7 @@ impl Daemon {
             }
         }
         // 判断不了（不是 Linux/macOS）就不报，免得误报「没有设备」
-        match host.usb {
+        match host.usb.filter(|_| !remote) {
             Some(true) => {
                 out.push(phone_use_l10n::tr!("✅ USB 上有 iPhone/iPad", "✅ An iPhone/iPad is on USB").into())
             }
@@ -205,6 +221,10 @@ impl Daemon {
                 ));
                 fails += 1;
             }
+            (None, _) if self.cfg.wifi_only => {
+                out.push(self.list_devices_text(g));
+                return out.join("\n");
+            }
             (None, _) => {
                 out.push(
                     if cfg!(target_os = "macos") {
@@ -254,8 +274,8 @@ impl Daemon {
             _ if native => {}
             Some(w) if w.ready().await.unwrap_or(false) => out.push(
                 phone_use_l10n::tr!(
-                    "✅ WDA 就绪（经 usbmuxd 直连；守护进程不监听端口，wda-bridge 运行时除外）",
-                    "✅ WDA ready (directly over usbmuxd; the daemon listens on no port, except while wda-bridge runs)"
+                    "✅ WDA 就绪",
+                    "✅ WDA ready"
                 )
                 .into(),
             ),
@@ -766,23 +786,27 @@ mod tests {
         let (d, dir) = crate::core::tests::test_daemon("doctor-wifi");
         let mut g = d.inner.lock().await;
         let saved = || crate::platform::Wifi::saved_targets(&dir);
-        let mut check = Wireless { mux: Ok(vec![]), saved: saved() };
+        let mut check = Wireless {
+            discovery: Discovery { paired: Ok(vec![]), ios: Ok(vec![]), android: vec![] },
+            mux: Some(Ok(vec![])),
+            saved: saved(),
+        };
         let (empty, issues) = check.report(&g);
         assert_eq!(issues, 0);
         assert!(empty.contains("wifi-devices.json") && empty.contains("usbmuxd Network"));
         let path = dir.join("wifi-devices.json");
         std::fs::write(&path, "broken").unwrap();
         check.saved = saved();
-        check.mux = Err("mux down".into());
+        check.mux = Some(Err("mux down".into()));
         let (broken, issues) = check.report(&g);
         assert_eq!(issues, 1);
         assert!(broken.contains("wifi-devices.json") && broken.contains("mux down"));
         std::fs::write(&path, r#"[{"platform":"android","addr":"phone:5555"},{"platform":"harmony","addr":"phone:5555"}]"#).unwrap();
         check.saved = saved();
-        check.mux = Ok(vec![UsbDevice::usb("A", 1), UsbDevice {
+        check.mux = Some(Ok(vec![UsbDevice::usb("A", 1), UsbDevice {
             transport: MuxTransport::Network { addr: "fe80::1".parse().unwrap(), scope_id: Some(3) },
             ..UsbDevice::usb("A", 2)
-        }]);
+        }]));
         let (down, issues) = check.report(&g);
         assert!(down.contains("server unavailable") && down.contains("HDC phone:5555 [offline]"));
         assert_eq!(issues, 2);
@@ -795,6 +819,66 @@ mod tests {
             assert!(report.contains("usbmuxd Network: A fe80::1%3"));
             assert!(report.contains("phone-use wifi pair") && report.contains("AP"));
         }
+        drop(g);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wifi_doctor_pairs_only_authenticated_services_and_distinguishes_live_serials_from_cache() {
+        use phone_use_android::server::WirelessDevice;
+        use phone_use_ios_device::remote_pairing::{PairedDevice, RemoteEndpoint, ServiceKind};
+        use phone_use_l10n::{Lang, with_lang};
+        let (daemon, dir) = crate::core::tests::test_daemon("doctor-mdns");
+        let g = daemon.inner.lock().await;
+        let phone = PairedDevice { udid: "AB-CD".into(), name: "Tablet".into(), model: "iPad".into() };
+        let other = PairedDevice { udid: "EF".into(), name: "Phone".into(), model: "iPhone".into() };
+        let service = |kind, port, paired| RemoteEndpoint {
+            kind, instance: "same".into(), identifier: Some("rotating-id".into()),
+            addr: ([10, 0, 0, 1], port).into(), paired,
+        };
+        let android = |port, serial: Option<&str>, live: bool| WirelessDevice {
+            addr: ([10, 0, 0, 2], port).into(), serial: serial.map(str::to_owned),
+            live_instance: live.then(|| "instance".into()),
+        };
+        let mut wireless = Wireless {
+            mux: None,
+            saved: Ok(vec![phone_use_protocol::WifiTarget {
+                platform: "android".into(), addr: "10.0.0.2:4100".into(), serial: Some("A".into()),
+            }]),
+            discovery: Discovery {
+                paired: Ok(vec![phone.clone(), other.clone()]),
+                ios: Ok(vec![
+                    service(ServiceKind::RemotePairing, 1234, Some(phone)),
+                    service(ServiceKind::ManualPairing, 1235, Some(other)),
+                    service(ServiceKind::RemotePairing, 1236, None),
+                ]),
+                android: vec![android(4200, Some("A"), true), android(4100, Some("B"), true),
+                    android(4300, None, true), android(4400, Some("A"), false)],
+            },
+        };
+        for lang in [Lang::En, Lang::Zh] {
+            with_lang(lang, || {
+                let (report, _) = wireless.report(&g);
+                assert!(report.contains("_remotepairing._tcp 10.0.0.1:1234 [AB-CD]"));
+                assert!(report.contains(phone_use_l10n::tr!("EF Phone [未发现]", "EF Phone [not visible]")));
+                assert!(!report.contains("1235") && !report.contains("rotating-id"));
+                assert!(report.contains("_adb-tls-connect._tcp 10.0.0.2:4200 serial=A"));
+                assert!(report.contains(phone_use_l10n::tr!("序列号匹配，已保存 10.0.0.2:4100", "serial match, saved 10.0.0.2:4100")));
+                assert!(report.contains(phone_use_l10n::tr!("序列号不匹配", "serial mismatch")));
+                assert!(report.contains("4300 serial=?") && !report.contains("_adb-tls-connect._tcp 10.0.0.2:4400"));
+                for tip in ["AP", "WLAN", "UDP 5353", "--qr", "--platform ios"] {
+                    assert!(report.contains(tip));
+                }
+            });
+        }
+        wireless.discovery.ios = Err(phone_use_ios_device::DeviceError::NotConnected);
+        wireless.discovery.paired = Err(phone_use_ios_device::DeviceError::NotPaired);
+        wireless.discovery.android.clear();
+        wireless.saved = Ok(vec![]);
+        let (report, issues) = with_lang(Lang::En, || wireless.report(&g));
+        assert_eq!(issues, 2);
+        assert!(report.contains("Cannot read RemotePairing") && report.contains("browse failed"));
+        assert!(report.contains("_adb-tls-connect._tcp: no services"));
         drop(g);
         std::fs::remove_dir_all(dir).unwrap();
     }

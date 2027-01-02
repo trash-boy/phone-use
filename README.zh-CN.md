@@ -32,7 +32,7 @@
 
 到 [GitHub Releases](https://github.com/trash-boy/phone-use/releases) 下载对应平台的稳定版压缩包。解压后将 `phone-use` 放到 PATH 中。Debian 12+ 或 Ubuntu 22.04+ 也可以用 `sudo apt install ./phone-use_VERSION_ARCH.deb` 安装，替换为下载的文件名。压缩包支持 macOS 11+（Apple Silicon 或 Intel）及 Linux glibc 2.35+（x86_64 或 aarch64）。发布页提供 SHA-256 校验和；从 v0.6.0 开始，原生包内置 Viewer 控制台。
 
-1. **用数据线连接手机。** iPhone/iPad 解锁后运行 `phone-use setup`，按提示配对、打开开发者模式。iOS 17–26 还需按提示签名 WDA。Linux 上连接 iOS 设备需要系统 `usbmuxd`。
+1. **用数据线连接手机。** iPhone/iPad 解锁后运行 `phone-use setup`，按提示配对、打开开发者模式。iOS 17–26 还需按提示签名 WDA。Linux 上 USB 连接需系统 `usbmuxd`。免插线配对见下方「Wi-Fi 无线控制」。
 2. **安卓或 HarmonyOS NEXT** 打开 USB 调试并在手机上授权。安卓先安装 platform-tools，再运行 `adb start-server`。运行 `phone-use service install`，再用 `phone-use devices` 查看设备、用 `phone-use select <设备 ID>` 选择。
 3. **打开控制台或连接 MCP。** 运行 `phone-use viewer`，再在另一个终端运行 `phone-use viewer token` 获取登录链接。接入本机 AI 客户端时，用 `phone-use mcp-config` 打印 stdio 命令或路径。连好后试试上面的「查看系统版本」。找不到设备时，运行 `phone-use status` 或 `phone-use doctor`。
 
@@ -89,8 +89,8 @@ phone-use node --gateway https://phones.example.com
 
 | 设备 | 浏览器路线 | 本机路线 |
 | --- | --- | --- |
-| iPhone / iPad，iOS 27+ | 原生 HID/无障碍控制，无需为原生控制登录 Apple ID 或签名 WDA | 要求相同；Linux 需系统 `usbmuxd` |
-| iPhone / iPad，iOS 17–26 | 信任与配对、开发者模式、Apple ID 和签名后的 WDA | 要求相同；Linux 需系统 `usbmuxd` |
+| iPhone / iPad，iOS 27+ | 原生 HID/无障碍控制，无需为原生控制登录 Apple ID 或签名 WDA | Wi-Fi 可用 RemotePairing，Linux USB 连接需系统 `usbmuxd` |
+| iPhone / iPad，iOS 17–26 | 信任与配对、开发者模式、Apple ID 和签名后的 WDA | RemotePairing 或 USB 均需开发者模式和签名后的 WDA，Linux USB 连接需系统 `usbmuxd` |
 | Android 8+ | shell v2、USB 调试、浏览器 RSA 授权 | platform-tools、运行中的本地 ADB server、USB 或无线调试授权 |
 | HarmonyOS NEXT / OpenHarmony | USB 调试和 HDC 授权 | 内置 USB 或 TCP HDC，需设备授权，无需主机 `hdc` 或 DevEco Studio |
 
@@ -124,7 +124,11 @@ sudo udevadm control --reload-rules
 
 ### Android
 
-安装 Android platform-tools，运行 `adb start-server` 启动本地 ADB 服务。Android 11+ 打开「开发者选项 → 无线调试 → 使用配对码配对设备」。保持弹窗打开，用弹窗里的配对端口和六位配对码执行第一条命令。配对完成后返回无线调试主页面，用页面上的**连接端口**执行第二条命令。两个端口通常不同。
+安装 Android platform-tools，运行 `adb start-server` 启动本地 ADB 服务。Android 11+ 打开「开发者选项 → 无线调试」，运行 `phone-use wifi pair --qr`。在手机上选择「使用二维码配对设备」，在 120 秒内扫描终端二维码即可完成配对、连接和保存。需要更多时间可加 `--timeout 180`。
+
+连接端口随机变化后，守护进程通过 `_adb-tls-connect._tcp` 查找与已保存序列号匹配的端点，连接并核验设备身份后更新地址。序列号未知或冲突时，用 `phone-use doctor` 排查，再用当前连接端口手动重连。
+
+也可以选择「使用配对码配对设备」。保持弹窗打开，用弹窗里的配对端口和六位配对码执行第一条命令。配对完成后返回无线调试主页面，用页面上的**连接端口**执行第二条命令。两个端口通常不同。
 
 ```bash
 phone-use wifi pair 192.168.1.20:37123 123456
@@ -135,19 +139,47 @@ phone-use wifi connect 192.168.1.20:40217
 
 ### iPhone 和 iPad
 
-1. 首次用 USB 连接，解锁并信任这台电脑，运行 `phone-use setup`。按提示开启开发者模式，iOS 17–26 还需完成 WDA 签名。
-2. 用 `phone-use devices` 和 `phone-use select UDID` 选中已配对的设备，保持插线并运行 `phone-use wifi enable`。
-3. 拔线后运行 `phone-use devices`，确认同一 UDID 显示 `transport=wifi`。主机的 `usbmuxd` 需能列出 Network 设备，若不支持请接回 USB。iOS 使用配对记录自动发现，无需运行 `wifi connect`。
+**iOS 17–27 RemotePairing** 支持在广播无线配对服务的设备上免插线配对，无需 `usbmuxd`。解锁设备，开启开发者模式，在同一局域网内保持唤醒。在守护进程所在主机运行以下命令。
+
+```bash
+phone-use wifi pair --platform ios
+phone-use wifi list --platform ios
+phone-use devices
+```
+
+在手机上确认信任，再按终端提示输入手机显示的六位 PIN。发现多台设备时，可在配对命令末尾加服务名或 `host:port`。守护进程保存配对记录后会自动发现 `_remotepairing._tcp`，检查同一 UDID 是否显示 `transport=wifi` 和 `via=RemotePairing`。要移除配对，运行 `phone-use wifi disconnect UDID --platform ios`。
+
+用户态 CDTunnel/RSD 隧道支持挂载开发者磁盘映像（DDI）。iOS 27 默认使用原生 HID、无障碍服务和截屏，无需 Apple ID 或 WDA。iOS 17–26 需在设备上安装并信任签名有效的 WebDriverAgent（WDA），守护进程可无线接入或启动它。配对本身不完成 WDA 签名。
+
+**也可以用 USB 引导配对。** 插线、解锁并信任电脑，运行 `phone-use setup`，用 `phone-use select UDID` 选中设备，运行 `phone-use wifi enable` 后拔线。旧版 `via=usbmuxd` 路径要求主机服务能列出 Network 设备。两种 iOS 路径都无需运行 `wifi connect`。
 
 ### HarmonyOS NEXT
 
 打开 USB 调试，在手机上允许本机使用 HDC。用 `phone-use devices` 查看 ID，运行 `phone-use select harmony:SERIAL` 选中 USB 设备。执行 `phone-use wifi enable --platform harmony --port 8710`，按手机提示授权，连接成功后拔线。如果设备已开启 HDC TCP 监听，可直接运行 `phone-use wifi connect 192.168.1.30:8710 --platform harmony`，端口以设备实际配置为准。两种方式都使用内置 HDC。
 
+### Linux 或家庭 NAS 常驻无线节点
+
+使用 Linux Docker Compose 2.24.4+ 和[无线覆盖文件](deploy/compose.wifi.yaml)。新部署时在仓库根目录把 `.env.example` 复制为 `.env`，运行 `chmod 600 .env` 限制读取权限。启用 `COMPOSE_FILE=compose.yaml:deploy/compose.wifi.yaml`、`NODE_GATEWAY=https://phones.example.com` 和 `CONTROL_ACCESS_TOKEN` 三项，填入实际 HTTPS 网关地址和[访问令牌](deploy/README.md#gateway-authentication)。将 `DATA_DIR` 放在私有持久化目录。使用安卓时，宿主机的 ADB 服务需常驻并仅监听回环地址，重启后也要保留其配对密钥。
+
+```bash
+docker compose config --quiet
+docker compose up -d --build iphone
+docker compose exec iphone phone-use wifi pair --platform ios  # 安卓改用 wifi pair --qr
+docker compose exec iphone phone-use devices
+docker compose exec iphone phone-use select '<device-id>'
+docker compose up -d node
+docker compose logs --tail 30 node
+```
+
+运行 `select` 前把 `<device-id>` 换成列表中的 ID。覆盖文件移除 USB 挂载和权限，设置 `PHONE_USE_WIFI_ONLY=1`，并将守护进程的控制套接字共享给节点。两项服务均会自动重启。host 网络可收发局域网组播（UDP 5353）并直连手机的动态 TCP 端口，仅在可信局域网内放行。节点主动连接网关，跟随守护进程选中的设备。
+
+直接部署时，用同一账号分别运行 `PHONE_USE_WIFI_ONLY=1 phone-use daemon` 和 `phone-use node --gateway https://phones.example.com`。若 `phone-use` 位于 `~/.cargo/bin`，可把 [phone-use.service](deploy/phone-use.service) 和 [phone-use-node.service](deploy/phone-use-node.service) 复制到 `~/.config/systemd/user/`。在 `~/.config/phone-use/env` 中设置 `PHONE_USE_WIFI_ONLY=1`，将网关地址和令牌两项写入 `~/.config/phone-use/node.env`（权限 `0600`）。依次运行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now phone-use.service phone-use-node.service`。如需开机免登录启动，再运行 `loginctl enable-linger "$USER"`。
+
 ### 验证与排查
 
-拔线后用 `phone-use devices` 核对设备。本地 MCP 的 `phone_list_devices` 和 `phone_status` 会显示连接方式和可用的无线端点。配置好网关令牌后，运行 `phone-use node --gateway https://phones.example.com`，即可把选中的 USB 或 Wi-Fi 设备接入远端控制台。
+本地 MCP 的 `phone_list_devices` 和 `phone_status` 会显示 `transport`、可用的无线端点 `endpoint` 和路径 `via`（RemotePairing、usbmuxd、ADB 或 HDC）。`phone-use wifi list` 列出三个平台已保存的设备。要停止重连，用当前地址运行 `phone-use wifi disconnect 192.168.1.20:40217` 或 `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony`。使用完毕后在手机上关闭调试。
 
-`phone-use wifi list` 列出已保存的安卓和鸿蒙目标，守护进程会自动重连。要停止重连，运行 `phone-use wifi disconnect 192.168.1.20:40217` 或 `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony`。使用完毕后在手机上关闭调试。若连接中断，先唤醒休眠的手机，核对地址和端口是否变化，确认可信局域网已关闭 AP 隔离，再运行 `phone-use doctor` 查看已保存的目标、ADB 状态和 `usbmuxd` 网络设备可见性。
+在守护进程所在主机运行 `phone-use doctor`（容器内用 `docker compose exec iphone phone-use doctor`），对照 iOS 已保存配对与本次发现结果，查看安卓序列号是否匹配。收不到组播时，检查路由器 AP 隔离、访客网络和组播过滤。若休眠后断线，唤醒手机，检查 WLAN 省电策略及无线调试开关。
 
 ## MCP 工具与命令行
 

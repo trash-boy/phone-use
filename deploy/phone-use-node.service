@@ -1,0 +1,18 @@
+# Install alongside phone-use.service for the same user and default socket.
+# Set NODE_GATEWAY and CONTROL_ACCESS_TOKEN in ~/.config/phone-use/node.env (0600).
+[Unit]
+Description=Bridge the selected phone-use device to an HTTPS gateway
+Wants=phone-use.service
+After=network-online.target phone-use.service
+PartOf=phone-use.service
+
+[Service]
+EnvironmentFile=%h/.config/phone-use/node.env
+ExecStart=%h/.cargo/bin/phone-use node --gateway ${NODE_GATEWAY}
+Restart=on-failure
+RestartSec=10
+KillSignal=SIGINT
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

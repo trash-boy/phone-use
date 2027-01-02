@@ -34,6 +34,7 @@ pub struct Var {
     pub in_settings_file: bool,
 }
 
+pub const WIFI_ONLY: &str = "PHONE_USE_WIFI_ONLY";
 pub const MANAGE_USBMUXD: &str = "PHONE_USE_MANAGE_USBMUXD";
 
 /// `1` when the browser gateway runs `setup` for the phone it relays: the phone part of the guide
@@ -163,6 +164,7 @@ pub const ALL: &[Var] = &[
     var(AX_REQUEST_TIMEOUT_MS, Kind::Experiment, false),
     var(IOS_EXPERIMENTAL_VIDEO_ONLY, Kind::Experiment, false),
     var(USBMUXD_BIN, Kind::Setting, false),
+    var(WIFI_ONLY, Kind::Setting, false),
     var(MANAGE_USBMUXD, Kind::Setting, false),
     var(UDID, Kind::Setting, true),
     var(SCREEN_W, Kind::Setting, true),

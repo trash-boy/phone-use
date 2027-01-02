@@ -17,7 +17,8 @@ services:
     init: true
     # 停止时先停 HID 屏幕媒体流、runner、usbmuxd；给够时间，避免被强杀后手机端留下会话
     stop_grace_period: 30s
-    # WDA 经 usbmuxd 直连手机，本机不监听任何端口；host 网络只为了用宿主机上的代理
+    # Linux/NAS 纯无线节点请叠加 deploy/compose.wifi.yaml，移除上面的 USB 权限和下面的总线挂载。
+    # host 网络让 mDNS 组播（5353/udp）、手机动态 TCP 端口和宿主机回环地址上的 ADB 服务可达。
     network_mode: host
     restart: unless-stopped
     env_file:

@@ -94,7 +94,7 @@ pub fn to_result(r: Response) -> CallToolResult {
                 && let Some(transport) = status.transport
             {
                 text.push('\n');
-                text.push_str(&transport.describe(status.endpoint.as_deref()));
+                text.push_str(&transport.describe_via(status.endpoint.as_deref(), status.via.as_deref()));
             }
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if outcome.is_some_and(|o| o.system_fixed_hold) {

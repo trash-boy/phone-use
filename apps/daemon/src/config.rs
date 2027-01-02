@@ -29,6 +29,8 @@ pub enum CapturePolicy {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// Only discover LAN routes, even if the host also has a USB bus.
+    pub wifi_only: bool,
     pub manage_usbmuxd: bool,
     pub usbmuxd_bin: String,
     pub capture_policy: CapturePolicy,
@@ -155,6 +157,10 @@ fn env_num<T: std::str::FromStr>(k: &str, default: T) -> T {
 }
 
 impl Config {
+    pub(crate) fn manages_mux(&self) -> bool {
+        !self.wifi_only && self.manage_usbmuxd
+    }
+
     pub fn from_env(data_dir: &Path) -> Self {
         phone_use_ios_ax::session::set_request_timeout(env(phone_use_protocol::env::AX_REQUEST_TIMEOUT_MS).as_deref());
         let screen_fallback = match (
@@ -172,8 +178,10 @@ impl Config {
             (Some(_), Some(a)) => a.root.clone(),
             (Some(_), None) => data_dir.parent().and_then(Path::parent).unwrap_or(data_dir).to_owned(),
         };
+        let enabled = |key| env(key).is_some_and(|v| v == "1" || v == "true");
         Self {
-            manage_usbmuxd: env(phone_use_protocol::env::MANAGE_USBMUXD).is_some_and(|v| v == "1" || v == "true"),
+            wifi_only: enabled(crate::protocol::env::WIFI_ONLY),
+            manage_usbmuxd: enabled(crate::protocol::env::MANAGE_USBMUXD),
             usbmuxd_bin: env(phone_use_protocol::env::USBMUXD_BIN).unwrap_or_else(|| "usbmuxd".into()),
             capture_policy: if env(phone_use_protocol::env::CAPTURE_POLICY).as_deref() == Some("bounded-remote") {
                 CapturePolicy::BoundedRemote
@@ -556,7 +564,7 @@ impl Config {
             phone_use_ios_unlock::durable::create_tree(&self.root, &["secrets", "logs"])?;
         }
         phone_use_ios_unlock::durable::create_tree(&self.data_dir, &["secrets", "logs"])?;
-        if self.manage_usbmuxd {
+        if self.manages_mux() {
             phone_use_ios_unlock::durable::create_tree(&self.data_dir, &["lockdown"])?;
             std::fs::set_permissions(self.data_dir.join("lockdown"), std::fs::Permissions::from_mode(0o700))?;
         }

@@ -1348,6 +1348,7 @@ fn the_daemon_s_status_becomes_the_page_s() {
     let s = protocol::StatusData {
         transport: None,
         endpoint: None,
+        via: None,
         wda_ready: true,
         locked: Some(true),
         possibly_locked: false,

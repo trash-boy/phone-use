@@ -3,10 +3,10 @@
 #   systemctl --user daemon-reload && systemctl --user enable --now phone-use
 #   loginctl enable-linger "$USER"     # 不登录也随开机启动
 # 数据目录默认 ~/.local/share/phone-use，控制接口 $XDG_RUNTIME_DIR/phone-use/ctl.sock；
-# usbmuxd 用系统的服务（以普通用户运行时守护进程不自己拉起）。
+# USB 模式用系统的 usbmuxd 服务。纯无线节点在下面的 env 文件中设 PHONE_USE_WIFI_ONLY=1，配合 phone-use-node.service。
 
 [Unit]
-Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB, MCP)
+Description=phone-use daemon (iPhone/iPad, Android, HarmonyOS NEXT over USB or Wi-Fi, MCP)
 After=network-online.target
 
 [Service]

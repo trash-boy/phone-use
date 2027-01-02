@@ -418,6 +418,7 @@ fn wifi_discovery_tools_keep_empty_inputs_and_describe_transport_in_both_languag
                 let tool = tools.iter().find(|t| t.name == name).unwrap();
                 let description = tool.description.as_deref().unwrap();
                 assert!(description.contains("transport") && description.contains("usb/wifi"));
+                assert!(description.contains("via=RemotePairing/usbmuxd/ADB/HDC"));
                 assert!(to_request(name, &Map::new()).is_ok());
                 assert!(to_request(name, &args(json!({"transport":"wifi"}))).is_err());
             }
@@ -444,6 +445,32 @@ fn wifi_status_text_and_structured_content_preserve_legacy_fields() {
         assert_eq!(data["wda_ready"], true);
         assert_eq!(data.get("transport"), transport.map(|t| json!(t)).as_ref());
         assert_eq!(data.get("endpoint"), endpoint.map(|e| json!(e)).as_ref());
+        assert!(data.get("via").is_none());
+        let _: protocol::Data = serde_json::from_value(data).unwrap();
+    }
+}
+
+#[test]
+fn wifi_mcp_preserves_wireless_service_and_endpoint_in_both_tools() {
+    for (via, endpoint) in [
+        ("RemotePairing", "[fd00::2]:52103"),
+        ("usbmuxd", "fe80::1%3"),
+        ("ADB", "10.0.0.9:41234"),
+        ("HDC", "10.0.0.10:8710"),
+    ] {
+        let transport = protocol::TransportKind::Wifi;
+        let status = protocol::StatusData {
+            transport: Some(transport), endpoint: Some(endpoint.into()), via: Some(via.into()), ..Default::default()
+        };
+        let result = to_result(Response::text_data("ready", Default::default(), Some(protocol::Data::Status(status))));
+        let link = format!("transport=wifi endpoint={endpoint} via={via}");
+        assert_eq!(serde_json::to_value(&result.content).unwrap()[0]["text"], format!("ready\n{link}"));
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["transport"], "wifi");
+        assert_eq!(data["endpoint"], endpoint);
+        assert_eq!(data["via"], via);
+        let list = to_result(Response::text(transport.describe_via(Some(endpoint), Some(via))));
+        assert_eq!(serde_json::to_value(&list.content).unwrap()[0]["text"], link);
     }
 }
 

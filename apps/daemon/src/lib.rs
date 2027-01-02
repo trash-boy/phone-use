@@ -216,7 +216,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
         report_abnormal_restart(&daemon, incident).await;
     }
     watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone(), run_state.clone());
-    let watcher = watch::spawn(daemon.wake.clone());
+    let watcher = (!daemon.cfg.wifi_only).then(|| watch::spawn(daemon.wake.clone()));
     let remote_watcher = watch::spawn_remote(daemon.clone());
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
@@ -304,9 +304,11 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     let _ = std::fs::remove_file(&daemon.cfg.socket);
     // 先取消事件监听、排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（phone-use-ios-unlock），不会因此输错第二次
-    watcher.abort();
     remote_watcher.abort();
-    let _ = watcher.await;
+    if let Some(watcher) = watcher {
+        watcher.abort();
+        let _ = watcher.await;
+    }
     let _ = remote_watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
@@ -1182,6 +1184,44 @@ mod tests {
         assert!(log_text.contains("抑制 1") || log_text.contains("1 suppressed"), "{log_text}");
         let notify_lines = log_text.lines().filter(|l| l.contains("通知：") || l.contains("Notification:")).count();
         assert_eq!(notify_lines, 2, "only the first crash and the post-cooldown watchdog summary notify:\n{log_text}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wifi_only_daemon_starts_and_answers_without_usb_or_usbmuxd() {
+        let dir = std::env::temp_dir().join(format!("wifi-only-{}", uuid::Uuid::new_v4()));
+        let mut cfg = Config::from_env(&dir);
+        cfg.notify = config::NotifyConfig::default();
+        cfg.usbmuxd_bin = dir.join("missing-usbmuxd").display().to_string();
+        cfg.manage_usbmuxd = true; // Image default, overridden even if both flags are set.
+        cfg.wifi_only = false;
+        assert!(cfg.manages_mux());
+        cfg.wifi_only = true;
+        cfg.prepare_dirs().unwrap();
+        assert!(!dir.join("lockdown").exists());
+        let d = Daemon::new(cfg);
+        tokio::task::LocalSet::new().run_until(async {
+            let watcher = watch::spawn_remote(d.clone());
+            for _ in 0..2 {
+                assert!(d.clone().tick().await);
+                let g = d.inner.lock().await;
+                assert_eq!(g.list_errors, 0);
+                assert!(g.ios.usbmuxd.is_none() && g.ios.usbmuxd_retry_at.is_none());
+            }
+            let (client, server) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::task::spawn_local(serve_conn(d.clone(), server));
+            let mut client = BufReader::new(client);
+            client.get_mut().write_all(b"{\"op\":\"daemon\"}\n").await.unwrap();
+            let mut line = String::new();
+            client.read_line(&mut line).await.unwrap();
+            let protocol::Response::Text { text, .. } = serde_json::from_str(&line).unwrap() else { panic!("{line}") };
+            assert!(serde_json::from_str::<Snapshot>(&text).unwrap().devices.is_empty());
+            drop(client);
+            task.await.unwrap();
+            watcher.abort();
+            let _ = watcher.await;
+        }).await;
+        drop(d);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

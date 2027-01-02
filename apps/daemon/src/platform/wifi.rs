@@ -61,6 +61,11 @@ struct State {
 }
 
 impl Wifi {
+    /// Use the same responder and identity resolution as automatic reconnect.
+    pub(crate) async fn android_endpoints(&self) -> Vec<WirelessDevice> {
+        self.server.wireless_devices().await
+    }
+
     /// Read the atomically published file without waiting for pairing or reconnect work.
     pub(crate) fn saved_targets(dir: &Path) -> Result<Vec<WifiTarget>> {
         match std::fs::read(dir.join(FILE)) {

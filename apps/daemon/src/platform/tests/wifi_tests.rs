@@ -58,6 +58,8 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
         let Response::Text { data: Some(Data::Status(status)), .. } = call(&d, Request::Status).await else { panic!() };
         assert_eq!(status.transport, Some(TransportKind::Wifi));
         assert_eq!(status.endpoint.as_deref(), Some(ADDR));
+        assert_eq!(status.via.as_deref(), Some("ADB"));
+        assert!(text(call(&d, Request::ListDevices).await).contains("via=ADB"));
         assert!(text(call(&d, Request::ListDevices).await).contains(&format!("transport=wifi endpoint={ADDR}")));
         assert!(matches!(call(&d, Request::WifiEnable { port: 5555, platform: None }).await, Response::Error { .. }));
         update(&d, &adb, &mut scan, tls).await;

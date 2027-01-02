@@ -68,7 +68,7 @@ impl Daemon {
         let mut g = lock_or_gone(&self.inner, gone).await?;
         // unit tests set the devices themselves: a host's usbmuxd (macOS has one) would list none
         #[cfg(not(test))]
-        if let Ok(d) = self.wifi.ios.merge(phone_use_ios_device::list_devices().await) {
+        if let Ok(d) = self.wifi.ios.merge(self.mux_devices().await) {
             self.note_connected(&mut g, d).await;
         }
         let q = query.trim();

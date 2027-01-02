@@ -4,7 +4,7 @@ const USBMUXD_QUICK_EXIT: Duration = Duration::from_secs(30);
 const USBMUXD_MAX_DELAY: Duration = Duration::from_secs(300);
 impl Daemon {
     pub(crate) async fn ensure_usbmuxd(&self, g: &mut Inner, restart: bool) -> bool {
-        if !self.cfg.manage_usbmuxd {
+        if !self.cfg.manages_mux() {
             return false;
         }
         let exited = match g.ios.usbmuxd.as_mut().map(|c| c.try_wait()) {
