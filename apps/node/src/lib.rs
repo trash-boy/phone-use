@@ -55,3 +55,24 @@ impl<S: phone_use_android::Shell, I: phone_use_android::Images> RelayBackend for
 
 #[cfg(test)]
 mod gesture_tests;
+
+#[cfg(test)]
+#[test]
+fn wifi_adb_identity_keeps_the_full_route_as_one_serial() {
+    use phone_use_android::server::{AdbServer, DeviceEntry};
+    let server = AdbServer::at("127.0.0.1", 1);
+    for serial in ["192.0.2.1:5555", "[2001:db8::1]:5555", "adb-A._adb-tls-connect._tcp"] {
+        let entry = DeviceEntry {
+            serial: serial.into(),
+            state: "device".into(),
+            model: "Pixel".into(),
+            product: String::new(),
+            transport_id: None,
+        };
+        assert_eq!(entry.transport().describe(None), "transport=wifi");
+        let hello = AndroidDevice::adb(&server, &entry).identity();
+        assert_eq!(hello["serialNumber"], format!("android:{serial}"));
+        assert_eq!(hello["platform"], "android");
+        assert!(hello.get("transport").is_none());
+    }
+}

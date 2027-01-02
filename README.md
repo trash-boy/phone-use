@@ -91,8 +91,8 @@ Open the standalone gateway console on the computer beside the phone. Sign in, c
 | --- | --- | --- |
 | iPhone / iPad, iOS 27+ | Native HID/accessibility; no WDA signing or Apple ID for native control | Same; Linux needs system `usbmuxd` |
 | iPhone / iPad, iOS 17–26 | Trust/pair, Developer Mode, Apple ID, and signed WDA | Same; Linux needs system `usbmuxd` |
-| Android 8+ | Shell v2, USB debugging, browser RSA authorization | Platform-tools, running local ADB server, USB debugging authorization |
-| HarmonyOS NEXT / OpenHarmony | USB debugging and HDC authorization | Same; built-in USB HDC, no host `hdc` or DevEco Studio required |
+| Android 8+ | Shell v2, USB debugging, browser RSA authorization | Platform-tools, running local ADB server, USB or wireless debugging authorization |
+| HarmonyOS NEXT / OpenHarmony | USB debugging and HDC authorization | Built-in USB or TCP HDC with device authorization, no host `hdc` or DevEco Studio required |
 
 - **iOS preparation:** unlock, trust the computer, and enable Developer Mode. Developer services need the appropriate Developer Disk Image (DDI); signing/preparation needs access to Apple services.
 - **Local hosts:** Linux x86_64/aarch64 or macOS 11+ on Intel/Apple Silicon. Windows is browser-only; USB driver compatibility must be checked on the host.
@@ -117,6 +117,37 @@ sudo udevadm control --reload-rules
 Secure fields, protected screens, and inaccessible UI can limit observation. Use screenshot geometry from the latest observation; rotation can invalidate coordinates.
 
 </details>
+
+## Wi-Fi control without a USB cable
+
+Run `phone-use daemon` in a separate terminal or keep the local service running. Put the phone and host on the same trusted subnet. Use the addresses and ports shown on your phone in place of the examples. Keep debugging ports off public networks. The browser's direct WebUSB route still needs a cable.
+
+### Android
+
+Install Android platform-tools and start the local ADB server with `adb start-server`. On Android 11+, open **Developer options → Wireless debugging → Pair device with pairing code**. Use the pairing port and six-digit code while the dialog is open. Then use the **connection port** on the main Wireless debugging screen. The two ports usually differ.
+
+```bash
+phone-use wifi pair 192.168.1.20:37123 123456
+phone-use wifi connect 192.168.1.20:40217
+```
+
+Alternatively, enable USB debugging, connect once and accept the RSA prompt. Run `phone-use devices`, select the authorized phone with `phone-use select android:SERIAL`, then run `phone-use wifi enable --port 5555`. This restarts ADB in TCP mode and connects automatically. Unplug after it succeeds. You may need to enable TCP again after a reboot.
+
+### iPhone and iPad
+
+1. Connect by USB, unlock, trust the computer and run `phone-use setup`. Enable Developer Mode and complete WDA signing on iOS 17–26.
+2. Use `phone-use devices` and `phone-use select UDID` to select the paired phone. Run `phone-use wifi enable` while the cable is attached.
+3. Unplug and check `phone-use devices` for `transport=wifi` under the same UDID. Discovery requires `usbmuxd` to expose Network entries. On hosts without that support, reconnect USB. iOS uses the pairing record and automatic discovery, so there is no `wifi connect` step.
+
+### HarmonyOS NEXT
+
+Enable USB debugging and authorize this host for HDC. Select the USB phone with `phone-use select harmony:SERIAL` using its ID from `phone-use devices`. Run `phone-use wifi enable --platform harmony --port 8710`, approve any phone prompt and unplug after connection succeeds. If HDC is already listening on TCP, connect directly with `phone-use wifi connect 192.168.1.30:8710 --platform harmony`. Use the actual HDC port. Both routes use built-in HDC.
+
+### Verify and troubleshoot
+
+Check `phone-use devices` after unplugging. Local MCP `phone_list_devices` and `phone_status` show the transport and available wireless endpoint. With the gateway token configured, `phone-use node --gateway https://phones.example.com` bridges the selected device over either route.
+
+`phone-use wifi list` shows saved Android and HarmonyOS targets. The daemon retries them automatically. To stop retries, run `phone-use wifi disconnect 192.168.1.20:40217` or `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony`. Turn off debugging on the phone when finished. If a connection drops, wake the phone, check for changed addresses or ports and disable AP isolation on the trusted LAN. Run `phone-use doctor` to check saved targets, ADB states and `usbmuxd` visibility.
 
 ## MCP Tools & CLI
 
@@ -222,7 +253,7 @@ Commands below are the public CLI operations; use `phone-use <command> --help` f
 | Standalone gateway + node | Console or HTTP MCP → gateway → WebSocket → `phone-use node` → Unix socket → daemon | Daemon on the node's host |
 | Standalone gateway + WebUSB | Console or HTTP MCP → gateway → WebSocket → browser device stack → WebUSB → phone | Browser connected to the phone |
 
-The gateways coordinate sessions, authentication, APIs, the MCP catalog and optional model tasks. WebSocket relays carry high-level device requests and results. The daemon or browser beside the device runs iOS native HID/accessibility or WDA, Android ADB, or HarmonyOS NEXT USB HDC.
+The gateways coordinate sessions, authentication, APIs, the MCP catalog and optional model tasks. WebSocket relays carry high-level device requests and results. The daemon or browser beside the device runs iOS native HID/accessibility or WDA, Android ADB, or HarmonyOS NEXT HDC.
 
 The two consoles reuse the `phone-use-console` UI. The hosts reuse the `phone-use-mcp` tool contract and `phone-use-protocol` request/response types, while Viewer and gateway reuse `phone-use-auth` for authentication. Device adapters use shared policies from `phone-use-execution`. See the [process and workspace map](docs/architecture.md) and [Viewer mount and relay details](docs/viewer-console.md).
 

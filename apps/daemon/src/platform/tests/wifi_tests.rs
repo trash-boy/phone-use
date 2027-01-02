@@ -37,6 +37,11 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
         update(&d, &adb, &mut scan, &format!("{wifi}{tls}{usb}")).await;
         assert!(text(call(&d, Request::ListDevices).await).contains("[USB]"));
         assert_eq!(d.inner.lock().await.peers.len(), 1);
+        let listed = text(call(&d, Request::ListDevices).await);
+        assert!(listed.contains("transport=usb") && !listed.contains("endpoint="));
+        let report = text(call(&d, Request::Doctor).await);
+        assert!(report.contains("Android ADB 10.0.0.9:5555 [device]"), "{report}");
+        assert!(report.contains("adb-SERIAL-abc._adb-tls-connect._tcp [device]"));
         assert!(matches!(call(&d, Request::Screenshot { region: None }).await, Response::Image { .. }));
         assert!(adb.commands.lock().unwrap().iter().any(|s| s == "host:transport:SERIAL"));
         update(&d, &adb, &mut scan, wifi).await;
@@ -50,6 +55,8 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
         assert!(adb.commands.lock().unwrap().iter().any(|s| s == "host:transport:10.0.0.9:5555"));
         let Response::Text { data: Some(Data::Status(status)), .. } = call(&d, Request::Status).await else { panic!() };
         assert_eq!(status.transport, Some(TransportKind::Wifi));
+        assert_eq!(status.endpoint.as_deref(), Some(ADDR));
+        assert!(text(call(&d, Request::ListDevices).await).contains(&format!("transport=wifi endpoint={ADDR}")));
         assert!(matches!(call(&d, Request::WifiEnable { port: 5555, platform: None }).await, Response::Error { .. }));
         update(&d, &adb, &mut scan, tls).await;
         assert_eq!(d.inner.lock().await.peers[id].identity.transport, Some(TransportKind::Wifi));

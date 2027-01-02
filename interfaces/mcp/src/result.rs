@@ -85,7 +85,13 @@ pub(crate) fn with_element_data(mut result: CallToolResult, data: Option<protoco
 pub fn to_result(r: Response) -> CallToolResult {
     let facts = protocol::DeliveryFacts::from_response(&r);
     match r {
-        Response::Text { text, data, outcome } => {
+        Response::Text { mut text, data, outcome } => {
+            if let Some(protocol::Data::Status(status)) = &data
+                && let Some(transport) = status.transport
+            {
+                text.push('\n');
+                text.push_str(&transport.describe(status.endpoint.as_deref()));
+            }
             let mut result = with_element_data(CallToolResult::success(vec![ContentBlock::text(text)]), data);
             if outcome.is_some_and(|o| o.system_fixed_hold) {
                 result.structured_content.get_or_insert_with(|| json!({}))["system_fixed_hold"] = json!(true);

@@ -299,6 +299,25 @@ impl Inner {
         }
     }
 
+    pub(crate) fn peer_endpoint<'a>(&'a self, peer: &'a Device) -> Option<&'a str> {
+        if peer.identity.transport != Some(phone_use_protocol::TransportKind::Wifi) {
+            return None;
+        }
+        match peer.identity.platform {
+            Platform::Android => peer.identity.adb_serial.as_deref(),
+            Platform::Harmony => self.harmony_endpoint(peer.actor.as_ref()?),
+            Platform::Ios => None,
+        }
+    }
+
+    pub(crate) fn current_endpoint(&self) -> Option<String> {
+        if let Some(device) = &self.ios.device {
+            device.network_address()
+        } else {
+            self.peer_endpoint(self.peers.get(self.current_id()?)?).map(str::to_owned)
+        }
+    }
+
     /// A named non-iOS target also fails preflight when the current selection is iOS or absent.
     pub(crate) fn request_platform(&self, id: Option<&str>) -> Platform {
         self.non_ios_selected().map_or_else(|| id.map_or(Platform::Ios, Platform::of_id), |d| d.platform)

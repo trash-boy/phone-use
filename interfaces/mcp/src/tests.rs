@@ -409,6 +409,45 @@ fn scroll_collection_is_bounded_and_changes_the_viewport() {
 }
 
 #[test]
+fn wifi_discovery_tools_keep_empty_inputs_and_describe_transport_in_both_languages() {
+    use phone_use_l10n::{Lang, with_lang};
+    for lang in [Lang::Zh, Lang::En] {
+        with_lang(lang, || {
+            let tools = tools_with(false);
+            for name in ["phone_list_devices", "phone_status"] {
+                let tool = tools.iter().find(|t| t.name == name).unwrap();
+                let description = tool.description.as_deref().unwrap();
+                assert!(description.contains("transport") && description.contains("usb/wifi"));
+                assert!(to_request(name, &Map::new()).is_ok());
+                assert!(to_request(name, &args(json!({"transport":"wifi"}))).is_err());
+            }
+        });
+    }
+}
+
+#[test]
+fn wifi_status_text_and_structured_content_preserve_legacy_fields() {
+    use protocol::TransportKind::{Usb, Wifi};
+    for (transport, endpoint, expected) in [
+        (None, None, "ready"),
+        (Some(Usb), None, "ready\ntransport=usb"),
+        (Some(Wifi), None, "ready\ntransport=wifi"),
+        (Some(Wifi), Some("host:5555"), "ready\ntransport=wifi endpoint=host:5555"),
+    ] {
+        let status = protocol::StatusData {
+            wda_ready: true, transport, endpoint: endpoint.map(str::to_owned), ..Default::default()
+        };
+        let result = to_result(Response::text_data("ready", Default::default(), Some(protocol::Data::Status(status))));
+        assert_eq!(serde_json::to_value(&result.content).unwrap()[0]["text"], expected);
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["type"], "status");
+        assert_eq!(data["wda_ready"], true);
+        assert_eq!(data.get("transport"), transport.map(|t| json!(t)).as_ref());
+        assert_eq!(data.get("endpoint"), endpoint.map(|e| json!(e)).as_ref());
+    }
+}
+
+#[test]
 fn alert_check_after_actions_but_not_buttons_or_reads() {
     assert!(wants_alert_check(&Request::Swipe { from: (0.0, 0.0), to: (1.0, 1.0), seconds: 0.3, hold: 0.0 }));
     assert!(wants_alert_check(&Request::LaunchApp { app: "微信".into() }));
