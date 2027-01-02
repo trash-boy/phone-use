@@ -125,7 +125,11 @@ impl Daemon {
                         return Round::Peer(id.clone());
                     }
                     let d = g.connected.iter().find(|d| &d.udid == id).cloned().expect("connected iOS device");
-                    self.read_leased(g, &d).await;
+                    // Wireless lockdown needs a pairing record. Both automatic and explicit
+                    // selection read its metadata in `online` after checking trust.
+                    if d.transport == phone_use_ios_device::MuxTransport::Usb {
+                        self.read_leased(g, &phone_use_ios_device::Device::from_usb(&d)).await;
+                    }
                     return Round::Device(d);
                 }
                 Leased::Elsewhere(by) => elsewhere = elsewhere.or(Some(by)),

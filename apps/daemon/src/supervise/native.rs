@@ -114,7 +114,11 @@ impl Daemon {
                 Err((e, mount_failed)) => {
                     self.ddi_failed(g, mount_failed);
                     g.ios.backoff.failed(Instant::now());
-                    let e = phone_use_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}");
+                    let e = if device.transport() == phone_use_protocol::TransportKind::Wifi && !mount_failed {
+                        format!("{} ({e})", super::wifi_control_hint())
+                    } else {
+                        phone_use_l10n::trf!("开发者镜像：{e}", "Developer disk image: {e}")
+                    };
                     self.log.log(&phone_use_l10n::log_trf!("准备手机失败：{e}", "Preparing the phone failed: {e}"));
                     self.set_state(g, DeviceState::Preparing { last_error: Some(e) });
                 }

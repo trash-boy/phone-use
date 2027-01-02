@@ -52,7 +52,9 @@ use idevice::{
     tcp::handle::AdapterHandle,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use idevice::{provider::UsbmuxdProvider, usbmuxd::Connection};
+use idevice::provider::UsbmuxdProvider;
+#[cfg(not(target_arch = "wasm32"))]
+mod wifi;
 
 pub use apps::AppInfo;
 pub use hid::{Button, HidSession};
@@ -218,11 +220,34 @@ fn rotation_from_interface(orientation: InterfaceOrientation) -> Option<Rotation
     }
 }
 
-/// usbmuxd 报告的一台 USB 设备
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// usbmuxd reports both wired and wireless endpoints. The interface matters for link-local IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MuxTransport {
+    Usb,
+    Network { addr: std::net::IpAddr, scope_id: Option<u32> },
+}
+
+impl MuxTransport {
+    pub fn kind(self) -> phone_use_protocol::TransportKind {
+        match self {
+            Self::Usb => phone_use_protocol::TransportKind::Usb,
+            Self::Network { .. } => phone_use_protocol::TransportKind::Wifi,
+        }
+    }
+}
+
+/// One usbmuxd endpoint. The UDID survives changes of transport and mux ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsbDevice {
     pub udid: String,
     pub device_id: u32,
+    pub transport: MuxTransport,
+}
+
+impl UsbDevice {
+    pub fn usb(udid: impl Into<String>, device_id: u32) -> Self {
+        Self { udid: udid.into(), device_id, transport: MuxTransport::Usb }
+    }
 }
 
 /// 设备基本信息（lockdown 不开会话就能读）
@@ -293,23 +318,31 @@ fn ioreg_has_ios_device(out: &str) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// usbmuxd 看到的 USB 设备（不含网络设备）。usbmuxd 没在运行时返回错误。
+/// One endpoint per UDID, preferring USB while both transports are present.
 pub async fn list_devices() -> Result<Vec<UsbDevice>> {
+    list_devices_at(&usbmuxd_addr()).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn list_devices_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
     limit(phone_use_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
-        // 不用 UsbmuxdConnection::default()：它固定连 /var/run/usbmuxd，不看 USBMUXD_SOCKET_ADDRESS
-        let mut mux = usbmuxd_addr().connect(0).await?;
-        Ok(mux
-            .get_devices()
-            .await?
-            .into_iter()
-            .filter(|d| matches!(d.connection_type, Connection::Usb))
-            .map(|d| UsbDevice { udid: d.udid, device_id: d.device_id })
-            .collect())
+        let mut mux = addr.connect(0).await?;
+        let mut devices = Vec::<UsbDevice>::new();
+        let mut index = std::collections::HashMap::new();
+        for dev in mux.get_devices().await?.into_iter().filter_map(UsbDevice::from_mux) {
+            let slot = *index.entry(dev.udid.clone()).or_insert(devices.len());
+            if slot == devices.len() {
+                devices.push(dev);
+            } else if dev.transport == MuxTransport::Usb {
+                devices[slot] = dev;
+            }
+        }
+        Ok(devices)
     })
     .await
 }
 
-/// 一台设备的句柄。只持有 usbmuxd provider，每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
+/// 一台设备的句柄。每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
 #[derive(Debug, Clone)]
 pub struct Device {
     pub udid: String,
@@ -318,11 +351,13 @@ pub struct Device {
     /// the page brings its own transport and pairing
     #[cfg(not(target_arch = "wasm32"))]
     usb: Option<Arc<UsbmuxdProvider>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    transport: MuxTransport,
 }
 
 impl Device {
     #[cfg(not(target_arch = "wasm32"))]
-    /// `udid` 为空时取 usbmuxd 看到的第一台 USB 设备
+    /// `udid` 为空时取 usbmuxd 看到的第一台设备
     pub async fn find(udid: Option<&str>) -> Result<Self> {
         let devices = list_devices().await?;
         let dev = match udid {
@@ -336,15 +371,28 @@ impl Device {
     #[cfg(not(target_arch = "wasm32"))]
     /// 用 [`list_devices`] 列出的一项建句柄（不连 usbmuxd）
     pub fn from_usb(dev: &UsbDevice) -> Self {
-        let provider = UsbmuxdProvider {
-            addr: usbmuxd_addr(),
+        Self::from_mux_at(dev, usbmuxd_addr())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_mux_at(dev: &UsbDevice, addr: UsbmuxdAddr) -> Self {
+        let usb = Arc::new(UsbmuxdProvider {
+            addr,
             tag: dev.device_id,
             udid: dev.udid.clone(),
             device_id: dev.device_id,
             label: LABEL.into(),
+        });
+        let provider: Arc<dyn IdeviceProvider> = match dev.transport {
+            MuxTransport::Usb => usb.clone(),
+            MuxTransport::Network { addr, scope_id } => Arc::new(wifi::NetworkProvider { mux: usb.clone(), addr, scope_id }),
         };
-        let usb = Arc::new(provider);
-        Self { udid: dev.udid.clone(), provider: usb.clone(), usb: Some(usb) }
+        Self { udid: dev.udid.clone(), provider, usb: Some(usb), transport: dev.transport }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn transport(&self) -> phone_use_protocol::TransportKind {
+        self.transport.kind()
     }
 
     /// A handle over any transport: in the browser, the page's own usbmux over WebUSB
@@ -354,6 +402,8 @@ impl Device {
             provider,
             #[cfg(not(target_arch = "wasm32"))]
             usb: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            transport: MuxTransport::Usb,
         }
     }
 
@@ -371,7 +421,7 @@ impl Device {
     #[cfg(not(target_arch = "wasm32"))]
     /// 是不是 `dev` 这一次连接：UDID 和 usbmuxd 编号都要相同
     pub fn is_connection(&self, dev: &UsbDevice) -> bool {
-        self.udid == dev.udid && self.device_id() == dev.device_id
+        self.udid == dev.udid && self.device_id() == dev.device_id && self.transport == dev.transport
     }
 
     /// 给 XCTest、WDA 等需要自己建连接的组件用
@@ -511,6 +561,10 @@ impl Device {
 
     async fn info_inner(&self) -> Result<DeviceInfo> {
         let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.transport() == phone_use_protocol::TransportKind::Wifi {
+            lockdown.start_session(&self.provider.get_pairing_file().await?).await?;
+        }
         let mut get = async |key: &str| -> String {
             match lockdown.get_value(Some(key), None).await {
                 Ok(v) => v.as_string().map(str::to_owned).unwrap_or_default(),
@@ -596,7 +650,7 @@ impl Device {
         .await
     }
 
-    /// 经 usbmuxd 直连手机上的 TCP 端口（`phone-use wda-bridge` 用）
+    /// 经 USB 转发或 Wi-Fi 直连手机上的 TCP 端口（`phone-use wda-bridge` 用）
     pub async fn connect_port(&self, port: u16) -> Result<Box<dyn idevice::ReadWrite>> {
         let dev = limit(phone_use_l10n::text!("连接手机端口", "connect to a port on the phone"), QUERY, async {
             Ok(self.provider.connect(port).await?)
@@ -1229,7 +1283,7 @@ mod tests {
 
     #[test]
     fn same_udid_new_mux_id_is_new_connection() {
-        let first = UsbDevice { udid: "00008130-0019295E012B803A".into(), device_id: 2 };
+        let first = UsbDevice::usb("00008130-0019295E012B803A", 2);
         let d = Device::from_usb(&first);
         assert_eq!(d.device_id(), 2);
         assert!(d.is_connection(&first));

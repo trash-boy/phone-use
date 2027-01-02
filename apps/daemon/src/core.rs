@@ -712,6 +712,8 @@ impl Daemon {
 
     /// 不再控制当前这台（断开、重新接入、换设备）：停掉它的会话，清掉关于它的一切
     pub(crate) async fn forget_device(&self, g: &mut Inner) {
+        // A transport handoff keeps the lease but must retire every socket on the old endpoint.
+        self.forwards.invalidate();
         crate::diagnostics::lock(&self.diagnostics).stop(if g.ios.device.is_some() {
             phone_use_ios_wda::diagnostics::StopReason::DeviceReplacement
         } else {

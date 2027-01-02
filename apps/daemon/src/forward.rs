@@ -53,7 +53,7 @@ impl Forwards {
     /// Ends every forward and waits (a bounded time) for them to close. With the selection latch held. `false`: some
     /// are still open (a task isn't opened then)
     pub(crate) async fn end_all(&self) -> bool {
-        self.end.send_modify(|e| *e += 1);
+        self.invalidate();
         let deadline = tokio::time::Instant::now() + END_WAIT;
         loop {
             let closed = self.closed.notified();
@@ -66,6 +66,10 @@ impl Forwards {
                 return self.open.load(Ordering::SeqCst) == 0;
             }
         }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        self.end.send_modify(|e| *e += 1);
     }
 
     async fn ended(&self, from: u64) {
@@ -244,7 +248,7 @@ impl Daemon {
             )
             .into());
         }
-        let (device, pass) = {
+        let (device, pass, open) = {
             let g = self.inner.lock().await;
             let device = g
                 .ios
@@ -254,10 +258,13 @@ impl Daemon {
                 .ok_or_else(|| {
                     phone_use_l10n::trf!("这个实例没有在控制 {udid}", "This instance isn't controlling {udid}")
                 })?;
-            (device, self.gate.admit(None)?)
+            (device, self.gate.admit(None)?, self.forwards.open())
         };
-        let open = self.forwards.open();
-        let phone = device.connect_port(phone_use_ios_wda::runner::WDA_PORT).await.map_err(|e| e.to_string())?;
+        let phone = tokio::select! {
+            biased;
+            () = self.forwards.ended(open.1) => return Err(phone_use_l10n::tr!("设备连接已改变，请重试", "Device connection changed, retry").into()),
+            result = device.connect_port(phone_use_ios_wda::runner::WDA_PORT) => result.map_err(|e| e.to_string())?,
+        };
         Ok((phone, pass, open))
     }
 }
@@ -296,6 +303,19 @@ mod tests {
         }
         drop(d);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wifi_handoff_invalidates_only_old_forwards_even_before_relay_starts() {
+        let forwards = Arc::new(Forwards::default());
+        let old = forwards.open();
+        forwards.invalidate();
+        let current = forwards.open();
+        tokio::time::timeout(Duration::from_secs(1), forwards.ended(old.1)).await.unwrap();
+        assert_ne!(current.1, old.1);
+        assert_eq!(current.1, *forwards.end.borrow());
+        drop((old, current));
+        assert!(forwards.end_all().await);
     }
 
     /// A forward passes bytes both ways, and ends when the client goes

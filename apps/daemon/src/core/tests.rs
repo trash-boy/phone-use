@@ -687,7 +687,7 @@ async fn unlock_reset_re_enables_only_its_device() {
 }
 
 fn connect(g: &mut Inner, udid: &str, name: &str) {
-    g.connected.push(phone_use_ios_device::UsbDevice { udid: udid.into(), device_id: g.connected.len() as u32 + 1 });
+    g.connected.push(phone_use_ios_device::UsbDevice::usb(udid, g.connected.len() as u32 + 1));
     g.infos.entry(udid.into()).or_default().value =
         Some(phone_use_ios_device::DeviceInfo { udid: udid.into(), name: name.into(), ..Default::default() });
 }
@@ -788,10 +788,7 @@ async fn supervisor_cached_ready_expires_without_a_new_probe() {
     let (d, dir) = test_daemon("wda-health-expiry");
     {
         let mut g = d.inner.lock().await;
-        g.ios.device = Some(phone_use_ios_device::Device::from_usb(&phone_use_ios_device::UsbDevice {
-            udid: "TEST".into(),
-            device_id: 1,
-        }));
+        g.ios.device = Some(phone_use_ios_device::Device::from_usb(&phone_use_ios_device::UsbDevice::usb("TEST", 1)));
         g.ios.wda_supervisor.ready(tokio::time::Instant::now());
         g.ios.wda_checked_at = Some(tokio::time::Instant::now());
         g.state = DeviceState::Ready;

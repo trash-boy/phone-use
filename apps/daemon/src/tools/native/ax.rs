@@ -247,7 +247,7 @@ impl Daemon {
         g: &mut Inner,
         unlock: &phone_use_ios_unlock::UnlockConfig,
     ) -> (String, StatusData) {
-        let mut data = StatusData { native: true, ..Default::default() };
+        let mut data = StatusData { native: true, transport: g.current_transport(), ..Default::default() };
         let mut lines = vec![phone_use_l10n::tr!(
             "控制方式: 原生(iOS 27 起不用 WDA:读界面经无障碍服务,触摸和按键经 HID)",
             "Control: native (no WDA from iOS 27: the screen through the accessibility service, touches and keys through HID)"

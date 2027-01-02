@@ -88,6 +88,22 @@ impl State {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn wifi_enable_rejects_wireless_ios_before_touching_adb_or_persistence() {
+        use phone_use_ios_device::{Device, MuxTransport, UsbDevice};
+        let (d, dir) = crate::core::tests::test_daemon("wifi-ios-enable");
+        let endpoint = UsbDevice {
+            transport: MuxTransport::Network { addr: std::net::Ipv4Addr::LOCALHOST.into(), scope_id: None },
+            ..UsbDevice::usb("A", 1)
+        };
+        d.inner.lock().await.ios.device = Some(Device::from_usb(&endpoint));
+        let error = d.wifi.manage(&d, Request::WifiEnable { port: 5555 }).await.unwrap_err();
+        assert!(error.to_string().contains("USB"));
+        assert!(d.wifi.state.lock().await.targets.is_none());
+        drop(d);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn wifi_retries_double_to_the_cap_and_ignore_other_platforms() {
         let mut state = State {
@@ -163,6 +179,20 @@ impl Wifi {
     }
 
     pub(crate) async fn manage(&self, d: &Daemon, req: Request) -> Result<Response> {
+        // Pin the request to this USB handle, but let supervision run during lockdown I/O.
+        // The acknowledgement belongs to that UDID even if the selection has since changed.
+        if matches!(req, Request::WifiEnable { .. }) {
+            let selected = d.inner.lock().await.ios.device.clone();
+            if let Some(device) = selected {
+                device.set_wifi_connections(true).await?;
+                d.wake.notify_one();
+                let text = phone_use_l10n::tr!(
+                    "已启用 iOS 无线连接。请让设备与电脑处于同一可信网络，拔线后用 phone-use devices 确认 Wi-Fi 连接。",
+                    "iOS Wi-Fi connections enabled. Keep the device and computer on the same trusted network. Unplug USB and check phone-use devices for Wi-Fi."
+                );
+                return Ok(Response::text_data(text, Outcome::default(), Some(Data::WifiEnabled { addr: device.udid })));
+            }
+        }
         let mut state = self.state.lock().await;
         let (text, data) = match req {
             Request::WifiPair { addr, code } => {

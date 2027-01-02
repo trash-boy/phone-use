@@ -1,6 +1,6 @@
-//! Wakes the daemon's supervision loop immediately on USB attach/detach events from usbmuxd.
+//! Wakes the daemon's supervision loop immediately on USB and Wi-Fi attach/detach events from usbmuxd.
 //!
-//! Runs alongside the 10-second `tick` interval in [`crate::serve`]: a USB event from usbmuxd's
+//! Runs alongside the 10-second `tick` interval in [`crate::serve`]: an event from usbmuxd's
 //! `Listen` stream calls `wake.notify_one()` so hotplug discovery drops from up to 10 s to
 //! milliseconds. When usbmuxd is not running (normal on Linux with no device plugged in) or the
 //! stream drops, this task reconnects with exponential backoff and logs at `debug` level while the
@@ -76,7 +76,7 @@ impl Backoff {
     }
 }
 
-/// Spawns the background usbmuxd `Listen` watcher that notifies `wake` on USB device events.
+/// Spawns the background usbmuxd `Listen` watcher that notifies `wake` on USB and Wi-Fi device events.
 ///
 /// The caller should `abort()` and `await` the returned [`JoinHandle`] during daemon shutdown so
 /// the underlying usbmuxd socket closes immediately.
@@ -113,8 +113,9 @@ async fn run(wake: Arc<Notify>, target: Target, policy: Policy) {
                 UsbEvent::Attached(dev) => tracing::debug!(
                     "{}",
                     phone_use_l10n::log_trf!(
-                        "usbmuxd 事件：USB 设备接入 {}（编号 {}）",
-                        "usbmuxd event: USB device attached {} (id {})",
+                        "usbmuxd 事件：{} 设备接入 {}（编号 {}）",
+                        "usbmuxd event: {} device attached {} (id {})",
+                        dev.transport.kind(),
                         dev.udid,
                         dev.device_id
                     )
@@ -253,7 +254,7 @@ mod tests {
 
         /// End-to-end watcher test against a temporary Unix-socket mock usbmuxd:
         /// 1. Starts before usbmuxd exists and reconnects once the socket appears;
-        /// 2. Suppresses Network attach/detach without waking `Daemon::wake`;
+        /// 2. Suppresses unknown events and wakes on both Wi-Fi attach and detach;
         /// 3. Wakes `Daemon::wake` immediately on USB attach;
         /// 4. Reconnects after disconnect and wakes `Daemon::wake` on USB detach;
         /// 5. Aborts cleanly on shutdown, immediately closing the usbmuxd socket.
@@ -283,7 +284,7 @@ mod tests {
             // Now bind the mock usbmuxd socket.
             let listener = UnixListener::bind(&sock).unwrap();
 
-            // Connection #1: Network churn must not wake; USB attach must wake promptly; then drop.
+            // Connection #1: unknown devices must not wake; USB attach must wake promptly; then drop.
             let (mut conn1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
                 .await
                 .expect("watcher should connect once socket appears")
@@ -291,20 +292,22 @@ mod tests {
             let tag1 = read_listen_request(&mut conn1).await;
             write_xml_plist(&mut conn1, tag1, RESULT_OK).await;
 
-            // Register interest on `wake` before sending network chatter.
-            let notified = daemon.wake.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            write_xml_plist(&mut conn1, 0, &attached_network(20, "WIFI-DEV")).await;
-            write_xml_plist(&mut conn1, 0, &detached(20)).await;
+            let unknown = attached_usb(19, "OTHER").replace("<string>USB</string>", "<string>Other</string>");
+            write_xml_plist(&mut conn1, 0, &unknown).await;
+            write_xml_plist(&mut conn1, 0, &detached(19)).await;
             assert!(
-                tokio::time::timeout(Duration::from_millis(80), &mut notified).await.is_err(),
-                "Network attach/detach must not wake the daemon"
+                tokio::time::timeout(Duration::from_millis(80), daemon.wake.notified()).await.is_err(),
+                "Unknown attach/detach must not wake the daemon"
             );
+            for event in [attached_network(20, "WIFI-DEV"), detached(20)] {
+                write_xml_plist(&mut conn1, 0, &event).await;
+                tokio::time::timeout(Duration::from_secs(1), daemon.wake.notified())
+                    .await.expect("Wi-Fi endpoint change must wake the daemon");
+            }
 
             // Now send a real USB attach and verify immediate wake.
             write_xml_plist(&mut conn1, 0, &attached_usb(1, "USB-DEV-1")).await;
-            tokio::time::timeout(Duration::from_secs(1), notified)
+            tokio::time::timeout(Duration::from_secs(1), daemon.wake.notified())
                 .await
                 .expect("USB attach must wake Daemon::wake immediately");
 

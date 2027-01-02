@@ -360,7 +360,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         {
             let mut g = d.inner.lock().await;
             g.persisted.selected_udid = None;
-            g.connected.push(phone_use_ios_device::UsbDevice { udid: "IOS".into(), device_id: 1 });
+            g.connected.push(phone_use_ios_device::UsbDevice::usb("IOS", 1));
             let mut info = crate::devices::CachedInfo::default();
             info.value = Some(phone_use_ios_device::DeviceInfo { udid: "IOS".into(), product_version: "27.0".into(), ..Default::default() });
             g.infos.insert("IOS".into(), info);
@@ -425,7 +425,7 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
                 model: "Pixel".into(),
                 product: String::new(),
             };
-            let ios = || phone_use_ios_device::UsbDevice { udid: "IOS".into(), device_id: 1 };
+            let ios = || phone_use_ios_device::UsbDevice::usb("IOS", 1);
             let (d, dir) = crate::core::tests::test_daemon("android-auto");
             {
                 let mut g = d.inner.lock().await;
@@ -880,10 +880,7 @@ async fn selection_helpers_keep_the_legacy_ios_truth_table() {
     let mut g = d.inner.lock().await;
     for has_device in [false, true] {
         g.ios.device = has_device.then(|| {
-            phone_use_ios_device::Device::from_usb(&phone_use_ios_device::UsbDevice {
-                udid: "ios-id".into(),
-                device_id: 1,
-            })
+            phone_use_ios_device::Device::from_usb(&phone_use_ios_device::UsbDevice::usb("ios-id", 1))
         });
         for selected in [None, Some(Platform::Ios), Some(Platform::Android), Some(Platform::Harmony)] {
             g.selected = selected.map(|platform| DeviceRef { platform, id: "selected-id".into() });

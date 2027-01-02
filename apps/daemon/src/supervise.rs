@@ -137,7 +137,7 @@ impl Daemon {
         if self.cfg.manage_usbmuxd
             && g.ios.mux.observe(
                 phone_use_ios_device::ios_usb_count(std::path::Path::new(phone_use_ios_device::SYSFS_USB)),
-                devices.len(),
+                devices.iter().filter(|d| d.transport == phone_use_ios_device::MuxTransport::Usb).count(),
             )
         {
             self.ensure_usbmuxd(g, true).await;
@@ -169,7 +169,7 @@ impl Daemon {
         let now = Instant::now();
         let upkeep = wda_upkeep(g.ios.device.is_some(), self.native(g), g.persisted.wda_bundle.is_some());
         // 不该做的这一轮不算数：换到用 WDA 的设备后下一轮就做，不用再等一个周期
-        if now >= g.ios.next_resign && upkeep.resign {
+        if now >= g.ios.next_resign && upkeep.resign && g.current_transport() != Some(phone_use_protocol::TransportKind::Wifi) {
             g.ios.next_resign = now + self.cfg.resign_check;
             let d = self.clone();
             tokio::task::spawn_local(async move {
@@ -299,6 +299,9 @@ impl Daemon {
             }
             // 同一台重新接入也清（App 列表重读很便宜，日志流经的旧连接已经断了）
             self.forget_device(g).await;
+            // Ready belonged to the old endpoint. In particular native_online must prepare
+            // a fresh tunnel even when the UDID stayed the same.
+            self.set_state(g, DeviceState::Preparing { last_error: None });
             let d = Device::from_usb(seen);
             let model =
                 g.info.as_ref().map(|i| format!(" {} iOS {}", i.product_type, i.product_version)).unwrap_or_default();
@@ -313,37 +316,38 @@ impl Daemon {
                 self.notify(g, Event::DeviceOnline { minutes: since.elapsed().as_secs() / 60 });
             }
         }
-        let device = g.ios.device.clone().expect("刚设置过");
-
-        match device.paired().await {
-            Ok(true) => {
-                if g.ios.dev.device_profile == DeviceProfile::NotChecked {
-                    self.refresh_device_profile(g).await;
-                }
-            }
+        match g.ios.device.as_ref().expect("刚设置过").paired().await {
+            Ok(true) => self.online_paired(g, seen).await,
             Ok(false) => {
                 self.update_display(g, None).await;
-                return self.set_state(g, DeviceState::NeedsTrust);
+                self.set_state(g, DeviceState::NeedsTrust);
             }
             // usbmuxd 出错：这一轮不下结论
-            Err(e) => {
-                return tracing::debug!(
-                    "{}",
-                    phone_use_l10n::log_trf!("查配对记录失败：{e}", "Checking the pairing record failed: {e}")
-                );
-            }
+            Err(e) => tracing::debug!(
+                "{}",
+                phone_use_l10n::log_trf!("查配对记录失败：{e}", "Checking the pairing record failed: {e}")
+            ),
         }
-        if g.state != DeviceState::Ready && !device.developer_mode_enabled().await.unwrap_or(true) {
+    }
+
+    pub(crate) async fn online_paired(&self, g: &mut Inner, seen: &UsbDevice) {
+        let device = g.ios.device.clone().expect("paired device");
+        let wifi = seen.transport.kind() == phone_use_protocol::TransportKind::Wifi;
+        if !wifi && g.ios.dev.device_profile == DeviceProfile::NotChecked {
+            self.refresh_device_profile(g).await;
+        }
+        if !wifi && g.state != DeviceState::Ready && !device.developer_mode_enabled().await.unwrap_or(true) {
             return self.set_state(g, DeviceState::DeveloperModeOff);
         }
-        // which way it is driven depends on its iOS version: not known yet (its details not read), it isn't taken for
-        // a WDA device (which would sign and launch WDA on an iOS 27 phone); read again next round
-        if self.cfg.ios_backend != crate::config::IosBackend::Wda
+        // A background probe may have spent the retry interval before we acquired the lease.
+        // Read the version before choosing native control. An unknown version blocks a local
+        // launch on Auto, but must not prevent attaching to an existing wireless WDA.
+        if (wifi || self.cfg.ios_backend != crate::config::IosBackend::Wda)
             && g.info.as_ref().is_none_or(|i| i.major_version() == 0)
         {
-            self.read_leased(g, seen).await;
+            self.read_leased(g, &device).await;
             g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
-            if g.info.as_ref().is_none_or(|i| i.major_version() == 0) {
+            if !wifi && g.info.as_ref().is_none_or(|i| i.major_version() == 0) {
                 return self.set_state(
                     g,
                     DeviceState::Preparing {
@@ -358,20 +362,34 @@ impl Daemon {
                 );
             }
         }
+        if wifi && g.ios.runner.is_none() {
+            // Do not interrupt a working native session or a pending tunnel handshake.
+            if self.native(g) && (g.state == DeviceState::Ready || g.ios.preparing.is_some()) {
+                return Box::pin(self.native_online(g, device)).await;
+            }
+            if !Box::pin(self.attach_wifi_wda(g, &device)).await && !self.native(g) {
+                return self.set_state(g, DeviceState::WdaStarting { last_error: Some(wifi_control_hint().into()) });
+            }
+        }
         // iOS 27 起默认原生控制：不签名、不启动 WDA（docs/dev/ios27-native.md）
         if self.native(g) {
             return Box::pin(self.native_online(g, device)).await;
         }
-        let bundle = match g.persisted.wda_bundle.clone() {
-            Some(b) => b,
-            None if !g.ios.dev.wda_takeover_tried => {
-                g.ios.dev.wda_takeover_tried = true;
-                match self.take_over_wda(g, &device).await {
-                    Some(b) => b,
-                    None => return self.set_state(g, DeviceState::NeedsSigning),
+        // Attaching over Wi-Fi needs neither a local signing identity nor a launch bundle.
+        let bundle = if wifi {
+            None
+        } else {
+            match g.persisted.wda_bundle.clone() {
+                Some(b) => Some(b),
+                None if !g.ios.dev.wda_takeover_tried => {
+                    g.ios.dev.wda_takeover_tried = true;
+                    match self.take_over_wda(g, &device).await {
+                        Some(b) => Some(b),
+                        None => return self.set_state(g, DeviceState::NeedsSigning),
+                    }
                 }
+                None => return self.set_state(g, DeviceState::NeedsSigning),
             }
-            None => return self.set_state(g, DeviceState::NeedsSigning),
         };
 
         if matches!(g.ios.wda_supervisor.phase(), phone_use_execution::wda_supervisor::Phase::Failed) {
@@ -452,6 +470,11 @@ impl Daemon {
             }
             self.health_loss(g, true);
         }
+        let Some(bundle) = bundle else {
+            // A remote WDA is not ours to restart or remove from the local adoption registry.
+            self.drop_session(g).await;
+            return self.set_state(g, DeviceState::WdaStarting { last_error: Some(wifi_control_hint().into()) });
+        };
         if g.ios.starting.is_some() {
             return;
         }
@@ -527,6 +550,13 @@ impl Daemon {
             }
         }
     }
+}
+
+fn wifi_control_hint() -> &'static str {
+    phone_use_l10n::tr!(
+        "Wi-Fi 上无法连接 WDA。原生 CoreDeviceProxy 隧道可能需要 USB。请接回 USB，或在可信局域网内确认设备上的 WDA 可通过 TCP 8100 访问。",
+        "WDA is unreachable over Wi-Fi. The native CoreDeviceProxy tunnel may require USB. Reconnect USB or check that WDA on the device is reachable on TCP port 8100 on your trusted LAN."
+    )
 }
 
 /// 定时的 WDA 维护（自动重签、Apple ID 会话检查）这一轮该不该做
@@ -687,6 +717,32 @@ mod display_tests {
     const SIZE: ScreenSize = ScreenSize { width: 393., height: 852. };
 
     #[tokio::test]
+    async fn wifi_native_tunnel_failure_reports_recovery_without_stale_ready_state() {
+        use phone_use_ios_device::{DeviceInfo, MuxTransport};
+        let (d, dir) = test_daemon("wifi-native");
+        let mut g = d.inner.lock().await;
+        let device = Device::from_usb(&UsbDevice {
+            transport: MuxTransport::Network { addr: std::net::Ipv4Addr::LOCALHOST.into(), scope_id: None },
+            ..UsbDevice::usb("A", 2)
+        });
+        g.info = Some(DeviceInfo { udid: "A".into(), product_version: "27.0".into(), ..Default::default() });
+        g.ios.device = Some(device.clone());
+        g.state = DeviceState::Ready;
+        let failed = tokio::spawn(async { Err((DeviceError::NotConnected, false)) });
+        while !failed.is_finished() { tokio::task::yield_now().await; }
+        g.ios.preparing = Some(failed);
+        d.native_online(&mut g, device).await;
+        assert!(g.ios.preparing.is_none());
+        let DeviceState::Preparing { last_error: Some(reason) } = &g.state else { panic!("{:?}", g.state) };
+        for term in ["Wi-Fi", "USB", "CoreDeviceProxy", "WDA", "8100"] {
+            assert!(reason.contains(term), "{reason}");
+        }
+        drop(g);
+        drop(d);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn passive_display_sample_absence_only_holds_the_last_verified_view_temporarily() {
         let (d, dir) = test_daemon("display-grace");
         let mut g = d.inner.lock().await;
@@ -773,7 +829,7 @@ mod upkeep_tests {
         {
             let mut g = d.inner.lock().await;
             g.ios.device =
-                Some(Device::from_usb(&phone_use_ios_device::UsbDevice { udid: "TEST-UDID".into(), device_id: 1 }));
+                Some(Device::from_usb(&UsbDevice::usb("TEST-UDID", 1)));
         }
 
         let own = phone_use_l10n::own_lang();

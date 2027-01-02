@@ -30,5 +30,6 @@ impl Daemon {
     /// The current phone is driven natively (no WDA): see [`native_for`]
     pub(crate) fn native(&self, g: &Inner) -> bool {
         native_for(self.cfg.ios_backend, g.info.as_ref())
+            && !(g.current_transport() == Some(phone_use_protocol::TransportKind::Wifi) && g.ios.wda.is_some())
     }
 }
