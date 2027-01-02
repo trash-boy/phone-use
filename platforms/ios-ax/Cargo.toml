@@ -13,7 +13,7 @@ description = "remoteAXService client: the phone's accessibility tree without We
 phone-use-ui.workspace = true
 plist.workspace = true
 phone-use-runtime.workspace = true
-tokio = { version = "=1.54.1", default-features = false, features = ["sync", "macros", "io-util"] }
+tokio = { version = "=1.55.1", default-features = false, features = ["sync", "macros", "io-util"] }
 thiserror.workspace = true
 tracing.workspace = true
 
