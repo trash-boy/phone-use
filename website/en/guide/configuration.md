@@ -88,6 +88,8 @@ You normally leave these alone. If you do change them, put them in the [settings
 
 ### Native Docker settings
 
+Set `PHONE_USE_WIFI_ONLY=1` for a LAN-only daemon. It skips USB discovery and usbmuxd, including legacy Network entries. This overrides `PHONE_USE_MANAGE_USBMUXD`. On Linux/NAS use the [wireless Compose configuration](https://github.com/trash-boy/phone-use/blob/main/deploy/compose.wifi.yaml) to remove the USB mount too.
+
 The native Docker image sets `PHONE_USE_MANAGE_USBMUXD=1` so the daemon supervises the container's usbmuxd. `PHONE_USE_USBMUXD_BIN` selects its executable (default `usbmuxd`). Host installations use the system usbmuxd service. The browser gateway's settings are documented in the [gateway README](https://github.com/trash-boy/phone-use/blob/main/console/README.md).
 
 Existing settings with the old `ICTL_` prefix remain readable. The command line takes precedence over the process environment, then the named instance file, then the shared settings file. Within each source the new name wins, even if empty. The legacy gateway executable override is no longer used.

@@ -88,6 +88,8 @@ MCP 服务由 AI 客户端拉起，注册时写进去的环境变量优先于设
 
 ### 本机 Docker 配置
 
+设置 `PHONE_USE_WIFI_ONLY=1` 后，守护进程只发现局域网设备，跳过 USB 和 usbmuxd（包括旧版 Network 设备）。该设置优先于 `PHONE_USE_MANAGE_USBMUXD`。Linux/NAS 部署请同时使用[无线 Compose 配置](https://github.com/trash-boy/phone-use/blob/main/deploy/compose.wifi.yaml)移除 USB 挂载。
+
 本机 Docker 镜像设置 `PHONE_USE_MANAGE_USBMUXD=1`，由守护进程管理容器内的 usbmuxd。`PHONE_USE_USBMUXD_BIN` 指定其可执行文件（默认 `usbmuxd`）。宿主机安装使用系统的 usbmuxd 服务。浏览器网关的配置见 [网关 README](https://github.com/trash-boy/phone-use/blob/main/console/README.md)。
 
 已有设置仍兼容旧的 `ICTL_` 前缀。优先顺序为命令行参数、进程环境、命名实例文件、共用设置文件。同一来源中新名优先，显式空值也不会回退到旧名。旧网关的本机程序路径设置已不再使用。

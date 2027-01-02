@@ -88,6 +88,7 @@ impl<T: Transport + Clone + 'static> WdaExecutor<T> {
             let data = StatusData {
                 transport: Some(phone_use_protocol::TransportKind::Usb),
                 endpoint: None,
+                via: None,
                 wda_ready: ready,
                 locked: Some(check.locked || check.uncertain),
                 possibly_locked: check.uncertain,

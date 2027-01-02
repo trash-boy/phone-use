@@ -1,0 +1,36 @@
+# Linux Docker Compose >= 2.24.4. Merge after the root compose.yaml.
+# Keep LAN multicast (5353/udp) and direct TCP access to changing phone ports.
+services:
+  iphone:
+    device_cgroup_rules: !reset []
+    volumes: !override
+      - ${DATA_DIR:-./data}:/var/lib/phone-use
+      - control-socket:/run/phone-use
+    network_mode: host
+    environment:
+      PHONE_USE_WIFI_ONLY: "1"
+      PHONE_USE_MANAGE_USBMUXD: "0"
+      CONTROL_ACCESS_TOKEN: "" # Override the daemon's env_file. Only node needs the token.
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/phone-use/ctl.sock"]
+      interval: 5s
+      timeout: 2s
+      retries: 6
+
+  node:
+    image: ${IMAGE:-phone-use:local}
+    pull_policy: never
+    depends_on:
+      iphone:
+        condition: service_healthy
+    init: true
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      CONTROL_ACCESS_TOKEN: ${CONTROL_ACCESS_TOKEN:?Set the gateway access token}
+    command: ["node", "--gateway", "${NODE_GATEWAY:?Set the HTTPS gateway URL}"]
+    volumes:
+      - control-socket:/run/phone-use:ro
+
+volumes:
+  control-socket:

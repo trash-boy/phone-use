@@ -310,7 +310,7 @@ impl Daemon {
                     "{mark}{} [{}] [{transport}] {} {} {by}",
                     device_label(i),
                     d.identity.platform,
-                    transport.describe(g.peer_endpoint(d)),
+                    transport.describe_via(g.peer_endpoint(d), Inner::peer_via(d)),
                     d.identity.hint()
                 ));
                 continue;
@@ -327,7 +327,12 @@ impl Daemon {
                 .unwrap_or_default();
             let route = g.connected.iter().find(|d| d.udid == i.udid).map(|d| &d.transport);
             let transport = route.map(|t| t.kind()).unwrap_or_default();
-            let link = transport.describe(route.and_then(|t| t.network_address()).as_deref());
+            let via = match route {
+                Some(phone_use_ios_device::MuxTransport::RemotePairing { .. }) => Some("RemotePairing"),
+                Some(phone_use_ios_device::MuxTransport::Network { .. }) => Some("usbmuxd"),
+                _ => None,
+            };
+            let link = transport.describe_via(route.and_then(|t| t.network_address()).as_deref(), via);
             lines.push(phone_use_l10n::trf!(
                 "{mark}{} [iOS] [{transport}] {link} 自动解锁密码{pin}{by}",
                 "{mark}{} [iOS] [{transport}] {link} auto-unlock passcode {pin}{by}",
@@ -446,6 +451,8 @@ mod tests {
         g.ios.device = Some(Device::from_usb(&usb));
         assert_eq!(g.current_transport(), Some(TransportKind::Usb));
         assert!(d.list_devices_text(&g).contains("[USB]"));
+        assert_eq!(g.current_via(), None);
+        assert!(!d.list_devices_text(&g).contains("via="));
         let mut old = dev("A", "old");
         old.product_type = "old model".into();
         d.probed.lock().unwrap().insert(usb, old);
@@ -458,6 +465,8 @@ mod tests {
         assert!(d.list_devices_text(&g).contains("[Wi-Fi]"));
         assert!(d.list_devices_text(&g).contains("transport=wifi endpoint=127.0.0.1"));
         assert_eq!(g.current_endpoint().as_deref(), Some("127.0.0.1"));
+        assert_eq!(g.current_via(), Some("usbmuxd"));
+        assert!(d.list_devices_text(&g).contains("via=usbmuxd"));
         d.publish(&g);
         drop(g);
         let response = d.handle(phone_use_protocol::Request::Daemon, Instant::now(), Default::default()).await;
@@ -506,6 +515,8 @@ mod tests {
         assert!(matches!(try_claim(&d.cfg.devices_dir(), "AB-CD", Holder::instance("other")).unwrap(), Claim::Held(_)));
         assert_eq!(d.connected_infos(&g).len(), 1);
         assert!(d.list_devices_text(&g).contains("transport=wifi endpoint=127.0.0.1:41234"));
+        assert!(d.list_devices_text(&g).contains("via=RemotePairing"));
+        assert_eq!(g.current_via(), Some("RemotePairing"));
         drop(g);
         drop(d);
         std::fs::remove_dir_all(dir).unwrap();

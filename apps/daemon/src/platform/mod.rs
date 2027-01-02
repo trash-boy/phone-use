@@ -314,6 +314,25 @@ impl Inner {
         }
     }
 
+    pub(crate) fn peer_via(peer: &Device) -> Option<&'static str> {
+        if peer.identity.transport != Some(phone_use_protocol::TransportKind::Wifi) {
+            return None;
+        }
+        match peer.identity.platform {
+            Platform::Android => Some("ADB"),
+            Platform::Harmony => Some("HDC"),
+            Platform::Ios => None,
+        }
+    }
+
+    pub(crate) fn current_via(&self) -> Option<&'static str> {
+        if let Some(device) = &self.ios.device {
+            return (device.transport() == phone_use_protocol::TransportKind::Wifi)
+                .then_some(if device.is_remote_pairing() { "RemotePairing" } else { "usbmuxd" });
+        }
+        Self::peer_via(self.peers.get(self.current_id()?)?)
+    }
+
     pub(crate) fn current_endpoint(&self) -> Option<String> {
         if let Some(device) = &self.ios.device {
             device.network_address()
@@ -353,7 +372,10 @@ impl Daemon {
                 ticks.tick().await;
                 let Some(d) = weak.upgrade() else { break };
                 let server = &d.wifi.server;
-                let found = discover(server).await;
+                let mut found = discover(server).await;
+                if d.cfg.wifi_only && let Ok(entries) = &mut found {
+                    entries.retain(|e| e.transport() == phone_use_protocol::TransportKind::Wifi);
+                }
                 if let Ok(entries) = &found {
                     let selected = d.discovery_target();
                     android.identify(server, entries, selected.as_deref()).await;
@@ -363,7 +385,11 @@ impl Daemon {
                     // A restarted ADB server can reuse transport IDs.
                     android = AndroidDiscovery::default();
                 }
-                let harmony = phone_use_harmony::native::discover().await;
+                let harmony = if d.cfg.wifi_only {
+                    Ok(Vec::new())
+                } else {
+                    phone_use_harmony::native::discover().await
+                };
                 let mut g = d.inner.lock().await;
                 let before: Vec<_> = g.peers.values().map(|d| d.identity.clone()).collect();
                 let available = g.adb_available;

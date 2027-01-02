@@ -32,7 +32,7 @@
 
 Download the matching native archive from the [stable releases](https://github.com/trash-boy/phone-use/releases). Extract it and put `phone-use` on your PATH. On Debian 12+ or Ubuntu 22.04+, you can install the matching `.deb` with `sudo apt install ./phone-use_VERSION_ARCH.deb` (substitute the filename). Archives target macOS 11+ (Apple Silicon or Intel) and Linux glibc 2.35+ (x86_64 or aarch64). Releases include SHA-256 checksums. Native packages from v0.6.0 onward bundle the Viewer console.
 
-1. **Connect with a data cable.** For iPhone/iPad, unlock it and run `phone-use setup`. Follow the pairing and Developer Mode prompts, and the WDA signing steps on iOS 17–26. On Linux, iOS requires system `usbmuxd`.
+1. **Connect with a data cable.** For iPhone/iPad, unlock it and run `phone-use setup`. Follow the pairing and Developer Mode prompts, and the WDA signing steps on iOS 17–26. On Linux, USB uses system `usbmuxd`. For cable-free setup see [Wi-Fi control](#wi-fi-control-without-a-usb-cable).
 2. **For Android or HarmonyOS NEXT**, enable USB debugging and approve the prompt on your phone. On Android, install platform-tools and run `adb start-server`. Run `phone-use service install`, then `phone-use devices` and `phone-use select <device-id>`.
 3. **Open the console or connect MCP.** Run `phone-use viewer`, then `phone-use viewer token` in another terminal for the login link. For a local AI client, run `phone-use mcp-config` and use the stdio command or paths it prints. Try the Settings prompt above. Check `phone-use status` or `phone-use doctor` if the phone is missing.
 
@@ -89,8 +89,8 @@ Open the standalone gateway console on the computer beside the phone. Sign in, c
 
 | Device | Browser route | Local route |
 | --- | --- | --- |
-| iPhone / iPad, iOS 27+ | Native HID/accessibility; no WDA signing or Apple ID for native control | Same; Linux needs system `usbmuxd` |
-| iPhone / iPad, iOS 17–26 | Trust/pair, Developer Mode, Apple ID, and signed WDA | Same; Linux needs system `usbmuxd` |
+| iPhone / iPad, iOS 27+ | Native HID/accessibility; no WDA signing or Apple ID for native control | RemotePairing over Wi-Fi or system `usbmuxd` for USB on Linux |
+| iPhone / iPad, iOS 17–26 | Trust/pair, Developer Mode, Apple ID, and signed WDA | Developer Mode and signed WDA over RemotePairing or USB (Linux USB needs `usbmuxd`) |
 | Android 8+ | Shell v2, USB debugging, browser RSA authorization | Platform-tools, running local ADB server, USB or wireless debugging authorization |
 | HarmonyOS NEXT / OpenHarmony | USB debugging and HDC authorization | Built-in USB or TCP HDC with device authorization, no host `hdc` or DevEco Studio required |
 
@@ -124,7 +124,11 @@ Run `phone-use daemon` in a separate terminal or keep the local service running.
 
 ### Android
 
-Install Android platform-tools and start the local ADB server with `adb start-server`. On Android 11+, open **Developer options → Wireless debugging → Pair device with pairing code**. Use the pairing port and six-digit code while the dialog is open. Then use the **connection port** on the main Wireless debugging screen. The two ports usually differ.
+Install Android platform-tools and start the local ADB server with `adb start-server`. On Android 11+, turn on **Developer options → Wireless debugging**. Run `phone-use wifi pair --qr` and choose **Pair device with QR code** on the phone. Scan the terminal code within 120 seconds to pair, connect and save the target. Use `--timeout 180` for a longer window.
+
+The daemon follows `_adb-tls-connect._tcp` announcements when the connection port changes. It matches the saved serial and verifies the device before saving the new endpoint. If the serial is unknown or conflicting, check `phone-use doctor` and reconnect with the current connection port.
+
+For manual pairing, choose **Pair device with pairing code**. Use the pairing port and six-digit code while the dialog is open. Then use the **connection port** on the main Wireless debugging screen. The two ports usually differ.
 
 ```bash
 phone-use wifi pair 192.168.1.20:37123 123456
@@ -135,19 +139,47 @@ Alternatively, enable USB debugging, connect once and accept the RSA prompt. Run
 
 ### iPhone and iPad
 
-1. Connect by USB, unlock, trust the computer and run `phone-use setup`. Enable Developer Mode and complete WDA signing on iOS 17–26.
-2. Use `phone-use devices` and `phone-use select UDID` to select the paired phone. Run `phone-use wifi enable` while the cable is attached.
-3. Unplug and check `phone-use devices` for `transport=wifi` under the same UDID. Discovery requires `usbmuxd` to expose Network entries. On hosts without that support, reconnect USB. iOS uses the pairing record and automatic discovery, so there is no `wifi connect` step.
+**iOS 17–27 RemotePairing** works without USB or `usbmuxd` on devices advertising wireless pairing. Unlock the device, enable Developer Mode and keep it awake on the same LAN. Run the following commands on the daemon host.
+
+```bash
+phone-use wifi pair --platform ios
+phone-use wifi list --platform ios
+phone-use devices
+```
+
+Approve the trust prompt and enter the six-digit PIN shown on the phone when prompted. If several devices advertise, append the service name or `host:port` to the pairing command. The daemon saves the pairing and rediscovers `_remotepairing._tcp` automatically. Check for `transport=wifi` and `via=RemotePairing` under the device UDID. To remove the pairing, run `phone-use wifi disconnect UDID --platform ios`.
+
+The user-space CDTunnel/RSD connection supports developer disk image (DDI) mounting. iOS 27 uses native HID, accessibility and screen capture without an Apple ID or WDA. iOS 17–26 requires a trusted, signed WebDriverAgent (WDA) on the device. The daemon can attach to it or launch it wirelessly. Pairing alone does not sign WDA.
+
+**USB bootstrap** remains available. Unlock and trust the computer over USB, run `phone-use setup`, select the phone with `phone-use select UDID`, then run `phone-use wifi enable` before unplugging. Legacy `via=usbmuxd` requires Network entries from the host service. Neither iOS route needs `wifi connect`.
 
 ### HarmonyOS NEXT
 
 Enable USB debugging and authorize this host for HDC. Select the USB phone with `phone-use select harmony:SERIAL` using its ID from `phone-use devices`. Run `phone-use wifi enable --platform harmony --port 8710`, approve any phone prompt and unplug after connection succeeds. If HDC is already listening on TCP, connect directly with `phone-use wifi connect 192.168.1.30:8710 --platform harmony`. Use the actual HDC port. Both routes use built-in HDC.
 
+### Always-on Linux or home NAS node
+
+Use Linux Docker Compose 2.24.4+ with the [wireless override](deploy/compose.wifi.yaml). In the repository root, copy `.env.example` to `.env` for a new installation, restrict it to the owner (`chmod 600 .env`) and enable the three settings `COMPOSE_FILE=compose.yaml:deploy/compose.wifi.yaml`, `NODE_GATEWAY=https://phones.example.com` and `CONTROL_ACCESS_TOKEN`. Supply your actual HTTPS gateway and [access token](deploy/README.md#gateway-authentication). Keep `DATA_DIR` on private persistent storage. For Android, keep the host ADB server running on loopback and preserve its pairing keys across restarts.
+
+```bash
+docker compose config --quiet
+docker compose up -d --build iphone
+docker compose exec iphone phone-use wifi pair --platform ios  # or wifi pair --qr
+docker compose exec iphone phone-use devices
+docker compose exec iphone phone-use select '<device-id>'
+docker compose up -d node
+docker compose logs --tail 30 node
+```
+
+Replace `<device-id>` with the listed ID before running `select`. The override removes the USB mount and permissions, sets `PHONE_USE_WIFI_ONLY=1`, and shares the daemon socket with the node. Both services restart automatically. Host networking allows LAN multicast (UDP 5353) and direct TCP connections to the phone's changing ports. Allow these on the trusted LAN only. The node connects outbound to the gateway and follows the selected device.
+
+For native services run `PHONE_USE_WIFI_ONLY=1 phone-use daemon` and `phone-use node --gateway https://phones.example.com` under the same account. With `phone-use` in `~/.cargo/bin`, copy [phone-use.service](deploy/phone-use.service) and [phone-use-node.service](deploy/phone-use-node.service) to `~/.config/systemd/user/`. Put `PHONE_USE_WIFI_ONLY=1` in `~/.config/phone-use/env` and the two gateway settings in `~/.config/phone-use/node.env` (mode `0600`). Run `systemctl --user daemon-reload` and `systemctl --user enable --now phone-use.service phone-use-node.service`. Enable lingering with `loginctl enable-linger "$USER"` for startup without login.
+
 ### Verify and troubleshoot
 
-Check `phone-use devices` after unplugging. Local MCP `phone_list_devices` and `phone_status` show the transport and available wireless endpoint. With the gateway token configured, `phone-use node --gateway https://phones.example.com` bridges the selected device over either route.
+Local MCP `phone_list_devices` and `phone_status` show `transport`, the available wireless `endpoint` and `via` (RemotePairing, usbmuxd, ADB or HDC). `phone-use wifi list` includes saved devices on all three platforms. To stop retries, run `phone-use wifi disconnect 192.168.1.20:40217` or `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony` with the current address. Turn off debugging when finished.
 
-`phone-use wifi list` shows saved Android and HarmonyOS targets. The daemon retries them automatically. To stop retries, run `phone-use wifi disconnect 192.168.1.20:40217` or `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony`. Turn off debugging on the phone when finished. If a connection drops, wake the phone, check for changed addresses or ports and disable AP isolation on the trusted LAN. Run `phone-use doctor` to check saved targets, ADB states and `usbmuxd` visibility.
+Run `phone-use doctor` on the daemon host (in Compose, `docker compose exec iphone phone-use doctor`). Compare saved iOS records with current advertisements and check Android serial matches. If multicast is missing, check AP/guest isolation and router multicast filtering. If a phone disappears after sleep, wake it and check WLAN power saving and the wireless debugging switch.
 
 ## MCP Tools & CLI
 

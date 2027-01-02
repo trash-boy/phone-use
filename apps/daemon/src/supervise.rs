@@ -56,6 +56,14 @@ impl Daemon {
     pub async fn tick(self: Arc<Self>) -> bool {
         phone_use_execution::control::InputScope::read_only().run(self.tick_read_only()).await
     }
+
+    pub(crate) async fn mux_devices(&self) -> phone_use_ios_device::Result<Vec<UsbDevice>> {
+        if self.cfg.wifi_only {
+            return Ok(Vec::new());
+        }
+        phone_use_ios_device::list_devices().await
+    }
+
     async fn tick_read_only(self: Arc<Self>) -> bool {
         let Ok(_lease) = crate::maintenance::shared() else {
             self.heartbeat.beat();
@@ -80,7 +88,7 @@ impl Daemon {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         // Neither usbmuxd enumeration nor remote /status holds up queued device actions.
-        let listed = phone_use_ios_device::list_devices().await;
+        let listed = self.mux_devices().await;
         let sampled = if let Some((id, client)) = health {
             let began = Instant::now();
             Some((id, Instant::now(), client.ready().await, began.elapsed()))
@@ -134,7 +142,7 @@ impl Daemon {
                 }
             }
         };
-        if self.cfg.manage_usbmuxd
+        if self.cfg.manages_mux()
             && g.ios.mux.observe(
                 phone_use_ios_device::ios_usb_count(std::path::Path::new(phone_use_ios_device::SYSFS_USB)),
                 devices.iter().filter(|d| d.transport == phone_use_ios_device::MuxTransport::Usb).count(),

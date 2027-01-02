@@ -248,6 +248,15 @@ pub enum TransportKind {
 }
 
 impl TransportKind {
+    pub fn describe_via(self, endpoint: Option<&str>, via: Option<&str>) -> String {
+        let mut text = self.describe(endpoint);
+        if let (Self::Wifi, Some(service)) = (self, via) {
+            text.push_str(" via=");
+            text.push_str(service);
+        }
+        text
+    }
+
     /// Compact route description for text-only tool clients.
     pub fn describe(self, endpoint: Option<&str>) -> String {
         match (self, endpoint) {
@@ -287,6 +296,9 @@ pub struct StatusData {
     /// Active wireless route, independent of the stable device identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Wireless service carrying the active route. Absent on USB and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
 }
 
 /// An element on screen: its type, the text it shows, and its box in points (top left, size)

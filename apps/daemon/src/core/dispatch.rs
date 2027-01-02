@@ -970,6 +970,7 @@ impl Daemon {
             if let crate::protocol::Data::Status(s) = data {
                 s.transport = g.current_transport();
                 s.endpoint = g.current_endpoint();
+                s.via = g.current_via().map(str::to_owned);
             }
         }
         self.publish(g);
