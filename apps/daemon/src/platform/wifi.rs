@@ -30,15 +30,21 @@ struct State {
     pending: HashMap<String, tokio::sync::oneshot::Sender<()>>,
 }
 
+impl Wifi {
+    /// Read the atomically published file without waiting for pairing or reconnect work.
+    pub(crate) fn saved_targets(dir: &Path) -> Result<Vec<WifiTarget>> {
+        match std::fs::read(dir.join(FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).context(FILE),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).context(FILE),
+        }
+    }
+}
+
 impl State {
     fn load(&mut self, dir: &Path) -> Result<&[WifiTarget]> {
         if self.targets.is_none() {
-            let targets = match std::fs::read(dir.join(FILE)) {
-                Ok(bytes) => serde_json::from_slice(&bytes).context(FILE)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e).context(FILE),
-            };
-            self.targets = Some(targets);
+            self.targets = Some(Wifi::saved_targets(dir)?);
         }
         Ok(self.targets.as_deref().unwrap())
     }

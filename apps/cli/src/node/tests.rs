@@ -448,6 +448,29 @@ async fn daemon_node_preserves_the_legacy_read_receipt_before_relay() {
 }
 
 #[test]
+fn wifi_node_keeps_hello_and_lease_identity_across_transport_changes() {
+    for (id, platform) in [("A", "ios"), ("android:SERIAL", "android"), ("harmony:MATE", "harmony")] {
+        let mut snapshot = json!({"device": phone(id, "Desk", "Model")});
+        let legacy = selection_from_snapshot(&snapshot.to_string()).unwrap();
+        snapshot["transport"] = json!("usb");
+        let usb = selection_from_snapshot(&snapshot.to_string()).unwrap();
+        snapshot["transport"] = json!("wifi");
+        let wifi = selection_from_snapshot(&snapshot.to_string()).unwrap();
+        assert!(legacy.same_target(&wifi) && usb.same_target(&wifi));
+        assert!(!wifi.same_target(&Selection::Empty));
+        let (Selection::Device(wireless), Selection::Device(wired)) = (wifi, usb) else { panic!() };
+        assert_eq!(wireless.transport, Some(protocol::TransportKind::Wifi));
+        assert_eq!(wired.transport, Some(protocol::TransportKind::Usb));
+        let hello = wireless.identity();
+        assert_eq!(hello, wired.identity());
+        assert_eq!(hello["platform"], platform);
+        assert_eq!(hello["serialNumber"], id);
+        assert!(hello.get("transport").is_none());
+    }
+    assert_eq!(selection_from_snapshot(r#"{"device":null,"transport":"wifi"}"#).unwrap(), Selection::Empty);
+}
+
+#[test]
 fn daemon_node_hello_uses_real_identity_and_bounds_gateway_label() {
     for (id, name, model, platform, label) in [
         ("00008110-001234567890001E", "Desk", "iPhone17,1", "ios", "Desk (iPhone 16 Pro)"),

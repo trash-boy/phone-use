@@ -20,6 +20,9 @@ struct ControlledDevice {
     udid: String,
     name: String,
     product_type: String,
+    // Route metadata belongs to the snapshot, never the HELLO identity.
+    #[serde(skip)]
+    transport: Option<protocol::TransportKind>,
 }
 
 impl ControlledDevice {
@@ -293,16 +296,23 @@ impl Selection {
     }
 }
 
-async fn selected(socket: &Path) -> Result<Selection> {
+fn selection_from_snapshot(text: &str) -> Result<Selection> {
     #[derive(Deserialize)]
     struct Snapshot {
         device: Option<ControlledDevice>,
+        transport: Option<protocol::TransportKind>,
     }
+    let snapshot: Snapshot = serde_json::from_str(text)?;
+    let Some(mut device) = snapshot.device.filter(|d| !d.udid.is_empty()) else {
+        return Ok(Selection::Empty);
+    };
+    device.transport = snapshot.transport;
+    Ok(Selection::Device(device))
+}
+
+async fn selected(socket: &Path) -> Result<Selection> {
     match protocol::call(socket, &Request::Daemon, Some(SNAPSHOT_TIMEOUT)).await? {
-        Response::Text { text, .. } => {
-            let snapshot: Snapshot = serde_json::from_str(&text)?;
-            Ok(snapshot.device.filter(|d| !d.udid.is_empty()).map_or(Selection::Empty, Selection::Device))
-        }
+        Response::Text { text, .. } => selection_from_snapshot(&text),
         _ => bail!("The daemon refused its snapshot"),
     }
 }
@@ -356,6 +366,13 @@ async fn follow(
                 // Retain the latest label for the next HELLO, but only wake the
                 // serving loop (ending this session) for an identity change.
                 let changed = !old.same_target(&selection);
+                if let (Selection::Device(before), Selection::Device(after)) = (&*old, &selection)
+                    && !changed
+                    && before.transport != after.transport
+                    && let Some(route) = after.transport
+                {
+                    eprintln!("phone-use node: route changed {}", route.describe(None));
+                }
                 *old = selection;
                 changed
             });
@@ -378,6 +395,9 @@ async fn follow(
                     }
                 }
                 Selection::Device(device) => {
+                    if let Some(route) = device.transport {
+                        eprintln!("phone-use node: bridging device {}", route.describe(None));
+                    }
                     let mut backend = DaemonBackend { socket: socket.to_owned(), device, allow_dev_tools, task: None };
                     let started = tokio::time::Instant::now();
                     let result = node

@@ -276,6 +276,8 @@ pub(crate) struct Inner {
     pub peers: std::collections::BTreeMap<String, crate::platform::Device>,
     pub harmony: crate::platform::HarmonyRoutes,
     pub selected: Option<crate::platform::DeviceRef>,
+    /// Latest wireless ADB states before USB preference collapses duplicate routes.
+    pub adb_wifi: std::collections::BTreeMap<String, String>,
     pub adb_available: bool,
     pub hdc_available: bool,
     /// The lease of the device this instance controls or is to control (docs/dev/multi-instance-plan.md 4.1)
@@ -418,11 +420,11 @@ pub fn device_label(i: &DeviceInfo) -> String {
 pub(crate) fn wda_down(state: &DeviceState, info: Option<&DeviceInfo>) -> String {
     // 没接设备时 WDA 不会自己起来，也没有 HID 后备
     if matches!(state, DeviceState::Absent) {
-        return phone_use_l10n::tr!(
-            "WDA 不可用(手机未连接);接上设备后守护进程会自动拉起 WDA",
-            "WDA unavailable (phone not connected); the daemon starts WDA once a device is plugged in"
-        )
-        .into();
+        return phone_use_l10n::trf!(
+            "WDA 不可用(手机未连接)\n{}",
+            "WDA unavailable (phone not connected)\n{}",
+            crate::devices::wifi_hint()
+        );
     }
     if let DeviceState::WdaFailed { .. } = state {
         return state.describe();
@@ -499,6 +501,7 @@ impl Daemon {
             peers: Default::default(),
             harmony: Default::default(),
             selected: None,
+            adb_wifi: Default::default(),
             adb_available: false,
             hdc_available: false,
             lease: None,

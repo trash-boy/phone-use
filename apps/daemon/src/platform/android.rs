@@ -87,7 +87,13 @@ impl AndroidDiscovery {
 
     pub(super) fn note_android(&self, g: &mut Inner, server: &AdbServer, found: Result<Vec<DeviceEntry>, ()>) {
         g.adb_available = found.is_ok();
-        let routes = self.routes(found.unwrap_or_default());
+        let entries = found.unwrap_or_default();
+        g.adb_wifi = entries
+            .iter()
+            .filter(|e| e.transport() == TransportKind::Wifi)
+            .map(|e| (e.serial.clone(), e.state.clone()))
+            .collect();
+        let routes = self.routes(entries);
         g.peers.retain(|id, d| d.identity.platform != Platform::Android || routes.contains_key(id));
         for (id, e) in routes {
             let ready = e.ready();

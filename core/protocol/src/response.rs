@@ -244,6 +244,17 @@ pub enum TransportKind {
     Wifi,
 }
 
+impl TransportKind {
+    /// Compact route description for text-only tool clients.
+    pub fn describe(self, endpoint: Option<&str>) -> String {
+        match (self, endpoint) {
+            (Self::Usb, _) => "transport=usb".into(),
+            (Self::Wifi, Some(addr)) => format!("transport=wifi endpoint={addr}"),
+            (Self::Wifi, None) => "transport=wifi".into(),
+        }
+    }
+}
+
 impl std::fmt::Display for TransportKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -270,6 +281,9 @@ pub struct StatusData {
     pub native: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TransportKind>,
+    /// Active wireless route, independent of the stable device identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
 }
 
 /// An element on screen: its type, the text it shows, and its box in points (top left, size)

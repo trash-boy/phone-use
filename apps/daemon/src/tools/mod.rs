@@ -322,6 +322,7 @@ impl Daemon {
             let lock = lock_text(locked, check.uncertain, &unlock);
             let data = StatusData {
                 transport,
+                endpoint: None,
                 wda_ready: ready,
                 locked: Some(locked || check.uncertain),
                 possibly_locked: check.uncertain,

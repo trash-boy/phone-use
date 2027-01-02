@@ -90,6 +90,7 @@ async fn run() -> Result<()> {
                     if running.contains_key(&d.serial) {
                         continue;
                     }
+                    eprintln!("phone-use-node: bridging Android {}", d.transport().describe(None));
                     let (node, mut device, serial) = (node.clone(), AndroidDevice::adb(&adb, d), d.serial.clone());
                     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
                     running.insert(
@@ -119,7 +120,7 @@ async fn run() -> Result<()> {
                     );
                 }
                 if devices.is_empty() {
-                    note = "no Android device: connect one with USB debugging on\n".into();
+                    note = "no Android device: authorize USB debugging or connect with Wireless debugging\n".into();
                 }
                 if note != said {
                     eprint!("{note}");

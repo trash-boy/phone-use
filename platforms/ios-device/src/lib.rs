@@ -228,6 +228,17 @@ pub enum MuxTransport {
 }
 
 impl MuxTransport {
+    /// Address advertised by usbmuxd, including the interface for scoped IPv6.
+    pub fn network_address(self) -> Option<String> {
+        match self {
+            Self::Usb => None,
+            Self::Network { addr: std::net::IpAddr::V6(addr), scope_id: Some(scope) } if scope != 0 => {
+                Some(format!("{addr}%{scope}"))
+            }
+            Self::Network { addr, .. } => Some(addr.to_string()),
+        }
+    }
+
     pub fn kind(self) -> phone_use_protocol::TransportKind {
         match self {
             Self::Usb => phone_use_protocol::TransportKind::Usb,
@@ -324,22 +335,33 @@ pub async fn list_devices() -> Result<Vec<UsbDevice>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn list_devices_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
+/// Diagnostics need to see Network entries even while USB wins device selection.
+pub async fn list_endpoints() -> Result<Vec<UsbDevice>> {
+    list_endpoints_at(&usbmuxd_addr()).await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn list_endpoints_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
     limit(phone_use_l10n::text!("列出 usbmuxd 设备", "list usbmuxd devices"), QUERY, async {
         let mut mux = addr.connect(0).await?;
-        let mut devices = Vec::<UsbDevice>::new();
-        let mut index = std::collections::HashMap::new();
-        for dev in mux.get_devices().await?.into_iter().filter_map(UsbDevice::from_mux) {
-            let slot = *index.entry(dev.udid.clone()).or_insert(devices.len());
-            if slot == devices.len() {
-                devices.push(dev);
-            } else if dev.transport == MuxTransport::Usb {
-                devices[slot] = dev;
-            }
-        }
-        Ok(devices)
+        Ok(mux.get_devices().await?.into_iter().filter_map(UsbDevice::from_mux).collect())
     })
     .await
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn list_devices_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
+    let mut devices = Vec::<UsbDevice>::new();
+    let mut index = std::collections::HashMap::new();
+    for dev in list_endpoints_at(addr).await? {
+        let slot = *index.entry(dev.udid.clone()).or_insert(devices.len());
+        if slot == devices.len() {
+            devices.push(dev);
+        } else if dev.transport == MuxTransport::Usb {
+            devices[slot] = dev;
+        }
+    }
+    Ok(devices)
 }
 
 /// 一台设备的句柄。每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
@@ -393,6 +415,11 @@ impl Device {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn transport(&self) -> phone_use_protocol::TransportKind {
         self.transport.kind()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn network_address(&self) -> Option<String> {
+        self.transport.network_address()
     }
 
     /// A handle over any transport: in the browser, the page's own usbmux over WebUSB

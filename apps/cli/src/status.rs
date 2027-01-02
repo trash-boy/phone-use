@@ -120,7 +120,7 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         println!(
             "{}",
             if harmony {
-                phone_use_l10n::tr!("控制方式  原生 USB HDC", "Control   native USB HDC")
+                phone_use_l10n::tr!("控制方式  原生 HDC", "Control   native HDC")
             } else {
                 phone_use_l10n::tr!("控制方式  本地 ADB server", "Control   local ADB server")
             }

@@ -775,6 +775,7 @@ impl Daemon {
             }
             // the checks of this machine first, without the device lock; then the phone's, with it
             Lane::Doctor => {
+                let wireless = self.doctor_wireless().await;
                 if self.controlled_udid().is_some_and(|id| id.contains(':')) {
                     let g = match self
                         .lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true)
@@ -794,10 +795,11 @@ impl Daemon {
                         if !g.adb_available {
                             text.push_str(&format!("\n{}", crate::platform::adb_hint()));
                         }
-                        return Response::text(text);
+                        let (report, _) = wireless.report(&g);
+                        return Response::text(format!("{text}\n{report}"));
                     }
                 }
-                let host = self.doctor_host().await;
+                let host = self.doctor_host(wireless).await;
                 let mut g =
                     match self.lock_admitted(&self.inner, &req, admission, &mut queued_at, &mut ctx.gone, true).await {
                         Ok(g) => g,
@@ -967,6 +969,7 @@ impl Daemon {
             let data = data.get_or_insert_with(|| crate::protocol::Data::Status(Default::default()));
             if let crate::protocol::Data::Status(s) = data {
                 s.transport = g.current_transport();
+                s.endpoint = g.current_endpoint();
             }
         }
         self.publish(g);

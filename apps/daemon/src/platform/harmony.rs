@@ -253,6 +253,19 @@ impl Inner {
         self.prefer_ready_usb(previous);
     }
 
+    /// Match the active actor, since multiple endpoints can authenticate as the same serial.
+    pub(crate) fn harmony_endpoint(&self, actor: &Actor) -> Option<&str> {
+        self.harmony.wifi.iter().find_map(|(addr, link)| {
+            actor.0.same_channel(&link.actor.0).then_some(addr.as_str())
+        })
+    }
+
+    pub(crate) fn harmony_wifi_state(&self, addr: &str) -> Option<String> {
+        let link = self.harmony.wifi.get(addr)?;
+        let state = link.status().state;
+        Some(if state == "device" && link.actor.0.is_closed() { "offline".into() } else { state })
+    }
+
     pub(super) fn has_harmony_wifi(&self, addr: &str) -> bool {
         self.harmony.wifi.contains_key(addr)
     }

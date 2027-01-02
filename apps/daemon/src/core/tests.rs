@@ -540,6 +540,7 @@ fn wda_down_when_no_device_does_not_promise_recovery() {
     assert!(wda_down(&DeviceState::Ready, None).starts_with("WDA 不可用(刚掉线)"));
     let m = wda_down(&DeviceState::Absent, None);
     assert!(m.contains("手机未连接") && !m.contains("1~2 分钟") && !m.contains("可照常用"), "{m}");
+    assert!(m.contains("phone-use wifi connect") && m.contains("phone-use wifi enable"));
 }
 
 #[test]

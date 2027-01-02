@@ -79,6 +79,9 @@ async fn harmony_wifi_enable_deduplicates_usb_falls_back_and_reconnects() {
     d.note_harmony(&mut g, vec![]);
     assert_eq!(g.current_id(), Some(ID));
     assert_eq!(g.current_transport(), Some(TransportKind::Wifi));
+    assert_eq!(g.current_endpoint().as_deref(), Some(addr.as_str()));
+    assert!(d.list_devices_text(&g).contains(&format!("transport=wifi endpoint={addr}")));
+    assert_eq!(g.harmony_wifi_state(&addr).as_deref(), Some("device"));
     assert_eq!(g.peers.len(), 1);
     let mut status = g.harmony.wifi[&addr].actor.1.clone().unwrap();
     drop(stream);

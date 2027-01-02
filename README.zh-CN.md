@@ -91,8 +91,8 @@ phone-use node --gateway https://phones.example.com
 | --- | --- | --- |
 | iPhone / iPad，iOS 27+ | 原生 HID/无障碍控制，无需为原生控制登录 Apple ID 或签名 WDA | 要求相同；Linux 需系统 `usbmuxd` |
 | iPhone / iPad，iOS 17–26 | 信任与配对、开发者模式、Apple ID 和签名后的 WDA | 要求相同；Linux 需系统 `usbmuxd` |
-| Android 8+ | shell v2、USB 调试、浏览器 RSA 授权 | platform-tools、运行中的本地 ADB server、USB 调试授权 |
-| HarmonyOS NEXT / OpenHarmony | USB 调试和 HDC 授权 | 要求相同；内置 USB HDC，无需主机 `hdc` 或 DevEco Studio |
+| Android 8+ | shell v2、USB 调试、浏览器 RSA 授权 | platform-tools、运行中的本地 ADB server、USB 或无线调试授权 |
+| HarmonyOS NEXT / OpenHarmony | USB 调试和 HDC 授权 | 内置 USB 或 TCP HDC，需设备授权，无需主机 `hdc` 或 DevEco Studio |
 
 - **iOS 准备：** 解锁、信任电脑、开启开发者模式。开发者服务需对应的开发者磁盘镜像（DDI）；签名和准备过程需访问 Apple 服务。
 - **本机主机：** Linux x86_64/aarch64，或 macOS 11+ 的 Intel/Apple Silicon 电脑。Windows 仅走浏览器路线，需核实主机 USB 驱动兼容性。
@@ -117,6 +117,37 @@ sudo udevadm control --reload-rules
 密码框、受保护画面和不可访问的控件会限制观察能力。坐标以最近一次观察的截图几何信息为准；旋转后原坐标可能失效。
 
 </details>
+
+## Wi-Fi 无线控制（免 USB 数据线）
+
+在另一个终端运行 `phone-use daemon`，或保持本机服务运行。让手机和电脑处在同一可信网段，把下文示例中的地址和端口换成手机实际显示的值。不要把调试端口暴露到公网。浏览器直接连接 WebUSB 时仍需数据线。
+
+### Android
+
+安装 Android platform-tools，运行 `adb start-server` 启动本地 ADB 服务。Android 11+ 打开「开发者选项 → 无线调试 → 使用配对码配对设备」。保持弹窗打开，用弹窗里的配对端口和六位配对码执行第一条命令。配对完成后返回无线调试主页面，用页面上的**连接端口**执行第二条命令。两个端口通常不同。
+
+```bash
+phone-use wifi pair 192.168.1.20:37123 123456
+phone-use wifi connect 192.168.1.20:40217
+```
+
+也可以先打开 USB 调试，插线并接受 RSA 授权。用 `phone-use devices` 查看 ID，运行 `phone-use select android:SERIAL` 选中已授权的手机，再运行 `phone-use wifi enable --port 5555`。命令会重启设备上的 ADB 并自动连接 TCP 端口。成功后即可拔线，手机重启后可能需要重新启用。
+
+### iPhone 和 iPad
+
+1. 首次用 USB 连接，解锁并信任这台电脑，运行 `phone-use setup`。按提示开启开发者模式，iOS 17–26 还需完成 WDA 签名。
+2. 用 `phone-use devices` 和 `phone-use select UDID` 选中已配对的设备，保持插线并运行 `phone-use wifi enable`。
+3. 拔线后运行 `phone-use devices`，确认同一 UDID 显示 `transport=wifi`。主机的 `usbmuxd` 需能列出 Network 设备，若不支持请接回 USB。iOS 使用配对记录自动发现，无需运行 `wifi connect`。
+
+### HarmonyOS NEXT
+
+打开 USB 调试，在手机上允许本机使用 HDC。用 `phone-use devices` 查看 ID，运行 `phone-use select harmony:SERIAL` 选中 USB 设备。执行 `phone-use wifi enable --platform harmony --port 8710`，按手机提示授权，连接成功后拔线。如果设备已开启 HDC TCP 监听，可直接运行 `phone-use wifi connect 192.168.1.30:8710 --platform harmony`，端口以设备实际配置为准。两种方式都使用内置 HDC。
+
+### 验证与排查
+
+拔线后用 `phone-use devices` 核对设备。本地 MCP 的 `phone_list_devices` 和 `phone_status` 会显示连接方式和可用的无线端点。配置好网关令牌后，运行 `phone-use node --gateway https://phones.example.com`，即可把选中的 USB 或 Wi-Fi 设备接入远端控制台。
+
+`phone-use wifi list` 列出已保存的安卓和鸿蒙目标，守护进程会自动重连。要停止重连，运行 `phone-use wifi disconnect 192.168.1.20:40217` 或 `phone-use wifi disconnect 192.168.1.30:8710 --platform harmony`。使用完毕后在手机上关闭调试。若连接中断，先唤醒休眠的手机，核对地址和端口是否变化，确认可信局域网已关闭 AP 隔离，再运行 `phone-use doctor` 查看已保存的目标、ADB 状态和 `usbmuxd` 网络设备可见性。
 
 ## MCP 工具与命令行
 
@@ -222,7 +253,7 @@ Claude Code 权限白名单请将 `mcp__phone__iphone_tap` → `mcp__phone__phon
 | 独立网关 + node | 控制台或 HTTP MCP → 网关 → WebSocket → `phone-use node` → Unix socket → 守护进程 | node 所在主机的守护进程 |
 | 独立网关 + WebUSB | 控制台或 HTTP MCP → 网关 → WebSocket → 浏览器设备栈 → WebUSB → 手机 | 连接手机的浏览器 |
 
-网关协调会话、鉴权、API、MCP 工具目录和可选的模型任务。WebSocket 转发设备操作请求与结果。iOS 原生 HID/无障碍或 WDA、安卓 ADB、HarmonyOS NEXT USB HDC 都在连接手机的守护进程或浏览器内运行。
+网关协调会话、鉴权、API、MCP 工具目录和可选的模型任务。WebSocket 转发设备操作请求与结果。iOS 原生 HID/无障碍或 WDA、安卓 ADB、HarmonyOS NEXT HDC 都在连接手机的守护进程或浏览器内运行。
 
 两种控制台共用 `phone-use-console` 界面。各宿主使用 `phone-use-mcp` 工具契约和 `phone-use-protocol` 请求响应类型，Viewer 和网关共用 `phone-use-auth` 鉴权代码。设备适配器使用 `phone-use-execution` 的共享执行策略。详见[进程与模块](docs/architecture.md)和 [Viewer 挂载及转发](docs/viewer-console.md)。
 

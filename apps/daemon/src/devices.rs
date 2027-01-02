@@ -10,6 +10,13 @@ use phone_use_ios_device::{Device, DeviceInfo, UsbDevice};
 
 use crate::core::{Daemon, Elsewhere, Inner, device_label};
 
+pub(crate) fn wifi_hint() -> &'static str {
+    phone_use_l10n::tr!(
+        "在可信局域网内可用 phone-use wifi connect 连接，Android 11+ 首次用 phone-use wifi pair，已通过 USB 授权的设备可用 phone-use wifi enable。",
+        "On a trusted LAN use phone-use wifi connect. Pair Android 11+ first with phone-use wifi pair, or use phone-use wifi enable on an authorized USB device."
+    )
+}
+
 /// 按 UDID 或设备名找设备，返回下标：先比 UDID（不分大小写），再比设备名，最后是设备名包含这段文字且只有一台
 pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, String> {
     let q = query.trim();
@@ -257,7 +264,7 @@ impl Daemon {
     pub(crate) fn list_devices_text(&self, g: &Inner) -> String {
         let infos = self.connected_infos(g);
         if infos.is_empty() {
-            return match self.pinned(g) {
+            let message = match self.pinned(g) {
                 Some(p) => {
                     phone_use_l10n::trf!(
                         "没有已连接的设备(选定的是 {p})",
@@ -266,6 +273,7 @@ impl Daemon {
                 }
                 None => phone_use_l10n::tr!("没有已连接的设备", "No device connected").into(),
             };
+            return format!("{message}\n{}", wifi_hint());
         }
         let current = g.current_id();
         let sw = self.switchable(current, infos.iter().map(|i| i.udid.as_str()));
@@ -295,9 +303,10 @@ impl Daemon {
                 let by = sw.elsewhere.get(&i.udid).map(|e| e.describe()).unwrap_or_default();
                 let transport = d.identity.transport.unwrap_or_default();
                 lines.push(format!(
-                    "{mark}{} [{}] [{transport}] {} {by}",
+                    "{mark}{} [{}] [{transport}] {} {} {by}",
                     device_label(i),
                     d.identity.platform,
+                    transport.describe(g.peer_endpoint(d)),
                     d.identity.hint()
                 ));
                 continue;
@@ -312,10 +321,12 @@ impl Daemon {
                 .get(&i.udid)
                 .map(|e| phone_use_l10n::trf!("（{}）", " ({})", e.describe()))
                 .unwrap_or_default();
-            let transport = g.connected.iter().find(|d| d.udid == i.udid).map(|d| d.transport.kind()).unwrap_or_default();
+            let route = g.connected.iter().find(|d| d.udid == i.udid).map(|d| d.transport);
+            let transport = route.map(|t| t.kind()).unwrap_or_default();
+            let link = transport.describe(route.and_then(|t| t.network_address()).as_deref());
             lines.push(phone_use_l10n::trf!(
-                "{mark}{} [iOS] [{transport}]自动解锁密码{pin}{by}",
-                "{mark}{} [iOS] [{transport}]auto-unlock passcode {pin}{by}",
+                "{mark}{} [iOS] [{transport}] {link} 自动解锁密码{pin}{by}",
+                "{mark}{} [iOS] [{transport}] {link} auto-unlock passcode {pin}{by}",
                 device_label(i)
             ));
         }
@@ -421,6 +432,10 @@ mod tests {
         use phone_use_protocol::TransportKind;
         let (d, dir) = crate::core::tests::test_daemon("wifi-metadata");
         let mut g = d.inner.lock().await;
+        let empty = d.list_devices_text(&g);
+        for action in ["pair", "connect", "enable"] {
+            assert!(empty.contains(&format!("phone-use wifi {action}")), "{empty}");
+        }
         let usb = UsbDevice::usb("A", 1);
         let wifi = UsbDevice { transport: MuxTransport::Network { addr: std::net::Ipv4Addr::LOCALHOST.into(), scope_id: None }, ..usb.clone() };
         g.connected.push(usb.clone());
@@ -437,6 +452,8 @@ mod tests {
         assert_eq!(g.current_transport(), Some(TransportKind::Wifi));
         assert_eq!(g.infos["A"].value.as_ref().unwrap().name, "new");
         assert!(d.list_devices_text(&g).contains("[Wi-Fi]"));
+        assert!(d.list_devices_text(&g).contains("transport=wifi endpoint=127.0.0.1"));
+        assert_eq!(g.current_endpoint().as_deref(), Some("127.0.0.1"));
         d.publish(&g);
         drop(g);
         let response = d.handle(phone_use_protocol::Request::Daemon, Instant::now(), Default::default()).await;

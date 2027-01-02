@@ -12,15 +12,93 @@ fn has_wireless_ios(devices: &[phone_use_ios_device::UsbDevice]) -> bool {
     devices.iter().any(|d| d.transport.kind() == phone_use_protocol::TransportKind::Wifi)
 }
 
+pub(crate) struct Wireless {
+    mux: Result<Vec<phone_use_ios_device::UsbDevice>, String>,
+    saved: anyhow::Result<Vec<phone_use_protocol::WifiTarget>>,
+}
+
+impl Wireless {
+    pub(crate) fn report(&self, g: &Inner) -> (String, u32) {
+        let mut lines = vec![phone_use_l10n::tr!("== Wi-Fi 无线控制", "== Wi-Fi control").to_owned()];
+        let mut issues = 0;
+        match &self.mux {
+            Err(e) => lines.push(format!("usbmuxd Network: {e}")),
+            Ok(devices) if !has_wireless_ios(devices) => lines.push(phone_use_l10n::tr!(
+                "usbmuxd Network：未发现网络设备", "usbmuxd Network: no network devices visible"
+            ).into()),
+            Ok(devices) => {
+                for device in devices {
+                    if let Some(addr) = device.transport.network_address() {
+                        lines.push(format!("usbmuxd Network: {} {addr}", device.udid));
+                    }
+                }
+            }
+        }
+        if !g.adb_available {
+            lines.push(phone_use_l10n::tr!("ADB 无线调试：服务不可用", "ADB wireless: server unavailable").into());
+        } else if g.adb_wifi.is_empty() {
+            lines.push(phone_use_l10n::tr!("ADB 无线调试：未发现无线设备", "ADB wireless: no wireless devices visible").into());
+        }
+        let saved = self.saved.as_deref().unwrap_or_default();
+        for (addr, state) in &g.adb_wifi {
+            if !saved.iter().any(|t| t.platform == "android" && &t.addr == addr) {
+                lines.push(format!("ADB {addr} [{state}]"));
+            }
+        }
+        match &self.saved {
+            Err(e) => {
+                lines.push(phone_use_l10n::trf!("❌ 无法读取 {e:#}", "❌ Cannot read {e:#}"));
+                issues += 1;
+            }
+            Ok(targets) if targets.is_empty() => lines.push(phone_use_l10n::tr!(
+                "wifi-devices.json：没有已保存的目标", "wifi-devices.json: no saved targets"
+            ).into()),
+            Ok(targets) => {
+                lines.push(phone_use_l10n::tr!("已保存的目标 (wifi-devices.json)", "Saved targets (wifi-devices.json)").into());
+                for target in targets {
+                    let addr = &target.addr;
+                    let (platform, state) = match target.platform.as_str() {
+                        "android" if !g.adb_available => ("Android ADB", Some("server unavailable".into())),
+                        "android" => ("Android ADB", g.adb_wifi.get(addr).cloned()),
+                        "harmony" => ("HarmonyOS NEXT HDC", g.harmony_wifi_state(addr)),
+                        other => (other, Some("unsupported platform".into())),
+                    };
+                    let state = state.as_deref().unwrap_or("offline");
+                    let status = match state {
+                        "device" => phone_use_l10n::tr!("✅ 已连接", "✅ Connected"),
+                        "unauthorized" => phone_use_l10n::tr!("⚠️ 等待手机授权", "⚠️ Awaiting authorization"),
+                        "connecting" => phone_use_l10n::tr!("⚠️ 正在连接", "⚠️ Connecting"),
+                        "server unavailable" => phone_use_l10n::tr!("⚠️ 状态未知", "⚠️ Unknown"),
+                        _ => phone_use_l10n::tr!("⚠️ 未连接", "⚠️ Disconnected"),
+                    };
+                    issues += u32::from(state != "device");
+                    lines.push(format!("{status} {platform} {addr} [{state}]"));
+                }
+            }
+        }
+        lines.push(phone_use_l10n::tr!(
+            "排查：确认处于同一可信网段，关闭 AP 隔离，唤醒休眠设备并核对端口。Android 11+ 首次用 phone-use wifi pair 配对，再用连接端口运行 phone-use wifi connect。iOS 首次用 USB 信任电脑后运行 phone-use wifi enable。鸿蒙需授权 HDC。",
+            "Check the same trusted subnet, AP isolation and current ports. Wake sleeping devices. For first pairing on Android 11+, run phone-use wifi pair, then phone-use wifi connect with the connection port. On iOS, trust this computer over USB first and run phone-use wifi enable. Authorize HDC on HarmonyOS."
+        ).into());
+        (lines.join("\n"), issues)
+    }
+}
+
 impl Daemon {
+    pub(crate) async fn doctor_wireless(&self) -> Wireless {
+        Wireless {
+            mux: phone_use_ios_device::list_endpoints().await.map_err(|e| e.to_string()),
+            saved: crate::platform::Wifi::saved_targets(&self.cfg.data_dir),
+        }
+    }
+
     /// What [`Self::doctor`] checks without the phone, done before it takes the device lock (`ffmpeg -version` alone
     /// can take 5 s for each ffmpeg found, and the phone was held meanwhile)
-    pub(crate) async fn doctor_host(&self) -> DoctorHost {
-        let devices = phone_use_ios_device::list_devices().await;
-        let wireless = devices.as_deref().is_ok_and(has_wireless_ios);
+    pub(crate) async fn doctor_host(&self, wireless: Wireless) -> DoctorHost {
+        let network_visible = wireless.mux.as_deref().is_ok_and(has_wireless_ios);
         DoctorHost {
-            usbmuxd: devices.map(|_| ()).map_err(|e| e.to_string()),
-            usb: if wireless { None } else { phone_use_ios_device::host_ios_usb_present().await },
+            wireless,
+            usb: if network_visible { None } else { phone_use_ios_device::host_ios_usb_present().await },
             signing: self.doctor_signing_host().await,
             picture: viewer_picture().await,
             removed_env: crate::protocol::env::active_removed(),
@@ -28,8 +106,8 @@ impl Daemon {
     }
 
     pub(crate) async fn doctor(&self, g: &mut Inner, host: DoctorHost) -> String {
-        let mut out: Vec<String> = Vec::new();
-        let mut fails = 0;
+        let (wireless, mut fails) = host.wireless.report(g);
+        let mut out = vec![wireless];
         if !g.adb_available {
             out.push(crate::platform::adb_hint().into());
         }
@@ -39,13 +117,13 @@ impl Daemon {
 
         out.push(
             phone_use_l10n::tr!(
-                "== iPhone/iPad 连接（usbmuxd；安卓用本地 ADB server，鸿蒙用原生 USB HDC）",
-                "== iPhone/iPad connection (usbmuxd; Android uses the local ADB server, HarmonyOS uses native USB HDC)"
+                "== iPhone/iPad 连接（usbmuxd）",
+                "== iPhone/iPad connection (usbmuxd)"
             )
             .into(),
         );
-        match host.usbmuxd {
-            Ok(()) => out.push(phone_use_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
+        match host.wireless.mux {
+            Ok(_) => out.push(phone_use_l10n::tr!("✅ usbmuxd 在运行", "✅ usbmuxd is running").into()),
             Err(e) => {
                 out.push(phone_use_l10n::trf!("❌ 连不上 usbmuxd：{e}\n     → {}", "❌ Can't reach usbmuxd: {e}\n     → {}",
                     if cfg!(target_os = "macos") {
@@ -545,7 +623,7 @@ impl Daemon {
 
 /// [`Daemon::doctor`]'s checks of this machine ([`Daemon::doctor_host`])
 pub(crate) struct DoctorHost {
-    usbmuxd: Result<(), String>,
+    wireless: Wireless,
     usb: Option<bool>,
     signing: DoctorSigning,
     picture: String,
@@ -679,6 +757,45 @@ mod tests {
             })
             .await;
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn wifi_doctor_distinguishes_saved_platforms_mux_visibility_and_unavailable_services() {
+        use phone_use_ios_device::{MuxTransport, UsbDevice};
+        let (d, dir) = crate::core::tests::test_daemon("doctor-wifi");
+        let mut g = d.inner.lock().await;
+        let saved = || crate::platform::Wifi::saved_targets(&dir);
+        let mut check = Wireless { mux: Ok(vec![]), saved: saved() };
+        let (empty, issues) = check.report(&g);
+        assert_eq!(issues, 0);
+        assert!(empty.contains("wifi-devices.json") && empty.contains("usbmuxd Network"));
+        let path = dir.join("wifi-devices.json");
+        std::fs::write(&path, "broken").unwrap();
+        check.saved = saved();
+        check.mux = Err("mux down".into());
+        let (broken, issues) = check.report(&g);
+        assert_eq!(issues, 1);
+        assert!(broken.contains("wifi-devices.json") && broken.contains("mux down"));
+        std::fs::write(&path, r#"[{"platform":"android","addr":"phone:5555"},{"platform":"harmony","addr":"phone:5555"}]"#).unwrap();
+        check.saved = saved();
+        check.mux = Ok(vec![UsbDevice::usb("A", 1), UsbDevice {
+            transport: MuxTransport::Network { addr: "fe80::1".parse().unwrap(), scope_id: Some(3) },
+            ..UsbDevice::usb("A", 2)
+        }]);
+        let (down, issues) = check.report(&g);
+        assert!(down.contains("server unavailable") && down.contains("HDC phone:5555 [offline]"));
+        assert_eq!(issues, 2);
+        g.adb_available = true;
+        for (state, expected) in [("unauthorized", 2), ("offline", 2), ("device", 1)] {
+            g.adb_wifi.insert("phone:5555".into(), state.into());
+            let (report, issues) = check.report(&g);
+            assert_eq!(issues, expected);
+            assert!(report.contains(&format!("ADB phone:5555 [{state}]")));
+            assert!(report.contains("usbmuxd Network: A fe80::1%3"));
+            assert!(report.contains("phone-use wifi pair") && report.contains("AP"));
+        }
+        drop(g);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
