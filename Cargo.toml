@@ -60,6 +60,8 @@ idevice = { version = "=0.1.68", default-features = false, features = [
     "ring",
     "usbmuxd",
     "tcp",
+    "remote_pairing",
+    "mdns",
     "pair",
     "amfi",
     "afc",

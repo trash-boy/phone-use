@@ -22,6 +22,8 @@ mod models;
 pub mod oslog;
 mod pasteboard;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod remote_pairing;
+#[cfg(not(target_arch = "wasm32"))]
 mod watch;
 
 use std::future::Future;
@@ -651,18 +653,7 @@ impl Device {
             let proxy = CoreDeviceProxy::connect(&*self.provider).await?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
             tracing::debug!("CoreDeviceProxy tunnel: MTU {}", proxy.tunnel_info().mtu);
-            let mut adapter = proxy.create_software_tunnel()?.to_async_handle();
-            let stream = adapter.connect(rsd_port).await?;
-            let handshake = RsdHandshake::new(stream).await?;
-            Ok(Tunnel {
-                adapter,
-                handshake,
-                hid: None,
-                ax: None,
-                springboard: None,
-                springboard_app: None,
-                screenshots: None,
-            })
+            Tunnel::from_adapter(proxy.create_software_tunnel()?.to_async_handle(), rsd_port).await
         })
         .await
     }
@@ -821,6 +812,12 @@ pub struct Tunnel {
 }
 
 impl Tunnel {
+    async fn from_adapter(mut adapter: AdapterHandle, rsd_port: u16) -> Result<Self> {
+        let stream = adapter.connect(rsd_port).await?;
+        let handshake = RsdHandshake::new(stream).await?;
+        Ok(Self { adapter, handshake, hid: None, ax: None, springboard: None, springboard_app: None, screenshots: None })
+    }
+
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）
     pub fn has_service(&self, name: &str) -> bool {
         self.handshake.services.contains_key(name)
