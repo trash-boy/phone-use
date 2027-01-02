@@ -1,5 +1,7 @@
-//! Native USB HDC connection. Run on a tokio LocalSet; no hdc executable or SDK is used.
+//! Native USB and TCP HDC connections. Run on a tokio LocalSet without an hdc executable or SDK.
 mod host;
+mod tcp;
+pub use tcp::{TcpTransport, connect_tcp, enable_tcp, Refused};
 mod usb;
 pub use host::{NativeHost, load_or_create_key};
 pub use usb::{DeviceInfo, NativeUsb, NativeUsbProvider, Usb, UsbProvider, discover};
@@ -8,11 +10,11 @@ use crate::{Abort, HdcDevice, HdcKeypair, Host, UNAUTHORIZED_STATUS};
 use anyhow::{Result, bail};
 
 /// Owns the read pump. Dropping the session cancels pending IN transfers and releases the interface.
-pub struct Session<U: Usb, H: Host + 'static> {
+pub struct Session<U: crate::Transport, H: Host + 'static> {
     pub device: HdcDevice<U, H>,
     reader: tokio::task::JoinHandle<()>,
 }
-impl<U: Usb, H: Host + 'static> Drop for Session<U, H> {
+impl<U: crate::Transport, H: Host + 'static> Drop for Session<U, H> {
     fn drop(&mut self) {
         self.device.fail("HarmonyOS session closed");
         self.reader.abort();

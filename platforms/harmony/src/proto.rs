@@ -1,4 +1,4 @@
-//! Pure-Rust OpenHarmony / HarmonyOS NEXT HDC-over-USB protocol implementation.
+//! Pure-Rust OpenHarmony / HarmonyOS NEXT HDC over USB and TCP.
 //!
 //! Wire format mirrors OpenHarmony `developtools_hdc` (Apache-2.0):
 //! - `USBHead` (11 bytes): `b"UB"` + `option: u8` + `session_id: u32 BE` + `data_size: u32 BE`
@@ -54,6 +54,7 @@ pub const CMD_KERNEL_ECHO_RAW: u32 = 10;
 pub const CMD_KERNEL_ENABLE_KEEPALIVE: u32 = 11;
 pub const CMD_HEARTBEAT_MSG: u32 = 19;
 pub const CMD_UNITY_EXECUTE: u32 = 1001;
+pub const CMD_UNITY_RUNMODE: u32 = 1004;
 
 // TLV constants (src/common/base.h)
 const TLV_TAG_LEN: usize = 16;
@@ -160,7 +161,7 @@ fn skip_wire_field(input: &[u8], pos: &mut usize, wire_type: u64) -> Result<()> 
         }
         2 => {
             let len = decode_varint(input, pos)? as usize;
-            if *pos + len > input.len() {
+            if len > input.len() - *pos {
                 bail!("truncated length-delimited field");
             }
             *pos += len;
@@ -313,15 +314,7 @@ pub fn encode_usb_message(
     payload: &[u8],
     max_packet_size: usize,
 ) -> Vec<Vec<u8>> {
-    let protect = PayloadProtect { channel_id, command_flag: command, check_sum: 0, v_code: PAYLOAD_VCODE }.encode();
-    let mut frame = Vec::with_capacity(PAYLOAD_HEAD_SIZE + protect.len() + payload.len());
-    frame.extend_from_slice(&PACKET_FLAG);
-    frame.extend_from_slice(&[0u8, 0u8]);
-    frame.push(VER_PROTOCOL);
-    frame.extend_from_slice(&(protect.len() as u16).to_be_bytes());
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(&protect);
-    frame.extend_from_slice(payload);
+    let frame = encode_tcp_message(channel_id, command, payload);
 
     let mps = max_packet_size.max(64);
     let mut transfers = Vec::new();
@@ -335,6 +328,20 @@ pub fn encode_usb_message(
     transfers
 }
 
+/// One self-delimiting frame without a USB envelope.
+pub fn encode_tcp_message(channel_id: u32, command: u32, payload: &[u8]) -> Vec<u8> {
+    let protect = PayloadProtect { channel_id, command_flag: command, check_sum: 0, v_code: PAYLOAD_VCODE }.encode();
+    let mut frame = Vec::with_capacity(PAYLOAD_HEAD_SIZE + protect.len() + payload.len());
+    frame.extend_from_slice(&PACKET_FLAG);
+    frame.extend_from_slice(&[0u8, 0u8]);
+    frame.push(VER_PROTOCOL);
+    frame.extend_from_slice(&(protect.len() as u16).to_be_bytes());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&protect);
+    frame.extend_from_slice(payload);
+    frame
+}
+
 /// Incremental reassembler from arbitrary WebUSB bulk-IN chunks to complete `HdcMessage`s.
 #[derive(Default)]
 pub struct UsbStreamDecoder {
@@ -345,8 +352,7 @@ pub struct UsbStreamDecoder {
     skipping: bool,
     usb_remaining: usize,
     usb_head_buf: Vec<u8>,
-    payload_buf: Vec<u8>,
-    ready: VecDeque<HdcMessage>,
+    pub(crate) payloads: TcpStreamDecoder,
 }
 
 impl UsbStreamDecoder {
@@ -360,13 +366,10 @@ impl UsbStreamDecoder {
             if self.usb_remaining > 0 {
                 let take = chunk.len().min(self.usb_remaining);
                 if !self.skipping {
-                    self.payload_buf.extend_from_slice(&chunk[..take]);
+                    self.payloads.push(&chunk[..take])?;
                 }
                 self.usb_remaining -= take;
                 chunk = &chunk[take..];
-                if !self.skipping {
-                    self.drain_payloads()?;
-                }
                 continue;
             }
             // Accumulate an 11-byte USBHead.
@@ -389,7 +392,7 @@ impl UsbStreamDecoder {
                     continue;
                 }
                 if (option & USB_OPTION_RESET) != 0 {
-                    self.payload_buf.clear();
+                    self.payloads.payload_buf.clear();
                     self.usb_remaining = 0;
                     continue;
                 }
@@ -414,6 +417,24 @@ impl UsbStreamDecoder {
         Ok(())
     }
 
+    pub fn pop(&mut self) -> Option<HdcMessage> {
+        self.payloads.pop()
+    }
+}
+
+/// Payload stream common to TCP and reassembled USB transfers.
+#[derive(Default)]
+pub struct TcpStreamDecoder {
+    payload_buf: Vec<u8>,
+    ready: VecDeque<HdcMessage>,
+}
+
+impl TcpStreamDecoder {
+    pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        self.payload_buf.extend_from_slice(bytes);
+        self.drain_payloads()
+    }
+
     fn drain_payloads(&mut self) -> Result<()> {
         loop {
             if self.payload_buf.len() < PAYLOAD_HEAD_SIZE {
@@ -433,7 +454,7 @@ impl UsbStreamDecoder {
                 .checked_add(head_size)
                 .and_then(|v| v.checked_add(data_size))
                 .ok_or_else(|| anyhow!("HDC payload length overflow"))?;
-            if total > MAX_HDC_PAYLOAD + PAYLOAD_HEAD_SIZE + 1024 {
+            if data_size > MAX_HDC_PAYLOAD || head_size > 1024 {
                 bail!("HDC payload exceeds maximum allowed size: {total}");
             }
             if self.payload_buf.len() < total {

@@ -1,7 +1,7 @@
-//! One HDC session over a USB pipe: handshake + RSA authentication, then shell channels.
+//! One HDC session over USB or TCP: handshake + RSA authentication, then shell channels.
 //!
-//! Transport-agnostic and single-threaded (`Rc`, no `Send`): the caller owns the USB interface, writes the transfers
-//! this session hands to [`Transport::write`], and feeds every bulk-IN chunk to [`HdcDevice::feed`] from its own read
+//! Transport-agnostic and single-threaded (`Rc`, no `Send`): the caller owns the connection, writes the transfers
+//! this session hands to [`Transport::write`], and feeds incoming bytes to [`HdcDevice::feed`] from its own read
 //! loop. Timeouts and cancellation go through [`Host::sleep`] and [`Abort`], so no async runtime is assumed.
 
 use crate::proto::{
@@ -34,9 +34,9 @@ pub const UNAUTHORIZED_STATUS: &str = "请在鸿蒙手机上点击「允许 USB 
 /// stored, so no other session would work); any other `DAEMON_UNAUTH` (refused, E000003…) is final.
 const ASKING_USER: &str = "[E000002]";
 
-/// Writes one USB bulk-OUT transfer. Called for each element of an encoded HDC message, in order; the session
-/// serialises messages so transfers of different messages never interleave.
+/// Writes one USB bulk transfer or complete TCP frame. The session serializes writes.
 pub trait Transport {
+    const TCP: bool = false;
     fn write(&self, transfer: Vec<u8>) -> impl Future<Output = Result<()>>;
 }
 
@@ -168,7 +168,8 @@ pub(crate) struct State {
 pub(crate) struct Inner<T, H> {
     pub(crate) transport: T,
     pub(crate) host: H,
-    pub(crate) device_id: String,
+    device_id: String,
+    serial_id: std::cell::OnceCell<String>,
     pub(crate) connect_key: String,
     session_id: u32,
     max_packet_size: usize,
@@ -195,6 +196,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             transport,
             host,
             device_id,
+            serial_id: Default::default(),
             connect_key,
             session_id,
             max_packet_size: max_packet_size.clamp(64, 16384),
@@ -211,7 +213,20 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
     }
 
     pub fn device_id(&self) -> &str {
-        &self.0.device_id
+        self.0.serial_id.get().unwrap_or(&self.0.device_id)
+    }
+
+    // TCP connect keys may just echo the address. Never merge devices by product name.
+    pub(crate) fn note_serial(&self, serial: &str) {
+        let serial = serial.trim();
+        if T::TCP && !serial.is_empty() && serial.len() <= 128
+            && serial.parse::<std::net::IpAddr>().is_err()
+            && !["any", "unknown", "localhost", "null", "fail", "error"].iter().any(|s| serial.eq_ignore_ascii_case(s))
+            && !serial.bytes().all(|b| b == b'0')
+            && serial.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            let _ = self.0.serial_id.set(format!("harmony:{serial}"));
+        }
     }
     pub fn session_id(&self) -> u32 {
         self.0.session_id
@@ -248,7 +263,11 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         if self.is_closed() {
             bail!("HarmonyOS session closed");
         }
-        let transfers = encode_usb_message(self.0.session_id, channel_id, command, payload, self.0.max_packet_size);
+        let transfers = if T::TCP {
+            vec![crate::proto::encode_tcp_message(channel_id, command, payload)]
+        } else {
+            encode_usb_message(self.0.session_id, channel_id, command, payload, self.0.max_packet_size)
+        };
         let _guard = self.0.send_lock.lock().await;
         if command == CMD_UNITY_EXECUTE {
             let text = String::from_utf8_lossy(payload);
@@ -309,11 +328,13 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             buf: String::new(),
             version: HDC_HOST_VERSION.into(),
         };
-        // Clear any stale daemon session on this pipe first.
-        self.0.host.trace("HDC sending USB reset + handshake");
-        self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec())
-            .await
-            .map_err(|e| e.context("HDC USB reset write"))?;
+        if !T::TCP {
+            // Clear any stale daemon session on this USB pipe first.
+            self.0.host.trace("HDC sending USB reset + handshake");
+            self.send_raw(encode_usb_head(self.0.session_id, USB_OPTION_RESET, 0).to_vec())
+                .await
+                .map_err(|e| e.context("HDC USB reset write"))?;
+        }
         self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &hs.encode()).await.map_err(|e| e.context("HDC handshake write"))?;
         match rx.await {
             Ok(Ok(())) => Ok(()),
@@ -322,12 +343,16 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         }
     }
 
-    /// Feed one raw USB bulk-IN chunk (any fragmentation). Errors are fatal for the session: the caller should stop
+    /// Feed a USB transfer or TCP chunk (any fragmentation). Errors are fatal for the session: the caller should stop
     /// reading and call [`Self::fail`].
     pub async fn feed(&self, chunk: &[u8]) -> Result<()> {
         let messages = {
             let mut st = self.0.state.borrow_mut();
-            st.decoder.push(chunk)?;
+            if T::TCP {
+                st.decoder.payloads.push(chunk)?;
+            } else {
+                st.decoder.push(chunk)?;
+            }
             let mut out = Vec::new();
             while let Some(m) = st.decoder.pop() {
                 out.push(m);
@@ -438,7 +463,8 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                 self.send_hdc(0, CMD_KERNEL_HANDSHAKE, &reply(AUTH_SIGNATURE, sig).encode()).await?;
             }
             AUTH_OK => {
-                let (dev_name, emg_msg, auth_status) = match parse_tlv(&hs.buf) {
+                let tags = parse_tlv(&hs.buf);
+                let (dev_name, emg_msg, auth_status) = match &tags {
                     Some(map) => (
                         map.get(TAG_DEVNAME).cloned().unwrap_or_default(),
                         map.get(TAG_EMGMSG).cloned().unwrap_or_default(),
@@ -466,6 +492,14 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
                         format!("鸿蒙手机拒绝了 USB 调试授权：{msg}")
                     });
                 }
+                if let Some(tags) = tags {
+                    for tag in ["serialno", "serial", "sn", "deviceid"] {
+                        if let Some(value) = tags.get(tag) {
+                            self.note_serial(value);
+                        }
+                    }
+                }
+                self.note_serial(&hs.connect_key);
                 let tx = {
                     let mut st = self.0.state.borrow_mut();
                     st.dev_name = dev_name;
@@ -510,6 +544,18 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
 
     pub fn close(&self) {
         self.fail("HarmonyOS session closed");
+    }
+
+    /// hdcd may restart before closing the channel. The caller confirms by authenticating over TCP.
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    pub(crate) async fn switch_port(&self, port: u16) -> Result<()> {
+        let channel = {
+            let mut st = self.0.state.borrow_mut();
+            let channel = st.next_channel;
+            st.next_channel = channel.checked_add(1).unwrap_or(1);
+            channel
+        };
+        self.send_hdc(channel, crate::proto::CMD_UNITY_RUNMODE, format!("port {port}\0").as_bytes()).await
     }
 
     /// Run a non-interactive shell command (`CMD_UNITY_EXECUTE`) and collect its output.

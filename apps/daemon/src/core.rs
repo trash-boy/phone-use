@@ -274,6 +274,7 @@ pub(crate) struct Inner {
     /// 最近一轮巡检时 USB 上接着的全部设备
     pub connected: Vec<UsbDevice>,
     pub peers: std::collections::BTreeMap<String, crate::platform::Device>,
+    pub harmony: crate::platform::HarmonyRoutes,
     pub selected: Option<crate::platform::DeviceRef>,
     pub adb_available: bool,
     pub hdc_available: bool,
@@ -496,6 +497,7 @@ impl Daemon {
             info: None,
             connected: Vec::new(),
             peers: Default::default(),
+            harmony: Default::default(),
             selected: None,
             adb_available: false,
             hdc_available: false,

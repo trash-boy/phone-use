@@ -1,8 +1,8 @@
-//! Local ADB management. Explicit changes and background connects share one queue so a
-//! late retry cannot reconnect an address after the user's disconnect has completed.
+//! Local Wi-Fi management. ADB operations share one queue. HDC authentication runs
+//! outside that queue, with per-endpoint cancellation for disconnect and replacement.
 use super::{AdbServer, Daemon, DeviceEntry, Platform, Request};
 use anyhow::{Context, Result, ensure};
-use phone_use_protocol::{Data, Outcome, Response, TransportKind, WifiTarget};
+use phone_use_protocol::{Data, Outcome, Response, TransportKind, WifiPlatform, WifiTarget};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,9 @@ use tokio::time::{Instant, timeout};
 
 const FILE: &str = "wifi-devices.json";
 const ANDROID: &str = "android";
-const FIRST_RETRY: Duration = Duration::from_secs(4);
-const MAX_RETRY: Duration = Duration::from_secs(120);
+const HARMONY: &str = "harmony";
+pub(super) const FIRST_RETRY: Duration = Duration::from_secs(4);
+pub(super) const MAX_RETRY: Duration = Duration::from_secs(120);
 const CONNECT_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) struct Wifi {
@@ -26,6 +27,7 @@ pub(crate) struct Wifi {
 struct State {
     targets: Option<Vec<WifiTarget>>,
     retries: HashMap<String, (Instant, Duration)>,
+    pending: HashMap<String, tokio::sync::oneshot::Sender<()>>,
 }
 
 impl State {
@@ -41,9 +43,9 @@ impl State {
         Ok(self.targets.as_deref().unwrap())
     }
 
-    fn set(&mut self, dir: &Path, addr: &str, keep: bool) -> Result<()> {
+    fn set(&mut self, dir: &Path, platform: &str, addr: &str, keep: bool) -> Result<()> {
         let mut targets = self.load(dir)?.to_vec();
-        let target = WifiTarget { platform: ANDROID.into(), addr: addr.into() };
+        let target = WifiTarget { platform: platform.into(), addr: addr.into() };
         if targets.contains(&target) != keep {
             if keep {
                 targets.push(target);
@@ -54,8 +56,26 @@ impl State {
                 .context(FILE)?;
             self.targets = Some(targets);
         }
-        self.retries.remove(addr);
+        if platform == ANDROID {
+            self.retries.remove(addr);
+        }
         Ok(())
+    }
+
+    fn disconnect_platform(&self, g: &crate::core::Inner, addr: &str) -> Result<WifiPlatform> {
+        let saved = |platform: &str| {
+            self.targets.iter().flatten().any(|t| t.addr == addr && t.platform == platform)
+        };
+        let harmony = saved(HARMONY) || g.has_harmony_wifi(addr)
+            || self.pending.get(addr).is_some_and(|tx| !tx.is_closed());
+        let android = saved(ANDROID) || g.peers.values().any(|p| {
+            p.identity.platform == Platform::Android && p.identity.adb_serial.as_deref() == Some(addr)
+        });
+        ensure!(!(android && harmony), "{}", phone_use_l10n::tr!(
+            "安卓和鸿蒙均使用此地址，请指定 --platform android 或 --platform harmony",
+            "Both Android and HarmonyOS use this address. Specify --platform android or --platform harmony."
+        ));
+        Ok(if harmony { WifiPlatform::Harmony } else { WifiPlatform::Android })
     }
 
     // One due address per discovery tick. Reset only on a ready transport, since even
@@ -97,7 +117,7 @@ mod tests {
             ..UsbDevice::usb("A", 1)
         };
         d.inner.lock().await.ios.device = Some(Device::from_usb(&endpoint));
-        let error = d.wifi.manage(&d, Request::WifiEnable { port: 5555 }).await.unwrap_err();
+        let error = d.wifi.manage(&d, Request::WifiEnable { port: 5555, platform: None }).await.unwrap_err();
         assert!(error.to_string().contains("USB"));
         assert!(d.wifi.state.lock().await.targets.is_none());
         drop(d);
@@ -178,12 +198,98 @@ impl Wifi {
         Ok(addr)
     }
 
+    pub(super) fn harmony_targets(&self) -> Vec<String> {
+        let Ok(mut state) = self.state.try_lock() else { return Vec::new() };
+        state.pending.retain(|_, tx| !tx.is_closed());
+        if state.load(&self.dir).is_err() {
+            return Vec::new();
+        }
+        state.targets.iter().flatten()
+            .filter(|t| t.platform == HARMONY && !state.pending.contains_key(&t.addr))
+            .filter(|t| phone_use_android::server::valid_endpoint(&t.addr))
+            .map(|t| t.addr.clone())
+            .collect()
+    }
+
+    async fn connect_harmony(
+        &self,
+        d: &Daemon,
+        addr: String,
+        usb_id: Option<String>,
+        mut state: tokio::sync::MutexGuard<'_, State>,
+    ) -> Result<Response> {
+        ensure!(phone_use_android::server::valid_endpoint(&addr), "Expected host:port");
+        state.load(&self.dir)?;
+        let (tx, mut cancelled) = tokio::sync::oneshot::channel();
+        // tmode may have restarted hdcd or changed which phone owns this address.
+        // Keep the old route until the new handshake confirms the selected serial.
+        let g = d.inner.lock().await;
+        let actor = if usb_id.is_some() {
+            d.spawn_harmony_tcp(addr.clone(), true)?
+        } else if let Some(actor) = g.harmony_actor(&addr) {
+            actor
+        } else {
+            d.spawn_harmony_tcp(addr.clone(), false)?
+        };
+        state.pending.insert(addr.clone(), tx);
+        drop(g);
+        drop(state);
+        let mut status = actor.1.clone().context("Missing HDC status")?;
+        let wait = status.wait_for(|r| !matches!(r.state.as_str(), "connecting" | "unauthorized"));
+        tokio::select! {
+            biased;
+            _ = &mut cancelled => anyhow::bail!("HDC connection cancelled"),
+            result = timeout(Duration::from_secs(150), wait) => { result.context("HDC authorization timed out")??; }
+        }
+        // Recheck the generation under the persistence lock. No late auth response can undo a disconnect.
+        let mut state = self.state.lock().await;
+        ensure!(matches!(cancelled.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)), "HDC connection cancelled");
+        state.pending.remove(&addr);
+        let mut g = d.inner.lock().await;
+        let record = status.borrow().clone();
+        ensure!(record.state == "device" && !actor.0.is_closed(), "{}", record.hint());
+        if let Some(id) = &usb_id {
+            ensure!(id == &record.id, "HDC Wi-Fi identity does not match selected USB device");
+        }
+        state.set(&self.dir, HARMONY, &addr, true)?;
+        g.set_harmony_wifi(addr.clone(), Some(actor));
+        d.publish(&g);
+        d.wake.notify_one();
+        let text = phone_use_l10n::trf!("已通过 HDC 连接 {addr}", "Connected via HDC to {addr}");
+        let data = if usb_id.is_some() { Data::WifiEnabled { addr } } else { Data::WifiConnected { addr } };
+        Ok(Response::text_data(text, Outcome::default(), Some(data)))
+    }
+
     pub(crate) async fn manage(&self, d: &Daemon, req: Request) -> Result<Response> {
+        if let Request::WifiConnect { addr, platform: Some(WifiPlatform::Harmony) } = req {
+            return self.connect_harmony(d, addr, None, self.state.lock().await).await;
+        }
         // Pin the request to this USB handle, but let supervision run during lockdown I/O.
         // The acknowledgement belongs to that UDID even if the selection has since changed.
-        if matches!(req, Request::WifiEnable { .. }) {
-            let selected = d.inner.lock().await.ios.device.clone();
-            if let Some(device) = selected {
+        if let Request::WifiEnable { port, platform } = req {
+            let g = d.inner.lock().await;
+            let selected = g.ios.device.clone();
+            if platform == Some(WifiPlatform::Harmony) || (platform.is_none() && g.selected_platform() == Platform::Harmony) {
+                ensure!(port != 0, "Invalid TCP port");
+                let peer = g.current_id().and_then(|id| g.peers.get(id)).filter(|p| {
+                    p.identity.platform == Platform::Harmony && p.identity.transport == Some(TransportKind::Usb)
+                        && p.identity.state == "device"
+                }).context("Select an authorized USB HarmonyOS device first")?;
+                let id = peer.identity.id.clone();
+                let actor = peer.actor.clone().context("USB HDC unavailable")?;
+                drop(g);
+                // Serialize tmode until its endpoint has a cancellation token. Authentication
+                // then releases the queue so disconnect can cancel a pending phone dialog.
+                let mut state = self.state.lock().await;
+                state.load(&self.dir)?;
+                let addr = match actor.handle_leased(req, None).await {
+                    Response::Text { text, .. } => text,
+                    response => return Ok(response),
+                };
+                return self.connect_harmony(d, addr, Some(id), state).await;
+            }
+            drop(g);
+            if let Some(device) = selected && platform.is_none() {
                 device.set_wifi_connections(true).await?;
                 d.wake.notify_one();
                 let text = phone_use_l10n::tr!(
@@ -203,28 +309,43 @@ impl Wifi {
                 );
                 (text, Data::WifiPaired { addr })
             }
-            Request::WifiConnect { addr } => {
+            Request::WifiConnect { addr, .. } => {
                 state.load(&self.dir)?;
                 self.server.connect(&addr).await?;
-                state.set(&self.dir, &addr, true)?;
+                state.set(&self.dir, ANDROID, &addr, true)?;
                 (phone_use_l10n::trf!("已连接 {addr}", "Connected to {addr}"), Data::WifiConnected { addr })
             }
-            Request::WifiEnable { port } => {
+            Request::WifiEnable { port, .. } => {
                 ensure!(port > 0, "Invalid TCP port");
                 state.load(&self.dir)?;
                 let addr = self.enable(d, port).await?;
-                state.set(&self.dir, &addr, true)?;
+                state.set(&self.dir, ANDROID, &addr, true)?;
                 let text = phone_use_l10n::trf!("已连接 {addr}，可拔下 USB 线", "Connected to {addr}. You can unplug USB.");
                 (text, Data::WifiEnabled { addr })
             }
-            Request::WifiDisconnect { addr } => {
+            Request::WifiDisconnect { addr, platform } => {
                 ensure!(phone_use_android::server::valid_endpoint(&addr), "Expected host:port");
-                // Forget even if the device is already gone or the local server is down.
-                state.set(&self.dir, &addr, false)?;
-                self.server.disconnect(&addr).await.context(phone_use_l10n::tr!(
-                    "已停止自动重连，ADB 断开失败",
-                    "Automatic reconnect stopped, ADB disconnect failed"
-                ))?;
+                state.load(&self.dir)?;
+                let mut g = d.inner.lock().await;
+                let platform = match platform {
+                    Some(platform) => platform,
+                    None => state.disconnect_platform(&g, &addr)?,
+                };
+                if platform == WifiPlatform::Harmony {
+                    state.set(&self.dir, HARMONY, &addr, false)?;
+                    state.pending.remove(&addr);
+                    g.set_harmony_wifi(addr.clone(), None);
+                    d.publish(&g);
+                    d.wake.notify_one();
+                } else {
+                    drop(g);
+                    // Forget even if the device is already gone or the local server is down.
+                    state.set(&self.dir, ANDROID, &addr, false)?;
+                    self.server.disconnect(&addr).await.context(phone_use_l10n::tr!(
+                        "已停止自动重连，ADB 断开失败",
+                        "Automatic reconnect stopped, ADB disconnect failed"
+                    ))?;
+                }
                 let text = phone_use_l10n::trf!("已断开并移除 {addr}", "Disconnected and removed {addr}");
                 (text, Data::WifiDisconnected { addr })
             }

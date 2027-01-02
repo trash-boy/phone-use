@@ -47,7 +47,7 @@ async fn wifi_enable_releases_daemon_lock_while_waiting_for_pair_record() {
     let (d, dir) = test_daemon("wifi-enable-lock");
     d.inner.lock().await.ios.device = Some(Device::with_provider("M4", Arc::new(Metadata)));
     {
-        let enable = d.wifi.manage(&d, Request::WifiEnable { port: 5555 });
+        let enable = d.wifi.manage(&d, Request::WifiEnable { port: 5555, platform: None });
         tokio::pin!(enable);
         tokio::select! {
             biased;

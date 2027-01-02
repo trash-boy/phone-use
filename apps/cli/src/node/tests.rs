@@ -496,9 +496,9 @@ fn admin_requests() -> Vec<Request> {
         Request::Daemon,
         Request::Doctor,
         Request::WifiPair { addr: "phone:1".into(), code: "012345".into() },
-        Request::WifiConnect { addr: "phone:2".into() },
-        Request::WifiDisconnect { addr: "phone:2".into() },
-        Request::WifiEnable { port: 5555 },
+        Request::WifiConnect { addr: "phone:2".into(), platform: None },
+        Request::WifiDisconnect { addr: "phone:2".into(), platform: None },
+        Request::WifiEnable { port: 5555, platform: None },
         Request::WifiList,
     ]
 }

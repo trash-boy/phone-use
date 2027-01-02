@@ -100,7 +100,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
             }
             Request::Status => self.op_status(abort).await,
             Request::ListDevices => {
-                Ok(Response::text(format!("HarmonyOS NEXT {} ({})", self.0.device_id, self.device_name())))
+                Ok(Response::text(format!("HarmonyOS NEXT {} ({})", self.device_id(), self.device_name())))
             }
             Request::Screenshot { region } => self.op_screenshot(region, abort).await,
             Request::Observe { limit, snapshot_timeout_ms } => self.op_observe(limit, snapshot_timeout_ms, abort).await,
@@ -289,7 +289,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         };
         Ok(Response::text(format!(
             "系统: HarmonyOS NEXT (HDC)\n设备: {name} ({})\n前台 App: {fg}\n{lock}屏幕: {screen}\n守护进程: 就绪",
-            self.0.device_id
+            self.device_id()
         )))
     }
 
@@ -336,7 +336,7 @@ impl<T: Transport, H: Host> HdcDevice<T, H> {
         let image = async {
             let shot = self.full_shot(abort).await?;
             let mut obs = json!({
-                "deviceId": self.0.device_id,
+                "deviceId": self.device_id(),
                 "imageBase64": b64(&shot.jpeg),
                 "caption": Self::caption(&shot.view),
                 "coordinateMapping": {"offsetX": 0.0, "offsetY": 0.0, "scaleX": 1.0, "scaleY": 1.0},
