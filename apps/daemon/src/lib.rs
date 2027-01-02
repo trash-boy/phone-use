@@ -217,6 +217,7 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     }
     watchdog::spawn(daemon.heartbeat.clone(), daemon.log.clone(), run_state.clone());
     let watcher = watch::spawn(daemon.wake.clone());
+    let remote_watcher = watch::spawn_remote(daemon.clone());
     // the daily Apple ID session check, led by one instance for all (`supervise::session`)
     let sessions = tokio::task::spawn_local(daemon.clone().lead_session_checks());
     let android = daemon.spawn_discovery();
@@ -304,7 +305,9 @@ async fn serve(cfg: Config, listener: tokio::net::UnixListener) -> anyhow::Resul
     // 先取消事件监听、排队和执行中的请求、巡检（放掉设备锁），再停 HID 媒体流、runner、usbmuxd。
     // 自动解锁被打断时停用标记会留着（phone-use-ios-unlock），不会因此输错第二次
     watcher.abort();
+    remote_watcher.abort();
     let _ = watcher.await;
+    let _ = remote_watcher.await;
     // a check under way keeps the leader's lock in its own thread until it ends
     sessions.abort();
     let _ = stop_hid.send(());

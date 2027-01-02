@@ -400,6 +400,9 @@ pub(crate) async fn drop_tunnel(g: &mut Inner) {
             g.ios.dev.core.reconcile_input();
         }
     }
+    if g.ios.wda.is_none() && let Some(device) = &g.ios.device {
+        device.reset_remote_tunnel().await;
+    }
     hid_closed(g);
 }
 

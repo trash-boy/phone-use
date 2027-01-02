@@ -222,34 +222,48 @@ fn rotation_from_interface(orientation: InterfaceOrientation) -> Option<Rotation
     }
 }
 
-/// usbmuxd reports both wired and wireless endpoints. The interface matters for link-local IPv6.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// The endpoint identity includes the IPv6 scope and pairing generation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MuxTransport {
     Usb,
+    #[cfg(not(target_arch = "wasm32"))]
+    RemotePairing { addr: std::net::SocketAddr, store: remote_pairing::RemotePairingStore, revision: [u8; 32] },
     Network { addr: std::net::IpAddr, scope_id: Option<u32> },
 }
 
 impl MuxTransport {
     /// Address advertised by usbmuxd, including the interface for scoped IPv6.
-    pub fn network_address(self) -> Option<String> {
+    pub fn network_address(&self) -> Option<String> {
         match self {
             Self::Usb => None,
-            Self::Network { addr: std::net::IpAddr::V6(addr), scope_id: Some(scope) } if scope != 0 => {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::RemotePairing { addr, .. } => Some(addr.to_string()),
+            Self::Network { addr: std::net::IpAddr::V6(addr), scope_id: Some(scope) } if *scope != 0 => {
                 Some(format!("{addr}%{scope}"))
             }
             Self::Network { addr, .. } => Some(addr.to_string()),
         }
     }
 
-    pub fn kind(self) -> phone_use_protocol::TransportKind {
+    pub fn kind(&self) -> phone_use_protocol::TransportKind {
         match self {
             Self::Usb => phone_use_protocol::TransportKind::Usb,
-            Self::Network { .. } => phone_use_protocol::TransportKind::Wifi,
+            _ => phone_use_protocol::TransportKind::Wifi,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn priority(&self) -> u8 {
+        match self {
+            Self::Usb => 3,
+            Self::RemotePairing { .. } => 2,
+            Self::Network { .. } => 1,
         }
     }
 }
 
-/// One usbmuxd endpoint. The UDID survives changes of transport and mux ID.
+/// One iOS endpoint. RemotePairing has no mux ID and uses zero. The UDID
+/// survives changes of transport, pairing generation and mux ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UsbDevice {
     pub udid: String,
@@ -353,17 +367,23 @@ async fn list_endpoints_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn list_devices_at(addr: &UsbmuxdAddr) -> Result<Vec<UsbDevice>> {
+    Ok(preferred_devices(list_endpoints_at(addr).await?))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Keep the enumeration order stable while choosing one endpoint for each lease.
+pub fn preferred_devices(endpoints: impl IntoIterator<Item = UsbDevice>) -> Vec<UsbDevice> {
     let mut devices = Vec::<UsbDevice>::new();
     let mut index = std::collections::HashMap::new();
-    for dev in list_endpoints_at(addr).await? {
-        let slot = *index.entry(dev.udid.clone()).or_insert(devices.len());
+    for dev in endpoints {
+        let slot = *index.entry(dev.udid.to_ascii_lowercase()).or_insert(devices.len());
         if slot == devices.len() {
             devices.push(dev);
-        } else if dev.transport == MuxTransport::Usb {
+        } else if dev.transport.priority() > devices[slot].transport.priority() {
             devices[slot] = dev;
         }
     }
-    Ok(devices)
+    devices
 }
 
 /// 一台设备的句柄。每次调用按需新建连接；隧道见 [`Device::open_tunnel`]。
@@ -377,9 +397,39 @@ pub struct Device {
     usb: Option<Arc<UsbmuxdProvider>>,
     #[cfg(not(target_arch = "wasm32"))]
     transport: MuxTransport,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote: Option<Arc<remote_pairing::RemoteProvider>>,
 }
 
 impl Device {
+    async fn service<T: IdeviceService + RsdService>(&self) -> Result<T> {
+        Ok(idevice::provider::connect_service(&*self.provider).await?)
+    }
+
+    async fn trusted_lockdown(&self) -> Result<LockdownClient> {
+        let mut lockdown = self.service::<LockdownClient>().await?;
+        if !self.is_remote_pairing() {
+            lockdown.start_session(&self.provider.get_pairing_file().await?).await?;
+        }
+        Ok(lockdown)
+    }
+
+    pub fn is_remote_pairing(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.remote.is_some();
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// Discard the service map after a DDI change or a failed transport. Live
+    /// HID/AX sessions keep their own handle until explicitly closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub async fn reset_remote_tunnel(&self) {
+        if let Some(remote) = &self.remote {
+            remote.reset().await;
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     /// `udid` 为空时取 usbmuxd 看到的第一台设备
     pub async fn find(udid: Option<&str>) -> Result<Self> {
@@ -407,11 +457,16 @@ impl Device {
             device_id: dev.device_id,
             label: LABEL.into(),
         });
-        let provider: Arc<dyn IdeviceProvider> = match dev.transport {
+        let provider: Arc<dyn IdeviceProvider> = match dev.transport.clone() {
             MuxTransport::Usb => usb.clone(),
             MuxTransport::Network { addr, scope_id } => Arc::new(wifi::NetworkProvider { mux: usb.clone(), addr, scope_id }),
+            MuxTransport::RemotePairing { addr, store, revision } => {
+                let remote = Arc::new(remote_pairing::RemoteProvider::new(store, dev.udid.clone(), addr, revision));
+                return Self { udid: dev.udid.clone(), provider: remote.clone(), usb: None,
+                    transport: dev.transport.clone(), remote: Some(remote) };
+            }
         };
-        Self { udid: dev.udid.clone(), provider, usb: Some(usb), transport: dev.transport }
+        Self { udid: dev.udid.clone(), provider, usb: Some(usb), transport: dev.transport.clone(), remote: None }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -431,6 +486,8 @@ impl Device {
             provider,
             #[cfg(not(target_arch = "wasm32"))]
             usb: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote: None,
             #[cfg(not(target_arch = "wasm32"))]
             transport: MuxTransport::Usb,
         }
@@ -459,9 +516,12 @@ impl Device {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// usbmuxd 里有没有这台手机的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
+    /// 当前通道是否有匹配的配对记录。只有「没有记录」算 false；连不上 usbmuxd 等错误照常返回，
     /// 免得 usbmuxd 抖一下就让状态变成「请在手机上点信任」
     pub async fn paired(&self) -> Result<bool> {
+        if let Some(remote) = &self.remote {
+            return remote.current();
+        }
         limit(phone_use_l10n::text!("查配对记录", "check the pairing record"), QUERY, async {
             let mut mux = self.usb()?.addr.connect(0).await?;
             match mux.get_pair_record(&self.udid).await {
@@ -495,7 +555,7 @@ impl Device {
     /// or a dropped connection is an error, not «not mounted»
     pub async fn legacy_ddi_mounted(&self) -> Result<bool> {
         limit(phone_use_l10n::text!("查询开发者镜像", "query the developer disk image"), QUERY, async {
-            let mut mounter = ImageMounter::connect(&*self.provider).await?;
+            let mut mounter = self.service::<ImageMounter>().await?;
             match mounter.lookup_image("Personalized").await {
                 Ok(_) => Ok(true),
                 Err(IdeviceError::NotFound) => Ok(false),
@@ -519,7 +579,7 @@ impl Device {
             Duration::from_secs(180),
             async {
                 let ecid = self.unique_chip_id().await?;
-                let mut mounter = ImageMounter::connect(&*self.provider).await?;
+                let mut mounter = self.service::<ImageMounter>().await?;
                 mounter.mount_personalized(&*self.provider, image, trustcache, &manifest, None, ecid).await?;
                 Ok(())
             },
@@ -549,7 +609,7 @@ impl Device {
             Duration::from_secs(180),
             async {
                 let ecid = self.unique_chip_id().await?;
-                let mut mounter = ImageMounter::connect(&*self.provider).await?;
+                let mut mounter = self.service::<ImageMounter>().await?;
                 mounter
                     .mount_personalized_with_signer(
                         &*self.provider,
@@ -572,10 +632,7 @@ impl Device {
     /// The chip id (ECID) the image is personalized for, from a lockdown session closed before the mounter connects:
     /// idevice's ImageMounter note wants any lockdown session opened after the mounter (mounting opens its own)
     async fn unique_chip_id(&self) -> Result<u64> {
-        let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-        // asked without a session, lockdown may answer GetProhibited
-        let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
-        lockdown.start_session(&pairing).await?;
+        let mut lockdown = self.trusted_lockdown().await?;
         lockdown
             .get_value(Some("UniqueChipID"), None)
             .await?
@@ -589,9 +646,9 @@ impl Device {
     }
 
     async fn info_inner(&self) -> Result<DeviceInfo> {
-        let mut lockdown = LockdownClient::connect(&*self.provider).await?;
+        let mut lockdown = self.service::<LockdownClient>().await?;
         #[cfg(not(target_arch = "wasm32"))]
-        if self.transport() == phone_use_protocol::TransportKind::Wifi {
+        if matches!(self.transport, MuxTransport::Network { .. }) {
             lockdown.start_session(&self.provider.get_pairing_file().await?).await?;
         }
         let mut get = async |key: &str| -> String {
@@ -618,7 +675,7 @@ impl Device {
     /// 用它判断「这台手机上的 WDA 还能用多久」：同一个 Apple ID 给几台手机先后签过，每台装的是各自那一次签的
     pub async fn installed_profiles(&self) -> Result<Vec<Vec<u8>>> {
         limit(phone_use_l10n::text!("读描述文件", "read provisioning profiles"), QUERY, async {
-            Ok(MisagentClient::connect(&*self.provider).await?.copy_all().await?)
+            Ok(self.service::<MisagentClient>().await?.copy_all().await?)
         })
         .await
     }
@@ -626,7 +683,7 @@ impl Device {
     /// SpringBoard reports the four interface orientations separately, even when WDA lacks /rotation.
     pub async fn interface_rotation(&self) -> Result<Option<Rotation>> {
         limit(phone_use_l10n::text!("读界面方向", "read interface orientation"), Duration::from_secs(2), async {
-            let mut springboard = SpringBoardServicesClient::connect(&*self.provider).await?;
+            let mut springboard = self.service::<SpringBoardServicesClient>().await?;
             Ok(rotation_from_interface(springboard.get_interface_orientation().await?))
         })
         .await
@@ -634,7 +691,7 @@ impl Device {
 
     pub async fn developer_mode_enabled(&self) -> Result<bool> {
         limit(phone_use_l10n::text!("查开发者模式", "check Developer Mode"), QUERY, async {
-            Ok(AmfiClient::connect(&*self.provider).await?.get_developer_mode_status().await?)
+            Ok(self.service::<AmfiClient>().await?.get_developer_mode_status().await?)
         })
         .await
     }
@@ -642,7 +699,7 @@ impl Device {
     /// 让「设置 → 隐私与安全性」里出现开发者模式开关（打开仍需用户在手机上操作）
     pub async fn reveal_developer_mode(&self) -> Result<()> {
         limit(phone_use_l10n::text!("显示开发者模式开关", "reveal the Developer Mode switch"), QUERY, async {
-            Ok(AmfiClient::connect(&*self.provider).await?.reveal_developer_mode_option_in_ui().await?)
+            Ok(self.service::<AmfiClient>().await?.reveal_developer_mode_option_in_ui().await?)
         })
         .await
     }
@@ -650,6 +707,11 @@ impl Device {
     /// 建立 CoreDeviceProxy 用户态隧道并完成 RSD 握手。锁屏时报 [`DeviceError::PasswordProtected`]。
     pub async fn open_tunnel(&self) -> Result<Tunnel> {
         limit(phone_use_l10n::text!("建隧道", "open the tunnel"), Duration::from_secs(30), async {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(remote) = &self.remote {
+                let link = Box::pin(remote.connection()).await?;
+                return Ok(Tunnel::new(link.adapter, link.handshake));
+            }
             let proxy = CoreDeviceProxy::connect(&*self.provider).await?;
             let rsd_port = proxy.tunnel_info().server_rsd_port;
             tracing::debug!("CoreDeviceProxy tunnel: MTU {}", proxy.tunnel_info().mtu);
@@ -661,7 +723,7 @@ impl Device {
     /// 已安装的 App。`include_system` 为 false 只列用户 App，为 true 只列系统 App（与 toolkit 一致）。
     pub async fn list_apps(&self, include_system: bool) -> Result<Vec<AppInfo>> {
         limit(phone_use_l10n::text!("列出 App", "list apps"), Duration::from_secs(30), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.service::<InstallationProxyClient>().await?;
             let kind = if include_system { "System" } else { "User" };
             Ok(apps::parse_apps(proxy.get_apps(Some(kind), None).await?))
         })
@@ -687,7 +749,13 @@ impl Device {
         let _one_at_a_time = INSTALLING.lock().await;
         // 含上传几十 MB 的包，USB 2 上也就一两分钟
         limit(phone_use_l10n::text!("安装", "install"), Duration::from_secs(600), async {
-            idevice::utils::installation::install_package(&*self.provider, package, None).await?;
+            if let Some(remote) = &self.remote {
+                let mut link = Box::pin(remote.connection()).await?;
+                idevice::utils::installation::install_package_rsd(&mut link.adapter, &mut link.handshake, package, None)
+                    .await?;
+            } else {
+                idevice::utils::installation::install_package(&*self.provider, package, None).await?;
+            }
             Ok(())
         })
         .await
@@ -696,7 +764,7 @@ impl Device {
     /// Removes an app by bundle ID (installation_proxy)
     pub async fn uninstall(&self, bundle_id: &str) -> Result<()> {
         limit(phone_use_l10n::text!("卸载", "uninstall"), Duration::from_secs(120), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.service::<InstallationProxyClient>().await?;
             proxy.uninstall(bundle_id, None).await?;
             Ok(())
         })
@@ -707,8 +775,10 @@ impl Device {
     pub async fn crash_reports(&self) -> Result<Vec<String>> {
         limit(phone_use_l10n::text!("列出崩溃报告", "list crash reports"), Duration::from_secs(30), async {
             // without the flush, reports from the last minutes may not be visible yet; it is only a hint
-            let _ = idevice::crashreportcopymobile::flush_reports(&*self.provider).await;
-            let mut c = CrashReportCopyMobileClient::connect(&*self.provider).await?;
+            if !self.is_remote_pairing() {
+                let _ = idevice::crashreportcopymobile::flush_reports(&*self.provider).await;
+            }
+            let mut c = self.service::<CrashReportCopyMobileClient>().await?;
             Ok(c.ls(None).await?)
         })
         .await
@@ -717,7 +787,7 @@ impl Device {
     /// One crash report's content
     pub async fn crash_report(&self, name: &str) -> Result<Vec<u8>> {
         limit(phone_use_l10n::text!("读取崩溃报告", "read crash report"), Duration::from_secs(30), async {
-            let mut c = CrashReportCopyMobileClient::connect(&*self.provider).await?;
+            let mut c = self.service::<CrashReportCopyMobileClient>().await?;
             Ok(c.pull(name).await?)
         })
         .await
@@ -815,7 +885,11 @@ impl Tunnel {
     async fn from_adapter(mut adapter: AdapterHandle, rsd_port: u16) -> Result<Self> {
         let stream = adapter.connect(rsd_port).await?;
         let handshake = RsdHandshake::new(stream).await?;
-        Ok(Self { adapter, handshake, hid: None, ax: None, springboard: None, springboard_app: None, screenshots: None })
+        Ok(Self::new(adapter, handshake))
+    }
+
+    fn new(adapter: AdapterHandle, handshake: RsdHandshake) -> Self {
+        Self { adapter, handshake, hid: None, ax: None, springboard: None, springboard_app: None, screenshots: None }
     }
 
     /// RSD 里是否提供某个服务（例如 iOS 27 的 `com.apple.coredevice.hid.universalhidservice`）

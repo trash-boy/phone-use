@@ -34,6 +34,21 @@ impl RemotePairingStore {
         Self { dir: data_dir.join("remote-pairing") }
     }
 
+    /// Only public metadata leaves the pairing store, including for offline devices.
+    pub fn paired_devices(&self) -> Result<Vec<PairedDevice>> {
+        let mut devices: Vec<_> = self.records()?.into_iter().map(|r| r.device).collect();
+        devices.sort_by(|a, b| a.udid.cmp(&b.udid));
+        Ok(devices)
+    }
+
+    /// Do not race a consent dialog that could put the removed record back.
+    pub fn forget(&self, udid: &str) -> Result<()> {
+        let _guard = super::PAIRING.try_lock().map_err(|_| DeviceError::PairingPending)?;
+        self.load(udid)?.ok_or(DeviceError::NotPaired)?;
+        fs::remove_file(self.path(udid)?)?;
+        Ok(())
+    }
+
     fn path(&self, udid: &str) -> Result<PathBuf> {
         // The UDID can come from the network. Never use an instance name or TXT identifier here.
         if !(1..=64).contains(&udid.len()) || !udid.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')

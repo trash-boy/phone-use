@@ -579,7 +579,11 @@ impl ImageMounter {
                 debug!("Device didn't contain a manifest: {e:?}, fetching from TSS");
 
                 // On failure, the socket closes. Open a new one.
-                self.idevice = Self::connect(provider).await?.idevice;
+                #[cfg(all(feature = "rsd", feature = "tunnel_tcp_stack"))]
+                let replacement = crate::provider::connect_service::<Self>(provider).await?;
+                #[cfg(not(all(feature = "rsd", feature = "tunnel_tcp_stack")))]
+                let replacement = Self::connect(provider).await?;
+                self.idevice = replacement.idevice;
 
                 // Get manifest from TSS
                 let manifest_dict: plist::Dictionary = plist::from_bytes(build_manifest)?;

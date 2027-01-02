@@ -12,6 +12,7 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WifiPlatform {
+    Ios,
     Android,
     Harmony,
 }
@@ -22,7 +23,8 @@ impl std::str::FromStr for WifiPlatform {
         match value {
             "android" => Ok(Self::Android),
             "harmony" => Ok(Self::Harmony),
-            _ => Err("expected android or harmony"),
+            "ios" => Ok(Self::Ios),
+            _ => Err("expected ios, android or harmony"),
         }
     }
 }
@@ -321,6 +323,10 @@ pub enum Request {
         addr: String,
         code: String,
     },
+    /// An omitted code is requested only after the phone presents its challenge.
+    WifiIosPair { addr: Option<String>, code: Option<String> },
+    WifiIosPin { session: String, code: String },
+    WifiIosList,
     /// Local terminal only. Credentials are generated afresh for each scan.
     WifiPairQr {
         name: String,
@@ -560,6 +566,9 @@ impl Request {
             | Self::Daemon
             | Self::Doctor
             | Self::WifiPair { .. }
+            | Self::WifiIosPair { .. }
+            | Self::WifiIosPin { .. }
+            | Self::WifiIosList
             | Self::WifiPairQr { .. }
             | Self::WifiConnect { .. }
             | Self::WifiDisconnect { .. }

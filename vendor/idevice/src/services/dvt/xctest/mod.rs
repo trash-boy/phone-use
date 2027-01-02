@@ -573,14 +573,18 @@ async fn rsd_connect(
 async fn connect_rsd_stack_once(
     provider: &dyn IdeviceProvider,
 ) -> Result<TestManagerConnections, IdeviceError> {
-    let proxy = CoreDeviceProxy::connect(provider).await?;
-    let rsd_port = proxy.tunnel_info().server_rsd_port;
-    let adapter = proxy.create_software_tunnel()?;
-    let mut handle = adapter.to_async_handle();
-
-    debug!("[rsd] connecting to shared RSD port {}", rsd_port);
-    let rsd_stream = handle.connect_to_service_port(rsd_port).await?;
-    let handshake = RsdHandshake::new(rsd_stream).await?;
+    let remote = provider.rsd();
+    let wireless = remote.is_some();
+    let (mut handle, handshake) = if let Some(link) = remote {
+        let link = link.await?;
+        (link.adapter, link.handshake)
+    } else {
+        let proxy = CoreDeviceProxy::connect(provider).await?;
+        let rsd_port = proxy.tunnel_info().server_rsd_port;
+        let mut handle = proxy.create_software_tunnel()?.to_async_handle();
+        let stream = handle.connect_to_service_port(rsd_port).await?;
+        (handle, RsdHandshake::new(stream).await?)
+    };
     debug!(
         "[rsd] shared RSD handshake OK — {} services advertised",
         handshake.services.len()
@@ -596,6 +600,7 @@ async fn connect_rsd_stack_once(
     .await
     {
         Ok(client) => client,
+        Err(e) if wireless => return Err(e),
         Err(e) => {
             warn!(
                 "RSD dtservicehub connect failed ({}), falling back to lockdown DVT",
@@ -2011,10 +2016,10 @@ impl XCUITestService {
 
         // 2. iOS major version (needed for service selection and launch env)
         let ios_major_version: u8 = {
-            let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-            lockdown
-                .start_session(&self.provider.get_pairing_file().await?)
-                .await?;
+            let mut lockdown: LockdownClient = crate::provider::connect_service(&*self.provider).await?;
+            if self.provider.rsd().is_none() {
+                lockdown.start_session(&self.provider.get_pairing_file().await?).await?;
+            }
             let ver = lockdown.get_value(Some("ProductVersion"), None).await?;
 
             lockdown.shutdown().await?;
@@ -2029,6 +2034,9 @@ impl XCUITestService {
         let xctest_config = cfg.build_xctest_configuration(session_id, ios_major_version)?;
 
         // 4. Connect to testmanagerd (ctrl + main) and DVT
+        if ios_major_version < 17 && self.provider.rsd().is_some() {
+            return Err(IdeviceError::UnexpectedResponse("Missing or unsupported RSD iOS version".into()));
+        }
         let mut conns = connect_testmanagerd(&*self.provider, ios_major_version).await?;
         let mut ctrl_proxy = TestManagerProxy::open(&mut conns.ctrl, ios_major_version).await?;
         let mut main_proxy = TestManagerProxy::open(&mut conns.main, ios_major_version).await?;

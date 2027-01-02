@@ -29,7 +29,15 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
 }
 
 pub async fn print_text(socket: &Path, req: Request) -> anyhow::Result<()> {
-    match ask(socket, req).await? {
+    let interactive = matches!(req, Request::WifiIosPair { code: None, .. });
+    let mut response = ask(socket, req).await?;
+    if interactive && let Response::Text { data: Some(protocol::Data::WifiIosChallenge { session }), .. } = response {
+        eprintln!("{}", phone_use_l10n::tr!("请输入 iPhone 显示的 6 位信任码", "Enter the six-digit trust code shown on the iPhone"));
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        response = ask(socket, Request::WifiIosPin { session, code: line.trim().to_owned() }).await?;
+    }
+    match response {
         Response::Text { text, .. } => {
             println!("{text}");
             Ok(())

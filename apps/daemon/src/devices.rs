@@ -12,8 +12,8 @@ use crate::core::{Daemon, Elsewhere, Inner, device_label};
 
 pub(crate) fn wifi_hint() -> &'static str {
     phone_use_l10n::tr!(
-        "在可信局域网内可用 phone-use wifi connect 连接，Android 11+ 首次用 phone-use wifi pair，已通过 USB 授权的设备可用 phone-use wifi enable。",
-        "On a trusted LAN use phone-use wifi connect. Pair Android 11+ first with phone-use wifi pair, or use phone-use wifi enable on an authorized USB device."
+        "在可信局域网内，iOS 17+ 用 phone-use wifi pair --platform ios，Android 11+ 用 phone-use wifi pair 后运行 phone-use wifi connect。已通过 USB 授权的设备可用 phone-use wifi enable。",
+        "On a trusted LAN use phone-use wifi pair --platform ios for iOS 17+. For Android 11+ use phone-use wifi pair followed by phone-use wifi connect. For a trusted USB device use phone-use wifi enable."
     )
 }
 
@@ -63,7 +63,7 @@ const PROBE_BUDGET: Duration = Duration::from_secs(2);
 // A sleeping phone can leave wireless lockdown unanswered even when WDA is reachable.
 // Limit the time spent waiting for optional metadata under the daemon lock.
 async fn leased_info(device: &Device) -> Option<DeviceInfo> {
-    if device.transport() == phone_use_protocol::TransportKind::Wifi {
+    if device.transport() == phone_use_protocol::TransportKind::Wifi && !device.is_remote_pairing() {
         tokio::time::timeout(PROBE_BUDGET, device.info()).await.ok()?.ok()
     } else {
         device.info().await.ok()
@@ -179,7 +179,11 @@ impl Daemon {
                 continue;
             }
             if mine.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&d.udid)) {
-                here.push(d.clone());
+                // The selected RemotePairing device reads its version in online_paired
+                // using the very same adapter that will carry control and WDA.
+                if !matches!(d.transport, phone_use_ios_device::MuxTransport::RemotePairing { .. }) {
+                    here.push(d.clone());
+                }
             } else {
                 let aside = Aside {
                     slot: self.probed.clone(),
@@ -321,7 +325,7 @@ impl Daemon {
                 .get(&i.udid)
                 .map(|e| phone_use_l10n::trf!("（{}）", " ({})", e.describe()))
                 .unwrap_or_default();
-            let route = g.connected.iter().find(|d| d.udid == i.udid).map(|d| d.transport);
+            let route = g.connected.iter().find(|d| d.udid == i.udid).map(|d| &d.transport);
             let transport = route.map(|t| t.kind()).unwrap_or_default();
             let link = transport.describe(route.and_then(|t| t.network_address()).as_deref());
             lines.push(phone_use_l10n::trf!(
@@ -463,6 +467,48 @@ mod tests {
         assert_eq!(snapshot.device.unwrap().udid, "A");
         drop(d);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn wifi_remote_unplug_keeps_lease_and_discards_stale_usb_state() {
+        use crate::lease::{Claim, Holder, try_claim};
+        use phone_use_ios_device::{MuxTransport, remote_pairing::RemotePairingStore};
+        let (d, dir) = crate::core::tests::test_daemon("wifi-remote-lease");
+        let mut g = d.inner.lock().await;
+        let usb = UsbDevice::usb("AB-CD", 8);
+        let remote = UsbDevice {
+            transport: MuxTransport::RemotePairing {
+                addr: "127.0.0.1:41234".parse().unwrap(),
+                store: RemotePairingStore::new(&dir),
+                revision: [1; 32],
+            },
+            ..UsbDevice::usb("AB-CD", 0)
+        };
+        let Claim::Got(lease) = try_claim(&d.cfg.devices_dir(), &usb.udid, Holder::instance(d.cfg.instance_name())).unwrap()
+            else { panic!("missing lease") };
+        d.took(&mut g, lease);
+        g.connected.push(usb.clone());
+        g.ios.device = Some(Device::from_usb(&usb));
+        g.state = crate::machine::DeviceState::Ready;
+        g.ios.preparing = Some(tokio::spawn(std::future::pending()));
+        d.probed.lock().unwrap().insert(usb, dev("AB-CD", "stale"));
+        let before = d.forwards.generation();
+        d.note_connected(&mut g, vec![remote.clone()]).await;
+        assert!(g.infos["AB-CD"].value.is_none());
+        // No record in the fixture. Rebinding must retire the USB runner and
+        // enter NeedsTrust without connecting to a host or releasing the lease.
+        d.online(&mut g, &remote).await;
+        assert!(g.ios.preparing.is_none());
+        assert_eq!(g.state, crate::machine::DeviceState::NeedsTrust);
+        assert!(g.ios.device.as_ref().unwrap().is_connection(&remote));
+        assert_ne!(d.forwards.generation(), before);
+        assert!(g.lease.as_ref().unwrap().is_for("AB-CD"));
+        assert!(matches!(try_claim(&d.cfg.devices_dir(), "AB-CD", Holder::instance("other")).unwrap(), Claim::Held(_)));
+        assert_eq!(d.connected_infos(&g).len(), 1);
+        assert!(d.list_devices_text(&g).contains("transport=wifi endpoint=127.0.0.1:41234"));
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

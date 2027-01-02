@@ -119,6 +119,18 @@ impl WebInspector {
     }
 }
 
+impl idevice::RsdService for WebInspector {
+    fn rsd_service_name() -> std::borrow::Cow<'static, str> {
+        "com.apple.webinspector.shim.remote".into()
+    }
+
+    async fn from_stream(stream: Box<dyn ReadWrite>) -> std::result::Result<Self, IdeviceError> {
+        let mut device = Idevice::new(stream, "phone-use");
+        device.rsd_checkin().await?;
+        <Self as IdeviceService>::from_stream(device).await
+    }
+}
+
 impl IdeviceService for WebInspector {
     fn service_name() -> std::borrow::Cow<'static, str> {
         "com.apple.webinspector".into()
@@ -137,7 +149,7 @@ impl IdeviceService for WebInspector {
 impl WebInspector {
     /// Connects through lockdown and announces this client
     pub async fn open(provider: &dyn IdeviceProvider) -> Result<Self> {
-        let mut w = Self::connect(provider).await?;
+        let mut w = idevice::provider::connect_service::<Self>(provider).await?;
         w.send("_rpc_reportIdentifier:", Dictionary::new()).await?;
         Ok(w)
     }

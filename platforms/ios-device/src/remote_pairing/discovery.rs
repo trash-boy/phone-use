@@ -38,6 +38,36 @@ impl RemoteEndpoint {
 }
 
 impl RemotePairingStore {
+    /// Background discovery never connects to an unpaired or setup-only service.
+    pub async fn discover_devices(&self, budget: Duration) -> Result<Vec<crate::UsbDevice>> {
+        if self.records()?.is_empty() {
+            return Ok(Vec::new());
+        }
+        let services = mdns::browse("_remotepairing._tcp.local.", mdns::MULTICAST, budget).await?;
+        self.devices(services)
+    }
+
+    pub(super) fn devices(&self, services: Vec<Service>) -> Result<Vec<crate::UsbDevice>> {
+        let records = self.records()?;
+        let mut devices = Vec::new();
+        for service in services {
+            let result = endpoint(ServiceKind::RemotePairing, service, &records);
+            let Some(peer) = result.paired else { continue };
+            let Some(record) = records.iter().find(|r| r.device.udid == peer.udid) else { continue };
+            devices.push(crate::UsbDevice {
+                udid: peer.udid,
+                device_id: 0,
+                transport: crate::MuxTransport::RemotePairing {
+                    addr: result.addr,
+                    store: self.clone(),
+                    revision: record.keys.e_public_key.to_bytes(),
+                },
+            });
+        }
+        devices.sort_by_key(|d| (d.udid.clone(), d.transport.network_address()));
+        Ok(devices)
+    }
+
     /// Both browses share the same time budget. Keep IPv4 and IPv6 alternatives and
     /// distinguish the setup-only service even when both use the same instance name.
     pub async fn discover(&self, budget: Duration) -> Result<Vec<RemoteEndpoint>> {

@@ -1,5 +1,6 @@
 //! Local Wi-Fi management. ADB operations share one queue. HDC authentication runs
 //! outside that queue, with per-endpoint cancellation for disconnect and replacement.
+mod ios;
 use super::{AdbServer, AndroidDiscovery, Daemon, DeviceEntry, Platform, Request};
 use anyhow::{Context, Result, ensure};
 use phone_use_android::server::WirelessDevice;
@@ -43,6 +44,8 @@ async fn try_candidate(server: &AdbServer, device: &WirelessDevice, deadline: In
 
 pub(crate) struct Wifi {
     pub(super) server: AdbServer,
+    pub(crate) ios: crate::watch::RemoteWatch,
+    challenge: Mutex<Option<ios::Challenge>>,
     dir: PathBuf,
     state: Arc<Mutex<State>>,
 }
@@ -261,7 +264,7 @@ mod tests {
 
 impl Wifi {
     pub(crate) fn new(dir: &Path, server: AdbServer) -> Self {
-        Self { server, dir: dir.into(), state: Arc::default() }
+        Self { server, dir: dir.into(), state: Arc::default(), ios: Default::default(), challenge: Mutex::default() }
     }
 
     pub(super) fn reconnect(&self, entries: &[DeviceEntry], discovery: &AndroidDiscovery) -> Option<tokio::task::JoinHandle<()>> {
@@ -497,6 +500,18 @@ impl Wifi {
     }
 
     pub(crate) async fn manage(&self, d: &Daemon, req: Request) -> Result<Response> {
+        match req {
+            Request::WifiIosPair { addr, code } => return Box::pin(self.pair_ios(addr, code)).await,
+            Request::WifiIosPin { session, code } => return self.answer_ios(session, code).await,
+            Request::WifiIosList => return self.list_ios(Vec::new()),
+            Request::WifiDisconnect { addr, platform: Some(WifiPlatform::Ios) } => {
+                return self.disconnect_ios(d, addr).await;
+            }
+            Request::WifiConnect { platform: Some(WifiPlatform::Ios), .. } => {
+                anyhow::bail!("iOS reconnects automatically. Use phone-use wifi pair --platform ios.");
+            }
+            _ => (),
+        }
         if let Request::WifiPairQr { name, password, timeout } = req {
             return self.pair_qr(&name, &password, timeout).await;
         }
@@ -527,15 +542,13 @@ impl Wifi {
                 };
                 return self.connect_harmony(d, addr, Some(id), state).await;
             }
+            let major = g.info.as_ref().map_or(0, |info| info.major_version());
             drop(g);
-            if let Some(device) = selected && platform.is_none() {
-                device.set_wifi_connections(true).await?;
+            if platform == Some(WifiPlatform::Ios) || (platform.is_none() && selected.is_some()) {
+                let device = selected.context("Select a trusted USB iOS device first")?;
+                let result = Box::pin(self.enable_ios(device, major)).await;
                 d.wake.notify_one();
-                let text = phone_use_l10n::tr!(
-                    "已启用 iOS 无线连接。请让设备与电脑处于同一可信网络，拔线后用 phone-use devices 确认 Wi-Fi 连接。",
-                    "iOS Wi-Fi connections enabled. Keep the device and computer on the same trusted network. Unplug USB and check phone-use devices for Wi-Fi."
-                );
-                return Ok(Response::text_data(text, Outcome::default(), Some(Data::WifiEnabled { addr: device.udid })));
+                return result;
             }
         }
         let mut state = self.state.lock().await;
@@ -591,15 +604,7 @@ impl Wifi {
                 let text = phone_use_l10n::trf!("已断开并移除 {addr}", "Disconnected and removed {addr}");
                 (text, Data::WifiDisconnected { addr })
             }
-            Request::WifiList => {
-                let targets = state.load(&self.dir)?.to_vec();
-                let text = if targets.is_empty() {
-                    phone_use_l10n::tr!("没有保存的 Wi-Fi 设备", "No saved Wi-Fi devices").to_owned()
-                } else {
-                    targets.iter().map(|t| format!("{}\t{}", t.platform, t.addr)).collect::<Vec<_>>().join("\n")
-                };
-                (text, Data::WifiList { targets })
-            }
+            Request::WifiList => return self.list_ios(state.load(&self.dir)?.to_vec()),
             _ => unreachable!("Wi-Fi lane"),
         };
         Ok(Response::text_data(text, Outcome::default(), Some(data)))

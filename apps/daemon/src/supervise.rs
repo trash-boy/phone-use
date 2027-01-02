@@ -105,9 +105,9 @@ impl Daemon {
                 phone_use_l10n::log_tr!("无障碍会话空闲，已关闭", "Accessibility session idle, closed it")
             );
         }
-        self.poll_start(g).await;
-
-        let devices = match listed {
+        // Take the latest wireless snapshot after reacquiring the lock, so a
+        // disconnect during enumeration cannot publish an old endpoint.
+        let devices = match self.wifi.ios.merge(listed) {
             Ok(d) => {
                 g.list_errors = 0;
                 d
@@ -143,6 +143,9 @@ impl Daemon {
             self.ensure_usbmuxd(g, true).await;
             self.publish(g);
             return true;
+        }
+        if g.ios.device.as_ref().is_some_and(|active| devices.iter().any(|d| active.is_connection(d))) {
+            self.poll_start(g).await;
         }
         self.note_connected(g, devices).await;
         // a device is switched to by `select` alone ([`Daemon::switch_to`]): not while it is under way
@@ -332,22 +335,30 @@ impl Daemon {
 
     pub(crate) async fn online_paired(&self, g: &mut Inner, seen: &UsbDevice) {
         let device = g.ios.device.clone().expect("paired device");
-        let wifi = seen.transport.kind() == phone_use_protocol::TransportKind::Wifi;
-        if !wifi && g.ios.dev.device_profile == DeviceProfile::NotChecked {
-            self.refresh_device_profile(g).await;
+        // Avoid reopening the tunnel for prerequisite checks while waiting for WDA.
+        // Both signing and explicit Retry move the supervisor back to Missing.
+        if device.is_remote_pairing()
+            && g.state == DeviceState::NeedsSigning
+            && g.ios.wda_supervisor.phase() == phone_use_execution::wda_supervisor::Phase::NeedsHuman
+        {
+            return;
         }
-        if !wifi && g.state != DeviceState::Ready && !device.developer_mode_enabled().await.unwrap_or(true) {
-            return self.set_state(g, DeviceState::DeveloperModeOff);
-        }
+        // Only legacy network lockdown is attach-only. RemotePairing can mount
+        // images, start XCTest and use all of the native iOS 27 services.
+        let legacy_wifi = matches!(seen.transport, phone_use_ios_device::MuxTransport::Network { .. });
         // A background probe may have spent the retry interval before we acquired the lease.
         // Read the version before choosing native control. An unknown version blocks a local
         // launch on Auto, but must not prevent attaching to an existing wireless WDA.
-        if (wifi || self.cfg.ios_backend != crate::config::IosBackend::Wda)
+        if (legacy_wifi || device.is_remote_pairing() || self.cfg.ios_backend != crate::config::IosBackend::Wda)
             && g.info.as_ref().is_none_or(|i| i.major_version() == 0)
         {
             self.read_leased(g, &device).await;
             g.info = g.infos.get(&seen.udid).and_then(|entry| entry.value.clone());
-            if !wifi && g.info.as_ref().is_none_or(|i| i.major_version() == 0) {
+            if !legacy_wifi && g.info.as_ref().is_none_or(|i| i.major_version() == 0) {
+                if device.is_remote_pairing() {
+                    device.reset_remote_tunnel().await;
+                    self.wifi.ios.failed(seen);
+                }
                 return self.set_state(
                     g,
                     DeviceState::Preparing {
@@ -362,7 +373,15 @@ impl Daemon {
                 );
             }
         }
-        if wifi && g.ios.runner.is_none() {
+        if !legacy_wifi && g.ios.dev.device_profile == DeviceProfile::NotChecked {
+            self.refresh_device_profile(g).await;
+        }
+        if !legacy_wifi && g.state != DeviceState::Ready && g.ios.starting.is_none() && g.ios.preparing.is_none()
+            && !device.developer_mode_enabled().await.unwrap_or(true)
+        {
+            return self.set_state(g, DeviceState::DeveloperModeOff);
+        }
+        if legacy_wifi && g.ios.runner.is_none() {
             // Do not interrupt a working native session or a pending tunnel handshake.
             if self.native(g) && (g.state == DeviceState::Ready || g.ios.preparing.is_some()) {
                 return Box::pin(self.native_online(g, device)).await;
@@ -376,8 +395,14 @@ impl Daemon {
             return Box::pin(self.native_online(g, device)).await;
         }
         // Attaching over Wi-Fi needs neither a local signing identity nor a launch bundle.
-        let bundle = if wifi {
+        let bundle = if legacy_wifi {
             None
+        } else if device.is_remote_pairing() {
+            if g.ios.starting.is_some() {
+                return;
+            }
+            // The wireless worker resolves the installed bundle only after trying to attach.
+            Some(g.persisted.wda_bundle.clone().unwrap_or_default())
         } else {
             match g.persisted.wda_bundle.clone() {
                 Some(b) => Some(b),
@@ -589,7 +614,7 @@ async fn ensure_ddi(
         }
     } else {
         #[cfg(target_os = "macos")]
-        let coredevice_usable = coredevice_ddi_mounted(&device.udid).await;
+        let coredevice_usable = !device.is_remote_pairing() && coredevice_ddi_mounted(&device.udid).await;
         #[cfg(not(target_os = "macos"))]
         let coredevice_usable = false;
         if modern_ddi_mounted(coredevice_usable, t.ddi_mounted()).await.map_err(|e| (e, false))? {
@@ -706,6 +731,100 @@ fn health_failure(result: &phone_use_ios_wda::Result<bool>) -> (&'static str, bo
         Err(_) => ("response_error", true),
         Ok(false) => ("not_ready", true),
         Ok(true) => ("ready", false),
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+    use crate::core::tests::test_daemon;
+    use phone_use_execution::wda_supervisor::Phase;
+    use phone_use_ios_device::{DeviceInfo, MuxTransport, remote_pairing::RemotePairingStore};
+
+    fn remote(dir: &std::path::Path) -> UsbDevice {
+        UsbDevice {
+            transport: MuxTransport::RemotePairing {
+                addr: "127.0.0.1:41234".parse().unwrap(),
+                store: RemotePairingStore::new(dir),
+                revision: [1; 32],
+            },
+            ..UsbDevice::usb("AB-CD", 0)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wifi_remote_missing_wda_waits_for_install_or_retry_even_with_a_saved_bundle() {
+        tokio::task::LocalSet::new().run_until(async {
+            let (d, dir) = test_daemon("wifi-remote-signing");
+            let mut g = d.inner.lock().await;
+            let seen = remote(&dir);
+            g.ios.device = Some(Device::from_usb(&seen));
+            g.info = Some(DeviceInfo { udid: seen.udid.clone(), product_version: "26.0".into(), ..Default::default() });
+            g.ios.dev.device_profile = DeviceProfile::Missing;
+            for saved in [Some("other.phone.WDA"), None] {
+                g.persisted.wda_bundle = saved.map(str::to_owned);
+                g.state = DeviceState::WdaStarting { last_error: None };
+                assert!(g.ios.wda_supervisor.begin_launch(tokio::time::Instant::now()));
+                let job = tokio::task::spawn_local(async { StartOutcome::NeedsSigning });
+                while !job.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+                g.ios.starting = Some(job);
+                d.poll_start(&mut g).await;
+                let generation = g.ios.wda_supervisor.generation();
+                for _ in 0..3 {
+                    d.online_paired(&mut g, &seen).await;
+                    assert_eq!(g.state, DeviceState::NeedsSigning);
+                    assert_eq!(g.ios.wda_supervisor.phase(), Phase::NeedsHuman);
+                    assert!(g.ios.wda_supervisor.due().is_none());
+                    assert!(g.ios.starting.is_none());
+                    assert_eq!(g.ios.wda_supervisor.generation(), generation);
+                    assert_eq!(g.persisted.wda_bundle.as_deref(), saved);
+                    tokio::time::advance(Duration::from_secs(60)).await;
+                }
+                if saved.is_some() {
+                    d.wda_replaced(&mut g);
+                } else {
+                    assert!(g.ios.wda_supervisor.retry());
+                }
+                d.online_paired(&mut g, &seen).await;
+                assert_eq!(g.state, DeviceState::WdaStarting { last_error: None });
+                assert_eq!(g.ios.wda_supervisor.generation(), generation + 1);
+                g.ios.starting.take().unwrap().abort();
+                g.ios.wda_supervisor.replaced();
+            }
+            drop(g);
+            drop(d);
+            std::fs::remove_dir_all(dir).unwrap();
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn wifi_remote_native_check_failure_invalidates_the_tunnel_even_when_ddi_was_ready() {
+        let (d, dir) = test_daemon("wifi-remote-native-check");
+        let mut g = d.inner.lock().await;
+        let device = Device::from_usb(&remote(&dir));
+        g.ios.device = Some(device.clone());
+        g.info = Some(DeviceInfo { udid: device.udid.clone(), product_version: "27.0".into(), ..Default::default() });
+        g.ios.dev.touch_rotation = Some(Rotation::Portrait);
+        let generation = g.ios.dev.connection_generation;
+        // The image is already mounted, but the missing record prevents opening AX.
+        let prepared = tokio::spawn(async { Ok((None, None)) });
+        while !prepared.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        g.ios.preparing = Some(prepared);
+        d.native_online(&mut g, device.clone()).await;
+        assert!(matches!(g.state, DeviceState::Preparing { last_error: Some(_) }));
+        assert_eq!(g.ios.dev.connection_generation, generation + 1);
+        assert!(g.ios.dev.touch_rotation.is_none());
+        assert!(!g.ios.backoff.ready(Instant::now()));
+        d.native_online(&mut g, device).await;
+        assert!(g.ios.preparing.is_none());
+        assert_eq!(g.ios.dev.connection_generation, generation + 1);
+        drop(g);
+        drop(d);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

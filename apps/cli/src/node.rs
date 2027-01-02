@@ -205,6 +205,9 @@ impl DaemonBackend {
             | Request::PinCurrent { .. }
             | Request::Daemon
             | Request::WifiPair { .. }
+            | Request::WifiIosPair { .. }
+            | Request::WifiIosPin { .. }
+            | Request::WifiIosList
             | Request::WifiPairQr { .. }
             | Request::WifiConnect { .. }
             | Request::WifiDisconnect { .. }
