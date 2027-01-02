@@ -28,6 +28,18 @@ idevice.workspace = true
 phone-use-ios-inspector.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+tempfile = "=3.27.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+serde_json.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+serde_json.workspace = true
+# Loopback TLS 1.2 PSK peer uses the same RustCrypto versions as idevice.
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
+hmac = "=0.12.1"
+sha2 = "=0.10.9"
 
 # in the browser: the page brings its own usbmux transport over WebUSB. cryptexd (and mobile_image_mounter's
 # `mount_personalized_with_signer`) build the DDI's TSS request, the page sends it through its server (a page can't

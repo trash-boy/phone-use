@@ -608,6 +608,12 @@ checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
 name = "base64"
+version = "0.21.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d297deb1925b89f2ccc13d7635fa0714f12c87adce1c75356b39ca9b7178567"
+
+[[package]]
+name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
@@ -1273,6 +1279,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
+ "rand_core 0.6.4",
  "typenum",
 ]
 
@@ -1616,6 +1623,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "subtle",
@@ -2469,15 +2477,22 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 name = "idevice"
 version = "0.1.68"
 dependencies = [
+ "aes 0.8.4",
  "async-stream",
  "async_zip",
  "base64 0.22.1",
  "bytes",
+ "cbc 0.1.2",
+ "chacha20poly1305",
  "chrono",
+ "ed25519-dalek",
  "flate2",
  "futures",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
+ "hkdf",
+ "hmac 0.12.1",
+ "idevice-srp",
  "indexmap",
  "jktcp",
  "libc",
@@ -2491,7 +2506,9 @@ dependencies = [
  "rustls-rustcrypto",
  "serde",
  "serde_json",
+ "sha1",
  "sha2 0.10.9",
+ "siphasher",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -2501,7 +2518,22 @@ dependencies = [
  "wasmtimer",
  "web-time",
  "webpki-roots 1.0.12",
+ "x25519-dalek",
  "x509-cert",
+]
+
+[[package]]
+name = "idevice-srp"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d84c9637ebbdfa523f352b62c8cf791288b3fbf59f6eac6c57c7c9949f5924b2"
+dependencies = [
+ "base64 0.21.7",
+ "digest 0.10.7",
+ "generic-array",
+ "lazy_static",
+ "num-bigint",
+ "subtle",
 ]
 
 [[package]]
@@ -4000,6 +4032,9 @@ dependencies = [
 name = "phone-use-ios-device"
 version = "0.9.0"
 dependencies = [
+ "aes 0.8.4",
+ "cbc 0.1.2",
+ "hmac 0.12.1",
  "idevice",
  "phone-use-execution",
  "phone-use-ios-ax",
@@ -4011,6 +4046,9 @@ dependencies = [
  "plist",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5937,6 +5975,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5dd19be0257552dd56d1bb6946f89f193c6e5b9f13cc9327c4bc84a357507c74"
 
 [[package]]
+name = "siphasher"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7418,6 +7462,7 @@ checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
 dependencies = [
  "curve25519-dalek",
  "rand_core 0.6.4",
+ "serde",
  "zeroize",
 ]
 
