@@ -83,6 +83,11 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::WaitForDisappearance { .. }
         | Request::Daemon
         | Request::Doctor
+        | Request::WifiPair { .. }
+        | Request::WifiConnect { .. }
+        | Request::WifiDisconnect { .. }
+        | Request::WifiEnable { .. }
+        | Request::WifiList
         | Request::Resign { .. }
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }

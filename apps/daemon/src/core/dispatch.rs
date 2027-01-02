@@ -592,7 +592,7 @@ impl Daemon {
                 .unwrap_or_else(crate::error::Error::response);
         }
         // Platform-specific lanes also take the common admission path before they are refused.
-        if !matches!(lane(&req), Lane::Device | Lane::Select | Lane::Doctor | Lane::Task)
+        if !matches!(lane(&req), Lane::Device | Lane::Select | Lane::Doctor | Lane::Task | Lane::Wifi)
             && (self.controlled_udid().is_some_and(|id| id.contains(':'))
                 || matches!(&req, Request::SetupStep { udid, .. } if udid.contains(':')))
         {
@@ -612,6 +612,21 @@ impl Daemon {
         }
         match lane(&req) {
             Lane::Snapshot => unreachable!("handled above"),
+            Lane::Wifi => {
+                if ctx.task.is_some() || ctx.relay_input_blocked.is_some() {
+                    return Response::error(phone_use_l10n::tr!("请在本机管理无线调试", "Manage wireless debugging locally"))
+                        .with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                let _selection = if matches!(req, Request::WifiEnable { .. }) {
+                    Some(self.select_latch.lock().await)
+                } else {
+                    None
+                };
+                if let Err(r) = admit(&req, queued_at, &ctx, self.controlled_udid().as_deref()) {
+                    return r.with_failure(Delivery::NotSent, FailureStage::Preflight);
+                }
+                return Box::pin(self.wifi.manage(self, req)).await.unwrap_or_else(|e| Response::error(format!("{e:#}")));
+            }
             Lane::Task => {
                 return Response::error(phone_use_l10n::tr!(
                     "task_open、task_events、wda_forward 是流式请求，要用 open_task / task_events / wda-bridge 打开",
@@ -917,7 +932,8 @@ impl Daemon {
         };
         let acted = req.is_device_action();
         let fresh_read = crate::tasks::observes(&req);
-        let response = match g.selected_platform() {
+        let status = matches!(req, Request::Status);
+        let mut response = match g.selected_platform() {
             Platform::Ios => {
                 let mut driver = IosDriver::new(self, g);
                 if let Err(r) = driver.before(&req).await {
@@ -945,6 +961,14 @@ impl Daemon {
                 response
             }
         };
+        if status
+            && let Response::Text { data, .. } = &mut response
+        {
+            let data = data.get_or_insert_with(|| crate::protocol::Data::Status(Default::default()));
+            if let crate::protocol::Data::Status(s) = data {
+                s.transport = g.current_transport();
+            }
+        }
         self.publish(g);
         response
     }
@@ -1003,6 +1027,8 @@ pub(super) enum Lane {
     Web,
     /// no device lock; installs queue among themselves
     Install,
+    /// Local wireless management has its own lock, independent of device execution.
+    Wifi,
     /// `doctor`: this machine's checks without the device lock, the phone's with it
     Doctor,
     /// lockdown services of their own (crash reports, uninstalling), without the device lock
@@ -1024,6 +1050,11 @@ pub(super) fn lane(req: &Request) -> Lane {
         Request::WebTargets | Request::WebEval { .. } => Lane::Web,
         Request::InstallApp { .. } => Lane::Install,
         Request::Doctor => Lane::Doctor,
+        Request::WifiPair { .. }
+        | Request::WifiConnect { .. }
+        | Request::WifiDisconnect { .. }
+        | Request::WifiEnable { .. }
+        | Request::WifiList => Lane::Wifi,
         Request::CrashReports { .. } | Request::UninstallApp { .. } => Lane::Apart,
         Request::TaskOpen { .. }
         | Request::TaskEvents { .. }

@@ -184,6 +184,21 @@ pub enum SettleReason {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Data {
     Status(StatusData),
+    WifiPaired {
+        addr: String,
+    },
+    WifiConnected {
+        addr: String,
+    },
+    WifiDisconnected {
+        addr: String,
+    },
+    WifiEnabled {
+        addr: String,
+    },
+    WifiList {
+        targets: Vec<WifiTarget>,
+    },
     Elements {
         elements: Vec<ElementData>,
         /// Matches in the observed tree before the caller's limit. Older daemons do not report this.
@@ -215,6 +230,29 @@ pub enum Data {
     Busy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WifiTarget {
+    pub platform: String,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportKind {
+    #[default]
+    Usb,
+    Wifi,
+}
+
+impl std::fmt::Display for TransportKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Usb => "USB",
+            Self::Wifi => "Wi-Fi",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatusData {
     pub wda_ready: bool,
@@ -230,6 +268,8 @@ pub struct StatusData {
     /// Driven natively (iOS 27 and later without WDA: remoteAXService, HID, CoreDevice)
     #[serde(default)]
     pub native: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TransportKind>,
 }
 
 /// An element on screen: its type, the text it shows, and its box in points (top left, size)

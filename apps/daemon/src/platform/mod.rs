@@ -16,7 +16,10 @@ mod actor;
 mod android;
 mod harmony;
 pub(crate) mod ios;
+mod wifi;
 pub(crate) use actor::{Actor, Executor, PeerDriver, track_flight};
+use android::AndroidDiscovery;
+pub(crate) use wifi::Wifi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Platform {
@@ -189,6 +192,11 @@ pub fn capability_of(req: &Request) -> Option<Capability> {
         Request::WebTargets | Request::WebEval { .. } => Some(WebInspector),
         Request::Daemon
         | Request::Doctor
+        | Request::WifiPair { .. }
+        | Request::WifiConnect { .. }
+        | Request::WifiDisconnect { .. }
+        | Request::WifiEnable { .. }
+        | Request::WifiList
         | Request::ListDevices
         | Request::SelectDevice { .. }
         | Request::PinCurrent { .. }
@@ -213,6 +221,11 @@ pub struct DeviceRecord {
     pub name: String,
     pub model: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<phone_use_protocol::TransportKind>,
+    /// Actual ADB route, which can change while the selected ID stays fixed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adb_serial: Option<String>,
 }
 
 impl DeviceRecord {
@@ -224,8 +237,8 @@ impl DeviceRecord {
             }
             "unauthorized" if self.platform == Platform::Harmony => phone_use_harmony::UNAUTHORIZED_STATUS.into(),
             "unauthorized" => phone_use_l10n::tr!(
-                "未授权：请在手机上接受 USB 调试 RSA 授权提示",
-                "unauthorized: accept the USB debugging RSA prompt on the phone"
+                "未授权：请在手机上接受 ADB 调试 RSA 授权提示",
+                "unauthorized: accept the ADB debugging RSA prompt on the phone"
             )
             .into(),
             other => phone_use_l10n::trf!("设备不可用：{other}", "Device unavailable: {other}"),
@@ -277,6 +290,14 @@ impl Inner {
         self.ios.device.as_ref().map(|d| d.udid.as_str()).or_else(|| self.non_ios_selected().map(|d| d.id.as_str()))
     }
 
+    pub(crate) fn current_transport(&self) -> Option<phone_use_protocol::TransportKind> {
+        if self.ios.device.is_some() {
+            Some(phone_use_protocol::TransportKind::Usb)
+        } else {
+            self.peers.get(self.current_id()?).and_then(|p| p.identity.transport)
+        }
+    }
+
     /// A named non-iOS target also fails preflight when the current selection is iOS or absent.
     pub(crate) fn request_platform(&self, id: Option<&str>) -> Platform {
         self.non_ios_selected().map_or_else(|| id.map_or(Platform::Ios, Platform::of_id), |d| d.platform)
@@ -301,20 +322,29 @@ impl Daemon {
     pub(crate) fn spawn_discovery(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let weak = Arc::downgrade(self);
         tokio::task::spawn_local(async move {
-            let server = AdbServer::default();
+            let mut android = AndroidDiscovery::default();
             let mut ticks = tokio::time::interval(POLL);
             ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 ticks.tick().await;
-                let found = discover(&server).await;
-                let harmony = phone_use_harmony::native::discover().await;
                 let Some(d) = weak.upgrade() else { break };
+                let server = &d.wifi.server;
+                let found = discover(server).await;
+                if let Ok(entries) = &found {
+                    d.wifi.reconnect(entries);
+                    let selected = d.discovery_target();
+                    android.identify(server, entries, selected.as_deref()).await;
+                } else {
+                    // A restarted ADB server can reuse transport IDs.
+                    android = AndroidDiscovery::default();
+                }
+                let harmony = phone_use_harmony::native::discover().await;
                 let mut g = d.inner.lock().await;
                 let before: Vec<_> = g.peers.values().map(|d| d.identity.clone()).collect();
                 let available = g.adb_available;
                 let hdc_available = g.hdc_available;
                 g.hdc_available = harmony.is_ok();
-                d.note_android(&mut g, &server, found);
+                android.note_android(&mut g, server, found);
                 // Enumeration failure is not evidence that every HDC device disconnected.
                 match harmony {
                     Ok(found) => d.note_harmony(&mut g, found),
@@ -355,12 +385,11 @@ impl Daemon {
 
 /// Local Android identities, also used when registering a named instance without a running daemon.
 pub async fn android_ids() -> Vec<String> {
-    discover(&AdbServer::default())
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|e| format!("android:{}", e.serial))
-        .collect()
+    let server = AdbServer::default();
+    let entries = discover(&server).await.unwrap_or_default();
+    let mut android = AndroidDiscovery::default();
+    android.identify(&server, &entries, None).await;
+    android.routes(entries).into_keys().collect()
 }
 
 /// Local peer identities, including HDC phones that have not yet authorized this host.

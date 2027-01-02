@@ -550,7 +550,8 @@ async fn list(default_socket: &Path) -> anyhow::Result<()> {
             Ok(Ok(s)) => {
                 let device =
                     s.device.as_ref().map(phone_use_daemon::core::device_label).or(udid).unwrap_or_else(|| "-".into());
-                format!("{name:<10} {device:<40} {:<24} :{port}", s.state.describe())
+                let transport = s.transport.map(|t| format!(" [{t}]")).unwrap_or_default();
+                format!("{name:<10} {device:<40} {:<24} :{port}{transport}", s.state.describe())
             }
             _ => format!(
                 "{name:<10} {:<40} {:<24} :{port}",

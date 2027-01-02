@@ -295,8 +295,23 @@ pub enum Request {
     WdaForward {
         udid: String,
     },
-    /// 列出 USB 上接着的全部设备，标出正在控制哪台
+    /// All connected devices, including the active transport.
     ListDevices,
+    /// The pairing endpoint is temporary and distinct from the connection endpoint.
+    WifiPair {
+        addr: String,
+        code: String,
+    },
+    WifiConnect {
+        addr: String,
+    },
+    WifiDisconnect {
+        addr: String,
+    },
+    WifiEnable {
+        port: u16,
+    },
+    WifiList,
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）
     SelectDevice {
         device: String,
@@ -513,6 +528,11 @@ impl Request {
             | Self::WaitForDisappearance { .. }
             | Self::Daemon
             | Self::Doctor
+            | Self::WifiPair { .. }
+            | Self::WifiConnect { .. }
+            | Self::WifiDisconnect { .. }
+            | Self::WifiEnable { .. }
+            | Self::WifiList
             | Self::Resign { .. }
             | Self::UnlockReset
             | Self::UnlockResetDevice { .. }

@@ -6,6 +6,8 @@ use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
+mod wifi_tests;
+
 struct FakeAdb {
     server: AdbServer,
     port: u16,
@@ -56,7 +58,19 @@ impl FakeAdb {
                 let Some(first) = request(&mut s).await else {
                     continue;
                 };
-                if first != "host:devices-l" && first != "host:transport:SERIAL" {
+                let reply = match first.as_str() {
+                    "host:pair:012345:phone:42" => Some("Successfully paired to phone:42"),
+                    "host:connect:10.0.0.9:5555" => Some("connected to 10.0.0.9:5555"),
+                    "host:disconnect:10.0.0.9:5555" => Some("disconnected 10.0.0.9:5555"),
+                    "host:connect:bad:1" => Some("failed to connect"),
+                    _ => None,
+                };
+                if let Some(reply) = reply {
+                    ran.lock().unwrap().push(first);
+                    let _ = s.write_all(format!("OKAY{:04x}{reply}", reply.len()).as_bytes()).await;
+                    continue;
+                }
+                if first != "host:devices-l" && !first.starts_with("host:transport:") {
                     continue;
                 }
                 if s.write_all(b"OKAY").await.is_err() {
@@ -73,7 +87,14 @@ impl FakeAdb {
                     if s.write_all(b"OKAY").await.is_err() {
                         continue;
                     }
-                    let bytes = if cmd.contains("screencap") {
+                    let bytes = if cmd == "exec:getprop ro.serialno" {
+                        if first.ends_with("OTHER") { b"UNKNOWN\n".to_vec() } else { b"HW-123\n".to_vec() }
+                    } else if cmd == "exec:ip -4 addr show wlan0" {
+                        b"inet 10.0.0.9/24\n".to_vec()
+                    } else if cmd == "tcpip:5555" {
+                        b"restarting in TCP mode port: 5555\n".to_vec()
+                    } else if cmd.contains("screencap") {
+                        ran.lock().unwrap().push(first);
                         png.get_ref().clone()
                     } else if cmd.contains("wm size") {
                         b"Physical size: 120x240\n".to_vec()
@@ -93,7 +114,7 @@ impl FakeAdb {
 async fn scan(d: &Daemon, adb: &FakeAdb) {
     let found = discover(&adb.server).await;
     let mut g = d.inner.lock().await;
-    d.note_android(&mut g, &adb.server, found);
+    AndroidDiscovery::default().note_android(&mut g, &adb.server, found);
     d.publish(&g);
 }
 
@@ -183,7 +204,7 @@ async fn stalled_discovery_is_bounded_and_missing_server_is_quiet() {
     assert!(discover(&server).await.is_err());
     let (d, dir) = crate::core::tests::test_daemon("android-missing");
     let mut g = d.inner.lock().await;
-    d.note_android(&mut g, &server, Err(()));
+    AndroidDiscovery::default().note_android(&mut g, &server, Err(()));
     assert!(!g.adb_available && g.peers.is_empty());
     assert!(adb_hint().contains("adb start-server"));
     drop(g);
@@ -247,16 +268,16 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         }).unwrap();
         let (d, dir) = crate::core::tests::test_daemon("android-fake-shell");
         let server = AdbServer::at("127.0.0.1", 1);
-        let entry = |state: &str| DeviceEntry { serial: "SERIAL".into(), state: state.into(), model: "Pixel".into(), product: "pixel".into() };
+        let entry = |state: &str| DeviceEntry { transport_id: None, serial: "SERIAL".into(), state: state.into(), model: "Pixel".into(), product: "pixel".into() };
         {
             let mut g = d.inner.lock().await;
-            d.note_android(&mut g, &server, Ok(vec![entry("unauthorized")]));
+            AndroidDiscovery::default().note_android(&mut g, &server, Ok(vec![entry("unauthorized")]));
         }
         assert!(text(call(&d, Request::ListDevices).await).contains("RSA"));
         assert!(text(call(&d, Request::SelectDevice { device: "SERIAL".into(), exact: false }).await).contains("RSA"));
         {
             let mut g = d.inner.lock().await;
-            d.note_android(&mut g, &server, Ok(vec![entry("device")]));
+            AndroidDiscovery::default().note_android(&mut g, &server, Ok(vec![entry("device")]));
             g.peers.get_mut("android:SERIAL").unwrap().actor = Some(actor);
             d.online_peer(&mut g, "android:SERIAL").await;
             d.publish(&g);
@@ -328,7 +349,7 @@ async fn fake_shell_routes_actions_and_preserves_tasks_leases_and_selection() {
         task.end(crate::tasks::End::Completed, "done");
         {
             let mut g = d.inner.lock().await;
-            d.note_android(&mut g, &server, Ok(Vec::new()));
+            AndroidDiscovery::default().note_android(&mut g, &server, Ok(Vec::new()));
             assert!(g.peers.is_empty());
             assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Offline));
             d.let_go(&mut g).await;
@@ -398,6 +419,7 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
         .run_until(async {
             let server = AdbServer::at("127.0.0.1", 1);
             let entry = || DeviceEntry {
+                transport_id: None,
                 serial: "SERIAL".into(),
                 state: "unauthorized".into(),
                 model: "Pixel".into(),
@@ -407,7 +429,7 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
             let (d, dir) = crate::core::tests::test_daemon("android-auto");
             {
                 let mut g = d.inner.lock().await;
-                d.note_android(&mut g, &server, Ok(vec![entry()]));
+                AndroidDiscovery::default().note_android(&mut g, &server, Ok(vec![entry()]));
                 assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)));
                 d.online_peer(&mut g, "android:SERIAL").await;
                 g.connected.push(ios());
@@ -415,7 +437,7 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
                     matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)),
                     "keeps the Android device when iOS appears"
                 );
-                d.note_android(&mut g, &server, Ok(Vec::new()));
+                AndroidDiscovery::default().note_android(&mut g, &server, Ok(Vec::new()));
                 let mut cached = crate::devices::CachedInfo::default();
                 cached.value = Some(phone_use_ios_device::DeviceInfo {
                     udid: "IOS".into(),
@@ -439,7 +461,7 @@ async fn automatic_and_named_instances_choose_from_both_platforms() {
             {
                 let mut g = d.inner.lock().await;
                 g.connected.push(ios());
-                d.note_android(&mut g, &server, Ok(vec![entry()]));
+                AndroidDiscovery::default().note_android(&mut g, &server, Ok(vec![entry()]));
                 assert!(matches!(d.round_target(&mut g).await, crate::claim::Round::Peer(_)));
                 d.online_peer(&mut g, "android:SERIAL").await;
                 d.publish(&g);
@@ -498,7 +520,15 @@ async fn harmony_routes_through_peer_actor_and_reports_authorization_without_wai
         {
             let mut g = d.inner.lock().await;
             g.peers.insert("harmony:MATE".into(), Device {
-                identity: DeviceRecord { platform: Platform::Harmony, id: "harmony:MATE".into(), name: "HUAWEI Mate".into(), model: "Mate".into(), state: "unauthorized".into() },
+                identity: DeviceRecord {
+                    transport: Some(phone_use_protocol::TransportKind::Usb),
+                    adb_serial: None,
+                    platform: Platform::Harmony,
+                    id: "harmony:MATE".into(),
+                    name: "HUAWEI Mate".into(),
+                    model: "Mate".into(),
+                    state: "unauthorized".into(),
+                },
                 actor: Some(actor),
             });
         }
@@ -538,6 +568,8 @@ async fn harmony_discovery_keeps_pending_actor_across_reset_and_keeps_refusal_fi
     }
     let (d, dir) = crate::core::tests::test_daemon("harmony-discovery");
     let identity = DeviceRecord {
+        transport: Some(phone_use_protocol::TransportKind::Usb),
+        adb_serial: None,
         platform: Platform::Harmony,
         id: "harmony:MATE".into(),
         name: "Mate".into(),
@@ -709,6 +741,8 @@ async fn p0a_cancelled_peer_waiter_keeps_flight_until_executor_stops() {
                     id.into(),
                     Device {
                         identity: DeviceRecord {
+                            transport: None,
+                            adb_serial: None,
                             platform: Platform::Android,
                             id: id.into(),
                             name: "Test".into(),
@@ -796,6 +830,11 @@ fn capabilities_preserve_actor_request_support_for_every_variant() {
         Request::PinCurrent { udid: "id".into(), expect_token: "token".into() },
         Request::WdaForward { udid: "id".into() },
         Request::ListDevices,
+        Request::WifiPair { addr: "phone:1".into(), code: "012345".into() },
+        Request::WifiConnect { addr: "phone:2".into() },
+        Request::WifiDisconnect { addr: "phone:2".into() },
+        Request::WifiEnable { port: 5555 },
+        Request::WifiList,
         Request::SelectDevice { device: "auto".into(), exact: false },
         Request::AppLogs { process: String::new(), grep: String::new(), since_secs: 1, limit: 1, errors_only: false },
         Request::CrashReports { filter: String::new(), name: String::new() },
@@ -1026,6 +1065,8 @@ async fn peer_driver_interrupts_with_unknown_reply_and_releases_the_actor_pass()
             id.clone(),
             Device {
                 identity: DeviceRecord {
+                    transport: None,
+                    adb_serial: None,
                     platform,
                     id,
                     name: "test".into(),

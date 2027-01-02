@@ -15,7 +15,7 @@ pub fn resolve_device(devices: &[DeviceInfo], query: &str) -> Result<usize, Stri
     let q = query.trim();
     let listed = || devices.iter().map(device_label).collect::<Vec<_>>().join(phone_use_l10n::tr!("、", ", "));
     if devices.is_empty() {
-        return Err(phone_use_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into());
+        return Err(phone_use_l10n::tr!("没有已连接的设备", "No device connected").into());
     }
     if let Some(i) = devices.iter().position(|d| {
         d.udid.eq_ignore_ascii_case(q)
@@ -253,11 +253,11 @@ impl Daemon {
             return match self.pinned(g) {
                 Some(p) => {
                     phone_use_l10n::trf!(
-                        "USB 上没有接着设备(选定的是 {p})",
-                        "No device connected over USB (selected: {p})"
+                        "没有已连接的设备(选定的是 {p})",
+                        "No device connected (selected: {p})"
                     )
                 }
-                None => phone_use_l10n::tr!("USB 上没有接着设备", "No device connected over USB").into(),
+                None => phone_use_l10n::tr!("没有已连接的设备", "No device connected").into(),
             };
         }
         let current = g.current_id();
@@ -286,7 +286,13 @@ impl Daemon {
             };
             if let Some(d) = g.peers.get(&i.udid) {
                 let by = sw.elsewhere.get(&i.udid).map(|e| e.describe()).unwrap_or_default();
-                lines.push(format!("{mark}{} [{}] {} {by}", device_label(i), d.identity.platform, d.identity.hint()));
+                let transport = d.identity.transport.unwrap_or_default();
+                lines.push(format!(
+                    "{mark}{} [{}] [{transport}] {} {by}",
+                    device_label(i),
+                    d.identity.platform,
+                    d.identity.hint()
+                ));
                 continue;
             }
             let pin = if self.cfg.passcode_file_for(&i.udid).is_file() {
@@ -300,8 +306,8 @@ impl Daemon {
                 .map(|e| phone_use_l10n::trf!("（{}）", " ({})", e.describe()))
                 .unwrap_or_default();
             lines.push(phone_use_l10n::trf!(
-                "{mark}{} [iOS] 自动解锁密码{pin}{by}",
-                "{mark}{} [iOS] auto-unlock passcode {pin}{by}",
+                "{mark}{} [iOS] [USB]自动解锁密码{pin}{by}",
+                "{mark}{} [iOS] [USB]auto-unlock passcode {pin}{by}",
                 device_label(i)
             ));
         }
@@ -399,6 +405,14 @@ mod tests {
         let odd = cfg.passcode_file_for("../../etc/x");
         assert_eq!(odd.parent(), Some(cfg.passcodes_dir().as_path()));
         assert_ne!(cfg.passcode_file_for("A"), cfg.legacy_passcode_file());
+    }
+
+    #[test]
+    fn wifi_empty_device_prompts_are_transport_neutral() {
+        use phone_use_l10n::{Lang, with_lang};
+        for (lang, expected) in [(Lang::Zh, "没有已连接的设备"), (Lang::En, "No device connected")] {
+            assert_eq!(with_lang(lang, || resolve_device(&[], "x").unwrap_err()), expected);
+        }
     }
 
     #[test]

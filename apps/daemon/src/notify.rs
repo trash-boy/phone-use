@@ -133,7 +133,7 @@ impl Event {
             ),
             Self::DeviceOffline { minutes } => (
                 phone_use_l10n::trf!("{name} 已离线 {minutes} 分钟", "{name} offline for {minutes} minutes"),
-                phone_use_l10n::tr!("连不上手机:检查 USB 线、手机是否没电关机。重新连上后会自动恢复。", "Can't reach the phone: check the USB cable and whether the phone ran out of battery. It recovers automatically once reconnected.").into(),
+                phone_use_l10n::tr!("连不上手机:检查 USB 线或 Wi-Fi 连接、手机是否没电关机。重新连上后会自动恢复。", "Can't reach the phone: check the USB cable or Wi-Fi connection and whether the phone ran out of battery. It recovers automatically once reconnected.").into(),
             ),
             Self::DeviceOnline { minutes } => (phone_use_l10n::trf!("{name} 已重新连上", "{name} reconnected"), phone_use_l10n::trf!("离线约 {minutes} 分钟,正在自动恢复。", "Offline for about {minutes} minutes, recovering automatically.")),
             Self::CertificateChanged { revoked: true } => (

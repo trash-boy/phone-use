@@ -201,6 +201,11 @@ impl DaemonBackend {
             | Request::SelectDevice { .. }
             | Request::PinCurrent { .. }
             | Request::Daemon
+            | Request::WifiPair { .. }
+            | Request::WifiConnect { .. }
+            | Request::WifiDisconnect { .. }
+            | Request::WifiEnable { .. }
+            | Request::WifiList
             | Request::Doctor => false,
         };
         if !allowed {

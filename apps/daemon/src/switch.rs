@@ -86,7 +86,9 @@ impl Daemon {
                 .position(|d| d.udid == q)
                 .ok_or_else(|| phone_use_l10n::trf!("设备「{q}」未连接", "Device “{q}” is not connected"))?
         } else {
-            resolve_device(&infos, q)?
+            let serial = q.strip_prefix("android:").unwrap_or(q);
+            let alias = g.peers.values().find(|p| p.identity.adb_serial.as_deref() == Some(serial));
+            resolve_device(&infos, alias.map_or(q, |p| p.identity.id.as_str()))?
         };
         let target = infos[index].clone();
         if let Some(u) = &self.cfg.udid
@@ -477,6 +479,8 @@ mod tests {
                 ANDROID.into(),
                 crate::platform::Device {
                     identity: DeviceRecord {
+                        transport: None,
+                        adb_serial: None,
                         platform: Platform::Android,
                         id: ANDROID.into(),
                         name: "Healthy Android".into(),

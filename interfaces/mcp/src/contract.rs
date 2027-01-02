@@ -585,6 +585,11 @@ pub fn request_owner(request: &Request) -> RequestOwner {
         | Request::SelectDevice { .. }
         | Request::Daemon
         | Request::Doctor
+        | Request::WifiPair { .. }
+        | Request::WifiConnect { .. }
+        | Request::WifiDisconnect { .. }
+        | Request::WifiEnable { .. }
+        | Request::WifiList
         | Request::Resign { .. }
         | Request::AndroidUnlock { .. }
         | Request::UnlockReset
