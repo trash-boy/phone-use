@@ -4,8 +4,7 @@
 use std::time::Duration;
 
 use idevice::core_device::{AppServiceClient, CoreDeviceServiceClient};
-use idevice::lockdown::LockdownClient;
-use idevice::{IdeviceError, IdeviceService, ReadWrite, RsdService};
+use idevice::{IdeviceError, ReadWrite, RsdService};
 use plist::{Dictionary, Value};
 
 use crate::{Device, DeviceError, Result, Tunnel, limit};
@@ -94,10 +93,7 @@ impl Device {
     /// locked
     pub async fn passcode_locked(&self) -> Result<bool> {
         limit(phone_use_l10n::text!("查锁屏状态", "check the lock state"), Duration::from_secs(5), async {
-            let mut lockdown = LockdownClient::connect(&*self.provider).await?;
-            // asked without a session, lockdown answers "this request was prohibited"
-            let pairing = idevice::provider::IdeviceProvider::get_pairing_file(&*self.provider).await?;
-            lockdown.start_session(&pairing).await?;
+            let mut lockdown = self.trusted_lockdown().await?;
             let v = lockdown.get_value(Some("PasswordProtected"), None).await?;
             v.as_boolean().ok_or_else(|| DeviceError::Idevice(format!("PasswordProtected: {v:?}")))
         })

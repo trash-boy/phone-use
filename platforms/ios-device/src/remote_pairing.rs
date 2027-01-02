@@ -3,6 +3,9 @@
 //! Use [`RemotePairingStore::open_tunnel`] with the matched UDID and current service address.
 
 mod discovery;
+mod provider;
+pub(crate) use provider::RemoteProvider;
+use idevice::provider::RsdConnection;
 mod store;
 #[cfg(any(target_os = "macos", test))]
 mod system;
@@ -26,7 +29,7 @@ use crate::{Device, DeviceError, LABEL, MuxTransport, Result, Tunnel, limit};
 pub use discovery::{RemoteEndpoint, ServiceKind};
 use store::Record;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RemotePairingStore {
     dir: PathBuf,
 }
@@ -152,6 +155,11 @@ impl RemotePairingStore {
     /// Verify only, never initiate a pairing dialog on reconnect. `addr` is the current
     /// `_remotepairing._tcp` endpoint, not the listener port or a lockdown address.
     pub async fn open_tunnel(&self, udid: &str, addr: SocketAddr) -> Result<Tunnel> {
+        let link = self.connection(udid, addr, None).await?;
+        Ok(Tunnel::new(link.adapter, link.handshake))
+    }
+
+    async fn connection(&self, udid: &str, addr: SocketAddr, revision: Option<[u8; 32]>) -> Result<RsdConnection> {
         let Some(mut record) = self.load(udid)? else {
             #[cfg(target_os = "macos")]
             if system::probe(udid).await.is_some() {
@@ -162,6 +170,9 @@ impl RemotePairingStore {
             }
             return Err(DeviceError::NotPaired);
         };
+        if revision.is_some_and(|r| r != record.keys.e_public_key.to_bytes()) {
+            return Err(DeviceError::NotPaired);
+        }
         limit(phone_use_l10n::text!("建无线隧道", "open the wireless tunnel"), Duration::from_secs(30), async {
             let mut client = wireless_client(addr).await?;
             client.attempt_pair_verify().await?;
@@ -181,8 +192,8 @@ impl RemotePairingStore {
     }
 }
 
-async fn connect_rsd(listener: SocketAddr, key: &[u8], udid: &str) -> Result<Tunnel> {
-    let (adapter, rsd_port) = connect_adapter(listener, key).await?;
+async fn connect_rsd(listener: SocketAddr, key: &[u8], udid: &str) -> Result<RsdConnection> {
+    let (adapter, rsd_port, address) = connect_adapter(listener, key).await?;
     let tunnel = Tunnel::from_adapter(adapter.to_async_handle(), rsd_port).await?;
     // Some versions omit sensitive properties. Reject any explicit conflicting identity.
     if let Some(id) = tunnel.handshake.properties.get("UniqueDeviceID")
@@ -190,7 +201,7 @@ async fn connect_rsd(listener: SocketAddr, key: &[u8], udid: &str) -> Result<Tun
     {
         return Err(DeviceError::Idevice("RemotePairing RSD device identity mismatch".into()));
     }
-    Ok(tunnel)
+    Ok(RsdConnection { adapter: tunnel.adapter, handshake: tunnel.handshake, address })
 }
 
 fn parameters(info: &TunnelInfo) -> Result<(Ipv6Addr, Ipv6Addr, usize)> {
@@ -206,7 +217,7 @@ fn parameters(info: &TunnelInfo) -> Result<(Ipv6Addr, Ipv6Addr, usize)> {
     Ok((client, server, usize::from(info.mtu).min(8192) - 60))
 }
 
-async fn connect_adapter(addr: SocketAddr, key: &[u8]) -> Result<(Adapter, u16)> {
+async fn connect_adapter(addr: SocketAddr, key: &[u8]) -> Result<(Adapter, u16, Ipv6Addr)> {
     let stream = TcpStream::connect(addr).await?;
     stream.set_nodelay(true)?;
     let cd_tunnel = connect_tls_psk_tunnel_native(stream, key).await?;
@@ -214,5 +225,5 @@ async fn connect_adapter(addr: SocketAddr, key: &[u8]) -> Result<(Adapter, u16)>
     let port = cd_tunnel.info.server_rsd_port;
     let mut adapter = Adapter::new(Box::new(cd_tunnel.into_inner()), client.into(), server.into());
     adapter.set_mss(mss);
-    Ok((adapter, port))
+    Ok((adapter, port, server))
 }

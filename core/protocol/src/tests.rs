@@ -17,6 +17,11 @@ fn wifi_transport_and_host_requests_round_trip() {
         r#"{"op":"wifi_disconnect","addr":"phone:33002"}"#,
         r#"{"op":"wifi_enable","port":5555}"#,
         r#"{"op":"wifi_list"}"#,
+        r#"{"op":"wifi_ios_pair","addr":"my phone","code":"012345"}"#,
+        r#"{"op":"wifi_ios_pair","addr":null,"code":null}"#,
+        r#"{"op":"wifi_ios_pin","session":"one","code":"000123"}"#,
+        r#"{"op":"wifi_ios_list"}"#,
+        r#"{"op":"wifi_disconnect","addr":"0000-AAAA","platform":"ios"}"#,
     ] {
         let req: Request = serde_json::from_str(json).unwrap();
         assert!(!req.is_device_action());

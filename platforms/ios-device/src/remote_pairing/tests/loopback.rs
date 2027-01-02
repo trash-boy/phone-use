@@ -114,6 +114,10 @@ impl Peer {
     }
 
     async fn packet(&mut self) -> TcpPacket {
+        self.packet_to(RSD).await
+    }
+
+    async fn packet_to(&mut self, port: u16) -> TcpPacket {
         let mut bytes = self.read(DATA).await;
         while bytes.len() < 40 || bytes.len() < 40 + u16::from_be_bytes([bytes[4], bytes[5]]) as usize {
             bytes.extend(self.read(DATA).await);
@@ -123,7 +127,7 @@ impl Peer {
         assert_eq!(&bytes[8..24], &"fd00::2".parse::<Ipv6Addr>().unwrap().octets());
         assert_eq!(&bytes[24..40], &"fd00::1".parse::<Ipv6Addr>().unwrap().octets());
         let packet = TcpPacket::parse(&bytes[40..]).unwrap();
-        assert_eq!(packet.destination_port, RSD);
+        assert_eq!(packet.destination_port, port);
         packet
     }
 
@@ -163,10 +167,106 @@ impl Peer {
         let dest: Ipv6Addr = "fd00::2".parse().unwrap();
         let flags = TcpFlags { syn: request.flags.syn, ack: true, ..Default::default() };
         let ack = request.sequence_number.wrapping_add(request.payload.len() as u32 + u32::from(flags.syn));
-        let segment = TcpPacket::create(source.into(), dest.into(), RSD, request.source_port, seq, ack, flags,
+        let segment = TcpPacket::create(source.into(), dest.into(), request.destination_port, request.source_port, seq, ack, flags,
             32768, &[], payload);
         self.write(DATA, &Ipv6Packet::create(source, dest, ProtocolNumber::Tcp, 64, &segment)).await;
     }
+}
+
+#[tokio::test]
+async fn wifi_remote_device_dispatches_lockdown_and_wda_inside_the_same_tunnel() {
+    timeout(Duration::from_secs(8), async {
+        let dir = tempfile::tempdir().unwrap();
+        let store = RemotePairingStore::new(dir.path());
+        let saved = record();
+        store.save(&saved).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let device = Device::from_usb(&crate::UsbDevice {
+            udid: UDID.into(), device_id: 0,
+            transport: MuxTransport::RemotePairing { addr, store: store.clone(), revision: saved.keys.e_public_key.to_bytes() },
+        });
+        let server = async {
+            let mut peer = Peer::accept(listener.accept().await.unwrap().0).await;
+            peer.handshake(1500).await;
+            // Keep WDA open while the service connection is established.
+            for port in [8100, 1234] {
+                let syn = peer.packet_to(port).await;
+                assert!(syn.flags.syn);
+                peer.reply(syn, 5000, &[]).await;
+                let ack = peer.packet_to(port).await;
+                assert!(ack.flags.ack);
+                let mut bytes = Vec::new();
+                let mut seq = 5001;
+                for step in 0..if port == 8100 { 1 } else { 2 } {
+                    loop {
+                        let packet = peer.packet_to(port).await;
+                        if packet.payload.is_empty() { continue; }
+                        bytes.extend(&packet.payload);
+                        let complete = if port == 8100 { bytes.len() == 4 } else {
+                            bytes.len() >= 4 && bytes.len() == 4 + u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize
+                        };
+                        if !complete {
+                            peer.reply(packet, seq, &[]).await;
+                            continue;
+                        }
+                        let mut reply = Vec::new();
+                        if port == 8100 {
+                            assert_eq!(bytes, b"ping");
+                            reply.extend(b"pong");
+                        } else {
+                            let request: plist::Dictionary = plist::from_bytes(&bytes[4..]).unwrap();
+                            let mut send = |value: plist::Dictionary| {
+                                let mut xml = Vec::new();
+                                plist::to_writer_xml(&mut xml, &value).unwrap();
+                                reply.extend((xml.len() as u32).to_be_bytes());
+                                reply.extend(xml);
+                            };
+                            if step == 0 {
+                                assert_eq!(request["Request"].as_string(), Some("RSDCheckin"));
+                                for name in ["RSDCheckin", "StartService"] {
+                                    let mut dict = plist::Dictionary::new();
+                                    dict.insert("Request".into(), name.into());
+                                    send(dict);
+                                }
+                            } else {
+                                assert_eq!(request["Key"].as_string(), Some("PasswordProtected"));
+                                let mut dict = plist::Dictionary::new();
+                                dict.insert("Value".into(), true.into());
+                                send(dict);
+                            }
+                        }
+                        peer.reply(packet, seq, &reply).await;
+                        seq += reply.len() as u32;
+                        bytes.clear();
+                        break;
+                    }
+                }
+                assert_eq!(peer.packet_to(port).await.acknowledgment_number, seq);
+            }
+            peer
+        };
+        let client = async {
+            let (adapter, _, address) = connect_adapter(addr, PSK).await.unwrap();
+            let service = idevice::rsd::RsdService { entitlement: String::new(), port: 1234,
+                uses_remote_xpc: false, features: None, service_version: None };
+            let handshake = idevice::rsd::RsdHandshake { properties: Default::default(), uuid: UDID.into(), protocol_version: 7,
+                services: [("com.apple.mobile.lockdown.remote.trusted".into(), service)].into() };
+            device.remote.as_ref().unwrap().seed(RsdConnection { adapter: adapter.to_async_handle(), handshake, address }).await;
+            assert!(device.paired().await.unwrap());
+            assert!(device.list_apps(false).await.is_err());
+            let mut wda = device.connect_port(8100).await.unwrap();
+            wda.write_all(b"ping").await.unwrap();
+            let mut bytes = [0; 4];
+            wda.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"pong");
+            assert!(device.passcode_locked().await.unwrap());
+            store.save(&record()).unwrap();
+            assert!(!device.paired().await.unwrap());
+            assert!(matches!(device.connect_port(9100).await, Err(DeviceError::NotPaired)));
+        };
+        tokio::join!(client, server);
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -183,7 +283,8 @@ async fn wireless_rsd_returns_a_usable_tunnel_only_for_the_expected_device() {
             };
             let (result, _peer) = tokio::join!(connect_rsd(addr, PSK, expected), server);
             if expected == UDID {
-                let tunnel = result.unwrap();
+                let link = result.unwrap();
+                let tunnel = Tunnel::new(link.adapter, link.handshake);
                 assert!(tunnel.has_service("test.service"));
                 assert!(!tunnel.has_service("missing.service"));
             } else {
@@ -217,7 +318,8 @@ async fn native_tls_psk_cdtunnel_carries_bidirectional_ipv6_tcp_and_rejects_inva
         };
         let client = async {
             assert!(matches!(connect_adapter(addr, PSK).await, Err(DeviceError::Idevice(_))));
-            let (adapter, port) = connect_adapter(addr, PSK).await.unwrap();
+            let (adapter, port, address) = connect_adapter(addr, PSK).await.unwrap();
+            assert_eq!(address, "fd00::1".parse::<Ipv6Addr>().unwrap());
             assert_eq!(port, RSD);
             let mut handle = adapter.to_async_handle();
             let mut stream = handle.connect(port).await.unwrap();

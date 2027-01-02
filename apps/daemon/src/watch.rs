@@ -9,11 +9,110 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use phone_use_ios_device::UsbEvent;
+use phone_use_ios_device::{UsbDevice, UsbEvent, preferred_devices, remote_pairing::RemotePairingStore};
+
+/// Browse independently of usbmuxd and the device lock. Keep a recent answer
+/// across a lost multicast packet, but never across explicit record removal.
+#[derive(Default)]
+pub(crate) struct RemoteWatch {
+    seen: std::sync::Mutex<Vec<(UsbDevice, Instant)>>,
+    retry: std::sync::Mutex<std::collections::HashMap<UsbDevice, Instant>>,
+    pub(crate) refresh: Notify,
+}
+
+impl RemoteWatch {
+    pub(crate) fn endpoints(&self) -> Vec<UsbDevice> {
+        self.seen.lock().unwrap().iter().map(|(d, _)| d.clone()).collect()
+    }
+
+    pub(crate) fn remove(&self, udid: &str) {
+        self.seen.lock().unwrap().retain(|(d, _)| !d.udid.eq_ignore_ascii_case(udid));
+        self.retry.lock().unwrap().retain(|d, _| !d.udid.eq_ignore_ascii_case(udid));
+        self.refresh.notify_one();
+    }
+
+    /// An authenticated advertisement may include a stale address. Prefer
+    /// another address or legacy Wi-Fi until this particular route is due again.
+    pub(crate) fn failed(&self, endpoint: &UsbDevice) {
+        self.retry.lock().unwrap().insert(endpoint.clone(), Instant::now() + Duration::from_secs(30));
+    }
+
+    pub(crate) fn update(&self, devices: Vec<UsbDevice>, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap();
+        let old: Vec<_> = seen.iter().map(|(d, _)| d.clone()).collect();
+        seen.retain(|(d, at)| now.duration_since(*at) < Duration::from_secs(12)
+            && !devices.iter().any(|new| new.udid == d.udid));
+        seen.extend(devices.into_iter().map(|d| (d, now)));
+        seen.sort_by(|a, b| a.0.udid.cmp(&b.0.udid));
+        !seen.iter().map(|(d, _)| d).eq(&old)
+    }
+
+    pub(crate) fn merge(&self, mux: phone_use_ios_device::Result<Vec<UsbDevice>>) -> phone_use_ios_device::Result<Vec<UsbDevice>> {
+        let remote = self.endpoints();
+        if remote.is_empty() {
+            return mux;
+        }
+        let mut retry = self.retry.lock().unwrap();
+        let now = Instant::now();
+        retry.retain(|d, due| *due > now && remote.contains(d));
+        let mut choices = preferred_devices(mux.unwrap_or_default().into_iter()
+            .chain(remote.iter().filter(|d| !retry.contains_key(d)).cloned()));
+        // Keep the lease and retry a single unreachable device on the next tick.
+        for d in remote {
+            if !choices.iter().any(|c| c.udid.eq_ignore_ascii_case(&d.udid)) {
+                choices.push(d);
+            }
+        }
+        Ok(choices)
+    }
+}
+
+pub(crate) fn spawn_remote(daemon: Arc<crate::core::Daemon>) -> JoinHandle<()> {
+    tokio::task::spawn_local(async move {
+        let store = RemotePairingStore::new(&daemon.cfg.data_dir);
+        let watch = &daemon.wifi.ios;
+        loop {
+            let found = store.discover_devices(Duration::from_millis(1500)).await.unwrap_or_default();
+            if watch.update(found, Instant::now()) {
+                daemon.wake.notify_one();
+            }
+            tokio::select! {
+                _ = watch.refresh.notified() => (),
+                _ = tokio::time::sleep(Duration::from_secs(3)) => (),
+            }
+        }
+    })
+}
 #[cfg(test)]
 use phone_use_ios_device::UsbmuxdAddr;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+
+#[test]
+fn wifi_remote_handoff_keeps_one_udid_and_survives_an_absent_mux() {
+    use phone_use_ios_device::{Device, DeviceError, MuxTransport};
+    let watch = RemoteWatch::default();
+    let usb = UsbDevice::usb("AB-CD", 7);
+    let network = UsbDevice { transport: MuxTransport::Network { addr: "10.0.0.1".parse().unwrap(), scope_id: None }, ..usb.clone() };
+    let remote = UsbDevice { device_id: 0, transport: MuxTransport::RemotePairing {
+        addr: "10.0.0.1:1000".parse().unwrap(), store: RemotePairingStore::new(std::path::Path::new(".")), revision: [1; 32],
+    }, ..usb.clone() };
+    let now = Instant::now();
+    assert!(watch.update(vec![remote.clone()], now));
+    assert_eq!(watch.merge(Ok(vec![network.clone(), usb.clone()])).unwrap(), [usb.clone()]);
+    assert_eq!(watch.merge(Ok(vec![network.clone()])).unwrap(), [remote.clone()]);
+    assert_eq!(watch.merge(Err(DeviceError::NotConnected)).unwrap(), [remote.clone()]);
+    assert!(!Device::from_usb(&remote).is_connection(&usb));
+    assert_eq!(Device::from_usb(&remote).transport(), phone_use_protocol::TransportKind::Wifi);
+    assert_eq!(preferred_devices([remote.clone(), usb.clone(), network.clone()]), [usb]);
+    watch.failed(&remote);
+    assert_eq!(watch.merge(Ok(vec![network.clone()])).unwrap(), [network.clone()]);
+    assert_eq!(watch.merge(Ok(vec![])).unwrap(), [remote]);
+    assert!(!watch.update(vec![], now + Duration::from_secs(4)));
+    assert!(watch.update(vec![], now + Duration::from_secs(14)));
+    assert_eq!(watch.merge(Ok(vec![network.clone()])).unwrap(), [network]);
+    assert!(watch.merge(Err(DeviceError::NotConnected)).is_err());
+}
 
 /// Initial reconnect delay when usbmuxd `Listen` fails or drops.
 const BACKOFF_MIN: Duration = Duration::from_secs(1);

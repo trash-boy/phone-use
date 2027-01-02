@@ -67,11 +67,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum WifiAction {
-    #[command(about = phone_use_l10n::tr!("安卓 11+ 无线调试配对，使用 --qr 扫码或输入配对端口和六位码", "Pair Android 11+ using --qr or the pairing port and six-digit code"))]
+    #[command(about = phone_use_l10n::tr!("安卓 11+ 扫码或六位码配对。iOS 17+ 用 --platform ios，可自动发现并提示输入信任码", "Pair Android 11+ by QR or code. Use --platform ios for iOS 17+ discovery and a trust code prompt"))]
     Pair {
-        #[arg(value_name = "HOST:PORT", required_unless_present = "qr", conflicts_with = "qr")]
+        #[arg(long, value_parser = ["ios"], conflicts_with = "qr")]
+        platform: Option<String>,
+        #[arg(value_name = "HOST:PORT_OR_NAME", required_unless_present_any = ["qr", "platform"], conflicts_with = "qr")]
         addr: Option<String>,
-        #[arg(required_unless_present = "qr", conflicts_with = "qr")]
+        #[arg(required_unless_present_any = ["qr", "platform"], conflicts_with = "qr")]
         code: Option<String>,
         #[arg(long, help = phone_use_l10n::tr!("显示二维码，扫码后自动连接", "Show a QR code and connect automatically after scanning"))]
         qr: bool,
@@ -88,20 +90,23 @@ enum WifiAction {
     },
     #[command(about = phone_use_l10n::tr!("断开设备并停止自动重连", "Disconnect and stop automatic reconnection"))]
     Disconnect {
-        #[arg(value_name = "HOST:PORT")]
+        #[arg(value_name = "UDID_OR_HOST:PORT")]
         addr: String,
-        #[arg(long, value_name = "android|harmony")]
+        #[arg(long, value_name = "ios|android|harmony")]
         platform: Option<protocol::WifiPlatform>,
     },
     #[command(about = phone_use_l10n::tr!("为选中的 USB 设备启用无线连接（--port 用于安卓和鸿蒙）。仅在可信网络使用", "Enable Wi-Fi on the selected USB device (--port for Android and HarmonyOS). Use only on trusted networks"))]
     Enable {
-        #[arg(long, value_name = "android|harmony")]
+        #[arg(long, value_name = "ios|android|harmony")]
         platform: Option<protocol::WifiPlatform>,
         #[arg(long, default_value_t = 5555, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
     #[command(about = phone_use_l10n::tr!("列出保存的 Wi-Fi 设备", "List saved Wi-Fi devices"))]
-    List,
+    List {
+        #[arg(long, value_parser = ["ios"])]
+        platform: Option<String>,
+    },
 }
 
 impl WifiAction {
@@ -112,12 +117,18 @@ impl WifiAction {
                 password: uuid::Uuid::new_v4().simple().to_string(),
                 timeout: timeout.unwrap_or(120),
             },
+            Self::Pair { platform: Some(_), addr: Some(code), code: None, .. }
+                if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) => {
+                Request::WifiIosPair { addr: None, code: Some(code) }
+            }
+            Self::Pair { platform: Some(_), addr, code, .. } => Request::WifiIosPair { addr, code },
             Self::Pair { addr: Some(addr), code: Some(code), .. } => Request::WifiPair { addr, code },
             Self::Pair { .. } => unreachable!("clap requires both pairing arguments without --qr"),
             Self::Connect { addr, platform } => Request::WifiConnect { addr, platform },
             Self::Disconnect { addr, platform } => Request::WifiDisconnect { addr, platform },
             Self::Enable { port, platform } => Request::WifiEnable { port, platform },
-            Self::List => Request::WifiList,
+            Self::List { platform: Some(_) } => Request::WifiIosList,
+            Self::List { platform: None } => Request::WifiList,
         }
     }
 }
@@ -786,6 +797,19 @@ mod tests {
         assert_eq!(parse(&["enable", "--platform", "harmony", "--port", "8710"]), Some(Request::WifiEnable { port: 8710, platform }));
         assert_eq!(parse(&["connect", addr, "--platform", "unknown"]), None);
         assert_eq!(parse(&["list"]), Some(Request::WifiList));
+        let ios = Some(super::protocol::WifiPlatform::Ios);
+        assert_eq!(parse(&["pair", "--platform", "ios"]), Some(Request::WifiIosPair { addr: None, code: None }));
+        assert_eq!(parse(&["pair", "000012", "--platform", "ios"]),
+            Some(Request::WifiIosPair { addr: None, code: Some("000012".into()) }));
+        assert_eq!(parse(&["pair", "my phone", "--platform", "ios"]),
+            Some(Request::WifiIosPair { addr: Some("my phone".into()), code: None }));
+        assert_eq!(parse(&["pair", addr, "000012", "--platform", "ios"]),
+            Some(Request::WifiIosPair { addr: Some(addr.into()), code: Some("000012".into()) }));
+        assert_eq!(parse(&["pair", "--qr", "--platform", "ios"]), None);
+        assert_eq!(parse(&["list", "--platform", "ios"]), Some(Request::WifiIosList));
+        assert_eq!(parse(&["disconnect", "AB-CD", "--platform", "ios"]),
+            Some(Request::WifiDisconnect { addr: "AB-CD".into(), platform: ios }));
+        assert_eq!(parse(&["enable", "--platform", "ios"]), Some(Request::WifiEnable { port: 5555, platform: ios }));
         assert_eq!(parse(&["enable", "--port", "0"]), None);
         assert_eq!(parse(&["pair", addr]), None);
         assert_eq!(parse(&["pair"]), None);

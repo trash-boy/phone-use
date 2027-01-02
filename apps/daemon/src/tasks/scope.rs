@@ -84,6 +84,9 @@ pub fn scope_check(req: &Request) -> Option<Check> {
         | Request::Daemon
         | Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiIosPair { .. }
+        | Request::WifiIosPin { .. }
+        | Request::WifiIosList
         | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }

@@ -8,7 +8,7 @@
 //! Packet layout follows idevice's `OsTraceRelayReceiver::next` (MIT, Copyright Jackson Coxson), itself based on
 //! pymobiledevice3's `os_trace.py`.
 
-use idevice::{Idevice, IdeviceService, os_trace_relay::OsTraceRelayClient, provider::IdeviceProvider};
+use idevice::{Idevice, os_trace_relay::OsTraceRelayClient, provider::IdeviceProvider};
 
 use crate::{DeviceError, Result};
 
@@ -45,7 +45,7 @@ pub struct OsLogStream(Idevice);
 
 /// Opens the relay and starts streaming every process with `stream_flags`
 pub async fn start(provider: &dyn IdeviceProvider, stream_flags: u64) -> Result<OsLogStream> {
-    let mut idevice = OsTraceRelayClient::connect(provider).await?.idevice;
+    let mut idevice = idevice::provider::connect_service::<OsTraceRelayClient>(provider).await?.idevice;
     let mut req = plist::Dictionary::new();
     req.insert("Request".into(), "StartActivity".into());
     req.insert("Pid".into(), plist::Value::Integer((-1i64).into()));

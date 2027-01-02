@@ -5,7 +5,6 @@
 use std::time::{Duration, UNIX_EPOCH};
 
 use idevice::{
-    IdeviceService,
     afc::{AfcClient, opcode::AfcFopenMode},
     installation_proxy::InstallationProxyClient,
     utils::installation::helpers::{PUBLIC_STAGING, PackageType, determine_package_type, ensure_public_staging},
@@ -130,7 +129,7 @@ impl Device {
     /// What the phone says about `bundle_id`; None when it isn't installed
     pub async fn installed_app(&self, bundle_id: &str) -> Result<Option<InstalledApp>> {
         limit(phone_use_l10n::text!("查询 App", "look up an app"), Duration::from_secs(30), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.service::<InstallationProxyClient>().await?;
             let found = proxy.get_apps(Some("Any"), Some(vec![bundle_id.to_owned()])).await?;
             Ok(found.get(bundle_id).and_then(|info| parse_installed(bundle_id, info)))
         })
@@ -155,7 +154,7 @@ impl Device {
         progress(install_progress(InstallStage::Upload(0, ipa.len())));
         // a few dozen MB at USB 2 speed, then the phone checks the signature
         limit(phone_use_l10n::text!("上传安装包", "upload the package"), Duration::from_secs(600), async {
-            let mut afc = AfcClient::connect(&*self.provider).await?;
+            let mut afc = self.service::<AfcClient>().await?;
             ensure_public_staging(&mut afc).await?;
             let mut fd = afc.open(&remote, AfcFopenMode::WrOnly).await?;
             let mut sent = 0;
@@ -177,7 +176,7 @@ impl Device {
         .await?;
         let progress = std::cell::RefCell::new(progress);
         limit(phone_use_l10n::text!("安装", "install"), Duration::from_secs(600), async {
-            let mut proxy = InstallationProxyClient::connect(&*self.provider).await?;
+            let mut proxy = self.service::<InstallationProxyClient>().await?;
             let mut options = plist::Dictionary::new();
             options.insert("CFBundleIdentifier".into(), bundle_id.clone().into());
             proxy

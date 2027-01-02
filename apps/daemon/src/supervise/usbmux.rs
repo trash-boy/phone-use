@@ -34,9 +34,11 @@ impl Daemon {
             }
         }
         // 经旧 usbmuxd 建立的连接（隧道、runner、WDA）都要失效：先停 HID 媒体流（还要经它），再停它
-        crate::diagnostics::lock(&self.diagnostics)
-            .stop(phone_use_ios_wda::diagnostics::StopReason::UsbmuxdReplacement);
-        self.drop_session(g).await;
+        if !g.ios.device.as_ref().is_some_and(Device::is_remote_pairing) {
+            crate::diagnostics::lock(&self.diagnostics)
+                .stop(phone_use_ios_wda::diagnostics::StopReason::UsbmuxdReplacement);
+            self.drop_session(g).await;
+        }
         if let Some(mut c) = g.ios.usbmuxd.take() {
             let _ = c.kill().await;
         }

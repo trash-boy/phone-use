@@ -56,6 +56,8 @@ pub(crate) enum StartOutcome {
         /// 它的可执行文件和启动时间（手机说的），记进接管记录作创建身份
         proof: Box<Proof>,
     },
+    Wireless(WdaRunner, Box<WdaClient<DeviceTransport>>),
+    NeedsSigning,
     NeedsUnlock,
     /// 开发者镜像没准备好。`mount_failed`：是挂载这一步失败（才可能是缓存坏了）；
     /// 建隧道、查询、下载失败都是 false
@@ -137,7 +139,7 @@ impl Daemon {
     /// Forgets the background WDA recorded for the device in use (it didn't answer): the next background launch
     /// replaces it
     pub(crate) fn forget_detached_here(&self, g: &mut Inner) {
-        let Some(udid) = g.ios.device.as_ref().map(|d| d.udid.clone()) else { return };
+        let Some(udid) = g.ios.device.as_ref().filter(|d| !d.is_remote_pairing()).map(|d| d.udid.clone()) else { return };
         if let Err(e) = crate::adopt::remove(&self.cfg.adopt_dir(), &udid) {
             tracing::warn!("removing the background WDA record of {udid} failed: {e}");
         }
@@ -352,13 +354,13 @@ impl Daemon {
         }
         let start_timeout = if waiting_pin { PIN_ATTEMPT } else { WDA_START_TIMEOUT };
         // A human Retry from the passcode state uses the shorter prompt attempt.
-        if !waiting_pin {
+        if !waiting_pin && !device.is_remote_pairing() {
             self.log.log(phone_use_l10n::log_tr!(
                 "启动 WDA（后台启动，不持有 XCTest 会话）",
                 "Starting WDA (launched in the background, no XCTest session)"
             ));
         }
-        let known = self.adoptable(g, &device.udid, &bundle);
+        let known = if device.is_remote_pairing() { None } else { self.adoptable(g, &device.udid, &bundle) };
         if known.is_none()
             && let Some(pid) = g.persisted.detached_for(&device.udid)
             && g.persisted.adoptable_for(&device.udid).is_none()
@@ -375,6 +377,40 @@ impl Daemon {
         g.ios.starting = Some(tokio::task::spawn_local(then_wake(wake, async move {
             let _lease = lease;
             tokio::time::timeout(phone_use_execution::wda_supervisor::LAUNCH_TIMEOUT, async move {
+            if device.is_remote_pairing() {
+                // Keep XCTest, the HTTP client and MJPEG on the same authenticated
+                // interface. An attached runner never enters the USB adoption registry.
+                let prepare = async {
+                    let mut t = device.open_tunnel().await.map_err(|e| (e, false))?;
+                    let mounted = ensure_ddi(&device, &mut t, legacy, &cache, &url, user_dir.as_deref()).await;
+                    t.close().await;
+                    if mounted?.is_some() {
+                        device.reset_remote_tunnel().await;
+                        device.open_tunnel().await.map_err(|e| (e, false))?.close().await;
+                    }
+                    Ok(())
+                };
+                match prepare.await {
+                    Ok(()) => (),
+                    Err((DeviceError::PasswordProtected, _)) => return StartOutcome::NeedsUnlock,
+                    Err((e, mount_failed)) => return StartOutcome::Ddi { error: e.to_string(), mount_failed },
+                }
+                let attach = WdaRunner::attach(device.provider(), Duration::ZERO, None);
+                if let Ok(Ok((runner, client))) = tokio::time::timeout(Duration::from_secs(3), attach).await {
+                    return StartOutcome::Wireless(runner, Box::new(client));
+                }
+                let apps = match device.list_apps(false).await {
+                    Ok(apps) => apps,
+                    Err(e) => return StartOutcome::Wda(WdaError::Unavailable(e.to_string().into())),
+                };
+                let Some(bundle) = installed_wda_bundle(&apps, Some(&bundle)) else {
+                    return StartOutcome::NeedsSigning;
+                };
+                return match Box::pin(WdaRunner::start(device.provider(), &bundle, start_timeout)).await {
+                    Ok((runner, client)) => StartOutcome::Wireless(runner, Box::new(client)),
+                    Err(e) => StartOutcome::Wda(e),
+                };
+            }
             // 手机重启后开发者镜像可能掉了；已挂载时只是一次查询。错误带上「是不是挂载这一步」。
             // 镜像好了再在同一条隧道上处理后台 WDA（见 prepare_detached）
             // 挂上的镜像版本、后台 WDA 的处理结果、启动前打开的系统日志流
@@ -453,7 +489,20 @@ impl Daemon {
             )))
         });
         // 后台启动被拒绝和 XCTest 会话启动被拒绝（unexpected response）走同一条路：记失败，查证书
+        if !matches!(&outcome, StartOutcome::Wireless(..)) && let Some(device) = &g.ios.device {
+            device.reset_remote_tunnel().await;
+        }
         match outcome {
+            StartOutcome::Wireless(runner, client) => {
+                g.ios.dev.ddi_failures = 0;
+                self.install_wda(g, runner, *client);
+            }
+            StartOutcome::NeedsSigning => {
+                // The saved bundle may belong to a different phone. Only an install,
+                // explicit Retry or a new connection should trigger another lookup.
+                g.ios.wda_supervisor.needs_human(DeviceState::NeedsSigning.describe());
+                self.set_state(g, DeviceState::NeedsSigning);
+            }
             StartOutcome::Ready { runner, client, mounted, detached, proof } => {
                 if let Some(v) = mounted {
                     self.log.log(&phone_use_l10n::log_trf!("开发者镜像已挂载 {v}", "Developer disk image mounted {v}"));
@@ -851,7 +900,6 @@ mod p0a_policy_tests {
 }
 
 /// Prefer a recorded installed bundle, otherwise require one unambiguous WDA runner.
-#[cfg(not(feature = "ios-signing"))]
 fn installed_wda_bundle(apps: &[phone_use_ios_device::AppInfo], recorded: Option<&str>) -> Option<String> {
     if let Some(bundle) = recorded.filter(|b| apps.iter().any(|a| a.bundle_id == *b)) {
         return Some(bundle.into());
@@ -861,7 +909,7 @@ fn installed_wda_bundle(apps: &[phone_use_ios_device::AppInfo], recorded: Option
     runners.next().is_none().then(|| runner.bundle_id.clone())
 }
 
-#[cfg(all(test, not(feature = "ios-signing")))]
+#[cfg(test)]
 mod signing_free_tests {
     use super::*;
 

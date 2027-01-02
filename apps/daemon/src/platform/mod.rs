@@ -194,6 +194,9 @@ pub fn capability_of(req: &Request) -> Option<Capability> {
         Request::Daemon
         | Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiIosPair { .. }
+        | Request::WifiIosPin { .. }
+        | Request::WifiIosList
         | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }

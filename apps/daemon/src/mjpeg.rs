@@ -6,8 +6,7 @@
 //! exactly as it read the phone (`video::hub`, one stream per phone for all its pages). The phone's side closes with
 //! the page's.
 //!
-//! No device lock is taken: the stream doesn't touch what the lock protects (the tunnel, WDA's session), and a page
-//! shouldn't wait behind a long action to see the screen. The device is the one the published snapshot names.
+//! Clone the selected transport under the device lock. The relay never holds the lock.
 
 use std::time::Duration;
 
@@ -36,6 +35,7 @@ pub(crate) async fn stream(
             return;
         }
     };
+    let generation = d.forwards.generation();
     let (phone, udid) = match tokio::time::timeout(OPEN_TIMEOUT, open(d, expect_udid.as_deref())).await {
         Ok(Ok(p)) => p,
         Ok(Err(e)) => {
@@ -56,6 +56,7 @@ pub(crate) async fn stream(
         tokio::select! {
             () = d.controlled_changes_from(&udid) => {}
             () = pass.revoked() => {}
+            () = d.forwards.ended(generation) => {}
         }
     };
     relay(phone, reader, w, Upstream::Discard, until).await;
@@ -67,7 +68,8 @@ async fn open(d: &Daemon, expect_udid: Option<&str>) -> Result<(impl AsyncRead +
     if expect_udid.is_some_and(|u| !u.eq_ignore_ascii_case(&udid)) {
         return Err(phone_use_l10n::tr!("正在控制的设备变了", "The controlled device changed").into());
     }
-    let device = phone_use_ios_device::Device::find(Some(&udid)).await.map_err(|e| e.to_string())?;
+    let device = d.inner.lock().await.ios.device.clone().filter(|dev| dev.udid.eq_ignore_ascii_case(&udid))
+        .ok_or(phone_use_l10n::tr!("设备连接已改变，请重试", "Device connection changed, retry"))?;
     let mut phone = device.connect_port(phone_use_ios_wda::MJPEG_PORT).await.map_err(|e| e.to_string())?;
     phone.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await.map_err(|e| e.to_string())?;
     Ok((phone, udid))

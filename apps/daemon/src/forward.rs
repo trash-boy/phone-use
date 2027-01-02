@@ -72,7 +72,11 @@ impl Forwards {
         self.end.send_modify(|e| *e += 1);
     }
 
-    async fn ended(&self, from: u64) {
+    pub(crate) fn generation(&self) -> u64 {
+        *self.end.borrow()
+    }
+
+    pub(crate) async fn ended(&self, from: u64) {
         let _ = self.end.subscribe().wait_for(|e| *e != from).await;
     }
 }

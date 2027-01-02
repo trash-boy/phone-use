@@ -18,11 +18,43 @@ use crate::{Idevice, IdeviceError, ReadWrite, pairing_file::PairingFile};
 #[cfg(feature = "usbmuxd")]
 use crate::usbmuxd::UsbmuxdAddr;
 
+/// An authenticated userspace tunnel. A runner can bind to its device-side
+/// address without exposing its HTTP server on every interface of the phone.
+#[cfg(all(feature = "rsd", feature = "tunnel_tcp_stack"))]
+#[derive(Clone, Debug)]
+pub struct RsdConnection {
+    pub adapter: crate::tcp::handle::AdapterHandle,
+    pub handshake: crate::rsd::RsdHandshake,
+    pub address: std::net::Ipv6Addr,
+}
+
+#[cfg(all(feature = "rsd", feature = "tunnel_tcp_stack"))]
+pub type RsdConnectionFuture = Pin<Box<dyn Future<Output = Result<RsdConnection, IdeviceError>> + Send>>;
+
+/// Dispatch dual-protocol services without opening a lockdown session inside RSD.
+#[cfg(all(feature = "rsd", feature = "tunnel_tcp_stack"))]
+pub async fn connect_service<T: crate::IdeviceService + crate::RsdService>(
+    provider: &dyn IdeviceProvider,
+) -> Result<T, IdeviceError> {
+    if let Some(connection) = provider.rsd() {
+        let mut link = connection.await?;
+        T::connect_rsd(&mut link.adapter, &mut link.handshake).await
+    } else {
+        T::connect(provider).await
+    }
+}
+
 /// Trait for providers that can establish connections to iOS devices
 ///
 /// This is an async trait that abstracts over different connection methods
 /// (TCP, USB, etc.).
 pub trait IdeviceProvider: Unpin + Send + Sync + std::fmt::Debug {
+    /// Providers backed by RSD must never fall back to usbmuxd on failure.
+    #[cfg(all(feature = "rsd", feature = "tunnel_tcp_stack"))]
+    fn rsd(&self) -> Option<RsdConnectionFuture> {
+        None
+    }
+
     /// Establishes a connection to the specified port on the device
     ///
     /// # Arguments

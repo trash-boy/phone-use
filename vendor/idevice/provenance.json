@@ -6,7 +6,8 @@
   "changes": [
     "Retain launch NSError domain/code and selected description/failure-reason/underlying-error fields from the raw NSKeyedArchive response, with bounded reference traversal.",
     "Log a fixed phone_process_launch_failed event and avoid dumping arbitrary response dictionaries.",
-    "No launch retry, signing, XCTest dispatch, readiness or restart policy changes.",
+    "The launch diagnostic changes leave signing, retry, readiness and restart policies unchanged.",
+    "Allow an authenticated RemotePairing provider to supply the existing RSD adapter and service map to device services, image mounter reconnects and XCTest. Use trusted RSD lockdown without a second pairing file and keep DVT inside the tunnel.",
     "Use a typed DVT launch failure so Display preserves the bounded error chain instead of the previous InternalError display losing its message.",
     "Deliver launch PID through an optional synchronous ProcessObserver before test authorization; default observer-disabled behavior for unrelated clients.",
     "Observe PID liveness on a dedicated DVT socket over the existing RSD tunnel (or an independent lockdown connection), with a shared 5-second setup bound, 5-second request bound and 10-second delayed cadence.",
@@ -151,6 +152,11 @@
     "src/remote_pairing/errors.rs": "906cdf6b2eaf7608347d87e1d9a7b395e5d1fd761bf21abd8bec2a26263c6861",
     "src/remote_pairing/socket.rs": "85d0b72c62481527e4efc741ca087511aee879cae5571e17be3a6e705b7c0125",
     "src/remote_pairing/tlv.rs": "2beb60fa71fcd03edc01bec9adaa8809fb2871ad4453829f5829912098f4df4d"
+  },
+  "remotePairingPatch": {
+    "baseCommit": "3a24bba9",
+    "files": ["src/provider.rs", "src/services/mobile_image_mounter.rs", "src/services/dvt/xctest/mod.rs"],
+    "note": "The modifiedFiles hashes below describe the patches before the RemotePairing integration."
   },
   "modifiedFiles": {
     "src/services/dvt/process_control.rs": "a32c6497f74e18b30a822bee3cceaf87f2a5dc6addc01bab2ca997eb0894f587",
