@@ -24,7 +24,7 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
         let wifi = "10.0.0.9:5555 device model:Pixel transport_id:2\n";
         let tls = "adb-SERIAL-abc._adb-tls-connect._tcp device model:Pixel transport_id:3\n";
         let id = "android:SERIAL";
-        assert!(matches!(call(&d, Request::WifiEnable { port: 5555 }).await, Response::Error { .. }));
+        assert!(matches!(call(&d, Request::WifiEnable { port: 5555, platform: None }).await, Response::Error { .. }));
         update(&d, &adb, &mut scan, usb).await;
         {
             let mut g = d.inner.lock().await;
@@ -32,7 +32,7 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
             d.online_peer(&mut g, id).await;
             d.publish(&g);
         }
-        assert!(text(call(&d, Request::WifiEnable { port: 5555 }).await).contains(ADDR));
+        assert!(text(call(&d, Request::WifiEnable { port: 5555, platform: None }).await).contains(ADDR));
         assert!(text(call(&d, Request::WifiList).await).contains(ADDR));
         update(&d, &adb, &mut scan, &format!("{wifi}{tls}{usb}")).await;
         assert!(text(call(&d, Request::ListDevices).await).contains("[USB]"));
@@ -50,7 +50,7 @@ async fn wifi_enable_prefers_usb_then_rebinds_the_same_selection() {
         assert!(adb.commands.lock().unwrap().iter().any(|s| s == "host:transport:10.0.0.9:5555"));
         let Response::Text { data: Some(Data::Status(status)), .. } = call(&d, Request::Status).await else { panic!() };
         assert_eq!(status.transport, Some(TransportKind::Wifi));
-        assert!(matches!(call(&d, Request::WifiEnable { port: 5555 }).await, Response::Error { .. }));
+        assert!(matches!(call(&d, Request::WifiEnable { port: 5555, platform: None }).await, Response::Error { .. }));
         update(&d, &adb, &mut scan, tls).await;
         assert_eq!(d.inner.lock().await.peers[id].identity.transport, Some(TransportKind::Wifi));
         update(&d, &adb, &mut scan, &format!("{tls}{usb}OTHER device model:Pixel\n")).await;
@@ -86,13 +86,13 @@ async fn wifi_saved_endpoints_retry_offline_and_forget_even_when_disconnected() 
     Arc::get_mut(&mut d).unwrap().wifi.server = adb.server.clone();
     let file = dir.join("wifi-devices.json");
     let pair = Request::WifiPair { addr: "phone:42".into(), code: "012345".into() };
-    let connect = Request::WifiConnect { addr: ADDR.into() };
-    let disconnect = Request::WifiDisconnect { addr: ADDR.into() };
-    for req in [&pair, &connect, &disconnect, &Request::WifiEnable { port: 5555 }, &Request::WifiList] {
+    let connect = Request::WifiConnect { addr: ADDR.into(), platform: None };
+    let disconnect = Request::WifiDisconnect { addr: ADDR.into(), platform: None };
+    for req in [&pair, &connect, &disconnect, &Request::WifiEnable { port: 5555, platform: None }, &Request::WifiList] {
         assert_eq!(capability_of(req), None);
     }
     assert!(text(call(&d, pair).await).contains("Paired"));
-    assert!(matches!(call(&d, Request::WifiConnect { addr: "bad:1".into() }).await, Response::Error { .. }));
+    assert!(matches!(call(&d, Request::WifiConnect { addr: "bad:1".into(), platform: None }).await, Response::Error { .. }));
     assert!(!file.exists());
     for _ in 0..2 {
         assert!(text(call(&d, connect.clone()).await).contains(ADDR));
@@ -128,6 +128,27 @@ async fn wifi_saved_endpoints_retry_offline_and_forget_even_when_disconnected() 
 }
 
 #[tokio::test]
+async fn wifi_disconnect_resolves_saved_harmony_before_discovery_and_respects_android_override() {
+    let (d, dir) = crate::core::tests::test_daemon("wifi-platform-disconnect");
+    let adb = FakeAdb::new().await;
+    let wifi = Wifi::new(&dir, adb.server.clone());
+    let file = dir.join("wifi-devices.json");
+    let harmony = serde_json::json!({"platform":"harmony", "addr":ADDR});
+    let android = serde_json::json!({"platform":"android", "addr":ADDR});
+    std::fs::write(&file, serde_json::json!([harmony, android]).to_string()).unwrap();
+    let disconnect = |platform| wifi.manage(&d, Request::WifiDisconnect { addr: ADDR.into(), platform });
+    assert!(disconnect(None).await.unwrap_err().to_string().contains("--platform"));
+    assert!(adb.commands.lock().unwrap().is_empty());
+    disconnect(Some(phone_use_protocol::WifiPlatform::Android)).await.unwrap();
+    let remaining: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(remaining, serde_json::json!([harmony]));
+    disconnect(None).await.unwrap();
+    assert_eq!(*adb.commands.lock().unwrap(), [format!("host:disconnect:{ADDR}")]);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "[]");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn wifi_stalled_reconnect_times_out_and_disconnect_failure_still_forgets() {
     let (d, dir) = crate::core::tests::test_daemon("wifi-timeout");
     let file = dir.join("wifi-devices.json");
@@ -143,7 +164,7 @@ async fn wifi_stalled_reconnect_times_out_and_disconnect_failure_still_forgets()
     retry.await.unwrap();
     tokio::time::resume();
     drop(listener);
-    assert!(wifi.manage(&d, Request::WifiDisconnect { addr: "phone:2".into() }).await.is_err());
+    assert!(wifi.manage(&d, Request::WifiDisconnect { addr: "phone:2".into(), platform: None }).await.is_err());
     assert!(wifi.reconnect(&[]).is_none());
     let remaining: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(remaining, serde_json::json!([{"platform":"harmony","addr":"other:1"}]));

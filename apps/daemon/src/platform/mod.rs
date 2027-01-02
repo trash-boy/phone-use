@@ -15,6 +15,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(1);
 mod actor;
 mod android;
 mod harmony;
+pub(crate) use harmony::HarmonyRoutes;
 pub(crate) mod ios;
 mod wifi;
 pub(crate) use actor::{Actor, Executor, PeerDriver, track_flight};
@@ -348,8 +349,12 @@ impl Daemon {
                 // Enumeration failure is not evidence that every HDC device disconnected.
                 match harmony {
                     Ok(found) => d.note_harmony(&mut g, found),
-                    Err(e) => tracing::debug!("HarmonyOS discovery: {e}"),
+                    Err(e) => {
+                        tracing::debug!("HarmonyOS discovery: {e}");
+                        d.refresh_harmony_wifi(&mut g);
+                    }
                 }
+                g.hdc_available |= g.peers.values().any(|d| d.identity.platform == Platform::Harmony && d.identity.state == "device");
                 let changed = available != g.adb_available
                     || hdc_available != g.hdc_available
                     || before != g.peers.values().map(|d| d.identity.clone()).collect::<Vec<_>>();

@@ -8,6 +8,25 @@ use crate::{
     open_task,
 };
 
+/// Explicit Wi-Fi routing. Older callers omit this and enable the selected USB device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WifiPlatform {
+    Android,
+    Harmony,
+}
+
+impl std::str::FromStr for WifiPlatform {
+    type Err = &'static str;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "android" => Ok(Self::Android),
+            "harmony" => Ok(Self::Harmony),
+            _ => Err("expected android or harmony"),
+        }
+    }
+}
+
 /// [`Request::TapElement`] 屏幕上找不到时边滑边找：`down` 看下面的内容（手指往上滑），否则看上面的；最多滑 `max` 次
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScrollSearch {
@@ -304,12 +323,18 @@ pub enum Request {
     },
     WifiConnect {
         addr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<WifiPlatform>,
     },
     WifiDisconnect {
         addr: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<WifiPlatform>,
     },
     WifiEnable {
         port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        platform: Option<WifiPlatform>,
     },
     WifiList,
     /// 改为控制另一台设备：`device` 是 UDID、设备名或 `auto`（取消选定，改回自动选）

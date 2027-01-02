@@ -76,14 +76,20 @@ enum WifiAction {
     Connect {
         #[arg(value_name = "HOST:PORT")]
         addr: String,
+        #[arg(long, value_name = "android|harmony")]
+        platform: Option<protocol::WifiPlatform>,
     },
     #[command(about = phone_use_l10n::tr!("断开设备并停止自动重连", "Disconnect and stop automatic reconnection"))]
     Disconnect {
         #[arg(value_name = "HOST:PORT")]
         addr: String,
+        #[arg(long, value_name = "android|harmony")]
+        platform: Option<protocol::WifiPlatform>,
     },
-    #[command(about = phone_use_l10n::tr!("在已配对的 USB iOS 设备上启用无线连接，或在 USB 安卓设备上启用 TCP 调试（--port 仅用于安卓）。仅在可信网络使用", "Enable Wi-Fi on a paired USB iOS device or TCP debugging on USB Android (--port is Android-only). Use only on trusted networks"))]
+    #[command(about = phone_use_l10n::tr!("为选中的 USB 设备启用无线连接（--port 用于安卓和鸿蒙）。仅在可信网络使用", "Enable Wi-Fi on the selected USB device (--port for Android and HarmonyOS). Use only on trusted networks"))]
     Enable {
+        #[arg(long, value_name = "android|harmony")]
+        platform: Option<protocol::WifiPlatform>,
         #[arg(long, default_value_t = 5555, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -95,9 +101,9 @@ impl WifiAction {
     fn request(self) -> Request {
         match self {
             Self::Pair { addr, code } => Request::WifiPair { addr, code },
-            Self::Connect { addr } => Request::WifiConnect { addr },
-            Self::Disconnect { addr } => Request::WifiDisconnect { addr },
-            Self::Enable { port } => Request::WifiEnable { port },
+            Self::Connect { addr, platform } => Request::WifiConnect { addr, platform },
+            Self::Disconnect { addr, platform } => Request::WifiDisconnect { addr, platform },
+            Self::Enable { port, platform } => Request::WifiEnable { port, platform },
             Self::List => Request::WifiList,
         }
     }
@@ -214,7 +220,7 @@ enum Command {
     },
     #[command(about = phone_use_l10n::tr!("列出已连接的设备、连接方式和正在控制的设备", "List connected devices, their transports and the controlled device"))]
     Devices,
-    #[command(about = phone_use_l10n::tr!("管理 iOS 无线连接和安卓无线调试", "Manage iOS Wi-Fi connections and Android wireless debugging"))]
+    #[command(about = phone_use_l10n::tr!("管理 iOS、安卓和鸿蒙无线连接", "Manage iOS, Android and HarmonyOS Wi-Fi connections"))]
     Wifi {
         #[command(subcommand)]
         action: WifiAction,
@@ -753,10 +759,15 @@ mod tests {
             parse(&["pair", addr, "012300"]),
             Some(Request::WifiPair { addr: addr.into(), code: "012300".into() })
         );
-        assert_eq!(parse(&["connect", addr]), Some(Request::WifiConnect { addr: addr.into() }));
-        assert_eq!(parse(&["disconnect", addr]), Some(Request::WifiDisconnect { addr: addr.into() }));
-        assert_eq!(parse(&["enable"]), Some(Request::WifiEnable { port: 5555 }));
-        assert_eq!(parse(&["enable", "--port", "1234"]), Some(Request::WifiEnable { port: 1234 }));
+        assert_eq!(parse(&["connect", addr]), Some(Request::WifiConnect { addr: addr.into(), platform: None }));
+        assert_eq!(parse(&["disconnect", addr]), Some(Request::WifiDisconnect { addr: addr.into(), platform: None }));
+        assert_eq!(parse(&["enable"]), Some(Request::WifiEnable { port: 5555, platform: None }));
+        assert_eq!(parse(&["enable", "--port", "1234"]), Some(Request::WifiEnable { port: 1234, platform: None }));
+        let platform = Some(super::protocol::WifiPlatform::Harmony);
+        assert_eq!(parse(&["connect", addr, "--platform", "harmony"]), Some(Request::WifiConnect { addr: addr.into(), platform }));
+        assert_eq!(parse(&["disconnect", "--platform", "harmony", addr]), Some(Request::WifiDisconnect { addr: addr.into(), platform }));
+        assert_eq!(parse(&["enable", "--platform", "harmony", "--port", "8710"]), Some(Request::WifiEnable { port: 8710, platform }));
+        assert_eq!(parse(&["connect", addr, "--platform", "unknown"]), None);
         assert_eq!(parse(&["list"]), Some(Request::WifiList));
         assert_eq!(parse(&["enable", "--port", "0"]), None);
         assert_eq!(parse(&["pair", addr]), None);
