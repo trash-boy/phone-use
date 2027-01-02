@@ -4,6 +4,8 @@ use std::os::unix::fs::PermissionsExt;
 
 const ADDR: &str = "10.0.0.9:5555";
 
+mod mdns;
+
 async fn update(d: &Daemon, adb: &FakeAdb, discovery: &mut AndroidDiscovery, list: &str) {
     *adb.list.lock().unwrap() = list.to_owned();
     let found = discover(&adb.server).await.unwrap();
@@ -115,22 +117,35 @@ async fn wifi_saved_endpoints_retry_offline_and_forget_even_when_disconnected() 
         product: String::new(),
         state: "device".into(),
     }];
-    assert!(restarted.reconnect(&entries).is_none());
+    assert!(restarted.reconnect(&entries, &AndroidDiscovery::default()).is_none());
     entries[0].state = "offline".into();
-    restarted.reconnect(&entries).unwrap().await.unwrap();
-    assert!(restarted.reconnect(&[]).is_none(), "backoff");
+    restarted.reconnect(&entries, &AndroidDiscovery::default()).unwrap().await.unwrap();
+    assert!(restarted.reconnect(&[], &AndroidDiscovery::default()).is_none(), "backoff");
     entries[0].state = "device".into();
-    assert!(restarted.reconnect(&entries).is_none());
-    let retry = restarted.reconnect(&[]).unwrap();
+    assert!(restarted.reconnect(&entries, &AndroidDiscovery::default()).is_none());
+    let retry = restarted.reconnect(&[], &AndroidDiscovery::default()).unwrap();
     restarted.manage(&d, disconnect).await.unwrap();
     retry.await.unwrap();
-    assert!(restarted.reconnect(&[]).is_none());
+    assert!(restarted.reconnect(&[], &AndroidDiscovery::default()).is_none());
     assert_eq!(adb.commands.lock().unwrap().last().unwrap(), &format!("host:disconnect:{ADDR}"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
     std::fs::write(&file, "invalid JSON").unwrap();
     let corrupt = Wifi::new(&dir, adb.server.clone());
     assert!(corrupt.manage(&d, connect).await.is_err());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "invalid JSON");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn wifi_manual_connect_learns_the_ready_serial_without_multicast() {
+    let (d, dir) = crate::core::tests::test_daemon("wifi-ready-serial");
+    let adb = FakeAdb::new().await;
+    let wifi = Wifi::new(&dir, adb.server.clone());
+    *adb.list.lock().unwrap() = format!("{ADDR} device transport_id:3\n");
+    wifi.manage(&d, Request::WifiConnect { addr: ADDR.into(), platform: None }).await.unwrap();
+    let saved = Wifi::saved_targets(&dir).unwrap();
+    assert_eq!(saved[0].serial.as_deref(), Some("HW-123"));
+    assert_eq!(saved[0].addr, ADDR);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -163,7 +178,7 @@ async fn wifi_stalled_reconnect_times_out_and_disconnect_failure_still_forgets()
         .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let wifi = Wifi::new(&dir, AdbServer::at("127.0.0.1", listener.local_addr().unwrap().port()));
-    let retry = wifi.reconnect(&[]).unwrap();
+    let retry = wifi.reconnect(&[], &AndroidDiscovery::default()).unwrap();
     let (mut stream, _) = listener.accept().await.unwrap();
     assert_eq!(request(&mut stream).await.as_deref(), Some("host:connect:phone:2"));
     tokio::time::pause();
@@ -172,7 +187,7 @@ async fn wifi_stalled_reconnect_times_out_and_disconnect_failure_still_forgets()
     tokio::time::resume();
     drop(listener);
     assert!(wifi.manage(&d, Request::WifiDisconnect { addr: "phone:2".into(), platform: None }).await.is_err());
-    assert!(wifi.reconnect(&[]).is_none());
+    assert!(wifi.reconnect(&[], &AndroidDiscovery::default()).is_none());
     let remaining: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     assert_eq!(remaining, serde_json::json!([{"platform":"harmony","addr":"other:1"}]));
     std::fs::remove_dir_all(dir).unwrap();

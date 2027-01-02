@@ -24,6 +24,9 @@ use window_reader::WindowReader;
 #[cfg(target_os = "macos")]
 pub mod pattern;
 
+mod wireless;
+pub use wireless::WirelessDevice;
+
 /// The adb server's port unless `ANDROID_ADB_SERVER_PORT` says otherwise
 pub const DEFAULT_PORT: u16 = 5037;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -80,18 +83,19 @@ const WIFI_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct AdbServer {
     host: String,
     port: u16,
+    mdns: SocketAddr,
 }
 
 impl Default for AdbServer {
     fn default() -> Self {
         let port = std::env::var("ANDROID_ADB_SERVER_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(DEFAULT_PORT);
-        Self { host: "127.0.0.1".into(), port }
+        Self::at("127.0.0.1", port)
     }
 }
 
 impl AdbServer {
     pub fn at(host: impl Into<String>, port: u16) -> Self {
-        Self { host: host.into(), port }
+        Self { host: host.into(), port, mdns: phone_use_runtime::mdns::MULTICAST }
     }
 
     /// A connection that has sent `service` and got `OKAY`
@@ -114,7 +118,7 @@ impl AdbServer {
     }
 
     // Host services can report a failed operation in the length-prefixed payload *after* OKAY.
-    async fn wifi_service(&self, addr: &str, service: String, success: &[&str]) -> Result<()> {
+    async fn wifi_service(&self, addr: &str, service: String, success: &[&str]) -> Result<String> {
         anyhow::ensure!(valid_endpoint(addr), "Expected host:port");
         let message = tokio::time::timeout(WIFI_TIMEOUT, async {
             let mut stream = self.open(&service).await?;
@@ -124,22 +128,29 @@ impl AdbServer {
         .context("ADB wireless request timed out")??;
         let message = message.trim();
         anyhow::ensure!(success.iter().any(|p| message.starts_with(p)), "adb: {message}");
-        Ok(())
+        Ok(message.to_owned())
     }
 
-    pub async fn pair(&self, addr: &str, code: &str) -> Result<()> {
-        anyhow::ensure!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "Expected six pairing digits");
-        self.wifi_service(addr, format!("host:pair:{code}:{addr}"), &["Successfully paired"])
+    /// Recent servers return the paired device's mDNS instance as `[guid=...]`.
+    pub async fn pair(&self, addr: &str, code: &str) -> Result<Option<String>> {
+        anyhow::ensure!(
+            (code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
+                || (code.len() == 32 && code.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Expected six pairing digits or a QR password"
+        );
+        let message = self.wifi_service(addr, format!("host:pair:{code}:{addr}"), &["Successfully paired"])
             .await
-            .map_err(|e| anyhow!("{}", e.to_string().replace(code, "******")))
+            .map_err(|e| anyhow!("{}", e.to_string().replace(code, "******")))?;
+        Ok(message.split_once("[guid=").and_then(|(_, rest)| rest.split_once(']'))
+            .and_then(|(guid, _)| wireless::serial(guid)).map(str::to_owned))
     }
 
     pub async fn connect(&self, addr: &str) -> Result<()> {
-        self.wifi_service(addr, format!("host:connect:{addr}"), &["connected to ", "already connected to "]).await
+        self.wifi_service(addr, format!("host:connect:{addr}"), &["connected to ", "already connected to "]).await.map(drop)
     }
 
     pub async fn disconnect(&self, addr: &str) -> Result<()> {
-        self.wifi_service(addr, format!("host:disconnect:{addr}"), &["disconnected"]).await
+        self.wifi_service(addr, format!("host:disconnect:{addr}"), &["disconnected"]).await.map(drop)
     }
 
     pub async fn enable_tcpip(&self, serial: &str, port: u16) -> Result<()> {

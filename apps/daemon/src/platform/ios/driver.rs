@@ -221,6 +221,7 @@ impl Daemon {
             | Request::InstallApp { .. }
             | Request::Doctor
             | Request::WifiPair { .. }
+            | Request::WifiPairQr { .. }
             | Request::WifiConnect { .. }
             | Request::WifiDisconnect { .. }
             | Request::WifiEnable { .. }

@@ -46,7 +46,7 @@ impl FakeAdb {
     async fn new() -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let server = AdbServer::at("127.0.0.1", port);
+        let server = AdbServer::at("127.0.0.1", port).with_mdns(listener.local_addr().unwrap());
         let list = Arc::new(Mutex::new(String::new()));
         let commands = Arc::new(Mutex::new(Vec::new()));
         let (listed, ran) = (list.clone(), commands.clone());
@@ -831,6 +831,7 @@ fn capabilities_preserve_actor_request_support_for_every_variant() {
         Request::WdaForward { udid: "id".into() },
         Request::ListDevices,
         Request::WifiPair { addr: "phone:1".into(), code: "012345".into() },
+        Request::WifiPairQr { name: "studio-a".into(), password: "test".into(), timeout: 120 },
         Request::WifiConnect { addr: "phone:2".into(), platform: None },
         Request::WifiDisconnect { addr: "phone:2".into(), platform: None },
         Request::WifiEnable { port: 5555, platform: None },

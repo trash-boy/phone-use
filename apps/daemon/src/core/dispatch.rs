@@ -1054,6 +1054,7 @@ pub(super) fn lane(req: &Request) -> Lane {
         Request::InstallApp { .. } => Lane::Install,
         Request::Doctor => Lane::Doctor,
         Request::WifiPair { .. }
+        | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }
         | Request::WifiEnable { .. }

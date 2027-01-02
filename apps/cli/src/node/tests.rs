@@ -519,6 +519,7 @@ fn admin_requests() -> Vec<Request> {
         Request::Daemon,
         Request::Doctor,
         Request::WifiPair { addr: "phone:1".into(), code: "012345".into() },
+        Request::WifiPairQr { name: "studio-a".into(), password: "test".into(), timeout: 120 },
         Request::WifiConnect { addr: "phone:2".into(), platform: None },
         Request::WifiDisconnect { addr: "phone:2".into(), platform: None },
         Request::WifiEnable { port: 5555, platform: None },
