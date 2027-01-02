@@ -34,7 +34,7 @@ serde-wasm-bindgen = "=0.6.5"
 futures-channel = "=0.3.34"
 futures-util = "=0.3.34"
 web-sys = { version = "=0.3.107", features = ["Window", "Document", "Element", "HtmlElement", "Event", "EventTarget", "AbortController", "AbortSignal", "Performance", "console", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement", "HtmlImageElement", "DomRect", "PointerEvent", "SubmitEvent", "Location", "File", "FileList", "Blob", "ClipboardEvent", "DataTransfer", "DragEvent", "KeyboardEvent", "CompositionEvent", "Storage"] }
-wasmtimer = { version = "=0.4.5", default-features = false, features = ["tokio"] }
+wasmtimer = { version = "=0.4.6", default-features = false, features = ["tokio"] }
 # The browser iOS stack (src/ios): idevice brings no transport on wasm32 (no usbmuxd/tcp features);
 # src/ios/usb.rs + usbmux.rs provide one over WebUSB. Native builds keep the workspace feature set.
 idevice = { version = "=0.1.68", default-features = false, features = [
