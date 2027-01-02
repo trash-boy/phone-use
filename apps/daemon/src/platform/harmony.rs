@@ -167,6 +167,8 @@ impl Daemon {
                 || switchable.elsewhere.contains_key(&id);
             let identity = DeviceRecord {
                 platform: Platform::Harmony,
+                transport: Some(phone_use_protocol::TransportKind::Usb),
+                adb_serial: None,
                 id: id.clone(),
                 name: e.product.clone(),
                 model: e.product,

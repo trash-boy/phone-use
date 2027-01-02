@@ -65,6 +65,45 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum WifiAction {
+    #[command(about = phone_use_l10n::tr!("用配对端口和六位码配对安卓 11+ 设备", "Pair Android 11+ using the pairing port and six-digit code"))]
+    Pair {
+        #[arg(value_name = "HOST:PORT")]
+        addr: String,
+        code: String,
+    },
+    #[command(about = phone_use_l10n::tr!("用无线调试连接端口连接并保存设备", "Connect and save the wireless debugging connection port"))]
+    Connect {
+        #[arg(value_name = "HOST:PORT")]
+        addr: String,
+    },
+    #[command(about = phone_use_l10n::tr!("断开设备并停止自动重连", "Disconnect and stop automatic reconnection"))]
+    Disconnect {
+        #[arg(value_name = "HOST:PORT")]
+        addr: String,
+    },
+    #[command(about = phone_use_l10n::tr!("在当前 USB 安卓设备上启用 TCP 调试并连接，仅在可信网络使用", "Enable TCP debugging on the selected USB Android device and connect. Use only on trusted networks"))]
+    Enable {
+        #[arg(long, default_value_t = 5555, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+    },
+    #[command(about = phone_use_l10n::tr!("列出保存的 Wi-Fi 设备", "List saved Wi-Fi devices"))]
+    List,
+}
+
+impl WifiAction {
+    fn request(self) -> Request {
+        match self {
+            Self::Pair { addr, code } => Request::WifiPair { addr, code },
+            Self::Connect { addr } => Request::WifiConnect { addr },
+            Self::Disconnect { addr } => Request::WifiDisconnect { addr },
+            Self::Enable { port } => Request::WifiEnable { port },
+            Self::List => Request::WifiList,
+        }
+    }
+}
+
+#[derive(Subcommand)]
 enum Command {
     #[command(about = phone_use_l10n::tr!("生成 Bash、Zsh 或 Fish 补全脚本到标准输出（不读取设置或连接设备）", "Generate Bash, Zsh or Fish completions on stdout (without loading settings or connecting to devices)"))]
     #[command(after_help = phone_use_l10n::tr!("用法示例：phone-use completions bash > phone-use.bash\n通过 PHONE_USE_LANG=en 或 zh 选择补全说明的语言。升级后重新生成脚本。", "Example: phone-use completions bash > phone-use.bash\nSet PHONE_USE_LANG=en or zh to choose completion descriptions. Regenerate after upgrading."))]
@@ -173,8 +212,13 @@ enum Command {
         #[arg(long, value_name = "UDID")]
         device: Option<String>,
     },
-    #[command(about = phone_use_l10n::tr!("列出 USB 上接着的 iPhone/iPad、安卓、HarmonyOS NEXT，标出正在控制哪台", "List iPhone/iPad, Android and HarmonyOS NEXT devices over USB and mark the one being controlled"))]
+    #[command(about = phone_use_l10n::tr!("列出已连接的设备、连接方式和正在控制的设备", "List connected devices, their transports and the controlled device"))]
     Devices,
+    #[command(about = phone_use_l10n::tr!("管理安卓无线调试", "Manage Android wireless debugging"))]
+    Wifi {
+        #[command(subcommand)]
+        action: WifiAction,
+    },
     #[cfg(target_os = "macos")]
     #[command(about = phone_use_l10n::tr!("在本机钥匙串管理当前 USB 安卓设备的九宫格解锁图案", "Manage the selected USB Android device's pattern in the local keychain"))]
     AndroidPattern {
@@ -430,6 +474,7 @@ fn prints_and_exits(command: Option<&Command>) -> bool {
             Command::Status { .. }
                 | Command::Doctor
                 | Command::Devices
+                | Command::Wifi { .. }
                 | Command::McpConfig
                 | Command::Select { .. }
                 | Command::UnlockReset { .. }
@@ -576,6 +621,10 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         // the daemon looks the device up among those connected when it gets the request, not from a snapshot here
         Command::UnlockReset { device } => print_text(&cli.socket, Request::UnlockResetDevice { udid: device }).await,
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
+        Command::Wifi { action } => {
+            let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty());
+            protocol::as_task(token, None, print_text(&cli.socket, action.request())).await
+        }
         #[cfg(target_os = "macos")]
         Command::AndroidPattern { action } => task::configure_pattern(&cli.socket, action).await,
         Command::AndroidUnlock { wait } => task::android_unlock(&cli.socket, wait).await,
@@ -690,6 +739,29 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::mcp_command;
+
+    #[test]
+    fn wifi_cli_parses_each_host_operation() {
+        use super::{Cli, Command, Parser, Request};
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["phone-use", "wifi"].into_iter().chain(args.iter().copied())).ok()?;
+            let Command::Wifi { action } = cli.command? else { return None };
+            Some(action.request())
+        };
+        let addr = "phone:42121";
+        assert_eq!(
+            parse(&["pair", addr, "012300"]),
+            Some(Request::WifiPair { addr: addr.into(), code: "012300".into() })
+        );
+        assert_eq!(parse(&["connect", addr]), Some(Request::WifiConnect { addr: addr.into() }));
+        assert_eq!(parse(&["disconnect", addr]), Some(Request::WifiDisconnect { addr: addr.into() }));
+        assert_eq!(parse(&["enable"]), Some(Request::WifiEnable { port: 5555 }));
+        assert_eq!(parse(&["enable", "--port", "1234"]), Some(Request::WifiEnable { port: 1234 }));
+        assert_eq!(parse(&["list"]), Some(Request::WifiList));
+        assert_eq!(parse(&["enable", "--port", "0"]), None);
+        assert_eq!(parse(&["pair", addr]), None);
+        assert_eq!(parse(&["disconnect"]), None);
+    }
 
     /// The viewer's settings come from the settings file as environment variables (also for the viewer service):
     /// `PHONE_USE_VIEWER_LAN=1` turns `--lan` on. A plain flag only took true/false, so the service didn't start

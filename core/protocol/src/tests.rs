@@ -3,6 +3,29 @@ use serde::Deserialize;
 use super::*;
 
 #[test]
+fn wifi_transport_and_host_requests_round_trip() {
+    let old = r#"{"wda_ready":false,"possibly_locked":false}"#;
+    let mut status: StatusData = serde_json::from_str(old).unwrap();
+    assert_eq!(status.transport, None);
+    for (kind, wire) in [(TransportKind::Usb, "usb"), (TransportKind::Wifi, "wifi")] {
+        status.transport = Some(kind);
+        assert_eq!(serde_json::to_value(&status).unwrap()["transport"], wire);
+    }
+    for json in [
+        r#"{"op":"wifi_pair","addr":"phone:33001","code":"001234"}"#,
+        r#"{"op":"wifi_connect","addr":"phone:33002"}"#,
+        r#"{"op":"wifi_disconnect","addr":"phone:33002"}"#,
+        r#"{"op":"wifi_enable","port":5555}"#,
+        r#"{"op":"wifi_list"}"#,
+    ] {
+        let req: Request = serde_json::from_str(json).unwrap();
+        assert!(!req.is_device_action());
+        assert_eq!(serde_json::to_string(&req).unwrap(), json);
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"op":"wifi_pair","addr":"phone:1"}"#).is_err());
+}
+
+#[test]
 fn empty_input_only_sends_a_key_with_submit() {
     let reply = Response::text("ok");
     for (submit, delivery) in [(false, Delivery::NotSent), (true, Delivery::Sent)] {

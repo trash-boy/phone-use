@@ -319,6 +319,7 @@ impl Daemon {
             let locked = check.locked;
             let lock = lock_text(locked, check.uncertain, &unlock);
             let data = StatusData {
+                transport: Some(phone_use_protocol::TransportKind::Usb),
                 wda_ready: ready,
                 locked: Some(locked || check.uncertain),
                 possibly_locked: check.uncertain,

@@ -7,7 +7,11 @@
 //! connection into one to that device, after which `exec:<command>` streams the command's raw standard output until
 //! the connection closes.
 
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+use crate::Shell;
+use phone_use_protocol::TransportKind;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,13 +38,42 @@ pub struct DeviceEntry {
     pub state: String,
     pub model: String,
     pub product: String,
+    /// Changes when ADB reuses an endpoint for a new connection.
+    pub transport_id: Option<u64>,
 }
 
 impl DeviceEntry {
     pub fn ready(&self) -> bool {
         self.state == "device"
     }
+
+    pub fn transport(&self) -> TransportKind {
+        if valid_endpoint(&self.serial) || self.serial.contains("._adb-tls-connect._tcp") {
+            TransportKind::Wifi
+        } else {
+            TransportKind::Usb
+        }
+    }
 }
+
+/// Require an explicit port. In particular, an empty host:disconnect would drop *all* TCP devices.
+pub fn valid_endpoint(addr: &str) -> bool {
+    if let Ok(socket) = addr.parse::<SocketAddr>() {
+        return socket.port() != 0;
+    }
+    let Some((host, port)) = addr.split_once(':') else { return false };
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+const WIFI_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The local adb server
 #[derive(Debug, Clone)]
@@ -78,6 +111,72 @@ impl AdbServer {
         let mut stream = self.open("host:devices-l").await?;
         let list = read_hex_string(&mut stream).await?;
         Ok(parse_devices(&list))
+    }
+
+    // Host services can report a failed operation in the length-prefixed payload *after* OKAY.
+    async fn wifi_service(&self, addr: &str, service: String, success: &[&str]) -> Result<()> {
+        anyhow::ensure!(valid_endpoint(addr), "Expected host:port");
+        let message = tokio::time::timeout(WIFI_TIMEOUT, async {
+            let mut stream = self.open(&service).await?;
+            read_hex_string(&mut stream).await
+        })
+        .await
+        .context("ADB wireless request timed out")??;
+        let message = message.trim();
+        anyhow::ensure!(success.iter().any(|p| message.starts_with(p)), "adb: {message}");
+        Ok(())
+    }
+
+    pub async fn pair(&self, addr: &str, code: &str) -> Result<()> {
+        anyhow::ensure!(code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()), "Expected six pairing digits");
+        self.wifi_service(addr, format!("host:pair:{code}:{addr}"), &["Successfully paired"])
+            .await
+            .map_err(|e| anyhow!("{}", e.to_string().replace(code, "******")))
+    }
+
+    pub async fn connect(&self, addr: &str) -> Result<()> {
+        self.wifi_service(addr, format!("host:connect:{addr}"), &["connected to ", "already connected to "]).await
+    }
+
+    pub async fn disconnect(&self, addr: &str) -> Result<()> {
+        self.wifi_service(addr, format!("host:disconnect:{addr}"), &["disconnected"]).await
+    }
+
+    pub async fn enable_tcpip(&self, serial: &str, port: u16) -> Result<()> {
+        anyhow::ensure!(port != 0, "Invalid TCP port");
+        tokio::time::timeout(WIFI_TIMEOUT, async {
+            let mut stream = self.open(&format!("host:transport:{serial}")).await?;
+            request(&mut stream, &format!("tcpip:{port}")).await?;
+            // Unlike host services, adbd sends a plain-text stream before restarting.
+            let mut reply = String::new();
+            stream.take(4096).read_to_string(&mut reply).await?;
+            anyhow::ensure!(reply.starts_with("restarting in TCP mode"), "adb tcpip: {}", reply.trim());
+            Ok(())
+        })
+        .await
+        .context("ADB tcpip timed out")?
+    }
+
+    pub async fn wlan_ipv4(&self, serial: &str) -> Result<Ipv4Addr> {
+        let output = self.shell(serial).exec("ip -4 addr show wlan0", CONNECT_TIMEOUT).await?;
+        String::from_utf8_lossy(&output)
+            .split_whitespace()
+            .skip_while(|s| *s != "inet")
+            .nth(1)
+            .and_then(|cidr| cidr.split('/').next()?.parse::<Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast())
+            .context("No IPv4 address on wlan0")
+    }
+
+    pub async fn hardware_serial(&self, serial: &str) -> Option<String> {
+        let output = self.shell(serial).exec("getprop ro.serialno", Duration::from_secs(1)).await.ok()?;
+        let id = std::str::from_utf8(&output).ok()?.trim();
+        (!id.is_empty()
+            && id.len() <= 128
+            && !id.eq_ignore_ascii_case("unknown")
+            && !id.bytes().all(|b| b == b'0')
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)))
+        .then(|| id.to_owned())
     }
 
     /// The shell of the device `serial`
@@ -120,9 +219,12 @@ fn parse_devices(list: &str) -> Vec<DeviceEntry> {
             let mut parts = line.split_whitespace();
             let serial = parts.next()?.to_owned();
             let state = parts.next()?.to_owned();
-            let mut entry = DeviceEntry { serial, state, model: String::new(), product: String::new() };
+            let mut entry =
+                DeviceEntry { serial, state, model: String::new(), product: String::new(), transport_id: None };
             for part in parts {
-                if let Some(v) = part.strip_prefix("model:") {
+                if let Some(v) = part.strip_prefix("transport_id:") {
+                    entry.transport_id = v.parse().ok();
+                } else if let Some(v) = part.strip_prefix("model:") {
                     entry.model = v.replace('_', " ");
                 } else if let Some(v) = part.strip_prefix("product:") {
                     entry.product = v.to_owned();
@@ -160,7 +262,7 @@ impl crate::Shell for AdbShell {
         Some(false)
     }
     async fn exec(&self, command: &str, timeout: Duration) -> Result<Vec<u8>> {
-        let writing = std::cell::Cell::new(false);
+        let mut writing = false;
         let run = async {
             let mut stream = self.server.open(&format!("host:transport:{}", self.serial)).await.map_err(|e| {
                 phone_use_execution::context::ExecutionError::BeforeSend(Box::new(
@@ -174,7 +276,7 @@ impl crate::Shell for AdbShell {
                     ))
                 })?;
             }
-            writing.set(true);
+            writing = true;
             request(&mut stream, &format!("exec:{command}")).await?;
             let mut out = Vec::new();
             (&mut stream).take(MAX_OUTPUT as u64 + 1).read_to_end(&mut out).await?;
@@ -184,7 +286,7 @@ impl crate::Shell for AdbShell {
             Ok(out)
         };
         tokio::time::timeout(timeout, run).await.map_err(|_| {
-            if writing.get() {
+            if writing {
                 anyhow!("adb shell command took longer than {:.0} s", timeout.as_secs_f64())
             } else {
                 phone_use_execution::context::ExecutionError::BeforeSend(Box::new(
@@ -230,7 +332,7 @@ mod tests {
                             continue 'connection;
                         };
                         // Unrelated local probes must not consume the scripted connection.
-                        if !frame.starts_with("host:") && !frame.starts_with("exec:") {
+                        if !frame.starts_with("host:") && !frame.starts_with("exec:") && !frame.starts_with("tcpip:") {
                             continue 'connection;
                         }
                         assert_eq!(frame, *want);
@@ -276,6 +378,54 @@ mod tests {
         assert!(devices[0].ready() && !devices[1].ready());
         let out = server.shell("R5CT1").exec("echo hi", Duration::from_secs(2)).await.unwrap();
         assert_eq!(out, b"hi\n");
+    }
+
+    fn framed(text: &str) -> Vec<u8> {
+        format!("{:04x}{text}", text.len()).into_bytes()
+    }
+
+    #[tokio::test]
+    async fn wifi_host_frames_and_tcpip_device_service() {
+        let addr = "10.0.0.5:5555";
+        let server = fake(vec![
+            (vec!["host:pair:001234:phone.local:34567"], framed("Successfully paired to phone.local:34567")),
+            (vec!["host:transport:USB", "exec:ip -4 addr show wlan0"], b"inet 10.0.0.5/24 brd 10.0.0.255\n".to_vec()),
+            (vec!["host:transport:USB", "tcpip:5555"], b"restarting in TCP mode port: 5555\n".to_vec()),
+            (vec!["host:connect:10.0.0.5:5555"], framed("connected to 10.0.0.5:5555")),
+            (vec!["host:connect:10.0.0.5:5555"], framed("already connected to 10.0.0.5:5555")),
+            (vec!["host:disconnect:10.0.0.5:5555"], framed("disconnected 10.0.0.5:5555")),
+        ]).await;
+        server.pair("phone.local:34567", "001234").await.unwrap();
+        assert_eq!(server.wlan_ipv4("USB").await.unwrap().to_string(), "10.0.0.5");
+        server.enable_tcpip("USB", 5555).await.unwrap();
+        server.connect(addr).await.unwrap();
+        server.connect(addr).await.unwrap();
+        server.disconnect(addr).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wifi_refuses_invalid_inputs_and_failures_after_okay() {
+        let server = fake(vec![
+            (vec!["host:pair:123456:phone:1"], framed("Failed: 123456")),
+            (vec!["host:connect:phone:1"], framed("failed to connect to phone:1")),
+            (vec!["host:disconnect:phone:1"], framed("no such device")),
+            (vec!["host:transport:USB", "exec:ip -4 addr show wlan0"], b"no wlan0".to_vec()),
+            (vec!["host:transport:USB", "tcpip:5555"], b"permission denied".to_vec()),
+            (vec!["host:connect:missing:1"], Vec::new()),
+        ]).await;
+        for bad in ["", ":1", "phone", "phone:0", "phone:65536", "foo:1:2", "a b:1", "foo:5\n"] {
+            assert!(!valid_endpoint(bad));
+            assert!(server.disconnect(bad).await.is_err());
+        }
+        assert!(valid_endpoint("[::1]:5555"));
+        assert!(server.pair("phone:1", "000:01").await.is_err());
+        assert!(!server.pair("phone:1", "123456").await.unwrap_err().to_string().contains("123456"));
+        assert!(server.connect("phone:1").await.is_err());
+        assert!(server.disconnect("phone:1").await.is_err());
+        assert!(server.wlan_ipv4("USB").await.is_err());
+        assert!(server.enable_tcpip("USB", 0).await.is_err());
+        assert!(server.enable_tcpip("USB", 5555).await.is_err());
+        assert!(server.connect("missing:1").await.unwrap_err().to_string().contains("device not found"));
     }
 
     #[tokio::test]

@@ -12,6 +12,9 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
     println!("{}", phone_use_l10n::trf!("状态      {}", "State     {}", s.state.describe()));
     if let Some(d) = &s.device {
         println!("{}", phone_use_l10n::trf!("手机      {}", "Phone     {}", phone_use_daemon::core::device_label(d)));
+        if let Some(transport) = s.transport {
+            println!("{}", phone_use_l10n::trf!("连接方式  {transport}", "Transport {transport}"));
+        }
     }
     if let Some(hint) = s.control.as_ref().and_then(reconciliation_hint) {
         println!("{hint}");
@@ -22,7 +25,8 @@ pub(crate) async fn status(socket: &Path) -> anyhow::Result<()> {
         .iter()
         .filter(|d| Some(d.udid.as_str()) != current)
         .map(|d| {
-            let label = phone_use_daemon::core::device_label(d);
+            let transport = s.peer_devices.iter().find(|p| p.id == d.udid).and_then(|p| p.transport).unwrap_or_default();
+            let label = format!("{} [{transport}]", phone_use_daemon::core::device_label(d));
             match s.elsewhere.get(&d.udid) {
                 Some(e) => phone_use_l10n::trf!("{label}（{}）", "{label} ({})", e.describe()),
                 None => label,

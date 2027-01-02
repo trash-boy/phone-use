@@ -220,6 +220,11 @@ impl Daemon {
             | Request::Resign { .. }
             | Request::InstallApp { .. }
             | Request::Doctor
+            | Request::WifiPair { .. }
+            | Request::WifiConnect { .. }
+            | Request::WifiDisconnect { .. }
+            | Request::WifiEnable { .. }
+            | Request::WifiList
             | Request::CrashReports { .. }
             | Request::UninstallApp { .. }
             | Request::WebTargets

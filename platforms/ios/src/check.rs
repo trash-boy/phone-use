@@ -50,6 +50,11 @@ pub fn plan(req: &Request) -> Plan {
         Request::MjpegStream | Request::Resign { .. } | Request::WdaForward { .. } => Plan::Unsupported(WDA_ONLY),
         Request::ScreenStream => Plan::Unsupported(STREAMING),
         Request::Doctor
+        | Request::WifiPair { .. }
+        | Request::WifiConnect { .. }
+        | Request::WifiDisconnect { .. }
+        | Request::WifiEnable { .. }
+        | Request::WifiList
         | Request::AndroidUnlock { .. }
         | Request::UnlockReset
         | Request::UnlockResetDevice { .. }

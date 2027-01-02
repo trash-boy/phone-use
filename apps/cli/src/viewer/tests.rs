@@ -1346,6 +1346,7 @@ fn parses_request_head_and_query() {
 #[test]
 fn the_daemon_s_status_becomes_the_page_s() {
     let s = protocol::StatusData {
+        transport: None,
         wda_ready: true,
         locked: Some(true),
         possibly_locked: false,

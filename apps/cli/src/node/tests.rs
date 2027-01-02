@@ -495,6 +495,11 @@ fn admin_requests() -> Vec<Request> {
         Request::PinCurrent { udid: "phone".into(), expect_token: "local-token".into() },
         Request::Daemon,
         Request::Doctor,
+        Request::WifiPair { addr: "phone:1".into(), code: "012345".into() },
+        Request::WifiConnect { addr: "phone:2".into() },
+        Request::WifiDisconnect { addr: "phone:2".into() },
+        Request::WifiEnable { port: 5555 },
+        Request::WifiList,
     ]
 }
 

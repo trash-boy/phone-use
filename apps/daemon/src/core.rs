@@ -120,7 +120,9 @@ pub struct Snapshot {
     pub maintenance: Option<bool>,
     pub state: DeviceState,
     pub device: Option<DeviceInfo>,
-    /// USB 上接着的全部设备（读不到名字的只有 UDID）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<phone_use_protocol::TransportKind>,
+    /// 已连接的全部设备（读不到名字的只有 UDID）
     #[serde(default)]
     pub devices: Vec<DeviceInfo>,
     #[serde(default)]
@@ -290,6 +292,7 @@ pub(crate) struct Inner {
 }
 
 pub struct Daemon {
+    pub(crate) wifi: crate::platform::Wifi,
     pub(crate) diagnostics: Arc<std::sync::Mutex<crate::diagnostics::Diagnostics>>,
     pub cfg: Config,
     pub log: EventLog,
@@ -515,6 +518,7 @@ impl Daemon {
             maintenance: None,
             state: DeviceState::Absent,
             device: None,
+            transport: None,
             devices: Vec::new(),
             peer_devices: Vec::new(),
             adb_available: false,
@@ -541,6 +545,7 @@ impl Daemon {
         let (snap, _) = watch::channel(first);
         let tasks = crate::tasks::Tasks::load(Some(cfg.data_dir.join("tasks")));
         Arc::new(Self {
+            wifi: crate::platform::Wifi::new(&cfg.data_dir, Default::default()),
             diagnostics: Arc::default(),
             cfg,
             log,
@@ -754,6 +759,11 @@ impl Daemon {
         self.snap.borrow().device.as_ref().map(|d| d.udid.clone()).filter(|u| !u.is_empty())
     }
 
+    pub(crate) fn discovery_target(&self) -> Option<String> {
+        let snapshot = self.snap.borrow();
+        snapshot.pinned.clone().or_else(|| snapshot.device.as_ref().map(|d| d.udid.clone()))
+    }
+
     /// Returns once the daemon no longer controls `udid` (another device was selected, or this one went away)
     pub(crate) async fn controlled_changes_from(&self, udid: &str) {
         let mut snap = self.snap.subscribe();
@@ -799,6 +809,7 @@ impl Daemon {
             pid: Some(std::process::id()),
             maintenance: None,
             state: g.state.clone(),
+            transport: g.current_transport(),
             device,
             devices,
             peer_devices: g.peers.values().map(|d| d.identity.clone()).collect(),
