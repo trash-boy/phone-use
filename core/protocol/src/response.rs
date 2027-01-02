@@ -234,6 +234,8 @@ pub enum Data {
 pub struct WifiTarget {
     pub platform: String,
     pub addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

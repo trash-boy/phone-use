@@ -44,6 +44,7 @@ mod update;
 mod video;
 mod viewer;
 mod viewer_cmd;
+mod wifi_qr;
 
 #[derive(Parser)]
 #[command(name = "phone-use", version, about = phone_use_l10n::tr!("在 Linux 或 macOS 上控制 iPhone/iPad、安卓和 HarmonyOS NEXT，并提供 MCP 工具", "Control iPhone/iPad, Android and HarmonyOS NEXT from Linux or macOS, with MCP tools"))]
@@ -66,11 +67,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum WifiAction {
-    #[command(about = phone_use_l10n::tr!("用配对端口和六位码配对安卓 11+ 设备", "Pair Android 11+ using the pairing port and six-digit code"))]
+    #[command(about = phone_use_l10n::tr!("安卓 11+ 无线调试配对，使用 --qr 扫码或输入配对端口和六位码", "Pair Android 11+ using --qr or the pairing port and six-digit code"))]
     Pair {
-        #[arg(value_name = "HOST:PORT")]
-        addr: String,
-        code: String,
+        #[arg(value_name = "HOST:PORT", required_unless_present = "qr", conflicts_with = "qr")]
+        addr: Option<String>,
+        #[arg(required_unless_present = "qr", conflicts_with = "qr")]
+        code: Option<String>,
+        #[arg(long, help = phone_use_l10n::tr!("显示二维码，扫码后自动连接", "Show a QR code and connect automatically after scanning"))]
+        qr: bool,
+        #[arg(long, requires = "qr", conflicts_with_all = ["addr", "code"], value_parser = clap::value_parser!(u32).range(1..), value_name = "SECONDS",
+            help = phone_use_l10n::tr!("扫码配对和连接的总时限（默认 120 秒）", "Overall QR pairing and connection timeout (default 120 seconds)"))]
+        timeout: Option<u32>,
     },
     #[command(about = phone_use_l10n::tr!("用无线调试连接端口连接并保存设备", "Connect and save the wireless debugging connection port"))]
     Connect {
@@ -100,7 +107,13 @@ enum WifiAction {
 impl WifiAction {
     fn request(self) -> Request {
         match self {
-            Self::Pair { addr, code } => Request::WifiPair { addr, code },
+            Self::Pair { qr: true, timeout, .. } => Request::WifiPairQr {
+                name: format!("studio-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]),
+                password: uuid::Uuid::new_v4().simple().to_string(),
+                timeout: timeout.unwrap_or(120),
+            },
+            Self::Pair { addr: Some(addr), code: Some(code), .. } => Request::WifiPair { addr, code },
+            Self::Pair { .. } => unreachable!("clap requires both pairing arguments without --qr"),
             Self::Connect { addr, platform } => Request::WifiConnect { addr, platform },
             Self::Disconnect { addr, platform } => Request::WifiDisconnect { addr, platform },
             Self::Enable { port, platform } => Request::WifiEnable { port, platform },
@@ -629,7 +642,11 @@ async fn run(named: Option<String>) -> anyhow::Result<()> {
         Command::Devices => print_text(&cli.socket, Request::ListDevices).await,
         Command::Wifi { action } => {
             let token = std::env::var(protocol::TASK_TOKEN_ENV).ok().filter(|t| !t.is_empty());
-            protocol::as_task(token, None, print_text(&cli.socket, action.request())).await
+            let req = action.request();
+            if let Request::WifiPairQr { name, password, .. } = &req && token.is_none() {
+                wifi_qr::show(name, password)?;
+            }
+            protocol::as_task(token, None, print_text(&cli.socket, req)).await
         }
         #[cfg(target_os = "macos")]
         Command::AndroidPattern { action } => task::configure_pattern(&cli.socket, action).await,
@@ -771,6 +788,15 @@ mod tests {
         assert_eq!(parse(&["list"]), Some(Request::WifiList));
         assert_eq!(parse(&["enable", "--port", "0"]), None);
         assert_eq!(parse(&["pair", addr]), None);
+        assert_eq!(parse(&["pair"]), None);
+        assert_eq!(parse(&["pair", "--qr", addr, "123456"]), None);
+        assert_eq!(parse(&["pair", "--qr", "--timeout", "0"]), None);
+        assert_eq!(parse(&["pair", addr, "123456", "--timeout", "5"]), None);
+        let Some(Request::WifiPairQr { name, password, timeout: 120 }) = parse(&["pair", "--qr"]) else { panic!() };
+        assert!(name.starts_with("studio-") && name.len() == 23);
+        assert!(password.len() == 32 && password.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(matches!(parse(&["pair", "--qr", "--timeout", "5"]),
+            Some(Request::WifiPairQr { name: n, password: p, timeout: 5 }) if n != name && p != password));
         assert_eq!(parse(&["disconnect"]), None);
     }
 

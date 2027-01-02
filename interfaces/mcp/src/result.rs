@@ -45,6 +45,7 @@ pub fn wants_alert_check(req: &Request) -> bool {
         | Request::Daemon
         | Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }
         | Request::WifiEnable { .. }

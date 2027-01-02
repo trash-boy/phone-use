@@ -194,6 +194,7 @@ pub fn capability_of(req: &Request) -> Option<Capability> {
         Request::Daemon
         | Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }
         | Request::WifiEnable { .. }
@@ -351,9 +352,10 @@ impl Daemon {
                 let server = &d.wifi.server;
                 let found = discover(server).await;
                 if let Ok(entries) = &found {
-                    d.wifi.reconnect(entries);
                     let selected = d.discovery_target();
                     android.identify(server, entries, selected.as_deref()).await;
+                    d.wifi.learn_serials(&android, entries);
+                    d.wifi.reconnect(entries, &android);
                 } else {
                     // A restarted ADB server can reuse transport IDs.
                     android = AndroidDiscovery::default();

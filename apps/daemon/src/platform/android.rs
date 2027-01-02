@@ -40,6 +40,10 @@ pub(super) struct AndroidDiscovery {
 }
 
 impl AndroidDiscovery {
+    pub(super) fn hardware_serial(&self, transport: &str) -> Option<&str> {
+        self.hardware.get(transport).map(|(_, id)| id.as_str())
+    }
+
     /// Probe new transports concurrently outside the device lock. Never infer identity from a model name.
     pub(super) async fn identify(&mut self, server: &AdbServer, entries: &[DeviceEntry], selected: Option<&str>) {
         self.hardware.retain(|serial, (tid, _)| {

@@ -586,6 +586,7 @@ pub fn request_owner(request: &Request) -> RequestOwner {
         | Request::Daemon
         | Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }
         | Request::WifiEnable { .. }

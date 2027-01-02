@@ -5,6 +5,9 @@
 //! `wasm_bindgen_futures::spawn_local`; tasks are not `Send` there, so [`spawn`] takes `'static` futures without
 //! the bound on wasm and with it natively.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mdns;
+
 pub mod time {
     #[cfg(not(target_arch = "wasm32"))]
     pub use tokio::time::{

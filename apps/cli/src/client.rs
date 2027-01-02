@@ -17,6 +17,7 @@ pub async fn ask(socket: &Path, req: Request) -> anyhow::Result<Response> {
     // 签名要等装完，不设时限；其余命令守护进程忙也最多等 3 分钟
     let timeout = match req {
         Request::Resign { .. } => None,
+        Request::WifiPairQr { timeout, .. } => Some(Duration::from_secs(u64::from(timeout) + 5)),
         _ => Some(Duration::from_secs(180)),
     };
     protocol::call(socket, &req, timeout).await.with_context(|| {

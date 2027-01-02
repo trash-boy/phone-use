@@ -51,6 +51,7 @@ pub fn plan(req: &Request) -> Plan {
         Request::ScreenStream => Plan::Unsupported(STREAMING),
         Request::Doctor
         | Request::WifiPair { .. }
+        | Request::WifiPairQr { .. }
         | Request::WifiConnect { .. }
         | Request::WifiDisconnect { .. }
         | Request::WifiEnable { .. }

@@ -321,6 +321,12 @@ pub enum Request {
         addr: String,
         code: String,
     },
+    /// Local terminal only. Credentials are generated afresh for each scan.
+    WifiPairQr {
+        name: String,
+        password: String,
+        timeout: u32,
+    },
     WifiConnect {
         addr: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -554,6 +560,7 @@ impl Request {
             | Self::Daemon
             | Self::Doctor
             | Self::WifiPair { .. }
+            | Self::WifiPairQr { .. }
             | Self::WifiConnect { .. }
             | Self::WifiDisconnect { .. }
             | Self::WifiEnable { .. }
